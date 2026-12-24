@@ -1,27 +1,42 @@
 //! Where a JS/TS name is bound around a call, read from the calling file's
 //! text (B-TS7).
 //!
-//! [`JsScopeFile`] is the calling file with its comments and the contents of
-//! its string, template and regex literals blanked byte for byte, read once
-//! per file in time and memory linear in the file's length, and only for a
-//! file of at most [`MAX_SCOPE_FILE`] bytes that is no minified bundle
-//! (upstream `jsScopeFile`). A Vue, Svelte or Astro component keeps only
-//! its script code.
+//! - [`JsScopeFile`] is the calling file with its comments and the contents
+//!   of its string, template and regex literals blanked byte for byte, and
+//!   its `{…}` blocks: read once per file, in time and memory linear in the
+//!   file's length, and only for a file of at most [`MAX_SCOPE_FILE`] bytes
+//!   that is no minified bundle (upstream `jsScopeFile`). A Vue, Svelte or
+//!   Astro component keeps only its script code.
+//! - [`JsScopeFile::sites`] lists where one name is bound, each binding with
+//!   the stretch of code it holds through (upstream `jsBindingSites`): read
+//!   once per file and name, in time linear in the file's length plus the
+//!   length of each binding's body.
+//! - [`parameter_list_binds`] reads a parenthesized parameter list as a
+//!   balanced group, so a parameter after one typed as a function, defaulted
+//!   to one or destructured is still one (upstream #2732), in time linear in
+//!   the list, which it reads no further than [`MAX_LIST`] bytes.
 //!
 //! The readers answer from the calling file alone: an edit of it re-extracts
 //! and re-resolves it, so sync needs no lane of its own.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
-use crate::types::ResolutionContext;
+use codegraph_core::types::{Node, NodeKind};
+
+use crate::source_facts::SourceFacts;
+use crate::types::{RefView, ResolutionContext};
 
 /// The largest file read (upstream `jsScopeFile`'s 1,000,000 characters): a
 /// bigger one keeps the readings the rules had before.
 pub(crate) const MAX_SCOPE_FILE: usize = 1_000_000;
 
-/// How far back a reader looks for the bracket a `)` closes (upstream's
-/// 2,000 characters for the list a name sits in).
+/// How far back a reader looks for the bracket a `)` closes, or for the
+/// list a name sits in (upstream's 2,000 characters).
 const MAX_BACK: usize = 2000;
+
+/// How far a parameter list, with its return type, is read.
+pub(crate) const MAX_LIST: usize = 4096;
 
 #[cfg(test)]
 thread_local! {
@@ -42,6 +57,18 @@ macro_rules! step {
 /// An ASCII word character or `$` (JS `[\w$]`).
 pub(crate) fn is_js_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+/// Whether `text[at..]` starts with `name` as a whole JS identifier: no
+/// `[\w$]` on either side.
+pub(crate) fn is_whole_name_at(text: &str, at: usize, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    text[at..].starts_with(name)
+        && !(at > 0 && is_js_word_byte(bytes[at - 1]))
+        && !bytes
+            .get(at + name.len())
+            .copied()
+            .is_some_and(is_js_word_byte)
 }
 
 /// Whether `before` ends, past trailing whitespace, with one of `words` as a
@@ -67,10 +94,349 @@ pub(crate) fn is_control_head(text: &str, open: usize) -> bool {
         .is_some_and(|head| ends_with_word(head, &["for"]))
 }
 
-/// A JS/TS file's code for the scope readers (module docs).
+/// Skips the string literal whose quote is at `at`: the offset past its
+/// closing quote, or where a one-line literal stops at a line's end.
+fn skip_string(bytes: &[u8], at: usize, limit: usize) -> usize {
+    let quote = bytes[at];
+    let mut i = at + 1;
+    while i < limit && bytes[i] != quote {
+        step!(1);
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if quote != b'`' && bytes[i] == b'\n' {
+            return i;
+        }
+        i += 1;
+    }
+    (i + 1).min(limit)
+}
+
+/// The `(` of the parenthesized list `text[at]` sits in, read back over the
+/// balanced groups before it (an earlier parameter's `cb: () => void` or `{
+/// a, b }`): `None` when the name sits in a block, an object or an array,
+/// after a statement's end, or more than [`MAX_BACK`] bytes into it
+/// (upstream #2732 `enclosingOpenParen`).
+pub(crate) fn enclosing_open_paren(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let floor = at.saturating_sub(MAX_BACK);
+    let mut i = at;
+    while i > floor {
+        i -= 1;
+        step!(1);
+        match bytes[i] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' => {
+                if depth == 0 {
+                    return (bytes[i] == b'(').then_some(i);
+                }
+                depth -= 1;
+            }
+            b';' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// How a parameter list's return type may be written between its `)` and
+/// the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReturnType {
+    /// On the list's line, with no parenthesis, and braces only in balanced
+    /// groups, so an object type is no body (upstream
+    /// `jsParameterListPattern`): `withShape(…): { sorted: number[] } {`.
+    OneLine,
+    /// Anything but `=`, `;` and `{`, over lines (the file-wide `param` of
+    /// upstream `localBindingPatterns`).
+    Loose,
+}
+
+/// The TypeScript modifiers of a constructor's parameter property
+/// (upstream `PARAM_MODIFIERS`).
+const PARAM_MODIFIERS: [&str; 5] = ["public", "private", "protected", "readonly", "override"];
+
+/// `segment` without its leading whitespace and parameter-property
+/// modifiers.
+fn strip_param_modifiers(segment: &str) -> &str {
+    let mut rest = segment.trim_start();
+    while let Some(after) = PARAM_MODIFIERS.iter().find_map(|modifier| {
+        rest.strip_prefix(modifier)
+            .filter(|after| after.starts_with(char::is_whitespace))
+    }) {
+        rest = after.trim_start();
+    }
+    rest
+}
+
+/// The offset past the group `bytes[open]` opens (`(`, `[` or `{`), its
+/// string literals skipped, or `None` when it does not close within
+/// [`MAX_LIST`] bytes.
+fn balanced_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let limit = bytes.len().min(open.saturating_add(MAX_LIST));
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < limit {
+        step!(1);
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            b'"' | b'\'' | b'`' => {
+                i = skip_string(bytes, i, limit);
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// What one parameter of a list names, read from its segment: its own
+/// identifier (a rest parameter's included), `Some("")` for a destructured
+/// one, `None` for a segment that is no parameter (an argument, `f(x)`).
+fn parameter_name(segment: &str) -> Option<&str> {
+    let rest = strip_param_modifiers(segment);
+    let rest = rest.strip_prefix("...").unwrap_or(rest);
+    let (name, after) = if rest.starts_with(['{', '[']) {
+        let end = balanced_end(rest.as_bytes(), 0)?;
+        ("", &rest[end..])
+    } else {
+        let len = rest
+            .bytes()
+            .take_while(|&byte| is_js_word_byte(byte))
+            .count();
+        if len == 0 || rest.as_bytes()[0].is_ascii_digit() {
+            return None;
+        }
+        (&rest[..len], &rest[len..])
+    };
+    let after = after.trim_start();
+    let after = after.strip_prefix('?').map_or(after, str::trim_start);
+    (after.is_empty()
+        || after.starts_with(':')
+        || (after.starts_with('=') && !after.starts_with("=>")))
+    .then_some(name)
+}
+
+/// Whether the parenthesized list `text[open]` opens is a parameter list
+/// that names `name` as one of its own parameters, and if so the offset just
+/// past the `=>` or `{` that follows it (upstream #2732's `param` and
+/// `jsParameterListPattern`). Each parameter before the name is one (an
+/// identifier or a destructuring, with an optional type or default); a type
+/// or default may hold balanced groups, which may hold commas (`Map<K, V>`,
+/// `{ a: A, b: B }`, `(a: number) => number`), and a `<` spaced like an
+/// operator, `f.length > 0`, opens none. A parameter property's modifiers
+/// and a rest parameter's `...` are read past, and string literals skipped.
+/// Nothing past [`MAX_LIST`] bytes from `open` is read.
+pub(crate) fn parameter_list_binds(
+    text: &str,
+    open: usize,
+    name: &str,
+    return_type: ReturnType,
+) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let limit = bytes.len().min(open.saturating_add(MAX_LIST));
+    // An earlier parameter, the name's own, or anything after it; `false`
+    // for a segment that is no parameter before the name.
+    let take = |segment: &str, found: &mut bool| -> bool {
+        if *found || segment.trim().is_empty() {
+            return true;
+        }
+        match parameter_name(segment) {
+            Some(own) => {
+                *found = own == name;
+                true
+            }
+            None => false,
+        }
+    };
+    let mut depth = 0usize;
+    let mut angles = 0usize;
+    let mut segment_start = open + 1;
+    let mut found = false;
+    let mut close = None;
+    let mut i = open + 1;
+    while i < limit {
+        step!(1);
+        let byte = bytes[i];
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    if byte != b')' || !take(&text[segment_start..i], &mut found) {
+                        return None;
+                    }
+                    close = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            b'<' if bytes
+                .get(i + 1)
+                .is_some_and(|next| !next.is_ascii_whitespace()) =>
+            {
+                angles += 1;
+            }
+            b'>' if angles > 0 && bytes[i - 1] != b'=' => angles -= 1,
+            b',' if depth == 0 && angles == 0 => {
+                if !take(&text[segment_start..i], &mut found) {
+                    return None;
+                }
+                segment_start = i + 1;
+            }
+            b'"' | b'\'' | b'`' => {
+                i = skip_string(bytes, i, limit);
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !found {
+        return None;
+    }
+    body_after_list(bytes, close? + 1, limit, return_type)
+}
+
+/// The offset past the `=>` or `{` that follows a parameter list whose `)`
+/// ends before `at`, past an optional return type ([`ReturnType`]).
+fn body_after_list(
+    bytes: &[u8],
+    at: usize,
+    limit: usize,
+    return_type: ReturnType,
+) -> Option<usize> {
+    let terminator = |i: usize| -> Option<usize> {
+        match (bytes.get(i), bytes.get(i + 1)) {
+            (Some(b'{'), _) => Some(i + 1),
+            (Some(b'='), Some(b'>')) => Some(i + 2),
+            _ => None,
+        }
+    };
+    let mut i = at;
+    while i < limit && bytes[i].is_ascii_whitespace() {
+        step!(1);
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b':') {
+        return terminator(i);
+    }
+    i += 1;
+    match return_type {
+        ReturnType::Loose => {
+            while i < limit && !matches!(bytes[i], b'=' | b';' | b'{') {
+                step!(1);
+                i += 1;
+            }
+            if i < limit { terminator(i) } else { None }
+        }
+        ReturnType::OneLine => {
+            // The longest type a body can follow: a `{` is a body, or an
+            // object type when a `{` or `=>` follows the group it opens.
+            let mut last = None;
+            while i < limit {
+                step!(1);
+                match bytes[i] {
+                    b'{' => {
+                        last = Some(i + 1);
+                        match balanced_end(bytes, i) {
+                            Some(end) if end <= limit => {
+                                i = end;
+                                continue;
+                            }
+                            _ => break,
+                        }
+                    }
+                    b'=' => {
+                        if bytes.get(i + 1) == Some(&b'>') {
+                            last = Some(i + 2);
+                        }
+                        break;
+                    }
+                    b'\n' | b';' | b'(' | b')' | b'}' => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            last
+        }
+    }
+}
+
+/// A `{…}` block of a [`JsScopeFile`], from its `{` through its `}` (the
+/// file's end when it never closes), inside its parent.
+#[derive(Debug, Clone, Copy)]
+struct Block {
+    start: usize,
+    end: usize,
+    parent: usize,
+}
+
+/// What a binding of a name is ([`JsScopeFile::sites`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SiteKind {
+    /// `const`, `let` or `var` of the name alone; `var` is `true` for a
+    /// `var`.
+    Declaration { var: bool },
+    /// A `const x = require('./x')` or `= await import('./x')`: the import
+    /// itself, which shadows nothing.
+    ImportValue,
+    /// A `function` or `class` declaration; `expression` when it starts an
+    /// expression, whose name binds only inside it.
+    Function { expression: bool },
+    /// A name in a parameter list (a `catch` clause's too).
+    Parameter,
+    /// A lone arrow parameter, `name =>`.
+    LoneArrow,
+    /// A declaration in a `for` head.
+    ForHead,
+}
+
+/// One binding of a name: written at `at` (a declaration's keyword, a
+/// parameter's name), holding from `from` through `to`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Site {
+    pub(crate) at: usize,
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) kind: SiteKind,
+}
+
+impl Site {
+    /// Whether the binding holds at `offset`.
+    pub(crate) fn holds(&self, offset: usize) -> bool {
+        self.from <= offset && offset <= self.to
+    }
+
+    /// Whether it shadows another binding of its name where it holds: any
+    /// binding but the import a `require` binds and a function expression's
+    /// own name.
+    pub(crate) fn shadows(&self) -> bool {
+        !matches!(
+            self.kind,
+            SiteKind::ImportValue | SiteKind::Function { expression: true }
+        )
+    }
+}
+
+/// A JS/TS file's code and blocks for the scope readers (module docs).
 #[derive(Debug)]
 pub(crate) struct JsScopeFile {
     code: String,
+    /// Every block, in start order, the whole file first.
+    blocks: Vec<Block>,
+    sites: Mutex<HashMap<String, Arc<[Site]>>>,
 }
 
 impl JsScopeFile {
@@ -86,13 +452,332 @@ impl JsScopeFile {
             script.as_deref().unwrap_or(source),
         );
         let code = crate::strip_comments::blank_js_literals_keeping_offsets(&stripped);
-        Some(Self { code })
+        drop(stripped);
+        let mut blocks = vec![Block {
+            start: 0,
+            end: code.len(),
+            parent: 0,
+        }];
+        let mut open = vec![0usize];
+        for (at, byte) in code.bytes().enumerate() {
+            match byte {
+                b'{' => {
+                    blocks.push(Block {
+                        start: at,
+                        end: code.len(),
+                        parent: open.last().copied().unwrap_or(0),
+                    });
+                    open.push(blocks.len() - 1);
+                }
+                b'}' if open.len() > 1 => {
+                    if let Some(index) = open.pop() {
+                        blocks[index].end = at;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(Self {
+            code,
+            blocks,
+            sites: Mutex::new(HashMap::new()),
+        })
     }
 
     /// The blanked code: every byte offset of the source is one of it.
     pub(crate) fn code(&self) -> &str {
         &self.code
     }
+
+    /// The innermost block holding `offset` (upstream `jsScopeAt`).
+    fn block_at(&self, offset: usize) -> Block {
+        let mut index = self
+            .blocks
+            .partition_point(|block| block.start < offset)
+            .saturating_sub(1);
+        while index > 0 && self.blocks[index].end < offset {
+            step!(1);
+            index = self.blocks[index].parent;
+        }
+        self.blocks[index]
+    }
+
+    /// Where the body that starts at `at` ends (upstream `jsBodyEnd`): a
+    /// `{…}` block's `}`, or for an expression or a statement the comma or
+    /// semicolon that ends it, the bracket closing around it, or a line
+    /// break between an operand and the start of another statement where no
+    /// semicolon ends the first.
+    fn body_end(&self, at: usize) -> usize {
+        let bytes = self.code.as_bytes();
+        let n = bytes.len();
+        let mut i = at;
+        while i < n && bytes[i].is_ascii_whitespace() {
+            step!(1);
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'{') {
+            return self.block_at(i + 1).end;
+        }
+        let ends_operand = |byte: u8| {
+            is_js_word_byte(byte) || matches!(byte, b')' | b']' | b'}' | b'\'' | b'"' | b'`')
+        };
+        let starts_operand =
+            |byte: u8| is_js_word_byte(byte) || matches!(byte, b'\'' | b'"' | b'`');
+        let mut depth = 0usize;
+        let mut last = None;
+        while i < n {
+            step!(1);
+            let byte = bytes[i];
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => match depth.checked_sub(1) {
+                    Some(less) => depth = less,
+                    None => return i,
+                },
+                b',' | b';' if depth == 0 => return i,
+                b'\n' if depth == 0 => {
+                    let mut next = i + 1;
+                    while next < n && bytes[next].is_ascii_whitespace() {
+                        step!(1);
+                        next += 1;
+                    }
+                    if last.is_some_and(ends_operand)
+                        && bytes.get(next).is_none_or(|&byte| starts_operand(byte))
+                    {
+                        return i;
+                    }
+                    i = next;
+                    continue;
+                }
+                _ => {}
+            }
+            if !byte.is_ascii_whitespace() {
+                last = Some(byte);
+            }
+            i += 1;
+        }
+        n
+    }
+
+    /// Where a `for` statement whose head holds `at` ends: past its head's
+    /// `)`, the statement after it (upstream `jsForStatementEnd`).
+    fn for_statement_end(&self, at: usize) -> usize {
+        let bytes = self.code.as_bytes();
+        let mut depth = 0usize;
+        for (i, &byte) in bytes.iter().enumerate().skip(at) {
+            step!(1);
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => match depth.checked_sub(1) {
+                    Some(less) => depth = less,
+                    None if byte == b')' => return self.body_end(i + 1),
+                    None => return i,
+                },
+                _ => {}
+            }
+        }
+        bytes.len()
+    }
+
+    /// Every binding of `name` in the file, read once per file and name.
+    pub(crate) fn sites(&self, name: &str) -> Arc<[Site]> {
+        if let Some(known) = self
+            .sites
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+        {
+            return Arc::clone(known);
+        }
+        let sites: Arc<[Site]> = self.read_sites(name).into();
+        Arc::clone(
+            self.sites
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(name.to_string())
+                .or_insert(sites),
+        )
+    }
+
+    /// [`Self::sites`], read: each whole occurrence of the name that is no
+    /// member's is a declaration's, a lone arrow parameter's or a parameter
+    /// list's, else no binding.
+    fn read_sites(&self, name: &str) -> Vec<Site> {
+        let code = self.code.as_str();
+        let bytes = code.as_bytes();
+        let mut sites = Vec::new();
+        let mut tried_lists = Vec::new();
+        for (at, _) in code.match_indices(name) {
+            step!(1);
+            if !is_whole_name_at(code, at, name) {
+                continue;
+            }
+            let before = code[..at].trim_end();
+            // A member's name (`el.root`) binds nothing; a rest parameter's
+            // (`...root`) does.
+            if before.ends_with('.') && !before.ends_with("...") {
+                continue;
+            }
+            if let Some(site) = self.declaration_site(before, at, name) {
+                sites.push(site);
+                continue;
+            }
+            let after = code[at + name.len()..].trim_start();
+            if after.starts_with("=>") && is_lone_parameter_start(before) {
+                let arrow = code.len() - after.len() + 2;
+                sites.push(Site {
+                    at,
+                    from: arrow,
+                    to: self.body_end(arrow),
+                    kind: SiteKind::LoneArrow,
+                });
+                continue;
+            }
+            let Some(open) = enclosing_open_paren(code, at) else {
+                continue;
+            };
+            if tried_lists.contains(&open) || is_control_head(code, open) {
+                continue;
+            }
+            tried_lists.push(open);
+            if let Some(end) = parameter_list_binds(code, open, name, ReturnType::OneLine) {
+                let (from, to) = if bytes[end - 1] == b'{' {
+                    (end - 1, self.block_at(end).end)
+                } else {
+                    (end, self.body_end(end))
+                };
+                sites.push(Site {
+                    at,
+                    from,
+                    to,
+                    kind: SiteKind::Parameter,
+                });
+            }
+        }
+        sites
+    }
+
+    /// The declaration of `name` written at `at` after the code `before`:
+    /// `const`, `let` or `var` of the name alone (no destructuring, no
+    /// `name, …`), in a block or a `for` head, or `function name` / `class
+    /// name`.
+    fn declaration_site(&self, before: &str, at: usize, name: &str) -> Option<Site> {
+        let code = self.code.as_str();
+        let keyword = ["const", "let", "var", "function", "class"]
+            .into_iter()
+            .find(|keyword| ends_with_word(before, &[keyword]))?;
+        // Whitespace separates the keyword from the name.
+        if before.len() == at {
+            return None;
+        }
+        let keyword_at = before.len() - keyword.len();
+        let block = self.block_at(keyword_at);
+        if matches!(keyword, "function" | "class") {
+            return Some(Site {
+                at: keyword_at,
+                from: block.start,
+                to: block.end,
+                kind: SiteKind::Function {
+                    expression: is_js_expression_at(code, keyword_at),
+                },
+            });
+        }
+        let after = code[at + name.len()..].trim_start();
+        if after.starts_with([',', ']', '}']) {
+            return None;
+        }
+        let head = code[..keyword_at].trim_end();
+        if let Some(open) = head.strip_suffix('(')
+            && (ends_with_word(open, &["for"])
+                || open
+                    .trim_end()
+                    .strip_suffix("await")
+                    .is_some_and(|rest| ends_with_word(rest, &["for"])))
+        {
+            return Some(Site {
+                at: keyword_at,
+                from: head.len() - 1,
+                to: self.for_statement_end(keyword_at),
+                kind: SiteKind::ForHead,
+            });
+        }
+        let import = after
+            .strip_prefix('=')
+            .is_some_and(|value| is_import_value(value.trim_start()));
+        Some(Site {
+            at: keyword_at,
+            from: block.start,
+            to: block.end,
+            kind: if import {
+                SiteKind::ImportValue
+            } else {
+                SiteKind::Declaration {
+                    var: keyword == "var",
+                }
+            },
+        })
+    }
+}
+
+/// Whether a declaration's value is `require(…)` or `import(…)`, awaited or
+/// not (upstream `IMPORT_BINDING_VALUE`).
+fn is_import_value(value: &str) -> bool {
+    let value = value
+        .strip_prefix("await")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map_or(value, str::trim_start);
+    ["require", "import"].into_iter().any(|callee| {
+        value
+            .strip_prefix(callee)
+            .is_some_and(|rest| rest.trim_start().starts_with('('))
+    })
+}
+
+/// Whether a lone arrow parameter can start after `before`: where an
+/// expression starts (an opener, a comma, an operator, `=>` or a keyword
+/// that takes a value), never after a return type's `)` and `:` (upstream
+/// #2732 `loneParameter`).
+fn is_lone_parameter_start(before: &str) -> bool {
+    let Some(last) = before.bytes().next_back() else {
+        return true;
+    };
+    if last == b':' {
+        return !before[..before.len() - 1].trim_end().ends_with(')');
+    }
+    matches!(last, b'(' | b',' | b'=' | b'[' | b'{' | b'?')
+        || ends_with_word(before, &["return", "async", "default", "yield", "await"])
+}
+
+/// Whether the `function` or `class` keyword at `at` starts an expression,
+/// whose name binds only inside it (upstream #3352 `isJsExpressionAt`):
+/// after an operator, an opening bracket, a comma, a colon or a keyword that
+/// takes a value.
+fn is_js_expression_at(code: &str, at: usize) -> bool {
+    let window = (at.saturating_sub(64)..at)
+        .find(|&start| code.is_char_boundary(start))
+        .unwrap_or(at);
+    let mut before = code[window..at].trim_end();
+    if let Some(head) = before.strip_suffix("async")
+        && !head.bytes().next_back().is_some_and(is_js_word_byte)
+    {
+        before = head.trim_end();
+    }
+    let Some(last) = before.bytes().next_back() else {
+        return false;
+    };
+    b"=(,:?[!&|+-*/%<>~^".contains(&last)
+        || [
+            "return", "yield", "await", "new", "typeof", "void", "delete", "in", "of", "case",
+        ]
+        .into_iter()
+        .any(|keyword| {
+            before.strip_suffix(keyword).is_some_and(|head| {
+                !head
+                    .bytes()
+                    .next_back()
+                    .is_some_and(|byte| is_js_word_byte(byte) || byte == b'.')
+            })
+        })
 }
 
 /// The file's code for the readers when it is a component: only its script
@@ -197,6 +882,86 @@ pub(crate) fn closes_statement_head(file: &JsScopeFile, close: usize) -> bool {
     false
 }
 
+/// The byte offset of a reference's column in its file.
+pub(crate) fn reference_offset(reference: &RefView, facts: &SourceFacts) -> Option<usize> {
+    let index = usize::try_from(reference.line).ok()?.checked_sub(1)?;
+    let start = facts.lines().raw_line_start(index)?;
+    let offset = start + usize::try_from(reference.column).unwrap_or(0);
+    (offset <= facts.source().len()).then_some(offset)
+}
+
+/// The scopes [`binding_around_reference`] reads: the function the
+/// reference is made from, when it is a function or method holding the
+/// reference's line.
+fn reading_scopes(reference: &RefView, context: &dyn ResolutionContext) -> Vec<Arc<Node>> {
+    context
+        .get_node_by_id_shared(&reference.from_node_id)
+        .filter(|function| {
+            matches!(function.kind, NodeKind::Function | NodeKind::Method)
+                && function.start_line <= reference.line
+                && reference.line <= function.end_line
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Whether a binding of `name` that shadows ([`Site::shadows`]) holds at the
+/// reference, written before it in the function it is made from (upstream
+/// #2732 `jsBindingEnclosesReference`): a parameter or a lone arrow
+/// parameter whose body is still open there, or a declaration whose block
+/// or `for` statement is. A function holding `target`, the declaration an
+/// import resolved to, binds that. A function more than 100,000 bytes long
+/// before the reference is not read again, and keeps the import.
+pub(crate) fn binding_around_reference(
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    target: Option<&Node>,
+) -> bool {
+    let Some(file) = scope_file(&reference.file_path, context) else {
+        return false;
+    };
+    let Some(facts) = context.source_facts(&reference.file_path) else {
+        return false;
+    };
+    let Some(at) = reference_offset(reference, &facts) else {
+        return false;
+    };
+    let sites = file.sites(name);
+    if !sites
+        .iter()
+        .any(|site| site.shadows() && site.at < at && site.holds(at))
+    {
+        return false;
+    }
+    for function in reading_scopes(reference, context) {
+        if target.is_some_and(|target| {
+            target.file_path == reference.file_path
+                && function.start_line <= target.start_line
+                && target.start_line <= function.end_line
+        }) {
+            return false;
+        }
+        let Some(start) = usize::try_from(function.start_line)
+            .ok()
+            .and_then(|line| line.checked_sub(1))
+            .and_then(|index| facts.lines().raw_line_start(index))
+        else {
+            continue;
+        };
+        if at.saturating_sub(start) > 100_000 {
+            continue;
+        }
+        if sites
+            .iter()
+            .any(|site| site.shadows() && start <= site.at && site.at < at && site.holds(at))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,11 +1008,122 @@ mod tests {
         assert_eq!(heads("a.astro", astro), [true]);
     }
 
-    /// The reader's steps are bounded by its input: a file of `n` lines,
-    /// each a braceless call, takes steps linear in `n`.
+    fn binds(text: &str, name: &str) -> Option<usize> {
+        parameter_list_binds(text, text.find('(').unwrap(), name, ReturnType::OneLine)
+    }
+
     #[test]
-    fn the_head_reader_takes_steps_linear_in_the_file() {
-        let line = "function f(x) { if (x && (y || z)) helper(); }\n";
+    fn a_parameter_list_reads_balanced_types_and_defaults() {
+        for (list, name) in [
+            (
+                "(formats: string[], isAvailable: (f: string) => boolean): string[] {",
+                "isAvailable",
+            ),
+            (
+                "(formats: string[], isAvailable = (f: string) => f.length > 0): string[] {",
+                "isAvailable",
+            ),
+            (
+                "(cb: () => void, options: Map<string, number>, compare: unknown): void {",
+                "compare",
+            ),
+            (
+                "(private readonly compare: (a: number, b: number) => number) {",
+                "compare",
+            ),
+            (
+                "(opts: { a: number }, compare: (a: number, b: number) => number) {",
+                "compare",
+            ),
+            ("({ a, b }, compare) => compare(a, b)", "compare"),
+            ("(a = \")\", compare) {", "compare"),
+            ("(...parts: string[]) {", "parts"),
+            ("(e) {", "e"),
+        ] {
+            assert!(binds(list, name).is_some(), "{list}");
+        }
+    }
+
+    #[test]
+    fn an_argument_list_or_another_name_is_no_parameter_list() {
+        for (list, name) in [
+            ("(syncState$) => 1", "syncState"),
+            ("(compare(1, 2), x) {", "compare"),
+            ("(x => compare) {", "compare"),
+            ("(a, compare)", "compare"),
+            ("(a, compare);\n{", "compare"),
+            ("(f.x, compare) {", "compare"),
+            ("('compare') {", "compare"),
+        ] {
+            assert!(binds(list, name).is_none(), "{list}");
+        }
+    }
+
+    #[test]
+    fn an_object_return_type_is_no_body() {
+        let text = "(compare: (a: number, b: number) => number): { sorted: number[]; size: number } {\n  return 1;\n}";
+        let end = binds(text, "compare").unwrap();
+        assert_eq!(&text[end - 1..end + 1], "{\n");
+        let loose = "(compare): Promise<\n  T\n> {";
+        assert!(parameter_list_binds(loose, 0, "compare", ReturnType::Loose).is_some());
+        assert!(binds(loose, "compare").is_none());
+    }
+
+    #[test]
+    fn a_name_sits_in_the_list_its_open_paren_starts() {
+        let text = "f(cb: () => void, { a, b }: P, compare)";
+        assert_eq!(
+            enclosing_open_paren(text, text.rfind("compare").unwrap()),
+            Some(1)
+        );
+        let text = "f(a); compare";
+        assert_eq!(enclosing_open_paren(text, text.len() - 7), None);
+        assert_eq!(enclosing_open_paren("{ compare }", 2), None);
+    }
+
+    #[test]
+    fn sites_hold_through_their_block_body_or_statement() {
+        let source = "describe('a', () => {\n  function setup() {}\n  it('x', () => { setup(); });\n});\nfor (const setup of xs) setup();\nsetup();\nconst setup = require('./setup');\nnew Promise((setup) => setup(1));\nlater(setup => setup(), 0)\nsetup()\n";
+        let file = JsScopeFile::read("a.test.ts", source).unwrap();
+        let sites = file.sites("setup");
+        let calls: Vec<usize> = source
+            .match_indices("setup(")
+            .map(|(at, _)| at)
+            .filter(|&at| !source[..at].ends_with("function "))
+            .collect();
+        let holding = |kind: SiteKind| -> Vec<bool> {
+            let site = sites.iter().find(|site| site.kind == kind).unwrap();
+            calls.iter().map(|&call| site.holds(call)).collect()
+        };
+        assert_eq!(
+            holding(SiteKind::Function { expression: false }),
+            [true, false, false, false, false, false]
+        );
+        assert_eq!(
+            holding(SiteKind::ForHead),
+            [false, true, false, false, false, false]
+        );
+        assert_eq!(
+            holding(SiteKind::Parameter),
+            [false, false, false, true, false, false]
+        );
+        assert_eq!(
+            holding(SiteKind::LoneArrow),
+            [false, false, false, false, true, false]
+        );
+        let import = sites
+            .iter()
+            .find(|site| site.kind == SiteKind::ImportValue)
+            .unwrap();
+        assert!(!import.shadows());
+    }
+
+    /// The readers' steps are bounded by their input: a file of `n` lines,
+    /// each a function with a function-typed parameter, a declaration and a
+    /// braceless call, takes steps linear in `n`.
+    #[test]
+    fn the_readers_take_steps_linear_in_the_file() {
+        let line = "function f(cb: (a: number) => void, x = (b) => b) { const helper = 1; if (x && (y || z)) helper(); }\n";
         let measure = |n: usize| {
             let source = line.repeat(n);
             reset();
@@ -255,6 +1131,9 @@ mod tests {
             for (at, _) in source.match_indices(") helper") {
                 assert!(closes_statement_head(&file, at));
             }
+            assert_eq!(file.sites("helper").len(), n);
+            assert_eq!(file.sites("x").len(), n);
+            assert_eq!(file.sites("cb").len(), n);
             steps()
         };
         let small = measure(200);

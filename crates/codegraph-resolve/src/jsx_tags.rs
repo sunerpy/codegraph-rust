@@ -88,6 +88,21 @@ pub(crate) fn is_javascript_tag(reference: &RefView, context: &dyn ResolutionCon
         && is_tag_at(reference, context)
 }
 
+/// Whether `reference` is a JSX tag of a `.tsx`, `.jsx` or `.js` file: a
+/// `references` reference, no function value, written right after a `<`.
+/// [`gate_jsx_local_tag`] judges what its component binds (B-TS7 leaves a
+/// tag to it: the jsx-render pass reads a parent's tags by name, as
+/// colby's reads them off the parent's text).
+pub(crate) fn is_jsx_tag(reference: &RefView, context: &dyn ResolutionContext) -> bool {
+    reference.reference_kind == EdgeKind::References
+        && !reference.is_function_ref
+        && matches!(
+            reference.language,
+            Language::Tsx | Language::Jsx | Language::JavaScript
+        )
+        && is_tag_at(reference, context)
+}
+
 /// Whether the reference is a JSX tag's name: written right after `<`, a
 /// plain name (not `<Menu.Item`).
 fn is_tag_at(reference: &RefView, context: &dyn ResolutionContext) -> bool {

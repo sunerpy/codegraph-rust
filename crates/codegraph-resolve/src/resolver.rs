@@ -2421,6 +2421,13 @@ impl ReferenceResolver {
             _ => self.gate_language(resolved, reference, context),
         };
         let resolved = self.gate_super_self_call(resolved, reference, context);
+        // A name the calling JS/TS function binds itself (a parameter, a
+        // local) where the reference is written is that binding, even when
+        // the file imports the name, which the import resolver answers
+        // before the name matcher's own check (upstream #2732).
+        let resolved = resolved.filter(|result| {
+            !crate::name_matcher::is_import_shadowed_by_js_binding(result, reference, context)
+        });
         // A Dart class whose field holds its own type (`class Node { Node?
         // next; }`) names itself: a self-edge that says nothing (upstream
         // #2327).

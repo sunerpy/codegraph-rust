@@ -3497,31 +3497,26 @@ pub fn match_rust_lost_receiver_call(
 /// Sticky binding patterns for one plain identifier
 /// (`localBindingPatterns`, upstream v1.6.1), anchored at the offset they are
 /// tried from. `\b`/`\w` are ASCII, as in upstream's JavaScript. The
-/// `function`/`class` form is matched by hand in [`binds_at_sites`].
+/// `function`/`class` form is matched by hand in [`binds_at_sites`], and a
+/// parameter list read by [`crate::js_call_scope::parameter_list_binds`].
 struct LocalBindingPatterns {
     decl: Regex,
-    param: Regex,
 }
 
 impl LocalBindingPatterns {
     fn new(name: &str) -> Option<Self> {
         let n = regex::escape(name);
         // `const { name } = require('./m')` / `= await import('./m')` binds an
-        // IMPORT, not a shadow; group 1 carries the initializer to tell them
-        // apart.
+        // IMPORT, not a shadow; the `value` group carries the initializer to
+        // tell them apart. The name ends where no `[\w$]` follows (upstream #2732: a
+        // `const syncState$` declares no `syncState`), which `regex` cannot
+        // look ahead for: [`binds_at_sites`] reads the byte after the
+        // `plain` or `inner` group.
         let decl = format!(
-            r"^(?-u:\b)(?:const|let|var)\s+(?:{n}(?-u:\b)|[{{\[][^;=]*?(?-u:\b){n}(?-u:\b)[^;=]*?[}}\]])\s*(?:=\s*([^;\n]*))?"
-        );
-        // A parameter: every token before the name in the list is itself a
-        // parameter (identifier, optional type, optional default), each with
-        // exactly one parse, so a string argument containing the word cannot
-        // match and a failing search cannot backtrack combinatorially.
-        let param = format!(
-            r"^\(\s*(?:(?:\.\.\.)?[0-9A-Za-z_$]+(?:\s*(?:\?\s*)?:[^,()]+|\s*=[^,()]+|\s*),\s*)*{n}(?-u:\b)(?:\s*\??\s*:[^,()]*)?(?:\s*=[^,()]*)?(?:\s*,\s*[^()]*)?\)\s*(?::[^=;{{]*)?(?:=>|\{{)"
+            r"^(?-u:\b)(?:const|let|var)\s+(?:(?P<plain>{n})|[{{\[](?P<inner>[^;=]*?(?-u:\b){n}[^;=]*?)[}}\]])\s*(?:=\s*(?P<value>[^;\n]*))?"
         );
         Some(Self {
             decl: Regex::new(&decl).ok()?,
-            param: Regex::new(&param).ok()?,
         })
     }
 }
@@ -3625,7 +3620,8 @@ fn binds_anywhere(source: &str, name: &str) -> bool {
 /// [`binds_anywhere`] for a plain identifier, tried only where a match can
 /// start (`bindsAtSites`): a declaration at its keyword (in order, resuming
 /// past each match as a global search does), a parameter at the `(` its list
-/// opens with, and `name =>` at each arrow.
+/// opens with, read as a balanced group (upstream #2732), and `name =>` at
+/// each arrow.
 fn binds_at_sites(facts: &SourceFacts, name: &str) -> bool {
     let source = facts.source();
     let sites = facts.js_binding_sites();
@@ -3656,12 +3652,32 @@ fn binds_at_sites(facts: &SourceFacts, name: &str) -> bool {
         let Some(captures) = patterns.decl.captures(&source[at..]) else {
             continue;
         };
+        let rest = &source[at..];
+        let whole_name = match (captures.name("plain"), captures.name("inner")) {
+            (Some(plain), _) => !rest
+                .as_bytes()
+                .get(plain.end())
+                .copied()
+                .is_some_and(crate::js_call_scope::is_js_word_byte),
+            (None, Some(inner)) => inner.as_str().match_indices(name).any(|(offset, _)| {
+                let bytes = inner.as_str().as_bytes();
+                !(offset > 0 && is_ascii_word_char(char::from(bytes[offset - 1])))
+                    && !bytes
+                        .get(offset + name.len())
+                        .copied()
+                        .is_some_and(crate::js_call_scope::is_js_word_byte)
+            }),
+            (None, None) => false,
+        };
+        if !whole_name {
+            continue;
+        }
         from = at + captures.get(0).map_or(0, |whole| whole.end());
-        if !is_import_binding_value(captures.get(1).map_or("", |value| value.as_str())) {
+        if !is_import_binding_value(captures.name("value").map_or("", |value| value.as_str())) {
             return true;
         }
     }
-    // `\b(?:function|class)\s+name\b` at each keyword site.
+    // `\b(?:function|class)\s+name(?![\w$])` at each keyword site.
     let names_declaration = |at: usize| {
         let rest = &source[at..];
         let Some(keyword) = ["function", "class"]
@@ -3672,34 +3688,37 @@ fn binds_at_sites(facts: &SourceFacts, name: &str) -> bool {
         };
         let after = &rest[keyword.len()..];
         let spelled = after.trim_start_matches(char::is_whitespace);
-        // `\b` after the name: an ASCII word/non-word transition.
+        // No `[\w$]` after the name (upstream #2732).
         spelled.len() < after.len()
             && spelled.starts_with(name)
-            && name.chars().next_back().is_some_and(is_ascii_word_char)
-                != spelled[name.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(is_ascii_word_char)
+            && !spelled.as_bytes()[name.len()..]
+                .first()
+                .copied()
+                .is_some_and(crate::js_call_scope::is_js_word_byte)
     };
     if sites.fn_decls.iter().any(|&at| names_declaration(at)) {
         return true;
     }
+    // A parameter: the list each occurrence of the name sits in, read back
+    // over the balanced groups before it (upstream #2732
+    // `enclosingOpenParen`), once per list.
     let mut tried = None;
-    let mut search_from = 0;
-    while let Some(found) = source[search_from..].find(name) {
-        let at = search_from + found;
-        search_from = at + 1;
-        let Some(open) = source[..at].rfind('(') else {
+    for (at, _) in source.match_indices(name) {
+        let Some(open) = crate::js_call_scope::enclosing_open_paren(source, at) else {
             continue;
         };
-        if tried == Some(open) || source[..at].rfind(')').is_some_and(|close| close > open) {
+        if tried == Some(open) {
             continue;
         }
         tried = Some(open);
-        let Some(patterns) = patterns() else {
-            return false;
-        };
-        if patterns.param.is_match(&source[open..]) {
+        if crate::js_call_scope::parameter_list_binds(
+            source,
+            open,
+            name,
+            crate::js_call_scope::ReturnType::Loose,
+        )
+        .is_some()
+        {
             return true;
         }
     }
@@ -11012,6 +11031,52 @@ pub fn veto_js_local_shadow(
     Some(result)
 }
 
+/// Whether an import-resolved `result` is the file's import of the
+/// reference's name while the calling JS/TS function binds that name itself
+/// in a scope that holds at the reference (upstream #2732
+/// `isImportShadowedByJsBinding`): bitwarden's `pick(…, isAvailable: (f:
+/// string) => boolean)` calling `isAvailable(f)` means its parameter, not
+/// the file's `import { isAvailable } from './sdk'`. The import resolver
+/// answers before [`veto_js_local_shadow`]'s check, which reads the whole
+/// function's text: too coarse for an import, whose link is usually right.
+/// A parameter or a local is a value, which hides no interface or type
+/// alias (`let coords: Bounds`).
+pub(crate) fn is_import_shadowed_by_js_binding(
+    result: &ResolvedRef,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    let name = reference.reference_name.as_str();
+    if result.resolved_by != ResolvedBy::Import
+        || !is_js_family(reference.language)
+        || !is_js_local_ref_kind(reference.reference_kind)
+        || !is_simple_js_identifier(name)
+    {
+        return false;
+    }
+    let Some(target) = context.get_node_by_id_shared(&result.target_node_id) else {
+        return false;
+    };
+    if target.name != name || matches!(target.kind, NodeKind::Interface | NodeKind::TypeAlias) {
+        return false;
+    }
+    // A JSX tag is [`crate::jsx_tags::gate_jsx_local_tag`]'s to judge.
+    if crate::jsx_tags::is_jsx_tag(reference, context) {
+        return false;
+    }
+    // No function binds a name its file never does (read once per file and
+    // name).
+    if !is_locally_bound_js_name(name, &reference.file_path, context) {
+        return false;
+    }
+    if reference.reference_kind == EdgeKind::Calls
+        && bare_call_receiver(reference, context).is_some()
+    {
+        return false;
+    }
+    crate::js_call_scope::binding_around_reference(name, reference, context, Some(&target))
+}
+
 /// Whether `node` lies outside the function that binds the reference's name
 /// itself ([`js_function_local_scope`]; upstream `isOutsideJsLocal`).
 fn is_outside_js_local(node: &Node, reference: &RefView, context: &dyn ResolutionContext) -> bool {
@@ -11089,25 +11154,37 @@ fn js_code_binds_name(name: &str, function: &Node, line: i64, facts: &SourceFact
         return true;
     }
     // A parameter list, never a control-flow head (`if (openMarkerClose) {`):
-    // tried at each `(` not preceded by `if` / `while` / `for` / `switch` /
-    // `with` (upstream's `(?=\()(?<!…)` lookbehind). The pattern compiles
-    // only once a `(` opens what could be such a list with the name in it:
-    // compiled and kept for every name, it and the declaration pattern held
-    // a hundred megabytes of a typescript-large index (W4d end).
-    let parameter: OnceCell<Option<Regex>> = OnceCell::new();
-    code.match_indices('(').any(|(at, _)| {
-        may_open_js_parameters(&code, at, name)
-            && !follows_control_keyword(&code[..at])
-            && parameter
-                .get_or_init(|| js_parameter_pattern(name))
-                .as_ref()
-                .is_some_and(|pattern| pattern.is_match(&code[at..]))
+    // the list each whole occurrence of the name sits in, read back over the
+    // balanced groups before it, once per list, when no `if` / `while` /
+    // `for` / `switch` / `with` precedes it (upstream's `(?<!…)`
+    // lookbehind), read as a balanced group (upstream #2732
+    // `jsParameterListPattern`).
+    let mut tried = None;
+    code.match_indices(name).any(|(at, _)| {
+        if !crate::js_call_scope::is_whole_name_at(&code, at, name) {
+            return false;
+        }
+        let Some(open) = crate::js_call_scope::enclosing_open_paren(&code, at) else {
+            return false;
+        };
+        if tried == Some(open) {
+            return false;
+        }
+        tried = Some(open);
+        !follows_control_keyword(&code[..open])
+            && crate::js_call_scope::parameter_list_binds(
+                &code,
+                open,
+                name,
+                crate::js_call_scope::ReturnType::OneLine,
+            )
+            .is_some()
     })
 }
 
 /// Whether `code` declares `name` with `var` / `let` / `const`: a match of
-/// `(?-u:\b)(?:const|let|var)\s+{name}(?-u:\b)`, found left to right without
-/// overlap, that no `,`, `]` or `}` follows past whitespace. Destructuring
+/// `(?-u:\b)(?:const|let|var)\s+{name}(?![\w$])`, found left to right
+/// without overlap, that no `,`, `]` or `}` follows past whitespace. Destructuring
 /// re-binds what a call returns under the same name (`const { t } =
 /// useI18n()`), which is the same-named function more often than not, so
 /// `const a, …` / `[a]` / `{ a }` forms (`(?!\s*[,\]}])` upstream) do not
@@ -11119,10 +11196,7 @@ fn js_declares_name(code: &str, name: &str) -> bool {
             .get(at)
             .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
     };
-    let name_ends_in_word = name
-        .bytes()
-        .next_back()
-        .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+
     // Where the last match ended: the next one starts at or after it.
     let mut searched = 0;
     for at in 0..bytes.len() {
@@ -11141,7 +11215,13 @@ fn js_declares_name(code: &str, name: &str) -> bool {
             continue;
         }
         let end = code.len() - spaced.len() + name.len();
-        if name_ends_in_word == is_word(end) {
+        // No `[\w$]` after the name (upstream #2732: `const syncState$`
+        // declares no `syncState`).
+        if bytes
+            .get(end)
+            .copied()
+            .is_some_and(crate::js_call_scope::is_js_word_byte)
+        {
             continue;
         }
         if !code[end..].trim_start().starts_with([',', ']', '}']) {
@@ -11150,23 +11230,6 @@ fn js_declares_name(code: &str, name: &str) -> bool {
         searched = end;
     }
     false
-}
-
-/// Whether the `(` at byte `at` of `code` could open a parameter list
-/// [`js_parameter_pattern`] matches; never false where it does. The pattern
-/// reads no parenthesis inside the list, so the list ends at the first one
-/// after `at`, a `)`, holds `name`, and is followed, past whitespace, by
-/// `=>`, `{` or a return type's `:`.
-fn may_open_js_parameters(code: &str, at: usize, name: &str) -> bool {
-    let list = &code[at + 1..];
-    let Some(close) = list.find(['(', ')']) else {
-        return false;
-    };
-    if list.as_bytes()[close] != b')' || !list[..close].contains(name) {
-        return false;
-    }
-    let tail = list[close + 1..].trim_start();
-    tail.starts_with("=>") || tail.starts_with(['{', ':'])
 }
 
 /// Whether `before` ends, past trailing whitespace, with `if`, `while`,
@@ -11183,18 +11246,6 @@ fn follows_control_keyword(before: &str) -> bool {
                     .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
             })
         })
-}
-
-/// The parameter form of [`js_code_binds_name`] for one plain identifier:
-/// [`LocalBindingPatterns`]' parameter form, its return type kept to one
-/// line (`(?::[^=;{}()\n]*)?`), so a ternary's `: data.slice()` below
-/// `filter(canRowExpand)` is no return type.
-fn js_parameter_pattern(name: &str) -> Option<Regex> {
-    let n = regex::escape(name);
-    Regex::new(&format!(
-        r"^\(\s*(?:(?:\.\.\.)?[0-9A-Za-z_$]+(?:\s*(?:\?\s*)?:[^,()]+|\s*=[^,()]+|\s*),\s*)*{n}(?-u:\b)(?:\s*\??\s*:[^,()]*)?(?:\s*=[^,()]*)?(?:\s*,\s*[^()]*)?\)\s*(?::[^=;{{}}()\n]*)?(?:=>|\{{)"
-    ))
-    .ok()
 }
 
 /// C has no methods, and C code cannot call a C++ one (upstream #2234, in
@@ -19087,9 +19138,11 @@ mod tests {
         }
     }
 
-    /// [`js_declares_name`] finds what the declaration pattern found, and
-    /// [`may_open_js_parameters`] admits every `(` the parameter pattern
-    /// matches at (W4d end, typescript-large).
+    /// [`js_declares_name`] finds what the declaration pattern finds, its
+    /// name ending where no `[\w$]` follows (upstream #2732; before it,
+    /// where `\b` did, W4d end), and [`js_code_binds_name`]'s parameter
+    /// reading finds a list naming the name, after an earlier parameter
+    /// typed as a function or a generic, but no call's arguments.
     #[test]
     fn js_binding_readers_agree_with_the_patterns_they_replace() {
         let codes = [
@@ -19125,34 +19178,63 @@ mod tests {
         ];
         for name in ["x", "x$", "$x", "a$var", "xy"] {
             let n = regex::escape(name);
-            let declared =
-                Regex::new(&format!(r"(?-u:\b)(?:const|let|var)\s+{n}(?-u:\b)")).unwrap();
-            let parameter = js_parameter_pattern(name).unwrap();
+            // `(?![\w$])`, which `regex` cannot look ahead for, read past the
+            // name's group.
+            let declared = Regex::new(&format!(r"(?-u:\b)(?:const|let|var)\s+({n})")).unwrap();
             for code in codes {
-                let expected = declared.find_iter(code).any(|found| {
-                    !code[found.end()..]
-                        .trim_start()
-                        .starts_with([',', ']', '}'])
-                });
+                let mut expected = false;
+                let mut from = 0;
+                while let Some(found) = declared.captures_at(code, from) {
+                    let end = found.get(1).unwrap().end();
+                    from = found.get(0).unwrap().start() + 1;
+                    if code.as_bytes().get(end).is_some_and(|&byte| {
+                        byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+                    }) {
+                        continue;
+                    }
+                    if !code[end..].trim_start().starts_with([',', ']', '}']) {
+                        expected = true;
+                        break;
+                    }
+                    from = end;
+                }
                 assert_eq!(
                     js_declares_name(code, name),
                     expected,
                     "{name:?} in {code:?}"
                 );
-                for (at, _) in code.match_indices('(') {
-                    if parameter.is_match(&code[at..]) {
-                        assert!(
-                            may_open_js_parameters(code, at, name),
-                            "{name:?} at {at} in {code:?}"
-                        );
-                    }
-                }
             }
         }
-        // A call's parentheses, or ones another `(` interrupts, open no list.
-        assert!(!may_open_js_parameters("f(x);", 1, "x"));
-        assert!(!may_open_js_parameters("g(f(x)) => 1", 1, "x"));
-        assert!(may_open_js_parameters("(x): Foo => x", 0, "x"));
+        let function = Node {
+            start_line: 1,
+            end_line: 9,
+            ..mk(
+                "function:f",
+                NodeKind::Function,
+                "f",
+                "f",
+                "a.ts",
+                Language::TypeScript,
+            )
+        };
+        let binds = |code: &str, name: &str| {
+            js_code_binds_name(name, &function, 9, &SourceFacts::new(Arc::from(code)))
+        };
+        for (code, name, expected) in [
+            ("function f(a: Map<K, V>, x) {", "x", true),
+            ("function f(cb: () => void, x = (y) => y) {", "x", true),
+            ("const f = (a = (x), b) => 1", "b", true),
+            ("(\n  x,\n  y\n) {", "y", true),
+            ("(x): Foo => x", "x", true),
+            ("f(x);", "x", false),
+            ("g(f(x)) => 1", "x", false),
+            ("if (x) {", "x", false),
+            ("const x$ = 1", "x", false),
+            ("const x$ = 1", "x$", true),
+            ("(x$) => 1", "x", false),
+        ] {
+            assert_eq!(binds(code, name), expected, "{name:?} in {code:?}");
+        }
     }
 
     /// [`writes_word`] reads `\b{word}\b` as the `regex` crate does, Unicode
@@ -20798,6 +20880,35 @@ mod tests {
         assert!(is_locally_bound_js_name("run", "b.js", &ctx));
         assert!(is_locally_bound_js_name("run", "c.js", &ctx));
         assert!(!is_locally_bound_js_name("run", "missing.js", &ctx));
+    }
+
+    /// Upstream #2732: a parameter after one typed as a function, defaulted
+    /// to one or destructured binds its name, and `syncState$` binds no
+    /// `syncState`.
+    #[test]
+    fn local_binding_reads_parameters_of_any_type() {
+        let ctx = Ctx::default()
+            .file(
+                "a.ts",
+                "export function pick(xs: string[], isAvailable: (f: string) => boolean) {}\n",
+            )
+            .file(
+                "b.ts",
+                "export function later(cb: () => void, { a }: P, compare = (x, y) => x - y) {}\n",
+            )
+            .file(
+                "c.ts",
+                "const syncState$ = syncState(o);\nfunction syncState$$() {}\n",
+            )
+            .file(
+                "d.ts",
+                "class S {\n  constructor(private readonly compare: (a: number) => number) {}\n}\n",
+            );
+        assert!(is_locally_bound_js_name("isAvailable", "a.ts", &ctx));
+        assert!(is_locally_bound_js_name("compare", "b.ts", &ctx));
+        assert!(!is_locally_bound_js_name("syncState", "c.ts", &ctx));
+        assert!(is_locally_bound_js_name("syncState$", "c.ts", &ctx));
+        assert!(is_locally_bound_js_name("compare", "d.ts", &ctx));
     }
 
     #[test]
