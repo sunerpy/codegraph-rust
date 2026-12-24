@@ -53,6 +53,7 @@ impl Fixture {
             .env("HERMES_HOME", self.root.join("hermes"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
+            .env_remove("ZUNO_HOME")
             .env_remove("APPDATA");
         command
     }
@@ -302,6 +303,7 @@ fn claude_global_honors_custom_profile_through_cli_round_trip() {
             .env("HOME", &fx.home)
             .env("CLAUDE_CONFIG_DIR", &profile)
             .env_remove("CODEX_HOME")
+            .env_remove("ZUNO_HOME")
             .output()
             .unwrap();
         assert!(
@@ -339,6 +341,7 @@ fn codex_global_honors_custom_profile_through_cli_round_trip() {
             .env("HOME", &fx.home)
             .env("CODEX_HOME", &profile)
             .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("ZUNO_HOME")
             .output()
             .unwrap();
         assert!(
@@ -359,59 +362,440 @@ fn codex_global_honors_custom_profile_through_cli_round_trip() {
     assert!(!profile.join("config.toml").exists());
 }
 
-#[test]
-fn zuno_global_migrates_legacy_entry_and_preserves_user_content() {
-    let fx = Fixture::new("zuno-global");
-    let config = fx.root.join("xdg/zuno/zuno.json");
-    let agents = fx.root.join("xdg/zuno/AGENTS.md");
-    fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(
-        &config,
-        concat!(
-            "{\n",
-            "  // user comment\n",
-            "  \"mcp\": {\n",
-            "    \"other\": { \"type\": \"local\", \"command\": [\"other\"] },\n",
-            "    \"codegraph-mcp-server\": { \"type\": \"local\", \"command\": [\"codegraph\", \"serve\", \"--mcp\"] }\n",
-            "  }\n",
-            "}\n",
-        ),
-    )
-    .unwrap();
-    fs::write(
-        &agents,
-        "user before\n\n<!-- CODEGRAPH_START -->\nold\n<!-- CODEGRAPH_END -->\n\nuser after\n",
-    )
-    .unwrap();
+// ===================== Zuno reads config.toml =================================
+//
+// Every Zuno release since zuno-v0.154.0 reads its MCP servers from the
+// `[mcp_servers.<name>]` tables of `$ZUNO_HOME/config.toml` (`~/.zuno` without
+// it), and a project's from `.codex/config.toml` once the project is trusted.
+// The target wrote `$XDG_CONFIG_HOME/zuno/zuno.json`, which only the older
+// v0.10 line read, so current Zuno never saw CodeGraph's server.
 
-    fx.run(&["install", "--target=zuno", "--global", "--yes"]);
-    let raw = fs::read_to_string(&config).unwrap();
-    assert!(raw.contains("// user comment"));
+impl Fixture {
+    fn zuno_config(&self) -> PathBuf {
+        self.home.join(".zuno").join("config.toml")
+    }
+
+    /// A run with `ZUNO_HOME` set to `value`, whatever its exit status.
+    fn with_zuno_home(&self, value: &std::ffi::OsStr, args: &[&str]) -> std::process::Output {
+        self.command(args)
+            .env("ZUNO_HOME", value)
+            .output()
+            .expect("run codegraph")
+    }
+}
+
+/// The note install gives for an older JSON config that still holds an entry.
+fn older_json_note(legacy: &Path, uninstall: &str) -> String {
+    format!(
+        "{} still holds a CodeGraph entry from Zuno's older JSON configuration, which current Zuno does not read; it was left as it is. `{uninstall}` removes both entries.",
+        legacy.display()
+    )
+}
+
+#[test]
+fn zuno_global_writes_the_mcp_servers_table_zuno_reads() {
+    let fx = Fixture::new("zuno-global");
+    let config = fx.zuno_config();
+    let user = "# user comment\nmodel = \"o3\"\n\n[mcp_servers.other]\ncommand = \"other\"\n";
+    write_bytes(&config, user.as_bytes());
+
+    let out = fx.run(&["install", "--target=zuno", "--global", "--yes"]);
+    assert!(out.contains("Zuno: Updated ~/.zuno/config.toml\n"), "{out}");
+    let installed = read(&config);
+    assert_eq!(installed, format!("{user}\n{CODEX_BLOCK}\n"), "{out}");
+    let table = toml::from_str::<toml::Table>(&installed).expect("valid TOML");
+    let server = table["mcp_servers"]["codegraph"]
+        .as_table()
+        .expect("a codegraph table");
+    assert_eq!(server["command"].as_str(), Some("codegraph"));
+    let args: Vec<&str> = server["args"]
+        .as_array()
+        .expect("an args array")
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    assert_eq!(args, ["serve", "--mcp"]);
+    assert_eq!(server.len(), 2, "command and args only: {server:?}");
+    assert_eq!(
+        table["mcp_servers"]["other"]["command"].as_str(),
+        Some("other")
+    );
+    assert!(
+        read(&fx.home.join(".zuno").join("AGENTS.md")).contains("`codegraph_status`"),
+        "{out}"
+    );
+    assert!(
+        fx.home
+            .join(native(".agents/skills/codegraph/SKILL.md"))
+            .exists()
+    );
+    assert!(
+        !fx.root.join("xdg").join("zuno").exists(),
+        "nothing is written where only the older Zuno looks: {out}"
+    );
+
+    let again = fx.run(&["install", "--target=zuno", "--global", "--yes"]);
+    assert!(
+        again.contains("Zuno: already configured — updating."),
+        "{again}"
+    );
+    assert!(
+        again.contains("Zuno: Unchanged ~/.zuno/config.toml\n"),
+        "{again}"
+    );
+    assert_eq!(read(&config), installed);
+}
+
+#[test]
+fn zuno_home_is_honored() {
+    let fx = Fixture::new("zuno-home");
+    let profile = fx.root.join("profiles").join("zuno");
+    let run = |args: &[&str]| {
+        let output = fx.with_zuno_home(profile.as_os_str(), args);
+        let out = all_output(&output);
+        assert!(output.status.success(), "{args:?}: {out}");
+        out
+    };
+
+    let out = run(&["install", "--target=zuno", "--global", "--yes"]);
+    assert!(
+        read(&profile.join("config.toml")).contains("[mcp_servers.codegraph]"),
+        "{out}"
+    );
+    assert!(read(&profile.join("AGENTS.md")).contains("`codegraph_status`"));
+    assert!(!fx.home.join(".zuno").exists(), "{out}");
+    assert!(!out.contains("ZUNO_HOME is relative"), "{out}");
+    let printed = run(&["install", "--print-config", "zuno"]);
+    assert!(
+        printed.starts_with(&format!(
+            "# Add to {}\n",
+            profile.join("config.toml").display()
+        )),
+        "{printed}"
+    );
+    run(&["uninstall", "--target=zuno", "--global"]);
+    assert!(!profile.join("config.toml").exists());
+    assert!(!profile.join("AGENTS.md").exists());
+
+    // A blank ZUNO_HOME is unset, for Zuno as for the installer.
+    let fx = Fixture::new("zuno-home-blank");
+    let output = fx.with_zuno_home(
+        std::ffi::OsStr::new(" "),
+        &["install", "--target=zuno", "--global", "--yes"],
+    );
+    assert!(output.status.success(), "{}", all_output(&output));
+    assert!(read(&fx.zuno_config()).contains("[mcp_servers.codegraph]"));
+}
+
+#[test]
+fn a_relative_zuno_home_gets_a_note() {
+    let fx = Fixture::new("zuno-relative-home");
+    let output = fx.with_zuno_home(
+        std::ffi::OsStr::new("profiles/zuno"),
+        &["install", "--target=zuno", "--global", "--yes"],
+    );
+    let out = all_output(&output);
+    assert!(output.status.success(), "{out}");
+    let profile = fx.project.join("profiles").join("zuno");
+    assert!(
+        read(&profile.join("config.toml")).contains("[mcp_servers.codegraph]"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "Zuno: ZUNO_HOME is relative; Zuno reads it against the folder Zuno starts in, so set it to an absolute path.\n"
+        ),
+        "{out}"
+    );
+    assert!(!fx.home.join(".zuno").exists(), "{out}");
+}
+
+#[test]
+fn zuno_local_writes_the_project_codex_layer_with_a_trust_note() {
+    let fx = Fixture::new("zuno-local");
+    let local_toml = fx.project.join(".codex").join("config.toml");
+    let local_skill = fx.project.join(native(".agents/skills/codegraph/SKILL.md"));
+    let out = fx.run(&["install", "--target=zuno", "--local", "--yes"]);
+    assert_eq!(read(&local_toml), format!("{CODEX_BLOCK}\n"), "{out}");
+    assert!(read(&fx.project.join("AGENTS.md")).contains("codegraph explore"));
+    assert!(local_skill.exists());
+    let trust = format!(
+        "{} only after this project is marked trusted. Trust the project in Zuno to activate its local MCP configuration.\n",
+        Path::new(".codex").join("config.toml").display()
+    );
+    assert!(out.contains("Zuno: Zuno applies "), "{out}");
+    assert!(out.contains(&trust), "{out}");
+    assert!(!fx.project.join(".zuno").exists(), "{out}");
+    assert!(!fx.zuno_config().exists(), "{out}");
+    let printed = fx.run(&["install", "--print-config", "zuno", "--local"]);
+    let first = printed.lines().next().unwrap_or_default();
+    assert!(
+        first.starts_with("# Add to ")
+            && first.ends_with(
+                &Path::new(".codex")
+                    .join("config.toml")
+                    .display()
+                    .to_string()
+            ),
+        "{printed}"
+    );
+    assert!(printed.contains(CODEX_BLOCK), "{printed}");
+
+    // Codex reads the same project layer: one table serves both.
+    fx.run(&["install", "--target=codex", "--local", "--yes"]);
+    assert_eq!(read(&local_toml), format!("{CODEX_BLOCK}\n"));
+
+    fx.run(&["uninstall", "--target=zuno", "--local"]);
+    assert!(!local_toml.exists());
+    assert!(!local_skill.exists());
+}
+
+#[test]
+fn zuno_uninstall_removes_the_table_and_the_older_json_entry() {
+    let fx = Fixture::new("zuno-uninstall-legacy");
+    let legacy = fx.root.join("xdg").join("zuno").join("zuno.json");
+    let legacy_agents = fx.root.join("xdg").join("zuno").join("AGENTS.md");
+    let legacy_text = concat!(
+        "{\n",
+        "  // user comment\n",
+        "  \"mcp\": {\n",
+        "    \"other\": { \"type\": \"local\", \"command\": [\"other\"] },\n",
+        "    \"codegraph\": { \"type\": \"local\", \"command\": [\"codegraph\", \"serve\", \"--mcp\"], \"enabled\": true },\n",
+        "    \"codegraph-mcp-server\": { \"type\": \"local\", \"command\": [\"codegraph\", \"serve\", \"--mcp\"] }\n",
+        "  }\n",
+        "}\n",
+    );
+    let legacy_instructions =
+        "user before\n\n<!-- CODEGRAPH_START -->\nold\n<!-- CODEGRAPH_END -->\n\nuser after\n";
+    write_bytes(&legacy, legacy_text.as_bytes());
+    write_bytes(&legacy_agents, legacy_instructions.as_bytes());
+
+    let out = fx.run(&["install", "--target=zuno", "--global", "--yes"]);
+    assert_eq!(
+        read(&legacy),
+        legacy_text,
+        "install leaves the older file as it is: {out}"
+    );
+    assert_eq!(read(&legacy_agents), legacy_instructions);
+    let config = fx.zuno_config();
+    assert!(read(&config).contains("[mcp_servers.codegraph]"), "{out}");
+
+    let out = fx.run(&["uninstall", "--target=zuno", "--global"]);
+    assert!(!config.exists(), "{out}");
+    assert!(!fx.home.join(".zuno").join("AGENTS.md").exists(), "{out}");
+    let raw = read(&legacy);
+    assert!(raw.contains("// user comment"), "{raw}");
     let parsed = crate_jsonc(&raw);
     let mcp = parsed["mcp"].as_object().unwrap();
-    assert!(mcp.get("other").is_some());
-    assert!(mcp.get("codegraph-mcp-server").is_none());
-    assert_eq!(
-        mcp["codegraph"]["command"],
-        serde_json::json!(["codegraph", "serve", "--mcp"])
+    assert!(mcp.get("other").is_some(), "{raw}");
+    assert!(mcp.get("codegraph").is_none(), "{raw}");
+    assert!(mcp.get("codegraph-mcp-server").is_none(), "{raw}");
+    assert_eq!(read(&legacy_agents), "user before\n\nuser after\n");
+    assert!(
+        out.contains(&format!("Zuno: removed {}\n", legacy.display())),
+        "{out}"
     );
-    assert_eq!(mcp["codegraph"]["type"], "local");
-    assert_eq!(mcp["codegraph"]["enabled"], true);
+    assert!(
+        out.contains(&format!("Zuno: removed {}\n", legacy_agents.display())),
+        "{out}"
+    );
 
-    let instructions = fs::read_to_string(&agents).unwrap();
-    assert!(instructions.contains("user before"));
-    assert!(instructions.contains("user after"));
-    assert!(instructions.contains("`codegraph_status`"));
-    assert!(!instructions.contains("\nold\n"));
+    // Without older files, uninstall names none of them.
+    let fx = Fixture::new("zuno-uninstall-no-legacy");
+    fx.run(&["install", "--target=zuno", "--global", "--yes"]);
+    let out = fx.run(&["uninstall", "--target=zuno", "--global"]);
+    assert!(out.contains("Zuno: removed ~/.zuno/config.toml\n"), "{out}");
+    assert!(
+        !out.contains(&fx.root.join("xdg").display().to_string()),
+        "{out}"
+    );
+}
 
+#[test]
+fn zuno_install_leaves_an_older_json_entry_with_a_note() {
+    for (name, key) in [
+        ("zuno.json", "codegraph"),
+        ("zuno.jsonc", "codegraph-mcp-server"),
+    ] {
+        let fx = Fixture::new(&format!("zuno-older-{key}"));
+        let legacy = fx.root.join("xdg").join("zuno").join(name);
+        let text = format!(
+            "{{\n  // mine\n  \"mcp\": {{ \"{key}\": {{ \"type\": \"local\", \"command\": [\"codegraph\", \"serve\", \"--mcp\"] }} }}\n}}\n"
+        );
+        write_bytes(&legacy, text.as_bytes());
+
+        let out = fx.run(&["install", "--target=zuno", "--global", "--yes"]);
+        assert_eq!(read(&legacy), text, "{name}: {out}");
+        let note = older_json_note(&legacy, "codegraph uninstall --target=zuno");
+        assert!(out.contains(&format!("Zuno: {note}\n")), "{name}: {out}");
+        assert!(read(&fx.zuno_config()).contains("[mcp_servers.codegraph]"));
+    }
+
+    // A project's older file is noted too, with the local uninstall.
+    let fx = Fixture::new("zuno-older-local");
+    let legacy = fx.project.join(".zuno").join("zuno.json");
+    let text =
+        "{ \"mcp\": { \"codegraph\": { \"type\": \"local\", \"command\": [\"codegraph\"] } } }\n";
+    write_bytes(&legacy, text.as_bytes());
+    let out = fx.run(&["install", "--target=zuno", "--local", "--yes"]);
+    assert_eq!(read(&legacy), text, "{out}");
+    let tail = format!(
+        "{} still holds a CodeGraph entry from Zuno's older JSON configuration, which current Zuno does not read; it was left as it is. `codegraph uninstall --target=zuno --local` removes both entries.\n",
+        Path::new(".zuno").join("zuno.json").display()
+    );
+    assert!(out.contains(&tail), "{out}");
+    fx.run(&["uninstall", "--target=zuno", "--local"]);
+    assert!(
+        crate_jsonc(&read(&legacy)).get("mcp").is_none(),
+        "{}",
+        read(&legacy)
+    );
+
+    // An older file without CodeGraph's entry gets no note.
+    let fx = Fixture::new("zuno-older-without-entry");
+    let legacy = fx.root.join("xdg").join("zuno").join("zuno.json");
+    let text = "{ \"mcp\": { \"other\": { \"type\": \"local\", \"command\": [\"other\"] } } }\n";
+    write_bytes(&legacy, text.as_bytes());
+    let out = fx.run(&["install", "--target=zuno", "--global", "--yes"]);
+    assert_eq!(read(&legacy), text, "{out}");
+    assert!(!out.contains("older JSON configuration"), "{out}");
+}
+
+#[test]
+fn an_agents_override_file_gets_a_note() {
+    let fx = Fixture::new("zuno-override");
+    let override_file = fx.home.join(".zuno").join("AGENTS.override.md");
+    write_bytes(&override_file, b"# My override\n");
+    let out = fx.run(&["install", "--target=zuno", "--global", "--yes"]);
+    assert!(
+        read(&fx.home.join(".zuno").join("AGENTS.md")).contains("`codegraph_status`"),
+        "{out}"
+    );
+    assert_eq!(read(&override_file), "# My override\n");
+    assert!(
+        out.contains(&format!(
+            "Zuno: {} takes precedence over AGENTS.md in Zuno, so the CodeGraph block in AGENTS.md is not read.\n",
+            override_file.display()
+        )),
+        "{out}"
+    );
+
+    // Zuno reads AGENTS.md when the override holds only whitespace.
+    let fx = Fixture::new("zuno-override-blank");
+    write_bytes(
+        &fx.home.join(".zuno").join("AGENTS.override.md"),
+        b" \n\t\n",
+    );
+    let out = fx.run(&["install", "--target=zuno", "--global", "--yes"]);
+    assert!(
+        read(&fx.home.join(".zuno").join("AGENTS.md")).contains("`codegraph_status`"),
+        "{out}"
+    );
+    assert!(!out.contains("takes precedence"), "{out}");
+}
+
+#[test]
+fn zuno_leaves_an_entry_written_with_dotted_keys_as_written_and_says_so() {
+    let fx = Fixture::new("zuno-dotted");
+    let input = "model = \"o3\"\n\n[mcp_servers]\ncodegraph.command = \"codegraph\"\ncodegraph.args = [\"serve\", \"--mcp\"]\n";
+    write_bytes(&fx.zuno_config(), input.as_bytes());
+
+    let out = fx.run(&["install", "--target=zuno", "--global", "--yes"]);
+    assert_eq!(read(&fx.zuno_config()), input, "no second table: {out}");
+    assert!(
+        out.contains("Zuno: already configured — updating."),
+        "{out}"
+    );
+    assert!(
+        out.contains("Zuno: Unchanged ~/.zuno/config.toml\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "Left the mcp_servers.codegraph entry in {} as you wrote it (dotted keys, line 4)",
+            fx.zuno_config().display()
+        )),
+        "{out}"
+    );
     fx.run(&["uninstall", "--target=zuno", "--global"]);
-    let parsed = crate_jsonc(&fs::read_to_string(&config).unwrap());
-    assert!(parsed["mcp"].get("codegraph").is_none());
-    assert!(parsed["mcp"].get("other").is_some());
-    assert_eq!(
-        fs::read_to_string(&agents).unwrap(),
-        "user before\n\nuser after\n"
+    assert_eq!(read(&fx.zuno_config()), "model = \"o3\"\n\n[mcp_servers]\n");
+}
+
+#[test]
+fn zuno_refuses_a_table_beside_an_inline_or_empty_mcp_servers_and_leaves_the_config_alone() {
+    for input in [
+        "model = \"o3\"\nmcp_servers = { other = { command = \"x\" } }\n",
+        "model = \"o3\"\nmcp_servers = {}\n",
+    ] {
+        let fx = Fixture::new("zuno-inline-parent");
+        write_bytes(&fx.zuno_config(), input.as_bytes());
+        let out = fx.run(&["install", "--target=zuno", "--global", "--yes"]);
+        assert_eq!(read(&fx.zuno_config()), input, "{out}");
+        assert!(
+            out.contains("Zuno: Skipped (left unchanged) ~/.zuno/config.toml\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "{} sets mcp_servers as an inline table (line 2), so a [mcp_servers.codegraph] table can't be added without breaking the file",
+                fx.zuno_config().display()
+            )),
+            "{out}"
+        );
+        assert!(
+            out.ends_with(&not_added_line("Zuno", "~/.zuno/config.toml")),
+            "{out}"
+        );
+    }
+
+    let fx = Fixture::new("zuno-inline-codegraph");
+    let input = "model = \"o3\"\nmcp_servers = { codegraph = { command = \"codegraph\", args = [\"serve\", \"--mcp\"] } }\n";
+    write_bytes(&fx.zuno_config(), input.as_bytes());
+    let out = fx.run(&["uninstall", "--target=zuno", "--global"]);
+    assert_eq!(read(&fx.zuno_config()), input);
+    assert!(
+        out.contains(&format!(
+            "{} sets mcp_servers.codegraph inside mcp_servers (an inline table, line 2), which CodeGraph can't edit safely",
+            fx.zuno_config().display()
+        )),
+        "{out}"
     );
+}
+
+#[test]
+fn zuno_keeps_a_byte_order_mark_and_crlf_line_breaks() {
+    let fx = Fixture::new("zuno-bom-crlf");
+    let input = "\u{feff}model = \"o3\"\r\n\r\n[mcp_servers.codegraph]\r\ncommand = \"codegraph\"\r\nargs = [\"serve\"]\r\n";
+    write_bytes(&fx.zuno_config(), input.as_bytes());
+    let out = fx.run(&["install", "--target=zuno", "--global", "--yes"]);
+    assert_eq!(
+        read(&fx.zuno_config()),
+        format!(
+            "\u{feff}model = \"o3\"\r\n\r\n{}\r\n",
+            CODEX_BLOCK.replace('\n', "\r\n")
+        ),
+        "{out}"
+    );
+    fx.run(&["uninstall", "--target=zuno", "--global"]);
+    assert_eq!(read(&fx.zuno_config()), "\u{feff}model = \"o3\"\r\n");
+}
+
+#[test]
+fn a_zuno_config_with_a_byte_that_is_not_utf8_is_left_byte_for_byte_with_a_note() {
+    let fx = Fixture::new("zuno-config-not-utf8");
+    let bytes = b"model = \"o3\"\n# caf\xe9\n\n[mcp_servers.other]\ncommand = \"other\"\n";
+    let file = fx.zuno_config();
+    write_bytes(&file, bytes);
+    let note = not_utf8_note(&file);
+
+    let out = fx.run(&["install", "--target=zuno", "--global", "--yes"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "install: {out}");
+    assert_skipped_with_note(&out, "Zuno", &fx.shown(&file), &note, "install");
+    let out = fx.run(&["skill", "update", "--target=zuno", "--global"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "skill update: {out}");
+    let out = fx.run(&["uninstall", "--target=zuno", "--global"]);
+    assert_eq!(fs::read(&file).unwrap(), bytes, "uninstall: {out}");
+    assert_skipped_with_note(&out, "Zuno", &fx.shown(&file), &note, "uninstall");
 }
 
 fn crate_jsonc(text: &str) -> Value {
@@ -564,6 +948,7 @@ fn unknown_target_fails() {
         .env("HOME", &fx.home)
         .env("XDG_CONFIG_HOME", fx.root.join("xdg"))
         .env("HERMES_HOME", fx.root.join("hermes"))
+        .env_remove("ZUNO_HOME")
         .env_remove("APPDATA")
         .output()
         .unwrap();
@@ -748,7 +1133,7 @@ fn global_instructions(fx: &Fixture, id: &str) -> PathBuf {
         "codex" => fx.home.join(".codex").join("AGENTS.md"),
         "gemini" => fx.home.join(".gemini").join("GEMINI.md"),
         "opencode" => fx.root.join("xdg").join("opencode").join("AGENTS.md"),
-        "zuno" => fx.root.join("xdg").join("zuno").join("AGENTS.md"),
+        "zuno" => fx.home.join(".zuno").join("AGENTS.md"),
         other => panic!("no global instructions file for {other}"),
     }
 }
@@ -1552,7 +1937,6 @@ const JSON_TARGETS: &[(&str, &str, &str)] = &[
     ("cursor", "Cursor", "global"),
     ("gemini", "Gemini CLI", "global"),
     ("opencode", "opencode", "global"),
-    ("zuno", "Zuno", "global"),
     ("antigravity", "Antigravity IDE", "global"),
     ("kiro", "Kiro", "global"),
     ("trae", "Trae", "global"),
@@ -1927,6 +2311,11 @@ const MCP_CHANGE_NOTES: &[(&str, &str, &[&str])] = &[
         "local",
         &["only after this project is marked trusted"],
     ),
+    (
+        "zuno",
+        "local",
+        &["only after this project is marked trusted"],
+    ),
 ];
 
 /// The MCP config `id` installs into at `location`, put in place holding
@@ -1970,7 +2359,7 @@ fn an_install_that_left_the_mcp_config_unchanged_prints_no_note_about_mcp_change
         }
 
         let fx = Fixture::new(&format!("mcp-notes-skipped-{id}-{location}"));
-        let unusable: &[u8] = if id == "codex" {
+        let unusable: &[u8] = if id == "codex" || id == "zuno" {
             b"mcp_servers = 1\n"
         } else {
             b"{ broken"
