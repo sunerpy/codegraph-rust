@@ -4501,6 +4501,10 @@ matrix! {
     typescript_nested_worktree_leaves,
     typescript_nested_worktree_pointer_goes,
     typescript_nested_worktree_pointer_arrives,
+    javascript_block_local_moves_out_of_the_calling_block,
+    typescript_param_renamed_unshadows_an_import,
+    javascript_local_added_shadows_an_import,
+    typescript_imported_function_becomes_an_object_with_the_member,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

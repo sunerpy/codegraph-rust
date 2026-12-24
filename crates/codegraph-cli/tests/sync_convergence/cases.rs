@@ -43565,3 +43565,84 @@ fn a_dart_file_gone_before_a_framework_change_leaves_no_pubspec_row() {
         },
     );
 }
+
+// ----- B-TS7: a bare or `this` call reads the scope it is written in -----
+
+/// B-TS7 (upstream #3352): the calling block's own helper, declared below
+/// its call farther than the other block's namesake, moves out of the block
+/// to the file's top. The call reached the block's helper and reaches the
+/// top-level one, never the other block's, as a fresh index does: the rule
+/// reads only the calling file, which the edit re-extracts.
+pub fn javascript_block_local_moves_out_of_the_calling_block() -> Case {
+    Case::new(Change::BodyEdit, &[Language::JavaScript])
+        .file(
+            "src/suite.js",
+            "describe('first', () => {\n  function setup() { return 1; }\n});\ndescribe('second', () => {\n  it('uses second', () => { setup(); });\n  // one\n  // two\n  // three\n  // four\n  function setup() { return 2; }\n});\n",
+        )
+        .write(
+            "src/suite.js",
+            "describe('first', () => {\n  function setup() { return 1; }\n});\ndescribe('second', () => {\n  it('uses second', () => { setup(); });\n});\nfunction setup() { return 2; }\n",
+        )
+        .edge_before("file:src/suite.js", "calls", "function setup @src/suite.js:10")
+        .no_edge_before("file:src/suite.js", "calls", "function setup @src/suite.js:2")
+        .edge_after("file:src/suite.js", "calls", "function setup @src/suite.js:7")
+        .no_edge_after("file:src/suite.js", "calls", "function setup @src/suite.js:2")
+}
+
+/// B-TS7 (upstream #2732): the function-typed parameter that shadowed the
+/// file's import of its name is renamed, and the call of the name now
+/// means the import.
+pub fn typescript_param_renamed_unshadows_an_import() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file(
+            "src/sdk.ts",
+            "export function isAvailable(format: string): boolean { return format.length > 0; }\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { isAvailable } from './sdk';\nexport function pick(formats: string[], isAvailable: (f: string) => boolean): string[] {\n  return formats.filter((f) => isAvailable(f));\n}\n",
+        )
+        .write(
+            "src/use.ts",
+            "import { isAvailable } from './sdk';\nexport function pick(formats: string[], test: (f: string) => boolean): string[] {\n  return formats.filter((f) => isAvailable(f) && test(f));\n}\n",
+        )
+        .no_edge_before("function pick", "calls", "function isAvailable @src/sdk.ts")
+        .edge_after("function pick", "calls", "function isAvailable @src/sdk.ts")
+}
+
+/// B-TS7 (upstream #3345): a local the edit declares shadows the file's
+/// import of its name, and the call is the local's.
+pub fn javascript_local_added_shadows_an_import() -> Case {
+    Case::new(Change::BodyEdit, &[Language::JavaScript])
+        .file("src/lib.js", "export function skipString(j) { return j + 1; }\n")
+        .file(
+            "src/use.js",
+            "import { skipString } from './lib';\nexport function scan(s) {\n  return skipString(0);\n}\n",
+        )
+        .write(
+            "src/use.js",
+            "import { skipString } from './lib';\nexport function scan(s) {\n  const skipString = (j) => j + 2;\n  return skipString(0);\n}\n",
+        )
+        .edge_before("function scan", "calls", "function skipString @src/lib.js")
+        .edge_after("function scan", "calls", "function scan::skipString @src/use.js")
+        .no_edge_after("function scan", "calls", "function skipString @src/lib.js")
+}
+
+/// B-TS7 (upstream #3345): the imported function a member call is written
+/// on becomes an object literal in its module. A member of a function was
+/// no call; the object's member is, as a fresh index finds it: the edit
+/// changes the declaration the unchanged caller's import names.
+pub fn typescript_imported_function_becomes_an_object_with_the_member() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/streaming.ts", "export function stream(c: unknown): void {}\n")
+        .file(
+            "src/app.ts",
+            "import { stream } from './streaming';\nexport function abort() {\n  stream.onAbort();\n}\n",
+        )
+        .write(
+            "src/streaming.ts",
+            "export const stream = {\n  onAbort(): void {},\n};\n",
+        )
+        .no_edge_before("function abort", "calls", "function stream @src/streaming.ts")
+        .edge_after("function abort", "calls", "function stream::onAbort @src/streaming.ts")
+}
