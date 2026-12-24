@@ -491,13 +491,22 @@ async fn a_frame_source_is_never_an_allowed_origin() {
 }
 
 /// `--auth none` is read-only whatever `--read-only` says, with its own
-/// reason; `--read-only` keeps its reason.
+/// reason; `--read-only` keeps its reason. A refused save says which flags to
+/// drop: restarting without `--read-only` alone would not help.
 #[tokio::test]
 async fn auth_none_is_read_only_with_its_own_reason() {
     let project = Project::new(&[("src/auth.ts", "export const token = 1;\n")]);
-    for (read_only, reason) in [
-        (false, codegraph_ui::AUTH_NONE_READ_ONLY_REASON),
-        (true, codegraph_ui::READ_ONLY_REASON),
+    for (read_only, reason, restart) in [
+        (
+            false,
+            codegraph_ui::AUTH_NONE_READ_ONLY_REASON,
+            "Restart without --auth none to let the viewer write trails into ",
+        ),
+        (
+            true,
+            codegraph_ui::READ_ONLY_REASON,
+            "Restart without --read-only and --auth none to let the viewer write trails into ",
+        ),
     ] {
         let viewer = support::Viewer::open_with(
             project.root(),
@@ -511,5 +520,24 @@ async fn auth_none_is_read_only_with_its_own_reason() {
         assert_eq!(viewer.state.read_only_reason.as_deref(), Some(reason));
         assert!(viewer.state.policy.token.is_none());
         assert_eq!(viewer.get("/").await.status, StatusCode::OK);
+        let save = viewer
+            .write(
+                "POST",
+                "/api/trails",
+                Some(
+                    &serde_json::json!({ "name": "nope", "hops": [{ "dir": "start", "id": "x" }] }),
+                ),
+            )
+            .await;
+        assert_eq!(save.status, StatusCode::FORBIDDEN, "{}", save.text());
+        let refusal = save.json();
+        assert_eq!(refusal["code"], "refused");
+        assert_eq!(refusal["error"], reason);
+        let hint = refusal["hint"].as_str().unwrap();
+        assert!(hint.starts_with(restart), "{hint}");
+        assert!(
+            hint.ends_with("; wherever other machines can reach it, requests then need its token."),
+            "{hint}"
+        );
     }
 }

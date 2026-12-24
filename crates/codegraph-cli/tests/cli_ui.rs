@@ -886,6 +886,13 @@ fn auth_none_on_loopback_warns_and_refuses_writes() {
     assert_eq!(save.status, 403, "{}", save.body);
     assert!(save.body.contains(r#""code":"refused""#), "{}", save.body);
     assert!(save.body.contains("--auth none"), "{}", save.body);
+    assert!(
+        save.body
+            .contains("Restart without --auth none to let the viewer write trails")
+            && !save.body.contains("Restart without --read-only"),
+        "{}",
+        save.body
+    );
     viewer.stop();
 }
 
