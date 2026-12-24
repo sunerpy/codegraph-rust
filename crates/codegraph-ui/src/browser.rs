@@ -110,11 +110,37 @@ mod tests {
             Some(("firefox".into(), vec![url.into()]))
         );
         assert_eq!(
-            browser_open_command(url, "windows", Some("my browser.cmd")),
+            browser_open_command(url, "windows", Some("my browser.exe")),
             Some((
                 "cmd".into(),
-                vec!["/c".into(), "my browser.cmd".into(), url.into()]
+                vec!["/c".into(), "my browser.exe".into(), url.into()]
             ))
+        );
+    }
+
+    /// On Windows a `.cmd` or `.bat` browser runs as itself, so the standard
+    /// library quotes the URL for cmd.exe. Through `cmd /c` the URL would reach
+    /// the batch file unquoted, and its `%1` would end at the `=` of `?token=`.
+    #[test]
+    fn a_batch_file_browser_gets_the_url_as_one_argument_on_windows() {
+        let url = "http://127.0.0.1:4747/?token=ab12";
+        for shim in [r"C:\tools\open.cmd", "my browser.CMD", r"C:\tools\Open.Bat"] {
+            assert_eq!(
+                browser_open_command(url, "windows", Some(shim)),
+                Some((shim.into(), vec![url.into()])),
+                "{shim}"
+            );
+        }
+        assert_eq!(
+            browser_open_command(url, "windows", Some("firefox")),
+            Some((
+                "cmd".into(),
+                vec!["/c".into(), "firefox".into(), url.into()]
+            ))
+        );
+        assert_eq!(
+            browser_open_command(url, "linux", Some("open.cmd")),
+            Some(("open.cmd".into(), vec![url.into()]))
         );
     }
 }

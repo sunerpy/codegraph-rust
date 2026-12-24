@@ -449,12 +449,16 @@ fn serves_the_viewer_and_prints_where_it_is() {
 }
 
 /// A stand-in browser that records the URL it was launched with.
+///
+/// On Windows it is a batch file reading its first argument without the quotes
+/// (`%~1`): the URL arrives whole only when it was quoted, since an unquoted
+/// `%1` ends at the `=` of `?token=`.
 fn opener(dir: &TestDir) -> (PathBuf, PathBuf) {
     let marker = dir.path.join("opened.txt");
     #[cfg(windows)]
     let script = {
         let script = dir.path.join("open.cmd");
-        std::fs::write(&script, format!("@echo %1 > \"{}\"\r\n", marker.display())).unwrap();
+        std::fs::write(&script, format!("@echo %~1 > \"{}\"\r\n", marker.display())).unwrap();
         script
     };
     #[cfg(not(windows))]
