@@ -217,12 +217,15 @@ impl LanguageSpec for TypeScriptSpec {
 /// blanked to spaces, every offset kept, so it reads as the `export *` it is
 /// (upstream `blankExportTypeStar`, #2837). tree-sitter-typescript has no
 /// rule for it: `type` parsed as an error, and a barrel of re-exports was
-/// reported as producing no symbols. Only a statement start is blanked (a
-/// line's first word, or after `;`, `{`, `}` or the end of a block comment,
-/// then spaces or tabs), so a mention in a comment, a doc or a string keeps
-/// its text. The import resolver reads the statement as written from the
-/// file, and so does the import node the statement makes (its signature is
-/// sliced from the source as written).
+/// reported as producing no symbols. The test is textual, as upstream's
+/// pattern is: `export type *` followed by `from` or `as` is blanked where a
+/// statement could start (a line's first word, or after `;`, `{`, `}` or the
+/// end of a block comment, then spaces or tabs). A mention later in a line
+/// of a comment or a doc keeps its text, but a line of a template string or
+/// a block comment that starts with the form is blanked too. The import
+/// resolver reads the statement as written from the file, and so does the
+/// import node the statement makes (its signature is sliced from the source
+/// as written).
 pub(crate) fn blank_export_type_star(source: &str) -> String {
     if !source.contains("export") || !source.contains("type") {
         return source.to_string();
