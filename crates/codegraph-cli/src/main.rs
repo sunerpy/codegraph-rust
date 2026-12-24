@@ -4787,12 +4787,14 @@ fn mcp_live_entries() -> (
 /// exactly.
 ///
 /// Reports EVERY live server rather than the ones whose recorded project contains
-/// `project`. That field is a launch-time default, not a boundary — see
-/// [`mcp_live_entries`] — so narrowing by it silently drops the holder in the very
-/// scenario this warning exists for: a server launched in one project that a
-/// client has since asked to open this one. Over-warning costs a few stderr lines
-/// before a destructive rebuild, and only when a server is actually registered;
-/// under-warning costs the user the Windows failure with nobody named.
+/// `project`. A server started with `--path` answers only for its project, but a
+/// bare server, a server of an older codegraph and a launch at the home directory
+/// may still open this index — see [`mcp_live_entries`] — so narrowing by the
+/// recorded project silently drops the holder in the very scenario this warning
+/// exists for: a server launched elsewhere that a client has since asked to open
+/// this one. Over-warning costs a few stderr lines before a destructive rebuild,
+/// and only when a server is actually registered; under-warning costs the user
+/// the Windows failure with nobody named.
 ///
 /// An unreadable registry stays SILENT here (a debug event only). It reports
 /// nothing about a holder, and a line on every single `index` run would be noise
@@ -4826,7 +4828,8 @@ fn warn_if_stdio_mcp_may_hold_index(project: &Path) {
 /// it" AFTER it, and the original error chain is neither wrapped nor swallowed.
 ///
 /// Reports EVERY live registered server, exactly like the PRE-WARNING path — a
-/// server's recorded project is only its launch default, so neither path may
+/// bare server, a server of an older codegraph and a launch at the home directory
+/// may open this index whatever project they recorded, so neither path may
 /// filter on it (see [`mcp_live_entries`]). Two independent reasons converge here:
 /// all this error hands us is a database path rather than the server instance
 /// that owns an open handle. An over-inclusive list is strictly better than
