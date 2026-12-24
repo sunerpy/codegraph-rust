@@ -1452,10 +1452,13 @@ has no such limit
 
 The project is the session's default project, when a call without `projectPath`
 is served from it: the index root `--path` resolves to, the one indexed
-sub-project a workspace `--path` holds, or, for a `--path` such as the home
-directory, the indexed workspace root the session adopts from its client
-([Project resolution](#project-resolution), item 4), to which the session is
-then pinned.
+sub-project a workspace `--path` holds, or the indexed workspace root the
+session adopts from its client ([Project resolution](#project-resolution),
+item 4). A session adopts that root for a `--path` such as the home directory,
+and for a `--path` with no index at or above it that is also the folder the
+server process runs in. The session is then pinned to the adopted root, even
+when that root is outside the `--path` folder, and the `--path` folder itself
+is then another folder.
 
 A `projectPath` is answered when, made absolute and with `.` and `..` folded,
 it is the project, a folder or a file inside it, its folder name alone, or `.`.
@@ -1464,9 +1467,12 @@ project, and against the project otherwise; the resolution below reads it the
 same way. This check runs before anything asks about the folder the path names,
 so an indexed and an unindexed folder outside the project get the same text,
 and for such a folder no index is opened or built and no daemon is started. It
-compares the project as spelled and by its real path, so on macOS `/tmp/x` and
-`/private/tmp/x` name one project, and the `--path` folder by its real path when
-that is in the project's. On Windows it ignores ASCII case and the verbatim
+compares the path given as spelled with the project as spelled and by its real
+path, and with the `--path` folder by its real path when that is in the
+project's. So on macOS a `projectPath` spelled `/private/tmp/x/...` is in a
+project pinned as `/tmp/x`, but one spelled `/tmp/x/...` is another folder for a
+project pinned as `/private/tmp/x`, as is any spelling through a link for a
+project pinned by its real path. On Windows it ignores ASCII case and the verbatim
 prefix of a real path; any other case difference, and an 8.3 short name, count
 as another folder. A path that passes is checked again once it resolves: an
 index root other than the project, such as a nested project with an index of
