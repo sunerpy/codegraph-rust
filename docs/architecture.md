@@ -1907,8 +1907,9 @@ written through an import binding (`logger.info()` after `import { logger }
 from './logging'`, `setTimeout(api.getUser)` after `import { api } from
 './api'`) reads the bound module's own text: which of its declarations the
 binding names, the value's initializer or annotation and that file's import
-of the class it names (#1292, upstream #2644), or the binding an object
-literal names (#1932). No edge into the module and no touched name reaches
+of the class it names (#1292, upstream #2644), the binding an object
+literal names (#1932), or a member of a namespace merged with the function
+it names (upstream #3345). No edge into the module and no touched name reaches
 it, so a sync that removes a module of a language with a module surface, or
 a Python module, or re-extracts one whose binding facts moved, reads the
 `imports` edges other files of those languages hold into it before its nodes
@@ -1918,7 +1919,9 @@ import) back at their sites with the binding (W7-31). The facts are a
 `binding_facts:` digest row per file (OD-B72): the import mappings
 resolution extracts from the file's text, its module-level values with their
 full lines, and each module-level declaration that shares its name with
-another, in the store's order. A missing row counts as moved, and a
+another, in the store's order, then outside Python each `namespace` block at
+the file's top level with the kind and name of each declaration written
+directly in it. A missing row counts as moved, and a
 re-extracted module whose facts did not move still counts when the
 module-surface lane walked in the same sync, since that lane re-resolves no
 re-extracted file and a barrel the module imports through may have moved.

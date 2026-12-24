@@ -751,7 +751,9 @@ is its import mappings as resolution extracts them from the whole text, in
 order; each module-level constant or variable with its kind, name, export
 flag and full source lines; and the kind, name and export flag of each
 module-level declaration that shares its name with another, these two in the
-order the store lists a file's nodes. A full index and a migration write
+order the store lists a file's nodes; and outside Python the name of each
+`namespace` block at the file's top level with the kind and name of each
+declaration written directly in it, in order. A full index and a migration write
 every row. A sync withdraws a file's row before it re-extracts or removes
 the file and writes the new row after its resolution is persisted; a missing
 row counts as moved, so the lane keeps no marker. They are not a canonical

@@ -2218,8 +2218,20 @@ to match.
 - **A named function expression shadows no import (#2732, #3345).** The name
   of `run(function resolve() { … })` binds only inside the expression, so a
   later `resolve(file)` in the enclosing block keeps the file's import of
-  `resolve`; colby reads the expression's `function resolve` as a
-  declaration of that block (`js_call_scope.rs`).
+  `resolve`, and when a package's `resolve` is imported it links nothing;
+  colby reads the expression's `function resolve` as a declaration of that
+  block (`js_call_scope.rs`).
+- **A nested declaration shadows a package's name only in its scope
+  (`428b3c48`).** A bare call of a name the calling file imports from a
+  package links the file's declaration of the name nested in one of its
+  functions only where the declaration is in scope: through the block it
+  is declared in (a `var` through its function), a named function or class
+  expression inside itself, and in a file the scope readers don't read
+  none. colby keeps a lone nested declaration by its span
+  (`innerScopeShadows`) and reads its block only when the file declares the
+  name more than once (`jsDeclarationsInScope`), so a call written after a
+  callback that declares the name links the callback's declaration
+  (`js_call_scope.rs`).
 - **A JSX tag and a local that shadows its import (#2732, #3345).** A JSX
   tag's reference keeps the tag rules (`jsx_tags.rs`, upstream #2442) and is
   not dropped when a local shadows the file's import of its name: the
@@ -2228,11 +2240,13 @@ to match.
   function's local `Button` would become what the outer function renders.
   colby's pass reads each parent's tags off its own text (`name_matcher.rs`).
 - **A namespace merged with an imported function (#3345).** A member call on
-  a function imported by name links a member of a `namespace` of the
-  function's name in the function's file, found by the namespace block's
-  lines: the port indexes a namespace's members under their own names, where
-  colby reads the namespace path. A deeper path (`f.a.b()`) links nothing
-  (`import_resolver.rs`).
+  a function imported by name links a declaration written directly in a
+  `namespace` of the function's name at the top level of the function's
+  file, read from the file's blanked code: the port indexes a namespace's
+  members under their own names, where colby reads the namespace path. A
+  deeper path (`f.a.b()`) links nothing, and sync follows the namespaces
+  through lane B's digest of the file (`import_resolver.rs`,
+  `binding_facts.rs`).
 
 ### Synthesis
 
