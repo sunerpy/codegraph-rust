@@ -364,6 +364,10 @@ fn berry() -> Project {
             "{\"compilerOptions\":{\"baseUrl\":\"src\",\"jsx\":\"react-jsx\"}}",
         )
         .file(
+            "vite/src/routes/index.jsx",
+            "import { createBrowserRouter } from 'react-router-dom';\nimport MainRoutes from './MainRoutes';\n\nconst router = createBrowserRouter([MainRoutes]);\n\nexport default router;\n",
+        )
+        .file(
             "vite/src/routes/MainRoutes.jsx",
             "import { lazy } from 'react';\n\nimport MainLayout from 'layout/MainLayout';\nimport Loadable from 'ui-component/Loadable';\n\nconst DashboardDefault = Loadable(lazy(() => import('views/dashboard/Default')));\n\nconst MainRoutes = {\n  path: '/',\n  element: <MainLayout />,\n  children: [\n    {\n      path: 'dashboard',\n      element: <DashboardDefault />\n    }\n  ]\n};\n\nexport default MainRoutes;\n",
         )
@@ -473,6 +477,57 @@ fn pr2649_an_import_written_from_the_apps_own_base_url_links_the_file() {
     );
     assert_no_edge!(project, "function useSearch" => calls => "function debounce @vite/src/lodash/index.js");
     assert_edge!(project, "class Panel" => extends => "class BasePanel @vite/src/components/BasePanel.js");
+}
+
+/// What the route named `name` renders (`layout` false) or renders inside
+/// (`layout` true), as `name@path`, sorted (upstream's `routeLinks`).
+fn route_links(graph: &Graph, name: &str, layout: bool) -> Vec<String> {
+    let routes: Vec<&str> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "route" && node.name == name)
+        .map(|node| node.id.as_str())
+        .collect();
+    let mut links: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "references" && routes.contains(&edge.source.as_str()))
+        .filter(|edge| {
+            (edge
+                .metadata
+                .get("layout")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true))
+                == layout
+        })
+        .filter_map(|edge| graph.node(&edge.target))
+        .map(|node| format!("{}@{}", node.name, node.file_path))
+        .collect();
+    links.sort();
+    links
+}
+
+/// "renders a lazily loaded page and the layout around it": the route
+/// table `createBrowserRouter([MainRoutes])` reads renders the page its
+/// `lazy(() => import('views/dashboard/Default'))` loads from the app's
+/// `baseUrl` at `/dashboard`, inside the `MainLayout` imported the same
+/// way.
+#[test]
+fn pr2649_a_lazily_loaded_page_renders_inside_the_layout_around_it() {
+    let project = berry().index();
+    let graph = project.graph();
+    assert_eq!(
+        route_links(graph, "/dashboard", false),
+        ["Dashboard@vite/src/views/dashboard/Default/index.jsx"],
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        route_links(graph, "/dashboard", true),
+        ["MainLayout@vite/src/layout/MainLayout/index.jsx"],
+        "{}",
+        graph.report()
+    );
 }
 
 /// "a root catch-all "*" beside a folder named like a dependency": the
