@@ -618,7 +618,8 @@ impl JsScopeFile {
 
     /// [`Self::sites`], read: each whole occurrence of the name that is no
     /// member's is a declaration's, a lone arrow parameter's or a parameter
-    /// list's, else no binding.
+    /// list's, else no binding. The sites are in the order they are written
+    /// (by [`Site::at`]), which [`declaration_on_line`] halves.
     fn read_sites(&self, name: &str) -> Vec<Site> {
         let code = self.code.as_str();
         let bytes = code.as_bytes();
@@ -674,6 +675,10 @@ impl JsScopeFile {
                 });
             }
         }
+        // A declaration's site is its keyword, written right before the
+        // occurrence it was read at: the order holds already, and the sort
+        // keeps it whatever a site is written at.
+        sites.sort_by_key(|site| site.at);
         sites
     }
 
@@ -983,12 +988,7 @@ pub(crate) fn declarations_in_scope(
         if node.file_path != reference.file_path {
             return true;
         }
-        let Some(site) = sites.iter().find(|site| {
-            matches!(
-                site.kind,
-                SiteKind::Function { .. } | SiteKind::Declaration { .. }
-            ) && line_of(site.at) == node.start_line
-        }) else {
+        let Some(site) = declaration_on_line(&sites, node.start_line, line_of) else {
             return true;
         };
         matches!(
@@ -997,6 +997,30 @@ pub(crate) fn declarations_in_scope(
         ) || site.holds(at)
     });
     candidates
+}
+
+/// The first declaration (a `function`, `class`, `const`, `let` or `var`
+/// of the name) among `sites` written on the 1-based `line` that `line_of`
+/// gives an offset, found by halving `sites`, which are in source order
+/// ([`JsScopeFile::sites`]): in steps logarithmic in their number, plus
+/// the sites on that line.
+fn declaration_on_line(sites: &[Site], line: i64, line_of: impl Fn(usize) -> i64) -> Option<&Site> {
+    let first = sites.partition_point(|site| {
+        step!(1);
+        line_of(site.at) < line
+    });
+    sites[first..]
+        .iter()
+        .take_while(|site| {
+            step!(1);
+            line_of(site.at) == line
+        })
+        .find(|site| {
+            matches!(
+                site.kind,
+                SiteKind::Function { .. } | SiteKind::Declaration { .. }
+            )
+        })
 }
 
 /// The byte offset of a reference's column in its file.
@@ -1269,6 +1293,40 @@ mod tests {
         assert!(
             large <= small * 11,
             "steps grew faster than the file: {small} for 200 lines, {large} for 2000"
+        );
+    }
+
+    /// Finding the declaration on each of `n` lines, among `n` sites of the
+    /// name and `n` parameters of it, takes steps that grow as `n log n`,
+    /// not as `n` squared.
+    #[test]
+    fn a_declaration_is_found_among_the_sites_by_halving() {
+        let measure = |n: usize| {
+            let source = "function setup(setup: number) { return setup; }\n".repeat(n);
+            let file = JsScopeFile::read("a.test.ts", &source).unwrap();
+            let lines = crate::source_facts::LineIndex::new(&source);
+            let sites = file.sites("setup");
+            assert_eq!(sites.len(), 2 * n);
+            let line_of = |offset: usize| i64::try_from(lines.line_of(offset)).unwrap() + 1;
+            reset();
+            for line in 1..=n {
+                let site = declaration_on_line(&sites, i64::try_from(line).unwrap(), line_of)
+                    .expect("a declaration on the line");
+                assert_eq!(line_of(site.at), i64::try_from(line).unwrap());
+                assert!(matches!(
+                    site.kind,
+                    SiteKind::Function { expression: false }
+                ));
+            }
+            assert!(declaration_on_line(&sites, i64::try_from(n + 1).unwrap(), line_of).is_none());
+            steps()
+        };
+        let small = measure(250);
+        let large = measure(4000);
+        // 16 times the lines; n log n grows about 24 times, n squared 256.
+        assert!(
+            large <= small * 32,
+            "steps grew faster than n log n: {small} for 250 lines, {large} for 4000"
         );
     }
 }
