@@ -510,6 +510,40 @@ fn a_relative_zuno_home_gets_a_note() {
     assert!(!fx.home.join(".zuno").exists(), "{out}");
 }
 
+// Windows sets USERPROFILE and no HOME, so the global files are
+// %USERPROFILE%\.zuno\config.toml and %USERPROFILE%\.zuno\AGENTS.md.
+#[cfg(windows)]
+#[test]
+fn zuno_global_uses_userprofile_when_home_is_unset() {
+    let fx = Fixture::new("zuno-userprofile");
+    let run = |args: &[&str]| {
+        let output = fx
+            .command(args)
+            .env_remove("HOME")
+            .env("USERPROFILE", &fx.home)
+            .output()
+            .expect("run codegraph");
+        let out = all_output(&output);
+        assert!(output.status.success(), "{args:?}: {out}");
+        out
+    };
+    let config = fx.zuno_config();
+
+    let out = run(&["install", "--target=zuno", "--global", "--yes"]);
+    assert_eq!(read(&config), format!("{CODEX_BLOCK}\n"), "{out}");
+    assert!(
+        read(&fx.home.join(".zuno").join("AGENTS.md")).contains("`codegraph_status`"),
+        "{out}"
+    );
+    let printed = run(&["install", "--print-config", "zuno"]);
+    assert!(
+        printed.starts_with(&format!("# Add to {}\n", config.display())),
+        "{printed}"
+    );
+    run(&["uninstall", "--target=zuno", "--global"]);
+    assert!(!config.exists());
+}
+
 #[test]
 fn zuno_local_writes_the_project_codex_layer_with_a_trust_note() {
     let fx = Fixture::new("zuno-local");
