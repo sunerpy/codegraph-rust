@@ -967,3 +967,40 @@ pub fn typescript_export_star_lines_swap_around_an_objects_member() -> Case {
         .edge_before("function useNamed", "calls", "function mark @fx/mark.ts")
         .edge_after("function useNamed", "calls", "function mark @fx/mark.ts")
 }
+
+// ----- G24: an imported binding handed on under another name ---------------
+
+fn aliased_binding(barrel_before: &'static str, barrel_after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/card.ts", "export function Card() { return 1; }\n")
+        .file("src/other.ts", "export function Card() { return 2; }\n")
+        .file("src/app.ts", "export function AppCard() { return 3; }\n")
+        .file("src/index.ts", barrel_before)
+        .file(
+            "src/main.ts",
+            "import { AppCard } from './index';\nexport function main() { return AppCard(); }\n",
+        )
+        .write("src/index.ts", barrel_after)
+}
+
+/// The barrel's import of the binding it hands on comes to name another
+/// module: the unchanged importer's `AppCard()` follows it.
+pub fn typescript_aliased_imported_binding_repoints_its_module() -> Case {
+    aliased_binding(
+        "import { Card } from './card';\nexport { Card as AppCard };\n",
+        "import { Card } from './other';\nexport { Card as AppCard };\n",
+    )
+    .edge_before("function main", "calls", "function Card @src/card.ts")
+    .edge_after("function main", "calls", "function Card @src/other.ts")
+}
+
+/// The barrel stops handing the binding on: `AppCard()` falls back to its
+/// namesake by name, as a fresh index binds it.
+pub fn typescript_aliased_imported_binding_stops_being_handed_on() -> Case {
+    aliased_binding(
+        "import { Card } from './card';\nexport { Card as AppCard };\n",
+        "import { Card } from './card';\nexport { Card };\n",
+    )
+    .edge_before("function main", "calls", "function Card @src/card.ts")
+    .no_edge_after("function main", "calls", "function Card @src/card.ts")
+}

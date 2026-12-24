@@ -4538,6 +4538,8 @@ matrix! {
     typescript_namespace_reexport_repoints_its_module,
     typescript_namespace_import_exported_by_clause_repoints_its_module,
     typescript_export_star_lines_swap_around_an_objects_member,
+    typescript_aliased_imported_binding_repoints_its_module,
+    typescript_aliased_imported_binding_stops_being_handed_on,
     #[ignore = "B-F14-CEIL: a failed module import whose name tail more than 500 failed imports share is not retried when its module appears (upstream 437b5c32, #2666, row B 42)"]
     typescript_barrel_appears_past_a_noisy_name_tail,
     typescript_barrel_of_barrels_repoints_a_name_past_a_noisy_name,

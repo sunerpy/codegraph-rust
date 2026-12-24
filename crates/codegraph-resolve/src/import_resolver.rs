@@ -3160,6 +3160,46 @@ fn esm_default_export(
 /// `import-resolver.ts:1798`).
 const REEXPORT_MAX_DEPTH: u32 = 8;
 
+/// What `file`'s named or default import binding `local` resolves to in its
+/// module: the export the binding takes from it, found as an importer of it
+/// finds it, one barrel deeper (G24).
+fn through_imported_binding(
+    file: &str,
+    local: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+    visited: &mut BTreeSet<String>,
+    depth: u32,
+    members: MemberAnswers,
+) -> Option<Node> {
+    if !is_js_specifier_language(language) {
+        return None;
+    }
+    let mappings = context.get_import_mappings_shared(file, language);
+    let binding = mappings
+        .iter()
+        .find(|m| m.local_name == local && !m.is_namespace)?;
+    let next = resolve_import_path(&binding.source, file, language, context)?;
+    find_exported_symbol_with(
+        &next,
+        &Want {
+            is_default: binding.is_default,
+            is_namespace: false,
+            exported_name: if binding.is_default {
+                "default".to_string()
+            } else {
+                binding.exported_name.clone()
+            },
+            member_name: None,
+        },
+        language,
+        context,
+        visited,
+        depth + 1,
+        members,
+    )
+}
+
 /// The module whose namespace object `file` exports as `name`, when that
 /// export is one (upstream `namespaceExportModule`, #2951): `export * as
 /// name from './m'`, or a namespace import the file exports by clause, zod's
@@ -3330,6 +3370,22 @@ fn find_exported_symbol_with(
                         .find(|node| node.name == *original_name && node.kind == NodeKind::Function)
                     {
                         return Some(target.as_ref().clone());
+                    }
+                    // `import { Card } from './card'; export { Card as AppCard }`
+                    // hands an imported binding on under another name: the
+                    // alias is what that import binds, so the walk follows
+                    // the import (G24). A namespace import handed on so is
+                    // the module (`namespace_export_module`).
+                    if let Some(found) = through_imported_binding(
+                        file_path,
+                        original_name,
+                        language,
+                        context,
+                        visited,
+                        depth,
+                        members,
+                    ) {
+                        return Some(found);
                     }
                 }
             }
