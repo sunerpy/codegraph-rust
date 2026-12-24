@@ -640,6 +640,32 @@ mod tests {
     }
 
     #[test]
+    fn a_global_install_is_detected_from_the_zuno_home_and_a_local_one_from_the_project() {
+        let fx = Fixture::new("detect");
+        let installed = |ctx: &InstallContext, loc: Location| ZunoTarget.detect(ctx, loc).installed;
+        assert!(!installed(&fx.ctx, Location::Global));
+        assert!(!installed(&fx.ctx, Location::Local));
+
+        fs::create_dir_all(fx.ctx.home.join(".zuno")).unwrap();
+        assert!(installed(&fx.ctx, Location::Global));
+        assert!(
+            !installed(&fx.ctx, Location::Local),
+            "a Zuno home says nothing about the project"
+        );
+
+        let mut ctx = fx.ctx.clone();
+        ctx.home = fx.base.join("other-home");
+        ctx.zuno_home = Some(fx.base.join("profile"));
+        fs::create_dir_all(fx.base.join("profile")).unwrap();
+        assert!(installed(&ctx, Location::Global));
+        assert!(!installed(&ctx, Location::Local));
+
+        // The project layer Zuno reads is the one it shares with Codex.
+        fs::create_dir_all(fx.ctx.cwd.join(".codex")).unwrap();
+        assert!(installed(&fx.ctx, Location::Local));
+    }
+
+    #[test]
     fn install_leaves_the_legacy_entry_and_uninstall_removes_it() {
         let fx = Fixture::new("legacy");
         let legacy = legacy_json_path(&fx.ctx, Location::Global);

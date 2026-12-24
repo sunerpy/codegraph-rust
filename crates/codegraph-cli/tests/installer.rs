@@ -550,6 +550,25 @@ fn zuno_local_writes_the_project_codex_layer_with_a_trust_note() {
     assert!(!local_skill.exists());
 }
 
+// A local install is detected from the project, as for every other target: a
+// global Zuno home says nothing about whether a project uses Zuno.
+#[test]
+fn a_local_auto_install_does_not_pick_zuno_for_its_global_home() {
+    let fx = Fixture::new("zuno-local-auto");
+    fs::create_dir_all(fx.home.join(".zuno")).unwrap();
+    fs::create_dir_all(fx.project.join(".claude")).unwrap();
+
+    let out = fx.run(&["install", "--location=local", "--yes"]);
+    assert!(
+        out.ends_with("\n\nDone! Restart your agent to use CodeGraph: Claude Code\n"),
+        "{out}"
+    );
+    assert!(!out.contains("Zuno"), "{out}");
+    assert!(!fx.project.join(".codex").exists(), "{out}");
+    assert!(!fx.project.join("AGENTS.md").exists(), "{out}");
+    assert!(!fx.project.join(".agents").exists(), "{out}");
+}
+
 #[test]
 fn zuno_uninstall_removes_the_table_and_the_older_json_entry() {
     let fx = Fixture::new("zuno-uninstall-legacy");
