@@ -36,8 +36,11 @@ walk stops there. An explicit `--port` never moves, and its error names the
 platform's reason. `CODEGRAPH_BROWSER=<command>`
 picks the browser that opens, `CODEGRAPH_BROWSER=none` (or `0`, `false`, `off`)
 opens none. On Windows a command ending in `.cmd` or `.bat` runs as itself and
-gets the URL as one quoted argument, which a batch file reads with `%~1`; any
-other command runs through `cmd /c`. `Ctrl+C` or `SIGTERM` stops it: open streams end first, then the
+gets the URL as one argument, quoted when it needs quoting (a token URL does),
+which a batch file reads with `%~1`. Name a batch shim with its `.cmd` or
+`.bat` extension: any other command runs through `cmd /c`, which cuts an
+unquoted token URL at its `=`, and a bare `open.cmd` in the current folder is
+not found. `Ctrl+C` or `SIGTERM` stops it: open streams end first, then the
 server drains.
 
 ## What it reads, and what it writes
@@ -206,8 +209,8 @@ unless it is every interface, then each allowed host. An entry without a port is
   script. That covers the bundle, `HEAD`, `/api/*` and `/api/events`. A request
   without either is answered `401` with `WWW-Authenticate: Bearer`: under
   `/api` as `{"error": …, "code": "unauthorized"}`, elsewhere as the text
-  "Refused: this viewer needs its token. Open the URL codegraph ui printed, or
-  send Authorization: Bearer <token>." The comparison takes the same time
+  `Refused: this viewer needs its token. Open the URL codegraph ui printed, or send Authorization: Bearer <token>.`
+  The comparison takes the same time
   wherever the two first differ.
 - Writes still need the `x-codegraph-ui` header. A page on another site cannot
   send it without a CORS preflight, which the viewer never answers, so
