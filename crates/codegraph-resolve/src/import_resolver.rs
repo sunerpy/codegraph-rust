@@ -36,6 +36,10 @@ pub(crate) enum PhpImportedStaticCallResolution {
 /// `import-resolver.ts:17-37`).
 fn extension_resolution(language: Language) -> &'static [&'static str] {
     match language {
+        // `/index.jsx` last, as tsc probes a directory: a route table
+        // resolves the module its `lazy(() => import('views/x'))` loads as
+        // TypeScript, whatever the file is written in, and admin templates
+        // keep their pages in `views/x/index.jsx` (upstream #2649).
         Language::TypeScript => &[
             ".ts",
             ".tsx",
@@ -45,7 +49,14 @@ fn extension_resolution(language: Language) -> &'static [&'static str] {
             "/index.ts",
             "/index.tsx",
             "/index.js",
+            "/index.jsx",
         ],
+        // A JavaScript file imports TypeScript modules too, as the bundler
+        // and tsc's `allowJs` read it: mastodon's `modal_root.jsx` imports
+        // `./audio_modal`, which is `audio_modal.tsx`. JavaScript comes
+        // first, so a `helpers.ts` beside `helpers.js` doesn't take its
+        // importers. Never `.d.ts`: a declaration file is not the module a
+        // JavaScript file runs (upstream #2674).
         Language::JavaScript => &[
             ".js",
             ".jsx",
@@ -53,8 +64,12 @@ fn extension_resolution(language: Language) -> &'static [&'static str] {
             ".cjs",
             ".xsjs",
             ".xsjslib",
+            ".ts",
+            ".tsx",
             "/index.js",
             "/index.jsx",
+            "/index.ts",
+            "/index.tsx",
         ],
         Language::Tsx => &[
             ".tsx",
@@ -65,8 +80,18 @@ fn extension_resolution(language: Language) -> &'static [&'static str] {
             "/index.tsx",
             "/index.ts",
             "/index.js",
+            "/index.jsx",
         ],
-        Language::Jsx => &[".jsx", ".js", "/index.jsx", "/index.js"],
+        Language::Jsx => &[
+            ".jsx",
+            ".js",
+            ".tsx",
+            ".ts",
+            "/index.jsx",
+            "/index.js",
+            "/index.tsx",
+            "/index.ts",
+        ],
         // ArkTS imports `.ets` components and plain `.ts` logic modules;
         // `/Index.ets` is ohpm's module entry (upstream #1186,
         // `import-resolver.ts`, `b635dd46` line 35).

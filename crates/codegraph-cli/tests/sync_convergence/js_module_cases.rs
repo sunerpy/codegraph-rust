@@ -588,6 +588,58 @@ pub fn typescript_paths_declaration_order_swaps_back() -> Case {
         )
 }
 
+// ----- bf6995e9 (#2674) -----------------------------------------------------
+
+const JS_TS_IMPORTER: &str =
+    "import { slugify } from './helpers';\nexport function title(text) { return slugify(text); }\n";
+const JS_TWIN: &str = "export function slugify(text) { return text; }\n";
+const TS_TWIN: &str = "export function slugify(text: string): string { return text; }\n";
+
+/// A JavaScript file's import of `./helpers` reads `helpers.ts`; a
+/// `helpers.js` appears beside it, which a JavaScript import tries first.
+pub fn javascript_import_of_a_typescript_module_meets_a_javascript_twin() -> Case {
+    Case::new(
+        Change::AddImportTarget,
+        &[Language::JavaScript, Language::TypeScript],
+    )
+    .file("lib/index.js", JS_TS_IMPORTER)
+    .file("lib/helpers.ts", TS_TWIN)
+    .write("lib/helpers.js", JS_TWIN)
+    .edge_before(
+        "function title",
+        "calls",
+        "function slugify @lib/helpers.ts",
+    )
+    .edge_after(
+        "function title",
+        "calls",
+        "function slugify @lib/helpers.js",
+    )
+    .no_edge_after(
+        "function title",
+        "calls",
+        "function slugify @lib/helpers.ts",
+    )
+}
+
+/// The other direction: the JavaScript twin goes, and the import reads the
+/// TypeScript module again.
+pub fn javascript_import_of_a_typescript_module_loses_its_javascript_twin() -> Case {
+    Case::new(
+        Change::DeleteImportedModule,
+        &[Language::JavaScript, Language::TypeScript],
+    )
+    .file("lib/index.js", JS_TS_IMPORTER)
+    .file("lib/helpers.ts", TS_TWIN)
+    .file("lib/helpers.js", JS_TWIN)
+    .remove("lib/helpers.js")
+    .edge_after(
+        "function title",
+        "calls",
+        "function slugify @lib/helpers.ts",
+    )
+}
+
 // ----- 041db101 (#2526) and 951d575e (#2685) --------------------------------
 
 const STAR_BARREL_BEFORE: &str = "export * from './a';\n";
