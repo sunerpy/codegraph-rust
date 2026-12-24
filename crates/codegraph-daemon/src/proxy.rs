@@ -1685,18 +1685,23 @@ mod tests {
     /// does not fit, without it; the daemon reads the field back.
     #[test]
     fn a_pinned_hello_says_so_with_or_without_its_start_path() {
-        let start = Path::new("/work/app");
-        let line = client_hello_line(5, Some(start), true);
+        let start = std::env::temp_dir().join("app");
+        let line = client_hello_line(5, Some(&start), true);
         assert_eq!(
             line,
-            "{\"hostPid\":5,\"pinned\":true,\"startPath\":\"/work/app\"}"
+            json!({ "hostPid": 5, "pinned": true, "startPath": start.to_str().unwrap() })
+                .to_string()
+        );
+        assert!(
+            line.starts_with("{\"hostPid\":5,\"pinned\":true,"),
+            "{line}"
         );
         let hello = crate::session::parse_client_hello(&line).unwrap();
         assert!(hello.pinned);
-        assert_eq!(hello.start_path.as_deref(), Some(start));
-        let long = format!("/{}", "a".repeat(MAX_HELLO_LINE_BYTES));
+        assert_eq!(hello.start_path.as_deref(), Some(start.as_path()));
+        let long = std::env::temp_dir().join("a".repeat(MAX_HELLO_LINE_BYTES));
         assert_eq!(
-            client_hello_line(5, Some(Path::new(&long)), true),
+            client_hello_line(5, Some(&long), true),
             "{\"hostPid\":5,\"pinned\":true}"
         );
         assert_eq!(
@@ -1704,7 +1709,7 @@ mod tests {
             "{\"hostPid\":5,\"pinned\":true}"
         );
         let unpinned =
-            crate::session::parse_client_hello(&client_hello_line(5, Some(start), false)).unwrap();
+            crate::session::parse_client_hello(&client_hello_line(5, Some(&start), false)).unwrap();
         assert!(!unpinned.pinned);
     }
     use std::time::Instant;
