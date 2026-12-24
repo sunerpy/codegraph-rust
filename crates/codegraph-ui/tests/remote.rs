@@ -495,7 +495,8 @@ async fn a_frame_source_is_never_an_allowed_origin() {
 /// drop: restarting without `--read-only` alone would not help.
 #[tokio::test]
 async fn auth_none_is_read_only_with_its_own_reason() {
-    let project = Project::new(&[("src/auth.ts", "export const token = 1;\n")]);
+    // Indexed: a save reaches the read-only check only once an index answers.
+    let project = Project::indexed(&[("src/auth.ts", "export const token = 1;\n")]);
     for (read_only, reason, restart) in [
         (
             false,
