@@ -1517,9 +1517,11 @@ this to query other codebases`, does not hold for a pinned server.
 
 A session proxied to the shared daemon says it is pinned in its client hello
 (`"pinned": true`), and the daemon checks its calls as above. The proxy also
-runs the lexical check on each `tools/call` of the `initialize` lifecycle and
-answers a refused one itself, with the result the daemon would give, without
-forwarding it. A daemon of an earlier build of the same version, which only a
+runs the lexical check on each `tools/call` of the `initialize` lifecycle that
+names a tool the server has, with its arguments an object, and answers a
+refused one itself, with the result the daemon would give, without forwarding
+it; a call of an unknown tool or without a name goes to the daemon, which
+answers it with a JSON-RPC error as it would for any session. A daemon of an earlier build of the same version, which only a
 development build can meet since a proxy attaches only to a daemon of its own
 version, ignores the hello field: through it the proxy still refuses a single
 outside path, but a nested project with its own index, a call of the 2026-07-28
