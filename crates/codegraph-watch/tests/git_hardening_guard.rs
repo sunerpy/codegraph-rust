@@ -413,10 +413,19 @@ struct S {
 fn after_field() {
     let _ = Command::new(\"git\");
 }
+#[cfg(all(testing, unix))]
+fn t5() {
+    let _ = Command::new(\"git\");
+}
 ";
     let (found, seen) = unhardened_spawns(source, "x.rs");
-    assert_eq!(found, ["x.rs:7", "x.rs:12", "x.rs:29"]);
-    assert_eq!(seen, 4);
+    // `any(test, …)` also holds outside tests, and `testing` is another cfg:
+    // `t3` and `t5` ship.
+    assert_eq!(
+        found,
+        ["x.rs:7", "x.rs:12", "x.rs:19", "x.rs:29", "x.rs:33"]
+    );
+    assert_eq!(seen, 6);
 }
 
 /// A test-only field, struct-literal field, enum variant, parameter or match
