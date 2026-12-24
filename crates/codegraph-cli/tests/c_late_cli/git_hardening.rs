@@ -3,7 +3,8 @@
 //! that writes a marker file, `init`, `status` and `init --local-only` (which
 //! asks git whether it tracks the index folder's `.gitignore`) all leave the
 //! marker unwritten, while plain git writes it. The same holds for a clean
-//! filter that a `.gitattributes` git still reads from its index marks.
+//! filter that a `.gitattributes` git still reads from its index marks, also
+//! when the caller's environment sets `GIT_LITERAL_PATHSPECS`.
 //!
 //! Every `codegraph` and `git` here runs with a private `HOME`, no system or
 //! global git configuration, and `codegraph` with registries of its own, no
@@ -132,10 +133,16 @@ impl Fixture {
     /// `codegraph <args>` from the folder above the project, with registries
     /// of its own, no daemon and no watcher.
     fn codegraph(&self, args: &[&str]) -> Output {
+        self.codegraph_with(args, &[])
+    }
+
+    /// [`Self::codegraph`] with `env` added to its environment.
+    fn codegraph_with(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_codegraph"));
         self.isolate(&mut command);
         command
             .args(args)
+            .envs(env.iter().copied())
             .current_dir(&self.base)
             .env("HERMES_HOME", self.base.join("hermes"))
             .env("CODEGRAPH_MCP_REGISTRY_DIR", self.base.join("mcp-registry"))
@@ -274,7 +281,27 @@ fn touch_future(path: &Path) {
 /// `status` never do.
 #[test]
 fn init_and_status_never_run_a_clean_filter_an_index_only_attributes_file_marks() {
-    let test = "init_and_status_never_run_a_clean_filter_an_index_only_attributes_file_marks";
+    index_only_attributes_cases(
+        "init_and_status_never_run_a_clean_filter_an_index_only_attributes_file_marks",
+        &[],
+    );
+}
+
+/// The same cases with `GIT_LITERAL_PATHSPECS=1` in the caller's
+/// environment, which makes git read every pathspec as a plain file name:
+/// the `:(glob)` and `:(top,literal)` ones that list the attributes files
+/// would match nothing, and `git status` would run the filter.
+#[test]
+fn init_and_status_never_run_a_clean_filter_under_literal_pathspecs() {
+    index_only_attributes_cases(
+        "init_and_status_never_run_a_clean_filter_under_literal_pathspecs",
+        &[("GIT_LITERAL_PATHSPECS", "1")],
+    );
+}
+
+/// Each index-only `.gitattributes` case, with `env` added to the
+/// environment of the plain `git status` control and of every `codegraph`.
+fn index_only_attributes_cases(test: &str, env: &[(&str, &str)]) {
     if !git_runs(test) {
         return;
     }
@@ -328,6 +355,7 @@ fn init_and_status_never_run_a_clean_filter_an_index_only_attributes_file_marks(
         let _ = fixture
             .plain_git()
             .current_dir(&project)
+            .envs(env.iter().copied())
             .args(["--no-optional-locks", "status", "--porcelain"])
             .output();
         if !fixture.hit() {
@@ -341,13 +369,13 @@ fn init_and_status_never_run_a_clean_filter_an_index_only_attributes_file_marks(
         fs::remove_file(&fixture.marker).unwrap();
 
         let project_arg = project.to_str().expect("a UTF-8 temp path");
-        let init = fixture.codegraph(&["init", "-y", project_arg]);
+        let init = fixture.codegraph_with(&["init", "-y", project_arg], env);
         assert_eq!(init.status.code(), Some(0), "{case}: {}", describe(&init));
         if fixture.hit() {
             failures.push(format!("{case}: init ran the clean filter"));
             fs::remove_file(&fixture.marker).unwrap();
         }
-        let status = fixture.codegraph(&["status", project_arg]);
+        let status = fixture.codegraph_with(&["status", project_arg], env);
         assert_eq!(
             status.status.code(),
             Some(0),
