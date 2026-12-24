@@ -171,7 +171,9 @@ before anything binds.
 - `--auth token` asks for the token on any address.
 - `--auth none` asks for none on any address, loopback included, and makes the
   viewer read-only: Save is replaced by "This viewer was started with --auth
-  none, so trails cannot be saved." Every start prints to stderr
+  none, so trails cannot be saved.", and a refused save's hint says to restart
+  without `--auth none` (and `--read-only`, when given). Every start prints to
+  stderr
   `warning: --auth none serves <project> on <address>:<port> without a token, to anyone who can reach that address; the viewer is read-only.`
 - Without `--auth`, the viewer asks for the token on any address that is not
   loopback, and on loopback too once an `--allowed-host` is given or

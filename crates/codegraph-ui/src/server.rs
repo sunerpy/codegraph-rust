@@ -65,14 +65,16 @@ impl AppState {
 }
 
 /// What a [`crate::NetworkPolicy`] makes of every request: the names the
-/// `Host` and `Origin` checks answer, the frame headers built once, and the
-/// token, when every request must carry one.
+/// `Host` and `Origin` checks answer, the frame headers built once, the
+/// token, when every request must carry one, and the [`crate::Auth`] it came
+/// from.
 #[derive(Debug, Clone)]
 pub struct Policy {
     pub hosts: security::HostPolicy,
     pub csp: HeaderValue,
     pub frame_options: Option<HeaderValue>,
     pub token: Option<String>,
+    pub auth: crate::Auth,
 }
 
 impl Policy {
@@ -85,6 +87,7 @@ impl Policy {
             frame_options: security::frame_options(&network.frame_ancestors)
                 .map(HeaderValue::from_static),
             token,
+            auth: network.auth,
         })
     }
 }
