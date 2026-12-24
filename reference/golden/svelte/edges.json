@@ -48,6 +48,18 @@
     "target": "function:83965346d145121562cb4ee22ea2660e"
   },
   {
+    "col": 2,
+    "kind": "imports",
+    "line": 8,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:src/lib/Widget.svelte",
+    "target": "file:src/lib/util.ts"
+  },
+  {
     "col": 20,
     "kind": "imports",
     "line": 8,

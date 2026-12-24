@@ -2,10 +2,46 @@
   {
     "col": 0,
     "kind": "imports",
+    "line": 6,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:src/components/Counter.vue",
+    "target": "file:src/composables/useCounter.ts"
+  },
+  {
+    "col": 0,
+    "kind": "imports",
+    "line": 7,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:src/components/App.vue",
+    "target": "file:src/composables/useCounter.ts"
+  },
+  {
+    "col": 0,
+    "kind": "imports",
+    "line": 8,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:src/components/App.vue",
+    "target": "file:src/composables/useCounter.ts"
+  },
+  {
+    "col": 0,
+    "kind": "imports",
     "line": 9,
     "metadata": {
-      "confidence": 0.7,
-      "resolvedBy": "file-path"
+      "confidence": 0.9,
+      "resolvedBy": "import"
     },
     "provenance": null,
     "source": "file:src/components/App.vue",
