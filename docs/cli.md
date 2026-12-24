@@ -147,7 +147,11 @@ next `sync` still finds it.
 
 Git runs with `core.fsmonitor` off, without optional locks, without lazy fetches
 (git 2.45 and later), never prompts, and reads nothing from its standard input;
-`git diff` runs no external diff or textconv program. No program the repository
+`git diff` runs no external diff or textconv program. Git also starts without the
+pathspec and attribute-source variables the caller's environment may set
+(`GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`,
+`GIT_ICASE_PATHSPECS`, `GIT_ATTR_SOURCE`), so the checks above see every
+attributes source git reads. No program the repository
 configures for git runs: these switches turn the fsmonitor hook and, from git
 2.45, the lazy fetch off, and the checks above keep git from reading objects in a
 partial clone and `git status`, which would run a clean filter, from running

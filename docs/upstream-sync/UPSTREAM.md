@@ -500,8 +500,10 @@ the projects it indexes, a repository just unpacked from an archive among
 them. `codegraph_watch::git_command` is now the one way it starts git: `-c
 core.fsmonitor=` (empty, as git 2.34 runs the value `false` as a hook),
 `--no-optional-locks`, `GIT_NO_LAZY_FETCH=1` (git 2.45 and later),
-`GIT_TERMINAL_PROMPT=0` and a null stdin; the fast path's diff adds
-`--no-ext-diff --no-textconv`. As no switch turns a filter off, and older git
+`GIT_TERMINAL_PROMPT=0`, a null stdin, and none of the caller's pathspec or
+attribute-source variables (`GIT_LITERAL_PATHSPECS` would hide every
+attributes file from the checks below, `GIT_ATTR_SOURCE` is `attr.tree` by
+another name); the fast path's diff adds `--no-ext-diff --no-textconv`. As no switch turns a filter off, and older git
 fetches regardless, a full `index` or `sync` runs no `git status` and leaves
 no record in a partial clone or wherever a gitattributes source may apply
 (`attr.tree`, an ignored `.gitattributes` beside a tracked file, and one that
@@ -527,7 +529,8 @@ on Linux the switches of every git call),
 `git_pending_fast_path.rs`, the static guard `git_hardening_guard.rs`, and
 `crates/codegraph-cli/tests/c_late_cli/git_hardening.rs` for `init`, `status`
 and `init --local-only` with an fsmonitor hook, and `init` and `status` with a
-clean filter an index-only `.gitattributes` names.
+clean filter an index-only `.gitattributes` names, with and without
+`GIT_LITERAL_PATHSPECS=1` in the caller's environment.
 
 ### 2026-12-21 — The C-late rows with no ledger disposition recorded: eight `DEFER`, `17395382` KEEP-RUST, `6500a378` for B, `b95b3168` N/A and the launcher half of `1040d09f` ALREADY-HAVE
 

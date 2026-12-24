@@ -48,6 +48,23 @@ pub(crate) const GIT_REPO_SELECTION_ENV: &[&str] = &[
     "GIT_PREFIX",
 ];
 
+/// Git environment variables that change how git reads a pathspec or where
+/// it reads attributes from. A caller may export them; [`git_command`]
+/// removes them, so the pathspecs `git_pending` lists attributes files with
+/// (`:(glob)**/.gitattributes`, `:(top,literal)<folder>/.gitattributes`)
+/// match what they say, and attributes come only from the sources it checks.
+/// `GIT_LITERAL_PATHSPECS=1` would make git read those pathspecs as file
+/// names that match nothing; `GIT_ATTR_SOURCE` is the environment form of
+/// `attr.tree`. CodeGraph writes the magic of every pathspec it passes, so
+/// removing the others changes nothing it asks.
+pub(crate) const GIT_CALLER_PATHSPEC_ENV: &[&str] = &[
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_ATTR_SOURCE",
+];
+
 /// Build a `git` [`Command`] rooted at `dir` that runs no program the
 /// repository configures for git, the one way CodeGraph starts git
 /// (`tests/git_hardening_guard.rs` checks the source for others):
@@ -64,7 +81,10 @@ pub(crate) const GIT_REPO_SELECTION_ENV: &[&str] = &[
 ///   partial clone;
 /// - `GIT_TERMINAL_PROMPT=0` and a null stdin: git never waits for an answer;
 /// - the ambient repo-selection environment is stripped, so discovery happens
-///   from `dir` alone, and there is no console window of its own on Windows.
+///   from `dir` alone, and there is no console window of its own on Windows;
+/// - the caller's pathspec and attribute-source variables
+///   ([`GIT_CALLER_PATHSPEC_ENV`]) are stripped, so the attributes checks in
+///   `git_pending` see every source git reads.
 ///
 /// A clean or process filter runs in spite of all this; `git_pending` skips
 /// `git status` wherever a filter may be configured.
@@ -75,7 +95,7 @@ pub fn git_command(dir: &Path) -> Command {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
-    for var in GIT_REPO_SELECTION_ENV {
+    for var in GIT_REPO_SELECTION_ENV.iter().chain(GIT_CALLER_PATHSPEC_ENV) {
         cmd.env_remove(var);
     }
     hide_console_window(&mut cmd);
@@ -742,5 +762,27 @@ mod tests {
             GitTracking::Unknown
         );
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// Every git starts without the caller's pathspec and attribute-source
+    /// variables, whatever the test process's own environment holds. The
+    /// command is only built, never run.
+    #[test]
+    fn git_command_removes_the_callers_pathspec_and_attribute_source_variables() {
+        let command = git_command(Path::new("."));
+        let removed = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        for name in [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+            "GIT_ATTR_SOURCE",
+        ] {
+            assert!(removed.iter().any(|r| r == name), "{name}: {removed:?}");
+        }
     }
 }
