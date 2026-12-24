@@ -2920,9 +2920,10 @@ fn import_binding_named(
     context: &dyn ResolutionContext,
 ) -> Option<crate::types::ImportMapping> {
     context
-        .get_import_mappings(&reference.file_path, reference.language)
-        .into_iter()
+        .get_import_mappings_shared(&reference.file_path, reference.language)
+        .iter()
         .find(|mapping| mapping.local_name == name)
+        .cloned()
 }
 
 /// Does the file bind `name` by importing it from outside the repository
@@ -11198,10 +11199,37 @@ pub(crate) fn is_import_shadowed_by_js_binding(
 /// { findAll }` would otherwise claim the method call.
 pub(crate) fn is_js_this_call(reference: &RefView, context: &dyn ResolutionContext) -> bool {
     is_js_family(reference.language)
+        && !starts_with_its_name(reference, context)
         && matches!(
             bare_call_receiver(reference, context),
             Some(BareCallReceiver::OwnObject)
         )
+}
+
+/// Whether the reference's line holds its name, whole, at its column: a
+/// call written bare, which no receiver precedes there, as
+/// [`bare_call_receiver`] would find after compiling its pattern.
+fn starts_with_its_name(reference: &RefView, context: &dyn ResolutionContext) -> bool {
+    let name = reference.reference_name.as_str();
+    let Some(facts) = context.source_facts(&reference.file_path) else {
+        return false;
+    };
+    let Some(line) = usize::try_from(reference.line)
+        .ok()
+        .and_then(|line| line.checked_sub(1))
+        .and_then(|index| facts.raw_line(index))
+    else {
+        return false;
+    };
+    let column = usize::try_from(reference.column).unwrap_or(usize::MAX);
+    line.get(column..).is_some_and(|rest| {
+        rest.starts_with(name)
+            && !rest
+                .as_bytes()
+                .get(name.len())
+                .copied()
+                .is_some_and(crate::js_call_scope::is_js_word_byte)
+    })
 }
 
 /// Whether `node` lies outside the function that binds the reference's name

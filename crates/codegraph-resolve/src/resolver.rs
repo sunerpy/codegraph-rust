@@ -3187,7 +3187,7 @@ impl ReferenceResolver {
             && (reference.language == Language::Python
                 || crate::name_matcher::is_js_family(reference.language))
             && context
-                .get_import_mappings(&reference.file_path, reference.language)
+                .get_import_mappings_shared(&reference.file_path, reference.language)
                 .iter()
                 .any(|mapping| mapping.local_name == reference.reference_name)
             && (crate::python_values::is_python_self_call(reference, context)
