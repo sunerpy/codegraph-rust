@@ -1688,20 +1688,23 @@ pub fn serve_stdio_rmcp_with_project_services(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
 ) -> anyhow::Result<()> {
-    serve_stdio(project, project_services, None, None)
+    serve_stdio(project, project_services, None, None, None)
 }
 
 /// [`serve_stdio_rmcp_with_project_services`] for a session that builds an
 /// index for the folder it started in when `auto_init.policy` turns that on
 /// ([`crate::auto_init`]). `start` is the folder the session started in, which
-/// `project` was resolved from ([`CodeGraphHandler::started_in`]).
+/// `project` was resolved from ([`CodeGraphHandler::started_in`]). `pin` is
+/// the `--path` the server was started with, as given and made absolute
+/// ([`CodeGraphHandler::pinned_by_path`]).
 pub fn serve_stdio_rmcp_with_auto_init(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
     auto_init: AutoInit,
     start: Option<PathBuf>,
+    pin: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    serve_stdio(project, project_services, Some(auto_init), start)
+    serve_stdio(project, project_services, Some(auto_init), start, pin)
 }
 
 fn serve_stdio(
@@ -1709,6 +1712,7 @@ fn serve_stdio(
     project_services: Option<ProjectServiceBroker>,
     auto_init: Option<AutoInit>,
     start: Option<PathBuf>,
+    pin: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     use rmcp::ServiceExt;
 
@@ -1732,7 +1736,8 @@ fn serve_stdio(
                 project_services,
             ),
         }
-        .started_in(start);
+        .started_in(start)
+        .pinned_by_path(pin);
         let (stdin, stdout) = rmcp::transport::stdio();
         let stdout = BrokenPipeAwareWriter::new(stdout, reader_gone.clone());
         // A child token: the running service cancels its own token when it
@@ -1838,13 +1843,17 @@ pub fn serve_http(
     default_project: Option<PathBuf>,
     addr: std::net::SocketAddr,
 ) -> anyhow::Result<()> {
-    serve_http_with_project_services(default_project, addr, None)
+    serve_http_with_project_services(default_project, addr, None, None)
 }
 
+/// [`serve_http`] with `project_services` for per-call projects. `pinned` is
+/// the `--path` the server was started with, as given and made absolute:
+/// every session is pinned by it ([`CodeGraphHandler::pinned_by_path`]).
 pub fn serve_http_with_project_services(
     default_project: Option<PathBuf>,
     addr: std::net::SocketAddr,
     project_services: Option<ProjectServiceBroker>,
+    pinned: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     use rmcp::transport::streamable_http_server::StreamableHttpService;
     use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -1859,7 +1868,10 @@ pub fn serve_http_with_project_services(
             .as_deref()
             .and_then(codegraph_core::root_guard::sensitive_refusal);
         if let Some(refused) = &refused_default {
-            eprintln!("{}", crate::roots::default_refusal_notice(refused, false));
+            eprintln!(
+                "{}",
+                crate::roots::default_refusal_notice(refused, pinned.is_some())
+            );
         }
         match &default_project {
             Some(project) if refused_default.is_some() => {
@@ -1904,6 +1916,7 @@ pub fn serve_http_with_project_services(
 
         let handler_default = default_project.clone();
         let handler_project_services = project_services.clone();
+        let handler_pin = pinned.map(crate::roots::Pin::new);
         let service: StreamableHttpService<CodeGraphHandler, LocalSessionManager> =
             StreamableHttpService::new(
                 move || {
@@ -1911,7 +1924,8 @@ pub fn serve_http_with_project_services(
                         handler_default.clone(),
                         handler_project_services.clone(),
                     )
-                    .over_http())
+                    .over_http()
+                    .with_pin(handler_pin.clone()))
                 },
                 Arc::new(LocalSessionManager::default()),
                 build_http_config(addr, guard),

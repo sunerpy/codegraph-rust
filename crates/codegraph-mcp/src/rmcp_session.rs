@@ -143,21 +143,26 @@ where
     R: BufRead + Send + 'static,
     W: Write + Send + 'static,
 {
-    serve_session_rmcp_with_project_services(reader, writer, project_root, None)
+    serve_session_rmcp_with_project_services(reader, writer, project_root, None, None)
 }
 
+/// [`serve_session_rmcp`] with `project_services` for per-call projects,
+/// pinned by `pin`, the `--path` folder, when it is given
+/// ([`CodeGraphHandler::pinned_by_path`]).
 pub fn serve_session_rmcp_with_project_services<R, W>(
     reader: R,
     writer: W,
     project_root: PathBuf,
     project_services: Option<ProjectServiceBroker>,
+    pin: Option<PathBuf>,
 ) -> anyhow::Result<()>
 where
     R: BufRead + Send + 'static,
     W: Write + Send + 'static,
 {
     serve_handler_blocking(
-        CodeGraphHandler::new_with_project_services(Some(project_root), project_services),
+        CodeGraphHandler::new_with_project_services(Some(project_root), project_services)
+            .pinned_by_path(pin),
         reader,
         writer,
     )

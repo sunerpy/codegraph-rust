@@ -881,9 +881,21 @@ struct Session {
 
 impl Session {
     fn spawn(scratch: &Path, pinned: &Path, mode: Mode, what: &str) -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
         let mut command = codegraph(scratch);
         command.args(["serve", "--mcp", "--path", path_arg(pinned)]);
+        Self::spawn_command(scratch, command, mode, what)
+    }
+
+    /// A session started in `cwd` without `--path`, which is pinned to no
+    /// project, so a call may name another one with `projectPath`.
+    fn spawn_unpinned(scratch: &Path, cwd: &Path, mode: Mode, what: &str) -> Self {
+        let mut command = codegraph(scratch);
+        command.args(["serve", "--mcp"]).current_dir(cwd);
+        Self::spawn_command(scratch, command, mode, what)
+    }
+
+    fn spawn_command(scratch: &Path, mut command: Command, mode: Mode, what: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
         match mode {
             Mode::Direct => command
                 .env("CODEGRAPH_NO_DAEMON", "1")
@@ -1523,7 +1535,8 @@ fn daemon_pid_linked_to_another_projects_live_record() {
 }
 
 /// Guard: while Y's `daemon.pid` links to Z's record of a live daemon, a
-/// session on a third project X that names Y as `projectPath` is answered
+/// session started in a third project X without `--path` (a `--path` session
+/// answers only for its own project) that names Y as `projectPath` is answered
 /// from Y's index within [`ANSWER_WITHIN`], and not with an error.
 #[test]
 fn a_project_path_call_is_answered_while_daemon_pid_links_elsewhere() {
@@ -1535,7 +1548,7 @@ fn a_project_path_call_is_answered_while_daemon_pid_links_elsewhere() {
     link_daemon_pid_to_sibling(&y, &z);
 
     let what = "a session on X calling with projectPath=Y, whose daemon.pid links to Z's record";
-    let mut session = Session::spawn(scratch.path(), &x, Mode::Daemon, what);
+    let mut session = Session::spawn_unpinned(scratch.path(), &x, Mode::Daemon, what);
     let reply = session.initialize(ANSWER_WITHIN);
     session.answered(reply, "initialize");
     let reply = session.search("alpha", Some(&y), ANSWER_WITHIN);

@@ -380,16 +380,18 @@ struct McpSession {
 }
 
 impl McpSession {
-    /// A session pinned to an unindexed directory of the sandbox, so it runs
-    /// no catch-up sync or watcher: each call names its project with
-    /// `projectPath` and is answered from that project's index as it stands.
+    /// A session started without `--path` in an unindexed directory of the
+    /// sandbox, so it runs no catch-up sync or watcher and is pinned to no
+    /// project: each call names its project with `projectPath` and is
+    /// answered from that project's index as it stands. (A `--path` session
+    /// answers only for its own project.)
     fn start(sandbox: &Sandbox) -> Self {
         let host = sandbox.base.join("host");
         fs::create_dir_all(&host).expect("create the unindexed host directory");
         let mut command = codegraph(sandbox);
         command
-            .args(["serve", "--mcp", "--no-watch", "--path"])
-            .arg(&host);
+            .args(["serve", "--mcp", "--no-watch"])
+            .current_dir(&host);
         Self::spawn(sandbox, command)
     }
 

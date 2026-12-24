@@ -695,7 +695,9 @@ fn the_hand_rolled_server_answers_only_for_its_project() {
     let cwd = scratch.base.join("cwd").join("deep");
     fs::create_dir_all(&cwd).unwrap();
 
-    let mut session = home_session(&scratch, &cwd, false, "hand-rolled");
+    // With no daemon: a call naming a `projectPath` would otherwise ask for
+    // that project's live services, which the home directory never gets.
+    let mut session = home_session(&scratch, &cwd, true, "hand-rolled-direct");
     session.initialize(json!({}));
     let mut problems = Vec::new();
     let sub = session.search("homemark", Some("sub"));
@@ -705,6 +707,12 @@ fn the_hand_rolled_server_answers_only_for_its_project() {
              project:\n{sub}"
         ));
     }
+    assert_took_the_home_branch(&session.close());
+
+    // With the shared daemon allowed, so a call that got through would start
+    // the other project's daemon.
+    let mut session = home_session(&scratch, &cwd, false, "hand-rolled");
+    session.initialize(json!({}));
     problems.extend(check_refusals(
         "hand-rolled",
         &mut session,
