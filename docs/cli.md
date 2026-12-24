@@ -367,7 +367,8 @@ install).
 > index when the agent supplies `projectPath` per call, but it does not own a
 > project's live watcher. Run `codegraph init --target=kiro <project>` (or a
 > local Kiro install from that project) to write a project-level entry with an
-> absolute `--path` and enable live catch-up/watch. Kiro does not expand
+> absolute `--path` and enable live catch-up/watch; that entry answers only for
+> its project ([`mcp.md`](mcp.md#a-server-started-with---path)). Kiro does not expand
 > `${workspaceFolder}` in global `mcp.json`, so the installer never writes that
 > literal placeholder.
 
@@ -1909,10 +1910,13 @@ The table columns are `PID`, `STARTED`, `VERSION`, `LAUNCH PROJECT`.
 recognize a stale row. A server launched without `--path` (the Kiro / Qoder shape)
 shows `<none>`.
 
-`LAUNCH PROJECT` is the `--path` the server started with, i.e. its **default** —
-not a limit on what it can open. A client that passes an absolute `projectPath`
-reaches any indexed project, so every live server is a potential holder of any
-index. Nothing in the CLI filters on this field; it is there to tell rows apart.
+`LAUNCH PROJECT` is the `--path` the server started with. Such a server answers
+only for its project ([`mcp.md`](mcp.md#a-server-started-with---path)): the
+index `--path` resolves to, or, for a `--path` such as the home directory, the
+workspace root it adopts from its client. A server shown as `<none>`, or one of
+an older codegraph, reaches any indexed project a client's absolute
+`projectPath` names. Nothing in the CLI filters on this field; it is there to
+tell rows apart.
 
 Two other renderings:
 
@@ -1977,9 +1981,11 @@ exit code, and is silent when the registry holds nothing. The same guidance is
 appended when the delete does fail.
 
 The warning deliberately does **not** narrow to servers whose launch project
-contains the one being rebuilt. Since any server can be asked to open any indexed
-project, narrowing would hide the holder in exactly the case the check exists for —
-a server launched elsewhere that a client has since pointed at this project. It is
+contains the one being rebuilt. A server started without `--path`, or one of an
+older codegraph, can be asked to open any indexed project, and a launch at the
+home directory answers for the root its client reports, so narrowing would hide
+the holder in exactly the case the check exists for — a server launched
+elsewhere that a client has since pointed at this project. It is
 observability, not a fix: registries only see servers that register, so an absent
 holder is still not proof there is none.
 
@@ -2259,10 +2265,13 @@ scope are keyed to the child rather than the unindexed workspace container.
 
 Zero or multiple candidates remain unresolved. stderr reports the no-default
 state and lists sorted candidates when present; tool calls without
-`projectPath` return success-shaped guidance rather than guessing. An explicit
-`projectPath` always bypasses the ambiguity: a path inside an indexed project,
-a file included, is answered by that project
-([`mcp.md`](mcp.md#how-an-explicit-projectpath-resolves)). While no default exists, the
+`projectPath` return success-shaped guidance rather than guessing. On a server
+started without `--path`, an explicit `projectPath` always bypasses the
+ambiguity: a path inside an indexed project, a file included, is answered by
+that project ([`mcp.md`](mcp.md#how-an-explicit-projectpath-resolves)). A
+server started with `--path` answers only for its project, so with several
+indexed children below its `--path` it answers no `projectPath`
+([`mcp.md`](mcp.md#a-server-started-with---path)). While no default exists, the
 upward probe runs on each relevant request and the bounded child scan runs at
 most once every five seconds, allowing an index created after startup to be
 adopted.

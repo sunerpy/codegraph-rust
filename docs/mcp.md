@@ -129,7 +129,9 @@ Multiple indexed children are listed and never guessed. See
 [Project resolution](#project-resolution) for the full three-case breakdown.
 **Optional `-p <path>` / `--path <path>`:** pin the server to one fixed project
 regardless of cwd (e.g.
-`"args": ["serve", "--mcp", "-p", "/abs/path/to/project"]`).
+`"args": ["serve", "--mcp", "-p", "/abs/path/to/project"]`). A pinned server
+answers only for that project: a `projectPath` naming another one is refused
+([A server started with `--path`](#a-server-started-with---path)).
 
 Supported agents: Claude Code, Cursor, Codex CLI, opencode, Hermes Agent,
 Gemini CLI, Antigravity IDE, Kiro, Trae, Qoder, Zed, Zuno, VS Code
@@ -267,7 +269,11 @@ pid and log path. The background server holds none of the command's standard
 streams, so whatever reads the command's output sees it end when the command
 exits. `codegraph http list` shows running servers and
 `codegraph http stop 127.0.0.1:8111` terminates one. With `--path`, the project
-must already be indexed — run `codegraph init /abs/path/to/project` first.
+must already be indexed — run `codegraph init /abs/path/to/project` first — and
+the server answers only for that project
+([A server started with `--path`](#a-server-started-with---path)); a server
+started without `--path` answers for any indexed project each call names in
+`projectPath`.
 
 Forward the port from your **local** machine:
 
@@ -385,7 +391,7 @@ describes the caller's environment: a tool never writes a source file or any
 path outside the project's index directory. The first call with an explicit
 `projectPath` may start that project's shared daemon and bring its
 **existing** derived index up to date (see the explicit-project lifecycle
-below); that is cache maintenance inside `.codegraph/`, never the creation of
+below; a server started with `--path` starts none for a project it refuses); that is cache maintenance inside `.codegraph/`, never the creation of
 an index or a change to user files, so the hint stays `true`.
 
 Tool results write the control characters of a stored file path or file name
@@ -1205,7 +1211,10 @@ before it chooses direct or daemon mode, and the MCP server runs its own on the
 first `tools/list` or tool call rather than before answering `initialize`, so a
 large launch directory delays the handshake by at most the backstop.
 
-Multiple indexed children do not need duplicate MCP registrations. On the first
+Multiple indexed children do not need duplicate MCP registrations on a server
+started without `--path`; one started with it answers only for its project and
+refuses any other `projectPath` before anything below runs
+([A server started with `--path`](#a-server-started-with---path)). On the first
 tool call that supplies an explicit `projectPath`, CodeGraph starts or attaches
 that **existing** project's shared daemon, retains one connection for the MCP
 session, and waits for a whole-project catch-up before executing the tool. Later
@@ -1287,14 +1296,18 @@ whether a default project was resolved is which tool parameters are required:
 - **`projectPath` required** — no default project was resolved. Tools are still
   listed, but the schema marks `projectPath` required on every tool so the
   agent knows to supply it per call. You can also pin a single project with
-  `-p`/`--path` instead.
+  `-p`/`--path` instead. A server started with `--path` never marks it
+  required, since it answers no `projectPath` outside its project.
 
 The stdio server resolves a default project from these sources:
 
-1. **`--path` flag** — explicit pin; always wins. On Windows a `--path` that
-   starts with two separators and names no share, such as `\\server\`, is
-   refused as a network path ([Sensitive folders](#sensitive-folders)), and
-   `serve` exits with that error instead of starting.
+1. **`--path` flag** — explicit pin; always wins, and the server answers only
+   for the project it resolves to
+   ([A server started with `--path`](#a-server-started-with---path)). On
+   Windows a `--path` that starts with two separators and names no share, such
+   as `\\server\`, is refused as a network path
+   ([Sensitive folders](#sensitive-folders)), and `serve` exits with that error
+   instead of starting.
 2. **find-up from cwd** — ascends from the working directory to the nearest
    `.codegraph/` index root. A cwd at or inside an indexed project resolves it
    here, and `projectPath` is optional.
@@ -1336,12 +1349,16 @@ them by passing an explicit `projectPath`; for single-project setups, pinning
 
 With no default, a tool call that omits `projectPath` returns normal
 success-shaped text explaining the remedies. If the child scan found several
-indexes, that text and stderr list the sorted candidates. A caller-supplied
-absolute `projectPath` is authoritative and bypasses the ambiguity: any path
-inside an indexed project, a file included, is answered by that project
+indexes, that text and stderr list the sorted candidates. On a server started
+without `--path`, a caller-supplied absolute `projectPath` is authoritative and
+bypasses the ambiguity: any path inside an indexed project, a file included, is
+answered by that project
 ([How an explicit `projectPath` resolves](#how-an-explicit-projectpath-resolves)),
 and an explicit path that resolves to no index remains an `isError` tool
-result. The cheap upward
+result. A `--path` folder that holds several indexed projects is no single
+project, so its server answers no `projectPath`, and its no-default text and
+stderr say so instead of asking for one
+([A server started with `--path`](#a-server-started-with---path)). The cheap upward
 probe runs again on relevant requests, while the downward scan is throttled to
 once per five seconds so a project initialized after server startup can be
 adopted without walking the workspace on every call.
@@ -1420,6 +1437,72 @@ To disable the daemon entirely and run the MCP server in the foreground, set
 clients should leave daemon mode enabled and proxy to the shared process. For the
 full set of env-var knobs — timeouts, sweep intervals, watch settings — see
 [`docs/cli.md`](cli.md).
+
+### A server started with `--path`
+
+A server started with `-p`/`--path` answers only for one project: a call whose
+`projectPath` names that project is answered, and any other is an `isError`
+result. This holds for a stdio session served in its own process, a session
+proxied to the project's shared daemon, the session a launch at a folder such as
+the home directory hands over once it adopts a workspace root, and every session
+of `serve --http --path`. A server started without `--path`, over stdio or
+streamable HTTP, still answers for any indexed project a call names. Upstream
+has no such limit
+([`KNOWN_DIFFS.md`](upstream-sync/KNOWN_DIFFS.md#--path-pins-the-project)).
+
+The project is the session's default project, when a call without `projectPath`
+is served from it: the index root `--path` resolves to, the one indexed
+sub-project a workspace `--path` holds, or, for a `--path` such as the home
+directory, the indexed workspace root the session adopts from its client
+([Project resolution](#project-resolution), item 4), to which the session is
+then pinned.
+
+A `projectPath` is answered when, made absolute and with `.` and `..` folded,
+it is the project, a folder or a file inside it, its folder name alone, or `.`.
+A relative path is read against the `--path` folder when that folder is in the
+project, and against the project otherwise; the resolution below reads it the
+same way. This check runs before anything asks about the folder the path names,
+so an indexed and an unindexed folder outside the project get the same text,
+and for such a folder no index is opened or built and no daemon is started. It
+compares the project as spelled and by its real path, so on macOS `/tmp/x` and
+`/private/tmp/x` name one project, and the `--path` folder by its real path when
+that is in the project's. On Windows it ignores ASCII case and the verbatim
+prefix of a real path; any other case difference, and an 8.3 short name, count
+as another folder. A path that passes is checked again once it resolves: an
+index root other than the project, such as a nested project with an index of
+its own, is another project.
+
+The refusal names the project and quotes the `projectPath` as given, escaped,
+at most its first 200 characters, with `…` after the quotes when it is cut:
+
+`Error: This server was started with --path and answers only for <project>; projectPath "<path>" names another project. Omit projectPath to query <project>, or start another server for that project.`
+
+A session with no project answers no `projectPath`. That is a `--path` folder
+that has no usable index at or above it and does not hold exactly one indexed
+project, such as one holding several, a folder CodeGraph never opens as a
+project ([Sensitive folders](#sensitive-folders)), or a launch at the home
+directory that adopted no root:
+
+`Error: This server was started with --path <folder> and has no project to answer for; projectPath "<path>" is not served. Start a server for that project instead.`
+
+Its answers to a call without `projectPath` and its stderr notices do not ask
+for one either: where an unpinned server would tell the agent to pass
+`projectPath`, they say
+`This server was started with --path, so it answers no projectPath either; start it in one project's folder, or without --path to pick a project per call.`
+A pinned server's `tools/list` never marks `projectPath` required. The tool
+schemas stay upstream's byte for byte, so the `projectPath` description, `Use
+this to query other codebases`, does not hold for a pinned server.
+
+A session proxied to the shared daemon says it is pinned in its client hello
+(`"pinned": true`), and the daemon checks its calls as above. The proxy also
+runs the lexical check on each `tools/call` of the `initialize` lifecycle and
+answers a refused one itself, with the result the daemon would give, without
+forwarding it. A daemon of an earlier build of the same version, which only a
+development build can meet since a proxy attaches only to a daemon of its own
+version, ignores the hello field: through it the proxy still refuses a single
+outside path, but a nested project with its own index, a call of the 2026-07-28
+lifecycle and a JSON-RPC batch are refused only by a daemon that reads the
+field.
 
 ### How an explicit `projectPath` resolves
 
@@ -1633,7 +1716,10 @@ Every place that would serve a folder checks it first:
   `The client's workspace root is not adopted as the default project.`
   `tools/list` marks `projectPath` required, and a call without it gets
   success-shaped text that starts with `No default project:` and names the
-  refusal. A session that refused its own folder still adopts an ordinary
+  refusal. On a server started with `--path`, which then has no project and
+  answers no `projectPath`, the notice ends `No default project.` and both end
+  with the sentence that says so, and `tools/list` leaves `projectPath`
+  optional ([A server started with `--path`](#a-server-started-with---path)). A session that refused its own folder still adopts an ordinary
   indexed root the client reports, even when the folder came from `--path`.
   The exception is a Windows `--path` that starts with two separators and names
   no share, such as `\\server\`: `serve` exits with the network-path refusal
@@ -1641,7 +1727,9 @@ Every place that would serve a folder checks it first:
 - **Sessions pinned to one project** (the daemon's sessions and
   `serve --http --path`): the project is checked on every call, and the HTTP
   server also says it once at startup. A refused `--path` is pinned as given,
-  so the server does not walk up from it to an index above it. A Windows
+  so the server does not walk up from it to an index above it, and it has no
+  project to answer a `projectPath` for
+  ([A server started with `--path`](#a-server-started-with---path)). A Windows
   `--path` that starts with two separators and names no share is not pinned:
   `serve --http` exits with the network-path refusal before it listens.
 - **Background services:** no daemon, watcher or catch-up runs for a sensitive
@@ -1702,6 +1790,10 @@ these hold:
   resolution describes, so `link/..` is refused, and nothing is built, when the
   folder above where `link` leads is a sensitive folder. A call about any other
   folder starts no build: not a parent, not a child, not another `projectPath`.
+  A server started with `--path` whose session has no project yet, with no
+  index at or above the launch folder, refuses every `projectPath`
+  ([A server started with `--path`](#a-server-started-with---path)), so there
+  only a call without one may start the build.
 - **The client's roots allow it.** When the session asks the client for its
   roots with `roots/list` (source 4 above), a call about the launch folder
   first waits for the answer, at most 3 seconds in the whole session and no

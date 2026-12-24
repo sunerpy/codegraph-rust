@@ -488,6 +488,18 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-24 — A `--path` server answers only for its project, a KEEP-RUST addition
+
+Upstream opens any indexed project a `projectPath` names, whatever `--path`
+the server was started with. The port now refuses a `projectPath` naming
+another project on a server started with `--path`, by the owner's decision
+OD-C150. Nothing of upstream's is ported or changed here; servers started
+without `--path` behave as upstream's do.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `--path` and an explicit `projectPath` | **KEEP-RUST** addition (OD-C150) | `getCodeGraph` in `src/mcp/tools.ts` @ `494b061c`: with a `projectPath` it refuses only a sensitive folder (`validateProjectPath`), then walks up to the nearest index and opens it, whatever the session's default project | `Pin`, `pin_refusal`, `pin_admits`, `pin_anchor` (`crates/codegraph-mcp/src/roots.rs`); `pinned_by_path` and the checks in `call_tool` (`rmcp_handler.rs`) and `handle_tools_call` (`server.rs`); the client hello's `pinned` field (`crates/codegraph-daemon/src/session.rs`) and the proxy's check (`run_proxy_from`, `crates/codegraph-daemon/src/proxy.rs`); the pin passed through `cmd_serve` and `cmd_serve_http` (`crates/codegraph-cli/src/main.rs`) | breaking for a `--path` server asked about another project: the call is an `isError` result naming the server's project ([`mcp.md`](../mcp.md#a-server-started-with---path)); a pinned server lists `projectPath` as optional; the daemon protocol version is unchanged (the hello field is optional); tool schemas, MCP goldens, graph, schema and extraction version unchanged ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#--path-pins-the-project)) | `crates/codegraph-cli/tests/rmcp_pinned_path.rs`; the `pin_tests` of `roots.rs`; the pinned-handler tests of `rmcp_handler.rs` and `server.rs`; the hello and proxy tests of `proxy.rs`; `serve_mcp_with_path_refuses_an_absolute_project_path_outside_its_project` in `rmcp_serve_direct.rs` |
+
 ### 2026-12-24 — Git runs no program the indexed repository configures
 
 Not an upstream port: a Rust-only hardening of every git CodeGraph starts.
