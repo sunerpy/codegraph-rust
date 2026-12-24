@@ -2763,7 +2763,7 @@ mod handler_tests {
             let own = own.to_path_buf();
             let server = tokio::spawn(async move {
                 let _ = crate::rmcp_session::serve_daemon_session_rmcp_async(
-                    server_io, own, None, start,
+                    server_io, own, None, start, false,
                 )
                 .await;
             });

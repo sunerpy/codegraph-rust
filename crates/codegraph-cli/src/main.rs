@@ -5972,6 +5972,7 @@ fn proxy_to_running_daemon(
         &project_identity,
         host_ppid,
         Some(start),
+        None,
         BufReader::new(stdin.lock()),
         io::stdout(),
     ) {

@@ -310,9 +310,18 @@ pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
         project_identity,
         host_ppid,
         None,
+        None,
         host_in,
         host_out,
     )
+}
+
+/// The `--path` pin of a proxied session ([`run_proxy_from`]): the pin, and
+/// the project it answers for, the daemon's.
+#[derive(Clone, Copy)]
+pub struct ProxyPin<'a> {
+    pub pin: &'a codegraph_mcp::Pin,
+    pub anchor: &'a Path,
 }
 
 /// [`run_proxy`] for a session that started in `start_path`, the folder its
@@ -320,11 +329,23 @@ pub fn run_proxy<R: BufRead, W: Write + Send + 'static>(
 /// folder ([`client_hello_line`]), so the daemon's answers to calls without
 /// `projectPath` say when the index belongs to another git worktree, as a
 /// direct session's do.
+///
+/// With `pin`, the session was started with `--path`: the hello says so, and
+/// the daemon answers a `projectPath` only when it names the session's
+/// project. The proxy checks too: a `tools/call` of the `initialize`
+/// lifecycle whose `projectPath` the lexical check refuses
+/// ([`codegraph_mcp::pin_refusal`]) is answered here with the refusal the
+/// daemon would give, and never reaches the daemon, so a daemon that ignores
+/// the hello's `pinned` still never serves a folder outside the project. A
+/// call of the 2026-07-28 lifecycle and a batch are forwarded as they are:
+/// only the daemon checks those, and the nested projects the lexical check
+/// lets through.
 pub fn run_proxy_from<R: BufRead, W: Write + Send + 'static>(
     socket_path: &Path,
     project_identity: &str,
     host_ppid: Option<u32>,
     start_path: Option<&Path>,
+    pin: Option<ProxyPin<'_>>,
     host_in: R,
     host_out: W,
 ) -> Result<ProxyOutcome> {
@@ -361,7 +382,7 @@ pub fn run_proxy_from<R: BufRead, W: Write + Send + 'static>(
     // non-JSON-RPC first line. Use the served host pid when known, else our own
     // parent pid.
     let host_pid = host_ppid.unwrap_or_else(current_ppid);
-    let client_hello = client_hello_line(host_pid, start_path);
+    let client_hello = client_hello_line(host_pid, start_path, pin.is_some());
     forward_to_daemon(&mut send, &client_hello).context("sending client hello")?;
 
     // Shared shutdown flag flipped by the watchdog on host death and polled
@@ -418,8 +439,15 @@ pub fn run_proxy_from<R: BufRead, W: Write + Send + 'static>(
 
     // host -> daemon pump (this thread): answer initialize/tools-list locally,
     // forward the rest. Runs to completion on host_in EOF.
-    let up_result =
-        pump_host_to_daemon(host_in, send, &host_out, &shutdown, &suppressed_id, &ledger);
+    let up_result = pump_host_to_daemon(
+        host_in,
+        send,
+        &host_out,
+        &shutdown,
+        &suppressed_id,
+        &ledger,
+        pin,
+    );
     match &up_result {
         Err(error) if host_stopped_reading(error) => {
             end_after_host_stopped_reading(&shutdown, &session_end, &stream)
@@ -917,6 +945,7 @@ fn pump_host_to_daemon<R, S, W>(
     shutdown: &Arc<AtomicBool>,
     suppressed_id: &Arc<Mutex<Option<Value>>>,
     ledger: &Arc<ReplyLedger>,
+    pin: Option<ProxyPin<'_>>,
 ) -> Result<()>
 where
     R: Read,
@@ -934,6 +963,7 @@ where
         host_out,
         shutdown,
         suppressed_id,
+        pin,
     );
     if result.as_ref().is_err_and(daemon_write_failed) {
         // Still holding the line whose forward failed: the requests already
@@ -957,6 +987,7 @@ fn pump_host_lines<R, S, W>(
     host_out: &Arc<Mutex<W>>,
     shutdown: &AtomicBool,
     suppressed_id: &Arc<Mutex<Option<Value>>>,
+    pin: Option<ProxyPin<'_>>,
 ) -> Result<()>
 where
     R: Read,
@@ -1005,22 +1036,38 @@ where
             .and_then(Value::as_str);
         let id = parsed.as_ref().and_then(|v| v.get("id")).cloned();
 
-        // A `tools/list` this proxy answers itself: one in the `initialize`
-        // lifecycle. A request that names its protocol version in `_meta` is
-        // the per-request lifecycle's, whose results only rmcp shapes.
-        let local_tools_list = method == Some("tools/list")
-            && initialized
+        // A request of the `initialize` lifecycle. A request that names its
+        // protocol version in `_meta` is the per-request lifecycle's, whose
+        // results only rmcp shapes.
+        let initialize_lifecycle = initialized
             && !discovered
             && !parsed
                 .as_ref()
                 .is_some_and(codegraph_mcp::request_declares_protocol_version);
+        // A `tools/list` this proxy answers itself: one in the `initialize`
+        // lifecycle.
+        let local_tools_list = method == Some("tools/list") && initialize_lifecycle;
+        // A `tools/call` of that lifecycle whose `projectPath` a session
+        // pinned by `--path` refuses: answered here, never forwarded.
+        let pin_refusal = match (pin, method) {
+            (Some(pin), Some("tools/call")) if initialize_lifecycle => parsed
+                .as_ref()
+                .and_then(|request| request.get("params"))
+                .and_then(|params| params.get("arguments"))
+                .and_then(|arguments| arguments.get("projectPath"))
+                .and_then(Value::as_str)
+                .and_then(|raw| codegraph_mcp::pin_refusal(pin.pin, Some(pin.anchor), raw)),
+            _ => None,
+        };
 
         // Only a REQUEST (one carrying an `id`) that the daemon is to answer
-        // owes the host a reply: not the `initialize` and `tools/list`
-        // answered here, and not a notification, which has no id.
+        // owes the host a reply: not the `initialize`, `tools/list` and
+        // refused `tools/call` answered here, and not a notification, which
+        // has no id.
         let owed = match method {
             Some("initialize") => None,
             Some("tools/list") if local_tools_list => None,
+            Some("tools/call") if pin_refusal.is_some() => None,
             _ => id.clone(),
         };
         if held.begin(owed) == LineSlot::Closed {
@@ -1082,6 +1129,15 @@ where
                         )
                     });
                     write_host_line(host_out, &reply(&id, tools))?;
+                }
+            }
+            Some("tools/call") if pin_refusal.is_some() => {
+                // Answer locally, as the daemon would; do NOT forward it.
+                if let (Some(id), Some(refusal)) = (id, &pin_refusal) {
+                    write_host_line(
+                        host_out,
+                        &reply(&id, codegraph_mcp::tool_error_call_result(refusal)),
+                    )?;
                 }
             }
             _ => {
@@ -1437,14 +1493,22 @@ fn park_until_exit() -> ! {
 /// and the line stays within [`MAX_HELLO_LINE_BYTES`]. A longer first line is
 /// not a hello to the daemon, which hands it on as the first JSON-RPC frame,
 /// so the start path is left out instead and the session gets no worktree
-/// notice. A daemon that predates the field ignores it.
+/// notice. A daemon that predates the field ignores it. `pinned` (the session
+/// was started with `--path`) adds `"pinned":true`, to the hello without a
+/// start path too; a daemon that predates it ignores it as well.
 #[must_use]
-pub fn client_hello_line(host_pid: u32, start_path: Option<&Path>) -> String {
-    let bare = json!({ "hostPid": host_pid }).to_string();
+pub fn client_hello_line(host_pid: u32, start_path: Option<&Path>, pinned: bool) -> String {
+    let with_pin = |mut hello: Value| {
+        if pinned {
+            hello["pinned"] = json!(true);
+        }
+        hello.to_string()
+    };
+    let bare = with_pin(json!({ "hostPid": host_pid }));
     let Some(start) = start_path.and_then(Path::to_str) else {
         return bare;
     };
-    let line = json!({ "hostPid": host_pid, "startPath": start }).to_string();
+    let line = with_pin(json!({ "hostPid": host_pid, "startPath": start }));
     if line.len() <= MAX_HELLO_LINE_BYTES {
         line
     } else {
@@ -1577,11 +1641,11 @@ mod tests {
     #[test]
     fn the_client_hello_names_the_folder_the_session_started_in() {
         let start = std::env::temp_dir().join("cg-proxy-start").join("wt");
-        let line = client_hello_line(42, Some(&start));
+        let line = client_hello_line(42, Some(&start), false);
         let hello = crate::session::parse_client_hello(&line).unwrap();
         assert_eq!(hello.host_pid, 42);
         assert_eq!(hello.start_path, Some(start));
-        assert_eq!(client_hello_line(42, None), "{\"hostPid\":42}");
+        assert_eq!(client_hello_line(42, None, false), "{\"hostPid\":42}");
     }
 
     /// A line the daemon would not read as a hello is never sent: a start
@@ -1591,7 +1655,7 @@ mod tests {
     fn a_client_hello_past_the_line_limit_leaves_the_start_path_out() {
         let overhead = json!({ "hostPid": 42, "startPath": "" }).to_string().len();
         let fitting = format!("/{}", "a".repeat(MAX_HELLO_LINE_BYTES - overhead - 1));
-        let line = client_hello_line(42, Some(Path::new(&fitting)));
+        let line = client_hello_line(42, Some(Path::new(&fitting)), false);
         assert_eq!(line.len(), MAX_HELLO_LINE_BYTES);
         assert!(
             line.contains("startPath"),
@@ -1599,7 +1663,7 @@ mod tests {
         );
         assert_eq!(crate::session::parse_client_hello_line(&line), Some(42));
         let longer = format!("{fitting}a");
-        let line = client_hello_line(42, Some(Path::new(&longer)));
+        let line = client_hello_line(42, Some(Path::new(&longer)), false);
         assert_eq!(line, "{\"hostPid\":42}");
         assert_eq!(crate::session::parse_client_hello_line(&line), Some(42));
     }
@@ -1610,7 +1674,38 @@ mod tests {
     fn a_start_path_that_is_not_utf8_is_left_out() {
         use std::os::unix::ffi::OsStrExt as _;
         let start = Path::new(std::ffi::OsStr::from_bytes(b"/work/w\xff"));
-        assert_eq!(client_hello_line(5, Some(start)), "{\"hostPid\":5}");
+        assert_eq!(client_hello_line(5, Some(start), false), "{\"hostPid\":5}");
+        assert_eq!(
+            client_hello_line(5, Some(start), true),
+            "{\"hostPid\":5,\"pinned\":true}"
+        );
+    }
+
+    /// A pinned session's hello says so, with its start path or, when that
+    /// does not fit, without it; the daemon reads the field back.
+    #[test]
+    fn a_pinned_hello_says_so_with_or_without_its_start_path() {
+        let start = Path::new("/work/app");
+        let line = client_hello_line(5, Some(start), true);
+        assert_eq!(
+            line,
+            "{\"hostPid\":5,\"pinned\":true,\"startPath\":\"/work/app\"}"
+        );
+        let hello = crate::session::parse_client_hello(&line).unwrap();
+        assert!(hello.pinned);
+        assert_eq!(hello.start_path.as_deref(), Some(start));
+        let long = format!("/{}", "a".repeat(MAX_HELLO_LINE_BYTES));
+        assert_eq!(
+            client_hello_line(5, Some(Path::new(&long)), true),
+            "{\"hostPid\":5,\"pinned\":true}"
+        );
+        assert_eq!(
+            client_hello_line(5, None, true),
+            "{\"hostPid\":5,\"pinned\":true}"
+        );
+        let unpinned =
+            crate::session::parse_client_hello(&client_hello_line(5, Some(start), false)).unwrap();
+        assert!(!unpinned.pinned);
     }
     use std::time::Instant;
 
@@ -1946,6 +2041,7 @@ mod tests {
             &shutdown,
             &suppressed,
             &ledger,
+            None,
         )
         .expect("pump runs to host_in EOF");
 
@@ -1988,6 +2084,14 @@ mod tests {
     /// Run the host->daemon pump over `requests` (one JSON value per line) and
     /// return what reached the host, what reached the daemon, and the ledger.
     fn pump(requests: &[Value]) -> (Vec<Value>, Vec<Value>, Arc<ReplyLedger>) {
+        pump_pinned(requests, None)
+    }
+
+    /// [`pump`] for a session pinned by `pin`.
+    fn pump_pinned(
+        requests: &[Value],
+        pin: Option<ProxyPin<'_>>,
+    ) -> (Vec<Value>, Vec<Value>, Arc<ReplyLedger>) {
         let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
         let mut daemon_sink = Vec::<u8>::new();
         let host_out = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -1999,6 +2103,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
             &Arc::new(Mutex::new(None)),
             &ledger,
+            pin,
         )
         .expect("pump runs to host_in EOF");
         let lines = |bytes: Vec<u8>| -> Vec<Value> {
@@ -2010,6 +2115,97 @@ mod tests {
         };
         let to_host = lines(host_out.lock().unwrap().clone());
         (to_host, lines(daemon_sink), ledger)
+    }
+
+    fn search_call(id: i64, project_path: &str, version: Option<&str>) -> Value {
+        let mut params = json!({ "name": "codegraph_search",
+            "arguments": { "query": "x", "projectPath": project_path } });
+        if let Some(version) = version {
+            params["_meta"] = meta(version);
+        }
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params})
+    }
+
+    /// A proxy pinned by `--path` answers an `initialize`-lifecycle
+    /// `tools/call` whose `projectPath` is outside its project with the
+    /// refusal the daemon would give, and does not forward it or owe its
+    /// reply. A call inside the project, a nested project's (the daemon
+    /// checks that one), one that names its protocol version in `_meta`, and
+    /// a batch all go to the daemon.
+    #[test]
+    fn a_pinned_proxy_answers_a_call_outside_its_project_itself() {
+        let anchor = std::env::temp_dir().join("cg-proxy-pin-none").join("proj");
+        let pin = codegraph_mcp::Pin::new(anchor.clone());
+        let outside = std::env::temp_dir().join("cg-proxy-pin-none").join("other");
+        let outside = outside.to_str().unwrap();
+        let inside = anchor.join("src");
+        let inside = inside.to_str().unwrap();
+        let batch = json!([search_call(9, outside, None)]);
+        let (to_host, to_daemon, ledger) = pump_pinned(
+            &[
+                initialize(1, "2025-06-18"),
+                search_call(2, outside, None),
+                search_call(3, inside, None),
+                search_call(4, "../other", None),
+                search_call(5, outside, Some("2026-07-28")),
+                batch.clone(),
+            ],
+            Some(ProxyPin {
+                pin: &pin,
+                anchor: &anchor,
+            }),
+        );
+        let refusal = |raw: &str| {
+            codegraph_mcp::tool_error_call_result(
+                &codegraph_mcp::pin_refusal(&pin, Some(&anchor), raw).unwrap(),
+            )
+        };
+        assert_eq!(to_host.len(), 3, "{to_host:#?}");
+        assert_eq!(
+            to_host[1],
+            json!({"jsonrpc": "2.0", "id": 2, "result": refusal(outside)})
+        );
+        assert_eq!(
+            to_host[2],
+            json!({"jsonrpc": "2.0", "id": 4, "result": refusal("../other")})
+        );
+        assert_eq!(to_host[1]["result"]["isError"], json!(true));
+        assert!(
+            to_host[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Error: This server was started with --path and answers only for"),
+            "{to_host:#?}"
+        );
+        let forwarded: Vec<Value> = to_daemon
+            .iter()
+            .map(|line| line.get("id").cloned().unwrap_or_else(|| line.clone()))
+            .collect();
+        assert_eq!(
+            forwarded,
+            vec![json!(1), json!(3), json!(5), batch],
+            "the initialize, the call inside the project, the 2026-07-28 call and the batch"
+        );
+        for owed in [3, 5] {
+            assert!(!ledger.wait_until_settled(Duration::from_millis(0)));
+            ledger.retire(&json!(owed));
+        }
+        assert!(
+            ledger.wait_until_settled(Duration::from_millis(0)),
+            "a refused call owes no reply"
+        );
+    }
+
+    /// Without a pin the same calls all go to the daemon.
+    #[test]
+    fn an_unpinned_proxy_forwards_every_call() {
+        let outside = std::env::temp_dir().join("cg-proxy-pin-none").join("other");
+        let (to_host, to_daemon, _) = pump(&[
+            initialize(1, "2025-06-18"),
+            search_call(2, outside.to_str().unwrap(), None),
+        ]);
+        assert_eq!(to_host.len(), 1, "{to_host:#?}");
+        assert_eq!(to_daemon.len(), 2, "{to_daemon:#?}");
     }
 
     fn meta(version: &str) -> Value {
@@ -2198,6 +2394,7 @@ mod tests {
             &shutdown,
             &suppressed,
             &ledger,
+            None,
         )
         .expect("pump exits promptly on a pre-set shutdown");
         assert!(
@@ -2425,6 +2622,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
             &Arc::new(Mutex::new(None)),
             &Arc::new(ReplyLedger::default()),
+            None,
         );
         assert!(result.is_err_and(|error| host_stopped_reading(&error)));
     }
@@ -2508,6 +2706,7 @@ mod tests {
                 &Arc::new(AtomicBool::new(false)),
                 &Arc::new(Mutex::new(None)),
                 &ledger,
+                None,
             )
         })
     }
@@ -2560,6 +2759,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
             &Arc::new(Mutex::new(None)),
             &ledger,
+            None,
         );
         let error = result.expect_err("the forward failed");
         assert!(
@@ -2898,6 +3098,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
             &Arc::new(Mutex::new(None)),
             &ledger,
+            None,
         );
         let error = result.expect_err("the forward failed");
         assert!(daemon_write_failed(&error), "{error:#}");
@@ -2955,6 +3156,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
             &Arc::new(Mutex::new(None)),
             &ledger,
+            None,
         );
         let error = result.expect_err("the forward failed");
         assert!(daemon_write_failed(&error), "{error:#}");
@@ -3017,6 +3219,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
             &Arc::new(Mutex::new(None)),
             &ledger,
+            None,
         );
         assert!(
             result.as_ref().is_err_and(answered_for_lost_daemon),
