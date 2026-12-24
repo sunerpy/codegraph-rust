@@ -3756,6 +3756,11 @@ fn binds_at_sites(facts: &SourceFacts, name: &str) -> bool {
     // `enclosingOpenParen`), once per list.
     let mut tried = None;
     for (at, _) in source.match_indices(name) {
+        if !crate::js_call_scope::is_whole_name_at(source, at, name)
+            || !crate::js_call_scope::may_name_a_parameter(source, at, name)
+        {
+            continue;
+        }
         let Some(open) = crate::js_call_scope::enclosing_open_paren(source, at) else {
             continue;
         };
@@ -11316,7 +11321,9 @@ fn js_code_binds_name(name: &str, function: &Node, line: i64, facts: &SourceFact
     // `jsParameterListPattern`).
     let mut tried = None;
     code.match_indices(name).any(|(at, _)| {
-        if !crate::js_call_scope::is_whole_name_at(&code, at, name) {
+        if !crate::js_call_scope::is_whole_name_at(&code, at, name)
+            || !crate::js_call_scope::may_name_a_parameter(&code, at, name)
+        {
             return false;
         }
         let Some(open) = crate::js_call_scope::enclosing_open_paren(&code, at) else {

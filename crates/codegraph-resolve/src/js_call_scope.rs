@@ -226,6 +226,23 @@ fn parameter_name(segment: &str) -> Option<&str> {
     .then_some(name)
 }
 
+/// Whether the occurrence of `name` at `at` could be a parameter's own name,
+/// which [`parameter_list_binds`] reads only as a whole segment of its list:
+/// after the list's `(` or a `,`, a rest parameter's `...` or a modifier,
+/// and before a `,`, the `)`, a type's `:`, a default's `=` or an optional
+/// parameter's `?`. A necessary condition, read in place of the list for
+/// the many occurrences that are a call or a use (`name(…)`, `name.x`).
+pub(crate) fn may_name_a_parameter(text: &str, at: usize, name: &str) -> bool {
+    let after = text[at + name.len()..].trim_start();
+    if !after.starts_with([',', ')', ':', '=', '?']) {
+        return false;
+    }
+    let before = text[..at].trim_end();
+    before.ends_with(['(', ','])
+        || before.ends_with("...")
+        || ends_with_word(before, &PARAM_MODIFIERS)
+}
+
 /// Whether the parenthesized list `text[open]` opens is a parameter list
 /// that names `name` as one of its own parameters, and if so the offset just
 /// past the `=>` or `{` that follows it (upstream #2732's `param` and
@@ -631,6 +648,9 @@ impl JsScopeFile {
                     to: self.body_end(arrow),
                     kind: SiteKind::LoneArrow,
                 });
+                continue;
+            }
+            if !may_name_a_parameter(code, at, name) {
                 continue;
             }
             let Some(open) = enclosing_open_paren(code, at) else {
