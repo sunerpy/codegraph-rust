@@ -1430,8 +1430,8 @@ marked again once `codegraph sync` has run.
 
 The command opens the index read-only and lists what the index holds. A
 TypeScript interface that extends another interface, and a JavaScript class
-that extends another class, have no `extends` edge in the index yet, so neither
-is listed as a subtype.
+that extends another class, are listed as its subtypes with the relation
+`extends`, as a TypeScript class that extends a class is.
 
 ---
 
