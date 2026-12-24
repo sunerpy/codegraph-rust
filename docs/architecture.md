@@ -551,10 +551,14 @@ declared inside a function is reached only from inside it, and a Python name
 passed as a value that its function binds (a parameter, an assignment, a
 `for` / `as` target) is that local, unless a pytest fixture of its name is in
 reach (its own module, or a `conftest.py` above it); a JS/TS name the calling
-function binds itself (a parameter, or a `var` / `let` / `const` above the
-reference) is that local, never a same-named function elsewhere in its file,
-and a name destructured from a call's result (`const { login } = useAuth()`)
-is the function the callee returns under that key.
+function binds itself (a parameter of any type, or a `var` / `let` / `const`
+above the reference) is that local, never a same-named function elsewhere in
+its file, and a parameter, local or nested declaration in scope where the
+reference is written, in the calling function or one around it, shadows the
+file's import of the name too (read from the calling file's blanked code,
+`js_call_scope.rs`); a name destructured from a call's result
+(`const { login } = useAuth()`) is the function the callee returns under
+that key.
 A name match from another file never reaches an ES module's top-level binding
 the module does not export (the `export` keyword, an `export { … }` list,
 `export default x` and `export default { … }` export it; classic scripts,

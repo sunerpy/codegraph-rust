@@ -2197,6 +2197,42 @@ to match.
   list only after a name, for every language whose arguments it splits, and
   splits those at their commas: the Java call counts three and picks a
   three-parameter overload (`cpp_namespaces.rs`).
+- **A braceless statement's head (#2592).** A `)` right before a JS/TS call's
+  name makes the call bare only when it closes the head of an `if`, a
+  `while`, a `for` (`for await`) or a `with`: the port pairs it with its `(`
+  over the calling file's code with comments and the contents of string,
+  template and regex literals blanked, no further back than 2,000 bytes.
+  colby reads every such `)` as a head's (`js_call_scope.rs`).
+- **The JS/TS scope readers' reach (#2732, #3345, #3352).** The port reads a
+  calling file's bindings, for a parameter or local that shadows an import, a
+  braceless head and a block that holds a bare call, from the whole file's
+  blanked code, and only in a file of at most 1,000,000 bytes that is not
+  minified: in a larger one no binding shadows an import, where colby reads
+  the calling function's own text (`js_call_scope.rs`).
+- **A parameter list read as a balanced group (#2732).** A string literal in
+  a parameter's default is skipped (colby's pattern ends the list at a `)`
+  in `")"`), a rest parameter binds its name (colby's reads no `...` before
+  the name), `(x => y)` is no list with a parameter `x`, and a list read
+  together with its return type ends within 4,096 bytes
+  (`js_call_scope.rs`).
+- **A named function expression shadows no import (#2732, #3345).** The name
+  of `run(function resolve() { … })` binds only inside the expression, so a
+  later `resolve(file)` in the enclosing block keeps the file's import of
+  `resolve`; colby reads the expression's `function resolve` as a
+  declaration of that block (`js_call_scope.rs`).
+- **A JSX tag and a local that shadows its import (#2732, #3345).** A JSX
+  tag's reference keeps the tag rules (`jsx_tags.rs`, upstream #2442) and is
+  not dropped when a local shadows the file's import of its name: the
+  port's jsx-render pass reads a parent's children from its tags' reference
+  edges, the first of a name standing for every tag of it, so a nested
+  function's local `Button` would become what the outer function renders.
+  colby's pass reads each parent's tags off its own text (`name_matcher.rs`).
+- **A namespace merged with an imported function (#3345).** A member call on
+  a function imported by name links a member of a `namespace` of the
+  function's name in the function's file, found by the namespace block's
+  lines: the port indexes a namespace's members under their own names, where
+  colby reads the namespace path. A deeper path (`f.a.b()`) links nothing
+  (`import_resolver.rs`).
 
 ### Synthesis
 
