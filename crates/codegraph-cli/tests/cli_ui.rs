@@ -1,7 +1,7 @@
 //! `codegraph ui` end to end — a port of upstream `__tests__/cli-ui-command.test.ts`
-//! (`v1.6.1`) plus its viewer gate (`src/bin/viewer-gate.ts`): the binary is
-//! run for real, the server it starts is asked over a real socket, and every
-//! wait is bounded.
+//! (`v1.6.1`), without upstream's viewer gate (`src/bin/viewer-gate.ts`): the
+//! binary is run for real, the server it starts is asked over a real socket,
+//! and every wait is bounded.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -35,29 +35,27 @@ impl Drop for TestDir {
     }
 }
 
-fn command(args: &[&str], viewer: bool) -> Command {
+/// The binary with a clean viewer environment. `CODEGRAPH_UI` no longer means
+/// anything; it is removed so a case that leaves it unset really does.
+fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_codegraph"));
     command
         .args(args)
         .env("CODEGRAPH_NO_DAEMON", "1")
         .env("NO_COLOR", "1")
-        .env_remove("CODEGRAPH_BROWSER");
-    if viewer {
-        command.env("CODEGRAPH_UI", "1");
-    } else {
-        command.env_remove("CODEGRAPH_UI");
-    }
+        .env_remove("CODEGRAPH_BROWSER")
+        .env_remove("CODEGRAPH_UI");
     command
 }
 
 /// Run to completion: (exit code, stdout + stderr).
-fn run(args: &[&str], viewer: bool) -> (i32, String) {
-    run_with(args, viewer, &[])
+fn run(args: &[&str]) -> (i32, String) {
+    run_with(args, &[])
 }
 
 /// [`run`] with extra environment.
-fn run_with(args: &[&str], viewer: bool, env: &[(&str, &str)]) -> (i32, String) {
-    let mut command = command(args, viewer);
+fn run_with(args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    let mut command = command(args);
     for (key, value) in env {
         command.env(key, value);
     }
@@ -80,7 +78,7 @@ fn indexed_project_with(label: &str, env: &[(&str, &str)]) -> TestDir {
         "export function parseToken(t: string){ return t.trim(); }\n",
     )
     .unwrap();
-    let (code, output) = run_with(&["init", dir.path.to_str().unwrap()], false, env);
+    let (code, output) = run_with(&["init", dir.path.to_str().unwrap()], env);
     assert_eq!(code, 0, "init: {output}");
     dir
 }
@@ -97,7 +95,7 @@ struct Viewer {
 
 impl Viewer {
     fn start(args: &[&str], env: &[(&str, &str)]) -> Self {
-        let mut command = command(&[&["ui"], args].concat(), true);
+        let mut command = command(&[&["ui"], args].concat());
         for (key, value) in env {
             command.env(key, value);
         }
@@ -324,30 +322,6 @@ fn get(port: u16, path: &str, host: Option<&str>) -> (u16, String) {
 
 /* ------------------------------------------------------------------- gate -- */
 
-#[test]
-fn the_viewer_is_refused_unless_codegraph_ui_is_1() {
-    for args in [
-        &["ui"][..],
-        &["web", "."],
-        &["help", "ui"],
-        &["ui", "--help"],
-        &["help", "web"],
-    ] {
-        let (code, output) = run(args, false);
-        assert_eq!(code, 1, "{args:?}: {output}");
-        let command = if args.contains(&"web") { "web" } else { "ui" };
-        assert!(
-            output.contains(&format!(
-                "error: 'codegraph {command}' is not in this release yet. The browser viewer is coming in an upcoming release."
-            )),
-            "{args:?}: {output}"
-        );
-    }
-    let (code, top) = run(&["--help"], false);
-    assert_eq!(code, 0);
-    assert!(!top.contains("Open the CodeGraph viewer"), "{top}");
-}
-
 /// The viewer ships: `ui`, its alias `web`, `help ui` and `ui --help` run with
 /// `CODEGRAPH_UI` unset, `0` or `1` alike, and the top-level help lists it.
 /// Earlier releases refused them unless `CODEGRAPH_UI=1`; the variable is now
@@ -375,7 +349,7 @@ fn the_viewer_runs_without_codegraph_ui_and_ignores_it() {
             ),
             (&["--help"], 0, "Open the CodeGraph viewer"),
         ] {
-            let (code, output) = run_with(args, false, &env);
+            let (code, output) = run_with(args, &env);
             if code != expected_code
                 || !output.contains(needle)
                 || output.contains("is not in this release yet")
@@ -399,7 +373,7 @@ fn the_viewer_runs_without_codegraph_ui_and_ignores_it() {
 
 #[test]
 fn reads_well_and_documents_the_flags() {
-    let (code, output) = run(&["ui", "--help"], true);
+    let (code, output) = run(&["ui", "--help"]);
     assert_eq!(code, 0, "{output}");
     for needle in [
         "--port",
@@ -416,25 +390,25 @@ fn reads_well_and_documents_the_flags() {
 
 #[test]
 fn works_through_codegraph_help_ui() {
-    let (code, via_help) = run(&["help", "ui"], true);
-    let (_, via_flag) = run(&["ui", "--help"], true);
+    let (code, via_help) = run(&["help", "ui"]);
+    let (_, via_flag) = run(&["ui", "--help"]);
     assert_eq!(code, 0);
     assert_eq!(via_help, via_flag);
 }
 
 #[test]
 fn is_listed_in_the_top_level_help_and_web_is_an_alias() {
-    let (_, top) = run(&["--help"], true);
+    let (_, top) = run(&["--help"]);
     assert!(top.contains("ui") && top.contains("web"), "{top}");
     assert!(top.contains("Open the CodeGraph viewer"));
-    let (code, via_alias) = run(&["help", "web"], true);
+    let (code, via_alias) = run(&["help", "web"]);
     assert_eq!(code, 0, "{via_alias}");
     assert!(via_alias.contains("--no-open"));
 }
 
 #[test]
 fn rejects_a_nonsense_port_with_a_plain_message_not_a_stack_trace() {
-    let (code, output) = run(&["ui", "--port", "banana"], true);
+    let (code, output) = run(&["ui", "--port", "banana"]);
     assert_eq!(code, 1);
     assert!(output.contains("--port must be a whole number"), "{output}");
     assert!(!output.contains("panicked"));
@@ -446,7 +420,7 @@ fn rejects_a_nonsense_port_with_a_plain_message_not_a_stack_trace() {
 fn gives_friendly_guidance_never_a_stack_trace_when_there_is_no_index() {
     let dir = TestDir::new("unindexed");
     std::fs::write(dir.path.join("a.ts"), "export const a = 1;\n").unwrap();
-    let (code, output) = run(&["ui", dir.path.to_str().unwrap()], true);
+    let (code, output) = run(&["ui", dir.path.to_str().unwrap()]);
     assert_eq!(code, 1);
     assert!(output.contains("No CodeGraph index found"), "{output}");
     assert!(output.contains("codegraph init"));
@@ -457,7 +431,7 @@ fn gives_friendly_guidance_never_a_stack_trace_when_there_is_no_index() {
 #[cfg(unix)]
 #[test]
 fn refuses_a_sensitive_system_directory() {
-    let (code, output) = run(&["ui", "/etc"], true);
+    let (code, output) = run(&["ui", "/etc"]);
     assert_eq!(code, 1);
     assert!(
         output.contains("Refusing to operate on sensitive"),
@@ -660,16 +634,13 @@ fn refuses_to_move_off_a_port_the_user_pinned_with_port() {
     let project = indexed_project("pinned");
     let blocker = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let taken = blocker.local_addr().unwrap().port().to_string();
-    let (code, output) = run(
-        &[
-            "ui",
-            "--no-open",
-            "--port",
-            &taken,
-            project.path.to_str().unwrap(),
-        ],
-        true,
-    );
+    let (code, output) = run(&[
+        "ui",
+        "--no-open",
+        "--port",
+        &taken,
+        project.path.to_str().unwrap(),
+    ]);
     assert_eq!(code, 1);
     assert!(output.contains("already in use"), "{output}");
     assert!(!output.contains("panicked"));
@@ -766,7 +737,6 @@ fn refuses_to_listen_on_every_interface_without_an_allowed_host() {
     for host in ["0.0.0.0", "::"] {
         let (code, output) = run_with(
             &["ui", "--no-open", "--port", "0", "--host", host, root],
-            true,
             &isolated.env(&[]),
         );
         assert_eq!(code, 1, "--host {host}: {output}");
@@ -786,7 +756,7 @@ fn refuses_to_listen_on_every_interface_without_an_allowed_host() {
 /// after `limit`, such as a viewer serving where it should have refused, is
 /// killed and reported as `None`.
 fn run_within(args: &[&str], env: &[(&str, &str)], limit: Duration) -> Option<(i32, String)> {
-    let mut command = command(args, true);
+    let mut command = command(args);
     for (key, value) in env {
         command.env(key, value);
     }
@@ -879,7 +849,7 @@ fn refuses_flags_it_cannot_read_with_a_plain_message() {
         ),
     ] {
         let args = [&["ui", "--no-open", "--port", "0"][..], flags, &[root]].concat();
-        let (code, output) = run_with(&args, true, &isolated.env(&[]));
+        let (code, output) = run_with(&args, &isolated.env(&[]));
         assert_eq!(code, 1, "{flags:?}: {output}");
         assert!(output.contains(&expected), "{flags:?}: {output}");
         assert!(!output.contains("panicked"), "{output}");

@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use affected_filter::AffectedFilter;
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::{Shell, generate};
 use codegraph_core::config::Config;
 use codegraph_core::deprioritize::DeprioritizeMatcher;
@@ -61,7 +61,6 @@ mod local_only;
 mod sigpipe;
 mod structural_gate;
 mod symbol_targets;
-mod viewer_gate;
 
 /// musl's allocator serializes threads, so the static Linux release builds got
 /// slower as threads were added: a full index of this repository took over two
@@ -201,22 +200,7 @@ fn main() {
 }
 
 fn cli_main() {
-    // The browser viewer is not part of a release yet: refuse `ui` / `web`
-    // (also as `help ui` or `ui --help`) before any startup work unless
-    // CODEGRAPH_UI=1 opts in. The arguments are read as the OS gives them: a
-    // path argument may hold bytes that are not UTF-8, which `env::args`
-    // panics on, and the gate compares command names only.
-    let raw_args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    if let Some(command) = viewer_gate::requested_viewer_command(&raw_args)
-        && !viewer_gate::viewer_enabled()
-    {
-        eprintln!("{}", viewer_gate::refusal(command));
-        std::process::exit(1);
-    }
-    let cli = parse_cli();
+    let cli = Cli::parse();
     // A command that writes only to its output and files ends by SIGPIPE once
     // the reader of its output is gone, instead of panicking on `EPIPE`.
     #[cfg(unix)]
@@ -273,14 +257,6 @@ fn cli_main() {
         }
         std::process::exit(auto_init::exit_code(&err));
     }
-}
-
-/// `Cli::parse()`, with the viewer listed in `--help` only when it is enabled.
-fn parse_cli() -> Cli {
-    let enabled = viewer_gate::viewer_enabled();
-    let command = Cli::command().mut_subcommand("ui", |ui| ui.hide(!enabled));
-    let matches = command.get_matches();
-    Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit())
 }
 
 #[derive(Debug, Parser)]
@@ -737,7 +713,7 @@ enum Command {
         action: McpAction,
     },
     /// Open the CodeGraph viewer in your browser — read your indexed project as a graph.
-    #[command(hide = true, visible_alias = "web", after_help = UI_AFTER_HELP)]
+    #[command(visible_alias = "web", after_help = UI_AFTER_HELP)]
     Ui {
         /// The indexed project to read (default: the one you're standing in).
         path: Option<PathBuf>,
