@@ -900,22 +900,6 @@ fn resolve_php_include_path(
     None
 }
 
-fn js_import_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        // `import type { X }` / `import type * as ns` is TypeScript's type-only
-        // form, not a default import named `type` (upstream #2134); the
-        // optional `type` group takes it, and `import type from './x'`, which
-        // leaves nothing else, still binds `type` (see `extract_js_imports`).
-        // A binding is any JS identifier, `$` included (upstream #2378): `\w`
-        // stops at the `$` of `import $store from './store'`.
-        Regex::new(
-            r#"import\s+(?:(type)\s+)?(?:([A-Za-z_$][0-9A-Za-z_$]*)\s*,?\s*)?(?:\{([^}]+)\})?\s*(?:(\*)\s+as\s+([A-Za-z_$][0-9A-Za-z_$]*))?\s*from\s*['"]([^'"]+)['"]"#,
-        )
-        .expect("valid JS import regex")
-    })
-}
-
 /// A `require` binding: each declarator of a list too (`var express =
 /// require('../'), request = require('supertest')`), and a member of the
 /// module (`require('./utils').methods`, upstream #2189).
@@ -954,28 +938,12 @@ pub fn extract_import_mappings(content: &str, language: Language) -> Vec<ImportM
 fn extract_js_imports(content: &str) -> Vec<ImportMapping> {
     let mut mappings = Vec::new();
 
-    for caps in js_import_regex().captures_iter(content) {
-        // A default binding is never followed by `{`: the `${` of a code
-        // generator's `` `import ${name} from '${src}'` `` is no binding
-        // (upstream #2378's `(?![\w${])`).
-        if caps
-            .get(2)
-            .is_some_and(|binding| content[binding.end()..].starts_with('{'))
-        {
-            continue;
-        }
-        let type_only = caps.get(1).is_some();
-        let named_imports = caps.get(3).map(|m| m.as_str());
-        let star = caps.get(4).is_some();
-        let namespace_alias = caps.get(5).map(|m| m.as_str());
-        let source = caps.get(6).map(|m| m.as_str()).unwrap_or_default();
-        // `import type from './x'`: the `type` group took the binding's name.
-        let default_import = caps
-            .get(2)
-            .map(|m| m.as_str())
-            .or((type_only && named_imports.is_none() && !star).then_some("type"));
-
-        if let Some(default_import) = default_import {
+    // ES imports, read the way upstream's `ES_IMPORT_RE` reads them
+    // (`js_specifiers`): TypeScript's `type`, Flow's `typeof` and `defer`
+    // modifiers, comments and string names in a list, a JSDoc `@import`.
+    for import in crate::js_specifiers::es_imports(content) {
+        let source = import.source;
+        if let Some(default_import) = import.default {
             mappings.push(ImportMapping {
                 local_name: default_import.to_string(),
                 exported_name: "default".to_string(),
@@ -984,43 +952,32 @@ fn extract_js_imports(content: &str) -> Vec<ImportMapping> {
                 is_namespace: false,
             });
         }
-
-        if let Some(named) = named_imports {
-            for raw in named.split(',') {
-                let name = strip_inline_type_modifier(raw.trim());
-                if let Some((orig, alias)) = parse_as_alias(name) {
-                    // `{ default as X }` is the default import spelled as a
-                    // named one (upstream #2412).
-                    let is_default = orig == "default";
-                    mappings.push(ImportMapping {
-                        local_name: alias,
-                        exported_name: orig,
-                        source: source.to_string(),
-                        is_default,
-                        is_namespace: false,
-                    });
-                } else if !name.is_empty() {
-                    mappings.push(ImportMapping {
-                        local_name: name.to_string(),
-                        exported_name: name.to_string(),
-                        source: source.to_string(),
-                        is_default: false,
-                        is_namespace: false,
-                    });
-                }
-            }
-        }
-
-        if star {
-            if let Some(alias) = namespace_alias {
+        if let Some(named) = import.named {
+            let list = crate::js_specifiers::specifier_list(named, import.jsdoc);
+            for raw in crate::js_specifiers::split_specifier_list(&list) {
+                let Some((imported, local)) = crate::js_specifiers::parse_specifier(raw) else {
+                    continue;
+                };
+                // `{ default as X }` is the default import spelled as a
+                // named one (upstream #2412).
+                let is_default = imported == "default";
                 mappings.push(ImportMapping {
-                    local_name: alias.to_string(),
-                    exported_name: "*".to_string(),
+                    local_name: local,
+                    exported_name: imported,
                     source: source.to_string(),
-                    is_default: false,
-                    is_namespace: true,
+                    is_default,
+                    is_namespace: false,
                 });
             }
+        }
+        if let Some(alias) = import.namespace {
+            mappings.push(ImportMapping {
+                local_name: alias.to_string(),
+                exported_name: "*".to_string(),
+                source: source.to_string(),
+                is_default: false,
+                is_namespace: true,
+            });
         }
     }
 
@@ -1359,27 +1316,6 @@ fn extract_cpp_imports(content: &str) -> Vec<ImportMapping> {
     mappings
 }
 
-/// `{ util, type objectUtil }`: an inline `type` modifier is not part of the
-/// binding's name (upstream #2134, `^type\s+(?=\w)`).
-fn strip_inline_type_modifier(name: &str) -> &str {
-    let Some(rest) = name.strip_prefix("type") else {
-        return name;
-    };
-    if !rest.starts_with(char::is_whitespace) {
-        return name;
-    }
-    let rest = rest.trim_start();
-    if rest
-        .bytes()
-        .next()
-        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$')
-    {
-        rest
-    } else {
-        name
-    }
-}
-
 fn parse_as_alias(name: &str) -> Option<(String, String)> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -1410,7 +1346,7 @@ fn parse_js_colon_alias(name: &str) -> Option<(String, String)> {
 /// so each removed comment starts and ends on a character boundary and the
 /// result is the character-by-character scan's, without first copying the text
 /// into a `Vec<char>` (W10-08).
-fn strip_js_comments(content: &str) -> String {
+pub(crate) fn strip_js_comments(content: &str) -> String {
     let bytes = content.as_bytes();
     let n = bytes.len();
     let mut out: Vec<u8> = Vec::with_capacity(n);
@@ -1449,6 +1385,9 @@ fn strip_js_comments(content: &str) -> String {
                 i += 1;
             }
             i += 2;
+            // A space, not nothing: `A/**/as B` stays two words (upstream
+            // `stripJsComments`).
+            out.push(b' ');
             continue;
         }
         out.push(ch);
@@ -1803,22 +1742,9 @@ pub fn extract_re_exports(content: &str, language: Language) -> Vec<ReExport> {
     let cleaned = strip_js_comments(content);
     let mut out = Vec::new();
 
-    static WILDCARD_RE: OnceLock<Regex> = OnceLock::new();
-    static NAMED_RE: OnceLock<Regex> = OnceLock::new();
     static LOCAL_CONST_RE: OnceLock<Regex> = OnceLock::new();
     static LOCAL_NAMED_RE: OnceLock<Regex> = OnceLock::new();
     static LOCAL_DEFAULT_RE: OnceLock<Regex> = OnceLock::new();
-    // `export * from '…'`; `export * as ns from '…'` exports `ns` alone
-    // (upstream #2192).
-    let wildcard_re = WILDCARD_RE.get_or_init(|| {
-        Regex::new(
-            r#"export\s*\*(?:\s+as\s+([A-Za-z_$][0-9A-Za-z_$]*))?\s*from\s*['"]([^'"]+)['"]"#,
-        )
-        .expect("reexport wildcard")
-    });
-    let named_re = NAMED_RE.get_or_init(|| {
-        Regex::new(r#"export\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]"#).expect("reexport named")
-    });
     let local_const_re = LOCAL_CONST_RE.get_or_init(|| {
         Regex::new(&format!(
             r"(?m)\bexport[ \t]+const[ \t]+({JS_IDENTIFIER})[ \t]*=[ \t]*({JS_IDENTIFIER})[ \t]*(?:;[ \t]*)?$"
@@ -1836,37 +1762,37 @@ pub fn extract_re_exports(content: &str, language: Language) -> Vec<ReExport> {
         .expect("local default export alias")
     });
 
-    for caps in wildcard_re.captures_iter(&cleaned) {
-        let source = caps[2].to_string();
-        out.push(match caps.get(1) {
-            Some(namespace) => ReExport::Namespace {
-                exported_name: namespace.as_str().to_string(),
+    // `export [type] * from '…'`; `export * as ns from '…'` (or `as "ns"`)
+    // exports `ns` alone (upstream #2192); then `export [type] { … } from
+    // '…'`, each specifier read as an import's is, its list's comments
+    // stripped again where the file-wide pass lost its place (a JSX
+    // `Don't`). Read by `js_specifiers`, as upstream's two regexes read them.
+    for re_export in crate::js_specifiers::es_re_exports(&cleaned) {
+        match re_export {
+            crate::js_specifiers::EsReExport::Star {
+                namespace: Some(namespace),
                 source,
-            },
-            None => ReExport::Wildcard { source },
-        });
-    }
-
-    for caps in named_re.captures_iter(&cleaned) {
-        let inner = &caps[1];
-        let source = caps[2].to_string();
-        for raw in inner.split(',') {
-            let item = raw.trim();
-            if item.is_empty() {
-                continue;
-            }
-            if let Some((orig, alias)) = parse_as_alias(item) {
-                out.push(ReExport::Named {
-                    exported_name: alias,
-                    original_name: orig,
-                    source: source.clone(),
-                });
-            } else if is_word(item) {
-                out.push(ReExport::Named {
-                    exported_name: item.to_string(),
-                    original_name: item.to_string(),
-                    source: source.clone(),
-                });
+            } => out.push(ReExport::Namespace {
+                exported_name: namespace,
+                source: source.to_string(),
+            }),
+            crate::js_specifiers::EsReExport::Star {
+                namespace: None,
+                source,
+            } => out.push(ReExport::Wildcard {
+                source: source.to_string(),
+            }),
+            crate::js_specifiers::EsReExport::Named { list, source } => {
+                let list = crate::js_specifiers::specifier_list(list, false);
+                for raw in crate::js_specifiers::split_specifier_list(&list) {
+                    if let Some((imported, local)) = crate::js_specifiers::parse_specifier(raw) {
+                        out.push(ReExport::Named {
+                            exported_name: local,
+                            original_name: imported,
+                            source: source.to_string(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -5673,6 +5599,7 @@ const { x, y: z } = require('./other');
                     i += 1;
                 }
                 i += 2;
+                out.push(' ');
                 continue;
             }
             out.push(ch);

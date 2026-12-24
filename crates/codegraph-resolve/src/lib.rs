@@ -60,6 +60,7 @@ mod js_call_scope;
 pub mod js_class_expressions;
 #[cfg(test)]
 mod js_specifier_tests;
+mod js_specifiers;
 mod js_store;
 mod js_super_calls;
 mod jsx_tags;
