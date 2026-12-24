@@ -11,9 +11,9 @@ use crate::alias_binding::resolve_alias_binding;
 use crate::framework::FrameworkResolver;
 use crate::import_resolver::{
     PhpImportedStaticCallResolution, is_bound_to_out_of_repo_module, is_dart_import_ref,
-    is_js_path_import_ref, is_lua_require_ref, is_nix_path_import_ref, is_php_include_path_ref,
-    python_module_member_is_claimed, resolve_jvm_import, resolve_php_imported_static_call,
-    resolve_via_import,
+    is_js_module_ref, is_js_path_import_ref, is_lua_require_ref, is_nix_path_import_ref,
+    is_php_include_path_ref, python_module_member_is_claimed, resolve_jvm_import,
+    resolve_php_imported_static_call, resolve_via_import,
 };
 use crate::name_matcher::{
     crosses_code_boundary, gate_language_match, is_js_name_target_visible,
@@ -2671,6 +2671,13 @@ impl ReferenceResolver {
         Some(result)
     }
 
+    /// A JS/TS name target its module keeps from other files is no other
+    /// file's (`isVisibleAcrossFiles`, upstream v1.6.1). Upstream checks the
+    /// name match's pick alone (`index.ts` at `461a5d87`); this gate runs
+    /// after every strategy, so the file the import resolver reads from a
+    /// module path passes whatever the module exports: `import './setup'`
+    /// and `export * from './fixA'` name a module that imports and exports
+    /// nothing all the same. A name in that module stays out of reach.
     fn gate_js_visibility(
         &self,
         result: Option<ResolvedRef>,
@@ -2681,6 +2688,12 @@ impl ReferenceResolver {
         let Some(target) = context.get_node_by_id_shared(&result.target_node_id) else {
             return Some(result);
         };
+        if target.kind == NodeKind::File
+            && result.resolved_by == ResolvedBy::Import
+            && is_js_module_ref(reference, context)
+        {
+            return Some(result);
+        }
         is_js_name_target_visible(&target, reference, context).then_some(result)
     }
 

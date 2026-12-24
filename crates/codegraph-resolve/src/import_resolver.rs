@@ -832,6 +832,14 @@ fn is_js_bare_module_ref(reference: &RefView, context: &dyn ResolutionContext) -
     imports.iter().any(|m| m.source == name) && !imports.iter().any(|m| m.local_name == name)
 }
 
+/// A JS/TS `imports` reference whose name is a module the import resolver
+/// reads as a file (upstream `jsModuleFile`'s test): a module path
+/// ([`is_js_path_import_ref`]) or a bare module an import names
+/// ([`is_js_bare_module_ref`]).
+pub(crate) fn is_js_module_ref(reference: &RefView, context: &dyn ResolutionContext) -> bool {
+    is_js_path_import_ref(reference) || is_js_bare_module_ref(reference, context)
+}
+
 /// A Nix import of a static relative path (upstream `isNixPathImportRef`,
 /// #1190): `import ./x.nix`, `import ../lib`, `callPackage ./pkgs/hello`, a
 /// module's `imports = [ ./a.nix ]`. It names a file, never a symbol; a
@@ -2203,7 +2211,7 @@ pub fn resolve_via_import(
     // #2263 — a JS/TS module path (`import './polyfills'`, the module of
     // `import x from '../lib/a'`) names a FILE, found the way the runtime finds
     // it: extensions, `index` files, path aliases.
-    if (is_js_path_import_ref(reference) || is_js_bare_module_ref(reference, context))
+    if is_js_module_ref(reference, context)
         && let Some(file) = resolve_import_path(
             &reference.reference_name,
             &reference.file_path,
