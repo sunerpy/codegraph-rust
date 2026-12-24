@@ -9,11 +9,12 @@
 //! the source, as `console_window_guard.rs` does: each such line must lie in
 //! `git_command` in `codegraph-watch/src/git.rs`, or carry a
 //! `git-hardening-guard:` comment within the two lines above it saying why.
-//! Test code is skipped item by item: an item under `#[cfg(test)]`,
-//! `#[cfg(all(test …` or `#[cfg(any(test …` is left out up to its closing
-//! brace, its `;`, or the `,` that ends a field, variant, parameter or match
-//! arm, never past the end of the block it sits in, and the scan goes on
-//! after it.
+//! Test code is skipped item by item: an item under `#[cfg(test)]` or
+//! `#[cfg(all(test, …))]` is left out up to its closing brace, its `;`, or
+//! the `,` that ends a field, variant, parameter or match arm, never past the
+//! end of the block it sits in, and the scan goes on after it. An item under
+//! `#[cfg(any(test, …))]` ships wherever its other condition holds, so it is
+//! scanned.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -168,11 +169,13 @@ fn starts_a_literal(chars: &[char], index: usize) -> bool {
 }
 
 /// Whether the trimmed line starts with an attribute that compiles what
-/// follows only into tests.
+/// follows only into tests: `#[cfg(test)]` or `#[cfg(all(test, …))]`. An
+/// `any(test, …)` item also ships wherever its other condition holds.
 fn is_test_attribute(trimmed: &str) -> bool {
-    ["#[cfg(test)]", "#[cfg(all(test", "#[cfg(any(test"]
-        .iter()
-        .any(|start| trimmed.starts_with(start))
+    trimmed.starts_with("#[cfg(test)]")
+        || trimmed
+            .strip_prefix("#[cfg(all(test")
+            .is_some_and(|rest| rest.trim_start().starts_with([',', ')']))
 }
 
 /// Whether the item whose code starts with `text` declares something (`fn`,
