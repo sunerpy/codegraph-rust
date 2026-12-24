@@ -7144,12 +7144,18 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// (G22), from the scope it is written in.
     fn extract_re_export(&mut self, node: SyntaxNode<'tree>) {
         if let Some(info) = self.spec.extract_import(node, self.source) {
+            // The statement as written, `type` included: the pre-parse
+            // blanks the `type` of `export type *` (upstream #2844).
+            let signature = self
+                .raw_source
+                .get(node.byte_range())
+                .map_or(info.signature, |text| text.trim().to_string());
             self.create_node(
                 NodeKind::Import,
                 &info.module_name,
                 node,
                 NodeExtra {
-                    signature: Some(info.signature),
+                    signature: Some(signature),
                     ..NodeExtra::default()
                 },
             );
