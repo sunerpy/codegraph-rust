@@ -33,6 +33,7 @@ mod c_preparse_cases;
 mod cases;
 mod cpp_budget;
 mod escalation;
+mod js_module_cases;
 #[cfg(unix)]
 mod literal;
 mod rust_cases;
@@ -4510,6 +4511,26 @@ matrix! {
     typescript_merged_namespace_moves_into_another,
     typescript_nested_namespace_moves_to_the_top_level,
     typescript_namespace_rename_takes_501_calls_through_an_import,
+    typescript_scoped_package_module_appears_after_its_importer,
+    component_import_target_appears,
+    module_importers_of_a_barrel_converge_when_it_is_deleted,
+    module_importers_of_a_barrel_converge_when_it_comes_back,
+    module_importers_of_a_barrel_converge_when_it_appears,
+    vue_project_barrel_is_added_after_its_importers,
+    vue_project_barrel_is_deleted,
+    javascript_modules_read_from_base_url_appear_after_their_importers,
+    javascript_modules_read_from_base_url_gain_what_their_importers_import,
+    javascript_rooted_modules_appear_after_their_importers,
+    javascript_nearest_config_base_url_moves,
+    javascript_base_url_only_config_appears,
+    javascript_base_url_only_config_goes,
+    typescript_paths_declaration_order_swaps,
+    typescript_paths_declaration_order_swaps_back,
+    typescript_barrel_gains_an_export_star_line,
+    typescript_barrel_loses_an_export_star_line,
+    typescript_renamed_forward_changes_its_name,
+    typescript_named_reexport_module_appears,
+    typescript_barrel_appears_past_a_noisy_name_tail,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

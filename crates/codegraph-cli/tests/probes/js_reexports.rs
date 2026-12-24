@@ -1,0 +1,644 @@
+//! What a JS/TS re-export (`export … from './x'`) records and binds, through
+//! the real pipeline: an `imports` reference for each name it passes on
+//! (G22) and an import of the module it names (`041db101` #2526), each name
+//! resolved through that module (`951d575e` #2685), the `type` modifiers and
+//! the `export type *` form (`9dc3bc3a` #1955, `cf3e6bc5` #2837, `23eb3929`
+//! #2844), and a module namespace handed on by name (`bff60e89` #3353,
+//! G24's third shape) or a binding re-exported under another name (G24's
+//! second shape). Ports the upstream test files at `461a5d87`; the G22 and
+//! G24 cases are written after the 2026-10-22 audit's probes.
+
+use super::support::{Graph, Project, assert_edge, assert_no_edge};
+
+/// The distinct `imports` edges from `file`'s nodes, as `kind name@path`,
+/// sorted.
+fn import_targets(graph: &Graph, file: &str) -> Vec<String> {
+    let mut targets: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "imports")
+        .filter(|edge| {
+            graph
+                .node(&edge.source)
+                .is_some_and(|n| n.file_path == file)
+        })
+        .filter_map(|edge| graph.node(&edge.target))
+        .map(|node| format!("{} {}@{}", node.kind, node.name, node.file_path))
+        .collect();
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+/// The `calls` edges of the function named `name`, as `kind qualified
+/// (file:line)`, sorted (upstream's `callsFrom`).
+#[track_caller]
+fn calls_from(graph: &Graph, name: &str) -> Vec<String> {
+    let from = graph.nodes_named("function", name);
+    assert_eq!(from.len(), 1, "one function {name}\n{}", graph.report());
+    let mut calls: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "calls" && edge.source == from[0].id)
+        .filter_map(|edge| graph.node(&edge.target))
+        .map(|node| {
+            format!(
+                "{} {} ({}:{})",
+                node.kind, node.qualified_name, node.file_path, node.start_line
+            )
+        })
+        .collect();
+    calls.sort();
+    calls
+}
+
+/// The `import` nodes of `file`, as `name@line`, in line order.
+fn import_nodes(graph: &Graph, file: &str) -> Vec<String> {
+    let mut nodes: Vec<(i64, String)> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "import" && node.file_path == file)
+        .map(|node| {
+            (
+                node.start_line,
+                format!("{}@{}", node.name, node.start_line),
+            )
+        })
+        .collect();
+    nodes.sort();
+    nodes.into_iter().map(|(_, node)| node).collect()
+}
+
+/// `file`'s stored extraction errors, empty when it has none.
+fn errors_of(graph: &Graph, file: &str) -> Vec<String> {
+    let record = graph
+        .files
+        .iter()
+        .find(|record| record.path == file)
+        .unwrap_or_else(|| panic!("{file} is stored\n{}", graph.report()));
+    match &record.errors {
+        serde_json::Value::Array(errors) => errors
+            .iter()
+            .map(|error| error.as_str().unwrap_or_default().to_string())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+// ----- G22 and 041db101 (#2526) ---------------------------------------------
+
+/// G22: a barrel's `export { Button } from './Button'` records an `imports`
+/// reference for `Button`, the name the module declares, which links the
+/// barrel to it, and a renamed one links the original. B 11
+/// (`extraction.test.ts`, "a re-export imports its source module"): each
+/// re-export statement is an import node named by its module, with a
+/// module reference that links the barrel to the module's file.
+#[test]
+fn g22_pr2526_a_reexport_imports_each_name_and_its_module() {
+    let project = Project::new()
+        .file("package.json", "{\"name\":\"app\"}")
+        .file(
+            "src/components/Button.ts",
+            "export function Button() { return 1; }\n",
+        )
+        .file(
+            "src/components/Icon.ts",
+            "export function BaseIcon() { return 2; }\n",
+        )
+        .file("src/components/star.ts", "export const star = 1;\n")
+        .file("src/components/space.ts", "export const space = 1;\n")
+        .file(
+            "src/components/index.ts",
+            "export { Button } from './Button';\nexport { BaseIcon as Icon } from './Icon';\nexport * from './star';\nexport * as ns from './space';\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        import_nodes(graph, "src/components/index.ts"),
+        ["./Button@1", "./Icon@2", "./star@3", "./space@4"],
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        import_targets(graph, "src/components/index.ts"),
+        [
+            "file Button.ts@src/components/Button.ts",
+            "file Icon.ts@src/components/Icon.ts",
+            "file space.ts@src/components/space.ts",
+            "file star.ts@src/components/star.ts",
+            "function BaseIcon@src/components/Icon.ts",
+            "function Button@src/components/Button.ts",
+        ],
+        "{}",
+        graph.report()
+    );
+    // A barrel of re-exports parsed whole has no collapse warning.
+    assert_eq!(
+        errors_of(graph, "src/components/index.ts"),
+        Vec::<String>::new()
+    );
+}
+
+/// B 11, "a barrel that only re-exports everything is a dependent of the
+/// module": `export * from './foo'` alone links the barrel to `foo.ts`.
+#[test]
+fn pr2526_a_barrel_of_only_export_star_depends_on_its_module() {
+    let project = Project::new()
+        .file("src/foo.ts", "export function helper(): void {}\n")
+        .file("src/index.ts", "export * from './foo';\n")
+        .index();
+    assert_edge!(project, "file:src/index.ts" => imports => "file:src/foo.ts", resolved_by = "import");
+}
+
+/// A barrel whose other line fails to parse still reports it: its
+/// re-exports' import nodes are no symbols of its own (upstream's
+/// `reExportImports`).
+#[test]
+fn pr2526_a_reexport_import_node_is_no_symbol_for_the_collapse_warning() {
+    let project = Project::new()
+        .file("src/foo.ts", "export function helper(): void {}\n")
+        .file("src/index.ts", "export * from './foo';\nexport const = ;\n")
+        .index();
+    let errors = errors_of(project.graph(), "src/index.ts");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("parse produced no symbols")),
+        "{errors:?}\n{}",
+        project.graph().report()
+    );
+}
+
+/// A re-export's import node is never a name-match candidate (#965): a call
+/// of `helper` in a file that imports nothing does not reach the import node
+/// of a barrel's `export { helper } from 'helper'`, nor does the barrel's
+/// own reference bind its statement.
+#[test]
+fn g22_a_reexport_import_node_is_never_a_name_match_candidate() {
+    let project = Project::new()
+        .file(
+            "package.json",
+            "{\"name\":\"app\",\"dependencies\":{\"helper\":\"^1\"}}",
+        )
+        .file("src/index.ts", "export { helper } from 'helper';\n")
+        .file("src/use.ts", "export function use() { return helper(); }\n")
+        .index();
+    assert_no_edge!(project, "function use" => calls => "import helper");
+    assert_no_edge!(project, "file:src/index.ts" => imports => "import helper");
+}
+
+// ----- 951d575e (#2685): named-reexport-module.test.ts ---------------------
+
+const PACKAGE: &str =
+    "{\"name\":\"app\",\"private\":true,\"dependencies\":{\"react\":\"^18\",\"lodash\":\"^4\"}}";
+
+/// "passes on the module's own export, not a namesake elsewhere".
+#[test]
+fn pr2685_a_reexport_links_its_modules_own_export_not_a_namesake() {
+    let project = Project::new()
+        .file("package.json", PACKAGE)
+        .file(
+            "src/table/context/index.ts",
+            "export { Provider, Lonely } from './context';\nexport { Provider as TableProvider } from './context';\n",
+        )
+        .file(
+            "src/table/context/context.tsx",
+            "export const Provider = 1;\nexport const Lonely = 2;\n",
+        )
+        .file(
+            "src/grid/context.ts",
+            "export const Provider = 3;\nexport const Lonely = 4;\n",
+        )
+        .index();
+    assert_eq!(
+        import_targets(project.graph(), "src/table/context/index.ts"),
+        [
+            "constant Lonely@src/table/context/context.tsx",
+            "constant Provider@src/table/context/context.tsx",
+            "file context.tsx@src/table/context/context.tsx",
+        ],
+        "{}",
+        project.graph().report()
+    );
+}
+
+/// "follows a module that passes the name on itself".
+#[test]
+fn pr2685_a_reexport_follows_a_module_that_passes_the_name_on() {
+    let project = Project::new()
+        .file("package.json", PACKAGE)
+        .file("src/kit/index.ts", "export { Button } from './inner';\n")
+        .file(
+            "src/kit/inner.ts",
+            "export { Button } from './button/button';\n",
+        )
+        .file(
+            "src/kit/button/button.tsx",
+            "export function Button() {\n  return null;\n}\n",
+        )
+        .file(
+            "src/legacy/Button.tsx",
+            "export function Button() {\n  return null;\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    for barrel in ["src/kit/index.ts", "src/kit/inner.ts"] {
+        let symbols: Vec<String> = import_targets(graph, barrel)
+            .into_iter()
+            .filter(|target| !target.starts_with("file "))
+            .collect();
+        assert_eq!(
+            symbols,
+            ["function Button@src/kit/button/button.tsx"],
+            "{barrel}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// "leaves a name a package passes on to the package", and the plan's
+/// negative: `export type { X } from 'vxe-table'` forwarding a declared
+/// package's type links no project namesake.
+#[test]
+fn pr2685_a_name_a_package_passes_on_stays_the_packages() {
+    let project = Project::new()
+        .file(
+            "package.json",
+            "{\"name\":\"app\",\"private\":true,\"dependencies\":{\"react\":\"^18\",\"lodash\":\"^4\",\"vxe-table\":\"^4\"}}",
+        )
+        .file(
+            "src/hooks/index.ts",
+            "export { debounce } from 'lodash';\nexport { useCounter } from './counter';\nexport type { VxeTableProps } from 'vxe-table';\n",
+        )
+        .file(
+            "src/hooks/counter.ts",
+            "export function useCounter() {\n  return 0;\n}\n",
+        )
+        .file(
+            "src/legacy/timing.ts",
+            "export function debounce() {\n  return 0;\n}\nexport interface VxeTableProps { decoy: true }\n",
+        )
+        .index();
+    let symbols: Vec<String> = import_targets(project.graph(), "src/hooks/index.ts")
+        .into_iter()
+        .filter(|target| !target.starts_with("file "))
+        .collect();
+    assert_eq!(
+        symbols,
+        ["function useCounter@src/hooks/counter.ts"],
+        "{}",
+        project.graph().report()
+    );
+}
+
+// ----- 9dc3bc3a (#1955): ts-type-modifier-imports.test.ts, the project -----
+
+/// "a type imported with a `type` modifier resolves to its declaration":
+/// `$` and non-ASCII names bind to the file they are imported from, `import
+/// { type Cfg }` reaches `lib/cfg.ts`, and `import type { Cfg }` through a
+/// type-only barrel does too, past a decoy name matching would pick.
+#[test]
+fn pr1955_a_type_imported_with_a_type_modifier_resolves_to_its_declaration() {
+    let dollar =
+        "export function $fetch() {}\nexport function user$() {}\nexport function café() {}\n";
+    let project = Project::new()
+        .file(
+            "app/cfg-local.ts",
+            "export interface Cfg { local: number }\n",
+        )
+        .file("lib/cfg.ts", "export interface Cfg { real: number }\n")
+        .file("lib/index.ts", "export type { Cfg } from './cfg';\n")
+        .file(
+            "app/inline.ts",
+            "import { type Cfg } from '../lib/cfg';\nexport function inline(c: Cfg) { return c; }\n",
+        )
+        .file(
+            "app/barrel.ts",
+            "import type { Cfg } from '../lib';\nexport function barrel(c: Cfg) { return c; }\n",
+        )
+        .file("fx/a.ts", dollar)
+        .file("fx/b.ts", dollar)
+        .file(
+            "fx/main.ts",
+            "import { $fetch, user$, café } from './b';\nexport function main() { $fetch(); user$(); café(); }\n",
+        )
+        .index();
+    assert_eq!(
+        calls_from(project.graph(), "main"),
+        [
+            "function $fetch (fx/b.ts:1)",
+            "function café (fx/b.ts:3)",
+            "function user$ (fx/b.ts:2)",
+        ],
+        "{}",
+        project.graph().report()
+    );
+    for function in ["inline", "barrel"] {
+        assert_edge!(project, &format!("function {function}") => references => "interface Cfg @lib/cfg.ts");
+        assert_no_edge!(project, &format!("function {function}") => references => "interface Cfg @app/cfg-local.ts");
+    }
+}
+
+// ----- cf3e6bc5 (#2837) and 23eb3929 (#2844): ts-export-type-star.test.ts --
+
+/// The issue's barrel, plus the namespace form.
+const TYPE_STAR_BARREL: &str = "export { FooClient, FooApiError, type FooClientOptions } from \"./client.js\";\nexport { DAYS_OF_WEEK } from \"./types.js\";\nexport type * from \"./types.js\";\nexport type * as Shapes from \"./shapes.js\";\n";
+
+/// "indexing a barrel with `export type *`": the barrel is stored without a
+/// parse error, each re-export's import node keeps its statement as
+/// written, `type` included, and a name imported through the barrel reaches
+/// the file that declares it, `Schedule` through `export type * from` only.
+#[test]
+fn pr2837_pr2844_a_barrel_with_export_type_star_parses_and_binds() {
+    let project = Project::new()
+        .file(
+            "packages/sdk/src/client.ts",
+            "export interface FooClientOptions { baseUrl: string }\nexport class FooApiError extends Error {}\nexport class FooClient {\n  constructor(private opts: FooClientOptions) {}\n  get(path: string) { return this.opts.baseUrl + path; }\n}\n",
+        )
+        .file(
+            "packages/sdk/src/types.ts",
+            "export const DAYS_OF_WEEK = ['mon', 'tue'];\nexport type Schedule = { day: string };\n",
+        )
+        .file(
+            "packages/sdk/src/shapes.ts",
+            "export interface Circle { radius: number }\n",
+        )
+        .file("packages/sdk/src/index.ts", TYPE_STAR_BARREL)
+        // Same names, declared where nothing re-exports them.
+        .file(
+            "app/shapes.ts",
+            "export interface FooClientOptions { decoy: true }\nexport type Schedule = { decoy: true };\n",
+        )
+        .file(
+            "app/main.ts",
+            "import { FooClient, type FooClientOptions } from \"../packages/sdk/src/index.js\";\nimport type { Schedule } from \"../packages/sdk/src/index.js\";\nexport function run(o: FooClientOptions, s: Schedule) {\n  return new FooClient(o).get(s.day);\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        errors_of(graph, "packages/sdk/src/index.ts"),
+        Vec::<String>::new()
+    );
+    let mut signatures: Vec<(i64, String)> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "import" && node.file_path == "packages/sdk/src/index.ts")
+        .map(|node| (node.start_line, node.signature.clone().unwrap_or_default()))
+        .collect();
+    signatures.sort();
+    assert_eq!(
+        signatures
+            .into_iter()
+            .map(|(_, signature)| signature)
+            .collect::<Vec<_>>(),
+        TYPE_STAR_BARREL.lines().collect::<Vec<_>>(),
+        "{}",
+        graph.report()
+    );
+    let symbols: Vec<String> = import_targets(graph, "app/main.ts")
+        .into_iter()
+        .filter(|target| !target.starts_with("file "))
+        .map(|target| {
+            target
+                .split_once(' ')
+                .map(|(_, rest)| rest.to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(
+        symbols,
+        [
+            "FooClient@packages/sdk/src/client.ts",
+            "FooClientOptions@packages/sdk/src/client.ts",
+            "Schedule@packages/sdk/src/types.ts",
+        ],
+        "{}",
+        graph.report()
+    );
+}
+
+/// "in a declaration file's declare module body": `export type *` there
+/// parses too, and reads as an import of its module.
+#[test]
+fn pr2837_export_type_star_in_a_declare_module_body_parses() {
+    let project = Project::new()
+        .file(
+            "typings/sdk.d.ts",
+            "declare module \"sdk\" {\n  export type * from \"./types\";\n  export function connect(): void;\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(errors_of(graph, "typings/sdk.d.ts"), Vec::<String>::new());
+    let mut nodes: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.file_path == "typings/sdk.d.ts" && node.kind != "file")
+        .map(|node| format!("{} {}", node.kind, node.name))
+        .collect();
+    nodes.sort();
+    assert_eq!(
+        nodes,
+        ["function connect", "import ./types"],
+        "{}",
+        graph.report()
+    );
+}
+
+// ----- bff60e89 (#3353): js-namespace-reexports.test.ts --------------------
+
+/// The upstream `SCHEMAS`: a module whose namespace `index.ts` hands on by
+/// name (zod's `import * as z …; export { z }`), `index2.ts` the same for
+/// the module itself, `index3.ts` by `export * as ns3`, and `outer.ts`
+/// passing `z` on again.
+fn schemas(project: Project) -> Project {
+    project
+        .file(
+            "schemas.ts",
+            "export interface ZodString { ipv4(): this; nope(): this; }\nexport function ipv4(): ZodString { return null as any; }\n",
+        )
+        .file("external.ts", "export * from \"./schemas.js\";\n")
+        .file(
+            "index.ts",
+            "import * as z from \"./external.js\";\nexport { z };\n",
+        )
+        .file(
+            "index2.ts",
+            "import * as ns from \"./schemas.js\";\nexport { ns };\n",
+        )
+        .file("index3.ts", "export * as ns3 from \"./schemas.js\";\n")
+        .file("outer.ts", "export { z } from \"./index.js\";\n")
+}
+
+/// "is the module, as a namespace import of it is" (#2951; G24's third
+/// shape is `fd`, `ns3.ipv4()` through `export * as ns3`).
+#[test]
+fn pr3353_a_module_namespace_imported_by_name_is_the_module() {
+    let project = schemas(Project::new())
+        .file(
+            "b.ts",
+            "import * as z from \"./external.js\";\nexport function fb() { z.ipv4(); }\n",
+        )
+        .file(
+            "a.ts",
+            "import { z } from \"./index.js\";\nexport function fa() { z.ipv4(); }\n",
+        )
+        .file(
+            "c.ts",
+            "import { ns } from \"./index2.js\";\nexport function fc() { ns.ipv4(); }\n",
+        )
+        .file(
+            "d.ts",
+            "import { ns3 } from \"./index3.js\";\nexport function fd() { ns3.ipv4(); }\n",
+        )
+        .file(
+            "e.ts",
+            "import { z } from \"./outer.js\";\nexport function fe() { z.ipv4(); }\n",
+        )
+        .index();
+    for function in ["fb", "fa", "fc", "fd", "fe"] {
+        assert_eq!(
+            calls_from(project.graph(), function),
+            ["function ipv4 (schemas.ts:2)"],
+            "{function}\n{}",
+            project.graph().report()
+        );
+    }
+}
+
+/// "links no method of another type to a member the module does not
+/// export".
+#[test]
+fn pr3353_a_member_the_module_lacks_links_nothing() {
+    let project = schemas(Project::new())
+        .file(
+            "a.ts",
+            "import { z } from \"./index.js\";\nexport function fa() { z.nope(); }\n",
+        )
+        .index();
+    assert_eq!(
+        calls_from(project.graph(), "fa"),
+        Vec::<String>::new(),
+        "{}",
+        project.graph().report()
+    );
+}
+
+const FX_DEAF: &str =
+    "export const DEAF = {\n  log: async () => undefined,\n  mark: async () => undefined,\n}\n";
+const FX_MARK: &str = "export const mark = (entry: unknown): string => String(entry)\n";
+
+/// "answers with a module's own export before an object's same-named
+/// method" (#3233), in both orders of the `export *` lines.
+#[test]
+fn pr3353_an_export_star_barrel_answers_with_a_modules_own_export_first() {
+    for barrel in [
+        "export * from './deaf.js'\nexport * from './mark.js'\n",
+        "export * from './mark.js'\nexport * from './deaf.js'\n",
+    ] {
+        let project = Project::new()
+            .file("fx/deaf.ts", FX_DEAF)
+            .file("fx/mark.ts", FX_MARK)
+            .file("fx/index.ts", barrel)
+            .file(
+                "c.ts",
+                "import { mark } from './fx'\nexport function useNamed() { return mark(1) }\n",
+            )
+            .file(
+                "d.ts",
+                "import * as NS from './fx'\nexport function useNs() { return NS.mark(1) }\n",
+            )
+            .index();
+        for function in ["useNamed", "useNs"] {
+            assert_eq!(
+                calls_from(project.graph(), function),
+                ["function mark (fx/mark.ts:1)"],
+                "{function} with\n{barrel}\n{}",
+                project.graph().report()
+            );
+        }
+    }
+}
+
+/// "does so through `export * as default from` a barrel of itself".
+#[test]
+fn pr3353_an_export_star_barrel_answers_so_through_its_own_default_namespace() {
+    let project = Project::new()
+        .file("fx/deaf.ts", FX_DEAF)
+        .file("fx/mark.ts", FX_MARK)
+        .file(
+            "fx/index.ts",
+            "export * from './deaf.js'\nexport * from './mark.js'\nexport * as default from '.'\n",
+        )
+        .file(
+            "e.ts",
+            "import Fixtures from './fx'\nexport function useDefault() { return Fixtures.mark(1) }\n",
+        )
+        .index();
+    assert_eq!(
+        calls_from(project.graph(), "useDefault"),
+        ["function mark (fx/mark.ts:1)"],
+        "{}",
+        project.graph().report()
+    );
+}
+
+/// "still answers with a member when no module exports the name itself".
+#[test]
+fn pr3353_an_export_star_barrel_still_answers_with_a_member() {
+    let project = Project::new()
+        .file(
+            "fx/deaf.ts",
+            "export const DEAF = {\n  mark: async () => undefined,\n}\nexport const { mark } = DEAF\n",
+        )
+        .file("fx/log.ts", "export const log = (s: string): void => {}\n")
+        .file(
+            "fx/index.ts",
+            "export * from './log.js'\nexport * from './deaf.js'\n",
+        )
+        .file(
+            "c.ts",
+            "import { mark } from './fx'\nexport function useNamed() { return mark(1) }\n",
+        )
+        .index();
+    assert_eq!(
+        calls_from(project.graph(), "useNamed"),
+        ["function DEAF::mark (fx/deaf.ts:2)"],
+        "{}",
+        project.graph().report()
+    );
+}
+
+// ----- G24's second shape ----------------------------------------------------
+
+/// G24 (2026-10-22 audit): `import { Card } from './card'; export { Card as
+/// AppCard };` hands an imported binding on under another name: `AppCard()`
+/// through the barrel is `Card` in `card.ts`, past a namesake of either
+/// name elsewhere.
+#[test]
+fn g24_a_binding_reexported_under_another_name_is_what_it_imports() {
+    let project = Project::new()
+        .file("src/card.ts", "export function Card() { return 1; }\n")
+        .file(
+            "src/other/card.ts",
+            "export function Card() { return 2; }\n",
+        )
+        .file(
+            "src/other/app.ts",
+            "export function AppCard() { return 3; }\n",
+        )
+        .file(
+            "src/index.ts",
+            "import { Card } from './card';\nexport { Card as AppCard };\n",
+        )
+        .file(
+            "src/main.ts",
+            "import { AppCard } from './index';\nexport function main() { return AppCard(); }\n",
+        )
+        .index();
+    assert_eq!(
+        calls_from(project.graph(), "main"),
+        ["function Card (src/card.ts:1)"],
+        "{}",
+        project.graph().report()
+    );
+}

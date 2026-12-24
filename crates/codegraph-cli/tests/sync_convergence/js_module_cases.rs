@@ -1,0 +1,675 @@
+//! The JS-family module cases of the plan's PR-JSMOD1: a component's import
+//! and a scoped package a `tsconfig` path maps (upstream `4f3eaf33` #2528,
+//! `sync-module-importers.test.ts`), a Vue project's `@/` barrel (`986de95c`
+//! #2633), a module read from a `baseUrl` or a rooted path that appears
+//! after its importers (`de3eb71d` #2649, `aa016926` #2740), the nearest
+//! config's `baseUrl` and the order of `paths` edited, and a barrel's
+//! re-exports edited (`041db101` #2526, `951d575e` #2685). `cases.rs`
+//! re-exports them, so `main.rs` registers them in its `matrix!` list like
+//! the rest.
+
+use std::sync::LazyLock;
+
+use codegraph_core::types::Language;
+
+use crate::{Case, Change};
+
+// ----- 4f3eaf33 (#2528) -----------------------------------------------------
+
+const SCOPED_TSCONFIG: &str = "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@acme/common\":[\"./packages/common/src/index.ts\"]}}}";
+
+/// The module a scoped package's `tsconfig` path names appears after the
+/// file importing the package was indexed: the import, which waits under
+/// the package's last segment, links the module's file, and the call
+/// through it the function the module passes on.
+pub fn typescript_scoped_package_module_appears_after_its_importer() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}")
+        .file("tsconfig.json", SCOPED_TSCONFIG)
+        .file(
+            "packages/common/src/debounce.ts",
+            "export function debounce(fn: () => void) { return fn; }\n",
+        )
+        .file(
+            "apps/web/src/search.ts",
+            "import { debounce } from '@acme/common';\nexport const run = debounce(() => {});\n",
+        )
+        .write(
+            "packages/common/src/index.ts",
+            "export * from './debounce';\n",
+        )
+        .edge_after(
+            "file:apps/web/src/search.ts",
+            "imports",
+            "file:packages/common/src/index.ts",
+        )
+        .edge_after(
+            "constant run",
+            "calls",
+            "function debounce @packages/common/src/debounce.ts",
+        )
+}
+
+/// A component's import target appears after the components were indexed:
+/// each component's import links the module's file.
+pub fn component_import_target_appears() -> Case {
+    Case::new(
+        Change::AddImportTarget,
+        &[Language::Vue, Language::Svelte, Language::Astro],
+    )
+    .file("package.json", "{\"name\":\"app\"}")
+    .file(
+        "src/components/Card.vue",
+        "<script setup lang=\"ts\">\nimport { format } from '../lib/util';\nconst title = format('x');\n</script>\n<template><div>{{ title }}</div></template>\n",
+    )
+    .file(
+        "src/components/Badge.svelte",
+        "<script lang=\"ts\">\n  import { format } from '../lib/util';\n  const label = format('y');\n</script>\n<span>{label}</span>\n",
+    )
+    .file(
+        "src/pages/index.astro",
+        "---\nimport { format } from '../lib/util';\nconst heading = format('z');\n---\n<h1>{heading}</h1>\n",
+    )
+    .write(
+        "src/lib/util.ts",
+        "export function format(s: string) { return s; }\n",
+    )
+    .edge_after(
+        "file:src/components/Card.vue",
+        "imports",
+        "file:src/lib/util.ts",
+    )
+    .edge_after(
+        "file:src/components/Badge.svelte",
+        "imports",
+        "file:src/lib/util.ts",
+    )
+    .edge_after(
+        "file:src/pages/index.astro",
+        "imports",
+        "file:src/lib/util.ts",
+    )
+}
+
+/// The upstream `TS` tree of `sync-module-importers.test.ts`: an `index.ts`
+/// re-exporting under the same name and under another, barrels passing it
+/// on in turn (an outer `index.ts`, a module passing one name on, read
+/// through a namespace import), imported from Vue components too (one beside
+/// it, as `.`), and through a scoped package a `tsconfig` path maps to it.
+const MODULE_IMPORTERS: [(&str, &str); 13] = [
+    ("package.json", "{\"name\":\"app\"}"),
+    (
+        "tsconfig.json",
+        "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@app/widgets\":[\"./src/components/index.ts\"]}}}",
+    ),
+    (
+        "src/View.vue",
+        "<script setup lang=\"ts\">\nimport { Button } from './components';\nconst label = Button();\n</script>\n<template><div>{{ label }}</div></template>\n",
+    ),
+    (
+        "src/aliased.ts",
+        "import { Button } from '@app/widgets';\nexport function aliased() { return Button(); }\n",
+    ),
+    (
+        "src/components/Panel.vue",
+        "<script setup lang=\"ts\">\nimport { Button } from '.';\nconst inner = Button();\n</script>\n<template><div>{{ inner }}</div></template>\n",
+    ),
+    (
+        "src/components/Button.ts",
+        "export function Button() { return 1; }\n",
+    ),
+    (
+        "src/components/Icon.ts",
+        "export function BaseIcon() { return 2; }\n",
+    ),
+    (
+        "src/components/index.ts",
+        "export { Button } from './Button';\nexport { BaseIcon as Icon } from './Icon';\n",
+    ),
+    (
+        "src/app.ts",
+        "import { Button, Icon } from './components';\nexport function render() { return [Button(), Icon()]; }\n",
+    ),
+    (
+        "src/ui/index.ts",
+        "export * from '../components';\nexport { Icon as UiIcon } from '../components';\n",
+    ),
+    (
+        "src/page.ts",
+        "import { Button, UiIcon } from './ui';\nexport function page() { return [Button(), UiIcon()]; }\n",
+    ),
+    (
+        "src/kit.ts",
+        "export { Button as KitButton } from './components';\n",
+    ),
+    (
+        "src/screen.ts",
+        "import * as kit from './kit';\nexport function screen() { return kit.KitButton(); }\n",
+    ),
+];
+
+const MODULE_IMPORTERS_BARREL: &str = "src/components/index.ts";
+
+fn module_importers(change: Change, with_barrel: bool) -> Case {
+    let mut case = Case::new(change, &[Language::TypeScript, Language::Vue]);
+    for (path, contents) in MODULE_IMPORTERS {
+        if with_barrel || path != MODULE_IMPORTERS_BARREL {
+            case = case.file(path, contents);
+        }
+    }
+    case
+}
+
+fn module_importers_barrel() -> &'static str {
+    MODULE_IMPORTERS
+        .iter()
+        .find(|(path, _)| *path == MODULE_IMPORTERS_BARREL)
+        .map(|(_, contents)| *contents)
+        .expect("the barrel is in the tree")
+}
+
+/// "when it is deleted": every importer of the barrel, a Vue component's
+/// and the scoped alias's too, converges with a fresh index of the tree
+/// without it.
+pub fn module_importers_of_a_barrel_converge_when_it_is_deleted() -> Case {
+    module_importers(Change::DeleteImportedModule, true)
+        .remove(MODULE_IMPORTERS_BARREL)
+        .edge_before(
+            "file:src/View.vue",
+            "imports",
+            "file:src/components/index.ts",
+        )
+        .edge_before(
+            "file:src/aliased.ts",
+            "imports",
+            "file:src/components/index.ts",
+        )
+        .edge_before(
+            "file:src/ui/index.ts",
+            "imports",
+            "file:src/components/index.ts",
+        )
+}
+
+/// "when it comes back after it was deleted".
+pub fn module_importers_of_a_barrel_converge_when_it_comes_back() -> Case {
+    module_importers(Change::AddImportTarget, true)
+        .remove(MODULE_IMPORTERS_BARREL)
+        .then()
+        .write(MODULE_IMPORTERS_BARREL, module_importers_barrel())
+        .edge_after(
+            "file:src/components/Panel.vue",
+            "imports",
+            "file:src/components/index.ts",
+        )
+        .edge_after(
+            "file:src/aliased.ts",
+            "imports",
+            "file:src/components/index.ts",
+        )
+        .edge_after(
+            "function render",
+            "calls",
+            "function BaseIcon @src/components/Icon.ts",
+        )
+}
+
+/// "when it appears after its importers were bound without it".
+pub fn module_importers_of_a_barrel_converge_when_it_appears() -> Case {
+    module_importers(Change::AddImportTarget, false)
+        .write(MODULE_IMPORTERS_BARREL, module_importers_barrel())
+        .edge_after(
+            "file:src/View.vue",
+            "imports",
+            "file:src/components/index.ts",
+        )
+        .edge_after(
+            "file:src/aliased.ts",
+            "imports",
+            "file:src/components/index.ts",
+        )
+        .edge_after(
+            "function page",
+            "calls",
+            "function BaseIcon @src/components/Icon.ts",
+        )
+        .edge_after(
+            "function screen",
+            "calls",
+            "function Button @src/components/Button.ts",
+        )
+}
+
+// ----- 986de95c (#2633) -----------------------------------------------------
+
+const VUE_BARREL_PACKAGE: &str = "{\"name\":\"app\",\"dependencies\":{\"vue\":\"^3\"}}";
+const VUE_BARREL_TSCONFIG: &str =
+    "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@/*\":[\"src/*\"]}}}";
+const VUE_BARREL: &str = "export const VERSION = 1;\nexport * from './Button';\n";
+
+fn vue_barrel_base(change: Change) -> Case {
+    Case::new(change, &[Language::TypeScript])
+        .file("package.json", VUE_BARREL_PACKAGE)
+        .file("tsconfig.json", VUE_BARREL_TSCONFIG)
+        .file(
+            "src/components/Button.ts",
+            "export function Button() { return 1; }\n",
+        )
+        .file(
+            "src/views/page.ts",
+            "import { Button } from '@/components';\nexport function page() { return Button(); }\n",
+        )
+}
+
+/// "when the barrel is added after its importers": in a Vue project the
+/// import of `@/components` links the barrel's file, which sync follows to
+/// the call through it.
+pub fn vue_project_barrel_is_added_after_its_importers() -> Case {
+    vue_barrel_base(Change::AddImportTarget)
+        .write("src/components/index.ts", VUE_BARREL)
+        .edge_after(
+            "file:src/views/page.ts",
+            "imports",
+            "file:src/components/index.ts",
+        )
+        .edge_after(
+            "function page",
+            "calls",
+            "function Button @src/components/Button.ts",
+        )
+}
+
+/// "when the barrel is deleted".
+pub fn vue_project_barrel_is_deleted() -> Case {
+    vue_barrel_base(Change::DeleteImportedModule)
+        .file("src/components/index.ts", VUE_BARREL)
+        .remove("src/components/index.ts")
+        .edge_before(
+            "file:src/views/page.ts",
+            "imports",
+            "file:src/components/index.ts",
+        )
+}
+
+// ----- de3eb71d (#2649) and aa016926 (#2740) --------------------------------
+
+const BASE_URL_IMPORTERS: [(&str, &str); 6] = [
+    (
+        "package.json",
+        "{\"name\":\"late-app\",\"dependencies\":{\"react\":\"^18\"}}",
+    ),
+    (
+        "jsconfig.json",
+        "{\"compilerOptions\":{\"baseUrl\":\"src\"}}",
+    ),
+    (
+        "src/call.js",
+        "import runIt from 'handlers/run';\nexport function go() { return runIt(); }\n",
+    ),
+    (
+        "src/draw.js",
+        "import { Widget as W } from 'widgets/Widget';\nexport function paint() { return new W(); }\n",
+    ),
+    (
+        "src/read.js",
+        "import { store } from 'state/store';\nexport function read(k) { return store.get(k); }\n",
+    ),
+    (
+        "src/use-config.js",
+        "import config from 'config';\nexport const port = config.port;\n",
+    ),
+];
+
+const BASE_URL_MODULES: [(&str, &str); 4] = [
+    (
+        "src/handlers/run.js",
+        "export default function handle() { return 1; }\n",
+    ),
+    ("src/widgets/Widget.js", "export class Widget {}\n"),
+    (
+        "src/state/store.js",
+        "export const store = { get(k) { return k; } };\n",
+    ),
+    (
+        "src/config.js",
+        "const config = { port: 3000 };\nexport default config;\n",
+    ),
+];
+
+fn base_url_importers(change: Change) -> Case {
+    let mut case = Case::new(change, &[Language::JavaScript]);
+    for (path, contents) in BASE_URL_IMPORTERS {
+        case = case.file(path, contents);
+    }
+    case
+}
+
+/// "matches a fresh index of the same files": the modules the importers
+/// read from `baseUrl` (a default import, an aliased import, a member of a
+/// named import, a one-segment module) appear after them.
+pub fn javascript_modules_read_from_base_url_appear_after_their_importers() -> Case {
+    let mut case = base_url_importers(Change::AddImportTarget);
+    for (path, contents) in BASE_URL_MODULES {
+        case = case.write(path, contents);
+    }
+    case.edge_after(
+        "function go",
+        "calls",
+        "function handle @src/handlers/run.js",
+    )
+    .edge_after(
+        "function paint",
+        "instantiates",
+        "class Widget @src/widgets/Widget.js",
+    )
+    .edge_after("file:src/use-config.js", "imports", "file:src/config.js")
+}
+
+/// "matches a fresh index when an edit gives the module what its importers
+/// import": the modules were placeholders.
+pub fn javascript_modules_read_from_base_url_gain_what_their_importers_import() -> Case {
+    let mut case = base_url_importers(Change::RenameSymbol);
+    for (path, _) in BASE_URL_MODULES {
+        case = case.file(path, "export const placeholder = 1;\n");
+    }
+    for (path, contents) in BASE_URL_MODULES {
+        case = case.write(path, contents);
+    }
+    case.edge_after(
+        "function go",
+        "calls",
+        "function handle @src/handlers/run.js",
+    )
+}
+
+/// "matches a fresh index for rooted imports the app maps through paths".
+pub fn javascript_rooted_modules_appear_after_their_importers() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::JavaScript])
+        .file(
+            "package.json",
+            "{\"name\":\"late-rooted-app\",\"dependencies\":{\"react\":\"^18\"}}",
+        )
+        .file(
+            "html5/tsconfig.json",
+            "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"/*\":[\"*\"]}}}",
+        )
+        .file(
+            "html5/imports/call.js",
+            "import runIt from '/imports/handlers/run';\nexport function go() { return runIt(); }\n",
+        )
+        .file(
+            "html5/imports/draw.js",
+            "import { Widget as W } from '/imports/widgets/Widget';\nexport function paint() { return new W(); }\n",
+        )
+        .write(
+            "html5/imports/handlers/run.js",
+            "export default function handle() { return 1; }\n",
+        )
+        .write("html5/imports/widgets/Widget.js", "export class Widget {}\n")
+        .edge_after(
+            "function go",
+            "calls",
+            "function handle @html5/imports/handlers/run.js",
+        )
+        .edge_after(
+            "function paint",
+            "instantiates",
+            "class Widget @html5/imports/widgets/Widget.js",
+        )
+}
+
+const TWO_FORMATS: [(&str, &str); 4] = [
+    ("package.json", "{\"name\":\"root\"}"),
+    (
+        "app/src/utils/format.js",
+        "export function formatDate(d) {\n  return String(d);\n}\n",
+    ),
+    (
+        "app/lib/utils/format.js",
+        "export function formatDate(d) {\n  return d.toISOString();\n}\n",
+    ),
+    (
+        "app/src/views/page.js",
+        "import { formatDate } from 'utils/format';\nexport function page() { return formatDate(new Date()); }\n",
+    ),
+];
+
+fn two_formats() -> Case {
+    let mut case = Case::new(Change::ControlFile, &[Language::JavaScript]);
+    for (path, contents) in TWO_FORMATS {
+        case = case.file(path, contents);
+    }
+    case
+}
+
+/// The nearest config's `baseUrl` moves from `src` to `lib`: the unchanged
+/// importer now reads `utils/format` from `lib`.
+pub fn javascript_nearest_config_base_url_moves() -> Case {
+    two_formats()
+        .file(
+            "app/jsconfig.json",
+            "{\"compilerOptions\":{\"baseUrl\":\"src\"}}",
+        )
+        .write(
+            "app/jsconfig.json",
+            "{\"compilerOptions\":{\"baseUrl\":\"lib\"}}",
+        )
+        .edge_before(
+            "function page",
+            "calls",
+            "function formatDate @app/src/utils/format.js",
+        )
+        .edge_after(
+            "function page",
+            "calls",
+            "function formatDate @app/lib/utils/format.js",
+        )
+}
+
+/// A `baseUrl`-only config appears beside an importer that read nothing
+/// from one, and the other direction.
+pub fn javascript_base_url_only_config_appears() -> Case {
+    two_formats()
+        .write(
+            "app/jsconfig.json",
+            "{\"compilerOptions\":{\"baseUrl\":\"src\"}}",
+        )
+        .edge_after(
+            "file:app/src/views/page.js",
+            "imports",
+            "file:app/src/utils/format.js",
+        )
+}
+
+/// The other direction: the config goes.
+pub fn javascript_base_url_only_config_goes() -> Case {
+    two_formats()
+        .file(
+            "app/jsconfig.json",
+            "{\"compilerOptions\":{\"baseUrl\":\"src\"}}",
+        )
+        .remove("app/jsconfig.json")
+        .edge_before(
+            "file:app/src/views/page.js",
+            "imports",
+            "file:app/src/utils/format.js",
+        )
+}
+
+const ORDERED_PATHS_A: &str = "{\"compilerOptions\":{\"baseUrl\":\"./src\",\"paths\":{\"@x/*/index\":[\"widgets/*/index\"],\"@x/*\":[\"lib/*\"]}}}";
+const ORDERED_PATHS_B: &str = "{\"compilerOptions\":{\"baseUrl\":\"./src\",\"paths\":{\"@x/*\":[\"lib/*\"],\"@x/*/index\":[\"widgets/*/index\"]}}}";
+
+fn ordered_paths(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}")
+        .file("tsconfig.json", before)
+        .file(
+            "src/widgets/button/index.ts",
+            "export function press(): number { return 1; }\n",
+        )
+        .file(
+            "src/lib/button/index.ts",
+            "export function press(): number { return 2; }\n",
+        )
+        .file(
+            "src/main.ts",
+            "import { press } from '@x/button/index';\nexport function go(): number { return press(); }\n",
+        )
+        .write("tsconfig.json", after)
+}
+
+/// Only the order of two `paths` patterns of one prefix changes: the
+/// unchanged importer follows the one now declared first.
+pub fn typescript_paths_declaration_order_swaps() -> Case {
+    ordered_paths(ORDERED_PATHS_A, ORDERED_PATHS_B)
+        .edge_before(
+            "function go",
+            "calls",
+            "function press @src/widgets/button/index.ts",
+        )
+        .edge_after(
+            "function go",
+            "calls",
+            "function press @src/lib/button/index.ts",
+        )
+}
+
+/// And back.
+pub fn typescript_paths_declaration_order_swaps_back() -> Case {
+    ordered_paths(ORDERED_PATHS_B, ORDERED_PATHS_A)
+        .edge_before(
+            "function go",
+            "calls",
+            "function press @src/lib/button/index.ts",
+        )
+        .edge_after(
+            "function go",
+            "calls",
+            "function press @src/widgets/button/index.ts",
+        )
+}
+
+// ----- 041db101 (#2526) and 951d575e (#2685) --------------------------------
+
+const STAR_BARREL_BEFORE: &str = "export * from './a';\n";
+const STAR_BARREL_AFTER: &str = "export * from './a';\nexport * from './b';\n";
+
+fn star_barrel(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/a.ts", "export function alpha() { return 1; }\n")
+        .file("src/b.ts", "export function beta() { return 2; }\n")
+        .file("src/elsewhere.ts", "export function beta() { return 3; }\n")
+        .file("src/index.ts", before)
+        .file(
+            "src/use.ts",
+            "import { beta } from './index';\nexport function use() { return beta(); }\n",
+        )
+        .write("src/index.ts", after)
+}
+
+/// A barrel gains an `export *` line: the unchanged importer's name binds
+/// through it, and the barrel imports the new module.
+pub fn typescript_barrel_gains_an_export_star_line() -> Case {
+    star_barrel(STAR_BARREL_BEFORE, STAR_BARREL_AFTER)
+        .edge_after("function use", "calls", "function beta @src/b.ts")
+        .edge_after("file:src/index.ts", "imports", "file:src/b.ts")
+}
+
+/// And loses it.
+pub fn typescript_barrel_loses_an_export_star_line() -> Case {
+    star_barrel(STAR_BARREL_AFTER, STAR_BARREL_BEFORE)
+        .edge_before("function use", "calls", "function beta @src/b.ts")
+        .edge_before("file:src/index.ts", "imports", "file:src/b.ts")
+}
+
+fn renamed_forward(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/card.ts", "export function Card() { return 1; }\n")
+        .file("src/b.ts", "export function B() { return 2; }\n")
+        .file("src/c.ts", "export function C() { return 3; }\n")
+        .file("src/index.ts", before)
+        .file(
+            "src/use.ts",
+            "import { B, C } from './index';\nexport function useB() { return B(); }\nexport function useC() { return C(); }\n",
+        )
+        .write("src/index.ts", after)
+}
+
+/// A renamed forward changes from `Card as B` to `Card as C`: `C()` through
+/// the barrel moves to `Card`, `B()` back to its namesake by name.
+pub fn typescript_renamed_forward_changes_its_name() -> Case {
+    renamed_forward(
+        "export { Card as B } from './card';\n",
+        "export { Card as C } from './card';\n",
+    )
+    .edge_before("function useB", "calls", "function Card")
+    .edge_after("function useC", "calls", "function Card")
+    .no_edge_after("function useB", "calls", "function Card")
+}
+
+/// "moves to the module once it appears, as a fresh index has it": a
+/// barrel's `export { Provider } from './context'` binds a namesake by name
+/// while the module is missing, and the module once it is there.
+pub fn typescript_named_reexport_module_appears() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file(
+            "package.json",
+            "{\"name\":\"app\",\"private\":true,\"dependencies\":{\"react\":\"^18\",\"lodash\":\"^4\"}}",
+        )
+        .file(
+            "src/table/context/index.ts",
+            "export { Provider } from './context';\n",
+        )
+        .file("src/grid/context.ts", "export const Provider = 3;\n")
+        .write("src/table/context/context.tsx", "export const Provider = 1;\n")
+        .edge_after(
+            "file:src/table/context/index.ts",
+            "imports",
+            "constant Provider @src/table/context/context.tsx",
+        )
+        .no_edge_after(
+            "file:src/table/context/index.ts",
+            "imports",
+            "constant Provider @src/grid/context.ts",
+        )
+}
+
+/// 501 failed imports in one file whose name ends like the barrel's
+/// folder, more than sync's failed-import retry looks up by one name tail.
+static NOISY_COMPONENTS: LazyLock<String> = LazyLock::new(|| {
+    (0..501)
+        .map(|i| format!("import {{ x{i} }} from 'vendor{i}/components';\n"))
+        .collect()
+});
+
+/// A barrel appears whose folder's name is as common among failed imports
+/// as `components` is in a large project: its importer still binds through
+/// it.
+pub fn typescript_barrel_appears_past_a_noisy_name_tail() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}")
+        .file("src/vendored.ts", NOISY_COMPONENTS.as_str())
+        .file(
+            "src/components/Button.ts",
+            "export function Button() { return 1; }\n",
+        )
+        .file("src/elsewhere/Button.ts", "export function Button() { return 2; }\n")
+        .file(
+            "src/app.ts",
+            "import { Button } from './components';\nexport function render() { return Button(); }\n",
+        )
+        .write(
+            "src/components/index.ts",
+            "export { Button } from './Button';\n",
+        )
+        .edge_after(
+            "function render",
+            "calls",
+            "function Button @src/components/Button.ts",
+        )
+        .edge_after(
+            "file:src/components/index.ts",
+            "imports",
+            "file:src/components/Button.ts",
+        )
+}

@@ -41,6 +41,8 @@ mod scala;
 mod solidity;
 mod swift;
 mod terraform;
+#[cfg(test)]
+mod ts_reexport_tests;
 mod tsx;
 mod typescript;
 

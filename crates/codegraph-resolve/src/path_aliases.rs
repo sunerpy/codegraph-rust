@@ -1287,6 +1287,81 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// upstream `tsconfig-extends-aliases.test.ts` "loads a jsconfig that
+    /// sets only baseUrl (CRA / Vite admin templates)" (`de3eb71d` #2649):
+    /// a `baseUrl` with no `paths` is still a map, with no patterns.
+    #[test]
+    fn a_config_that_sets_only_base_url_loads() {
+        let root = temp_dir("baseurl-only");
+        write_json(
+            root.join("jsconfig.json"),
+            serde_json::json!({ "compilerOptions": { "baseUrl": "src" } }),
+        );
+        let map = load_project_aliases(root.to_str().unwrap()).expect("a baseUrl-only map");
+        assert!(map.patterns.is_empty());
+        assert_eq!(
+            map.base_url,
+            string_path_to_posix(&root.join("src").to_string_lossy())
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// "takes a baseUrl inherited through extends, relative to the file that
+    /// set it".
+    #[test]
+    fn a_base_url_inherited_through_extends_loads_from_the_file_that_set_it() {
+        let root = temp_dir("baseurl-extends");
+        write_json(
+            root.join("config/tsconfig.base.json"),
+            serde_json::json!({ "compilerOptions": { "baseUrl": "../src" } }),
+        );
+        write_json(
+            root.join("tsconfig.json"),
+            serde_json::json!({ "extends": "./config/tsconfig.base.json" }),
+        );
+        let map = load_project_aliases(root.to_str().unwrap()).expect("an inherited baseUrl");
+        assert_eq!(
+            map.base_url,
+            string_path_to_posix(&root.join("src").to_string_lossy())
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `path-alias-overlap.test.ts` "falls through to the next pattern that
+    /// does match" through the loader (G30): both prefixes are `@x/`, so tsc
+    /// tries the patterns in the order the config declares them, whichever
+    /// key sorts first by name.
+    #[test]
+    fn paths_of_one_prefix_keep_the_configs_declaration_order() {
+        let root = temp_dir("overlap-order");
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":"./src","paths":{"@x/*/index":["widgets/*/index"],"@x/*":["lib/*"]}}}"#,
+        )
+        .unwrap();
+        let project = root.to_str().unwrap();
+        let map = load_project_aliases(project).expect("aliases");
+        assert_eq!(
+            apply_aliases("@x/index", &map, project),
+            vec!["src/lib/index"]
+        );
+        assert_eq!(
+            apply_aliases("@x/button/index", &map, project),
+            vec!["src/widgets/button/index"]
+        );
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":"./src","paths":{"@x/*":["lib/*"],"@x/*/index":["widgets/*/index"]}}}"#,
+        )
+        .unwrap();
+        let map = load_project_aliases(project).expect("aliases");
+        assert_eq!(
+            apply_aliases("@x/button/index", &map, project),
+            vec!["src/lib/button/index"]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn alias_types_derive_debug_clone_eq() {
         let m = wildcard_map();
