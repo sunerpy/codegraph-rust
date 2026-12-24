@@ -3,7 +3,7 @@
 //! its tree: the walker dispatches here, as upstream's `extractImport` and
 //! `emitReExportRefs` read the statement (`tree-sitter.ts` at `461a5d87`).
 
-use codegraph_core::types::Language;
+use codegraph_core::types::{Language, NodeKind};
 use tree_sitter::Node;
 
 use crate::walker::child_by_field;
@@ -49,4 +49,22 @@ pub(crate) fn re_exported_names<'t>(node: Node<'t>, source: &str) -> Vec<(String
         }
     }
     out
+}
+
+/// Whether `node` is the import node of a re-export: a JS-family import
+/// whose statement is an `export … from`.
+pub(crate) fn is_re_export_import(node: &codegraph_core::types::Node) -> bool {
+    node.kind == NodeKind::Import
+        && matches!(
+            node.language,
+            Language::TypeScript
+                | Language::Tsx
+                | Language::JavaScript
+                | Language::Jsx
+                | Language::ArkTs
+        )
+        && node
+            .signature
+            .as_deref()
+            .is_some_and(|signature| signature.starts_with("export"))
 }

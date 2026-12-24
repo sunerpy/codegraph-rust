@@ -822,3 +822,50 @@ pub fn typescript_barrel_appears_past_a_noisy_name_tail() -> Case {
             "file:src/components/Button.ts",
         )
 }
+
+/// 501 failed imports in one file of the name a barrel of barrels passes
+/// on, more than sync's retry looks up by one name: the inner barrel
+/// re-points the name, and the importer of the outer barrel follows it
+/// through both, as a fresh index binds it.
+static NOISY_BUTTONS: LazyLock<String> = LazyLock::new(|| {
+    (0..501)
+        .map(|i| format!("import {{ Button as B{i} }} from 'vendor{i}';\n"))
+        .collect()
+});
+
+pub fn typescript_barrel_of_barrels_repoints_a_name_past_a_noisy_name() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}")
+        .file("src/vendored.ts", NOISY_BUTTONS.as_str())
+        .file(
+            "src/components/Button.ts",
+            "export function Button() { return 1; }\n",
+        )
+        .file(
+            "src/components/Other.ts",
+            "export function Button() { return 2; }\n",
+        )
+        .file(
+            "src/components/index.ts",
+            "export { Button } from './Button';\n",
+        )
+        .file("src/ui/index.ts", "export * from '../components';\n")
+        .file(
+            "src/app.ts",
+            "import { Button } from './ui';\nexport function render() { return Button(); }\n",
+        )
+        .write(
+            "src/components/index.ts",
+            "export { Button } from './Other';\n",
+        )
+        .edge_before(
+            "function render",
+            "calls",
+            "function Button @src/components/Button.ts",
+        )
+        .edge_after(
+            "function render",
+            "calls",
+            "function Button @src/components/Other.ts",
+        )
+}

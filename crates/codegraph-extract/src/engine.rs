@@ -608,11 +608,14 @@ fn extract_source_with_settings(
                 language,
             ));
     }
+    // A re-export's import of its module is no symbol of the file's own: a
+    // barrel whose other lines failed to parse has lost what it passes on
+    // (upstream #2526's `reExportImports`).
     if parse_has_error
-        && result
-            .nodes
-            .iter()
-            .all(|node| node.kind == codegraph_core::types::NodeKind::File)
+        && result.nodes.iter().all(|node| {
+            node.kind == codegraph_core::types::NodeKind::File
+                || crate::js_reexports::is_re_export_import(node)
+        })
     {
         result.errors.push(format!(
             "{file_path}: {PARSE_COLLAPSE_WARNING} - the file is indexed but contributes nothing to the graph"

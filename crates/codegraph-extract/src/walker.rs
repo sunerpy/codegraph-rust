@@ -7136,10 +7136,29 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         }
     }
 
-    /// A re-export statement: an `imports` reference for each name it
-    /// passes on, the name its module declares (G22), from the scope it is
-    /// written in.
+    /// A re-export statement: it imports its module as `import … from`
+    /// does, an import node named by the specifier and a reference to the
+    /// module that links the file to the module's file, so a barrel of
+    /// barrels can be followed (upstream #2526); then an `imports`
+    /// reference for each name it passes on, the name its module declares
+    /// (G22), from the scope it is written in.
     fn extract_re_export(&mut self, node: SyntaxNode<'tree>) {
+        if let Some(info) = self.spec.extract_import(node, self.source) {
+            self.create_node(
+                NodeKind::Import,
+                &info.module_name,
+                node,
+                NodeExtra {
+                    signature: Some(info.signature),
+                    ..NodeExtra::default()
+                },
+            );
+            if let Some(parent_id) = self.node_stack.last().cloned()
+                && !info.handled_refs
+            {
+                self.push_ref(&parent_id, &info.module_name, EdgeKind::Imports, node);
+            }
+        }
         let Some(parent_id) = self.node_stack.last().cloned() else {
             return;
         };

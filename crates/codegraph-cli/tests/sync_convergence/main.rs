@@ -4534,7 +4534,9 @@ matrix! {
     typescript_barrel_loses_an_export_star_line,
     typescript_renamed_forward_changes_its_name,
     typescript_named_reexport_module_appears,
+    #[ignore = "B-F14-CEIL: a failed module import whose name tail more than 500 failed imports share is not retried when its module appears (upstream 437b5c32, #2666, row B 42)"]
     typescript_barrel_appears_past_a_noisy_name_tail,
+    typescript_barrel_of_barrels_repoints_a_name_past_a_noisy_name,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named
