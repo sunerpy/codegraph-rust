@@ -19,6 +19,8 @@
 //!
 //! - there is no record, or its scope fingerprint differs from now;
 //! - the index was built through symlinks, or the repository has submodules;
+//! - the repository is a partial clone, where git fetches an object it lacks,
+//!   running programs the repository names;
 //! - git is missing, slow (10 s, until it exits and its output ends), loud
 //!   (64 MiB), or has no HEAD;
 //! - git writes anything on stderr while it walks the work tree (`git status`,
@@ -47,6 +49,13 @@
 //!   JSON folders), or a theme the index records whose markers are all gone:
 //!   a marker's coming or going makes the theme's unchanged JSON templates
 //!   source or not (W4-LIQ-01).
+//!
+//! A full build or full sync in a partial clone, or where git may call changed
+//! bytes clean, records nothing and runs no `git status`, which would run the
+//! clean filters attributes name; one in a repository with submodules records
+//! them without running it. Every git starts through
+//! [`crate::git::git_command`], which turns fsmonitor hooks and lazy fetches
+//! off.
 //!
 //! One change gets past it. A file that became unreadable with its size and
 //! modification time unchanged is a candidate only when git lists its mode
@@ -458,19 +467,55 @@ fn sparse_checkout_stamp(repo: &Repo, config: &BTreeMap<String, String>) -> Opti
     Some(hash_content(&stamp.to_string()))
 }
 
+/// Whether a lowercased config value is true, as git reads a boolean.
+fn truthy(value: &str) -> bool {
+    value.is_empty() || matches!(value, "true" | "yes" | "on" | "1")
+}
+
+/// Whether git may fetch an object the repository lacks, running programs
+/// the repository names (the remote's upload-pack program, an ssh command):
+/// a partial clone, which `extensions.partialClone` (any value) or a true
+/// `remote.<name>.promisor` makes. Git 2.45 and later fetch nothing under
+/// `GIT_NO_LAZY_FETCH`, which [`crate::git::git_command`] sets; older git
+/// does, so no command that reads objects runs here.
+fn lazy_fetch_possible(config: &BTreeMap<String, String>) -> bool {
+    config.iter().any(|(key, value)| {
+        key == "extensions.partialclone"
+            || (key.starts_with("remote.") && key.ends_with(".promisor") && truthy(value))
+    })
+}
+
 /// Whether git compares content after a conversion, or matches names in a
 /// way, that can make it call a path clean although its bytes (or its exact
 /// name) differ from what was indexed: `core.autocrlf`, any gitattributes
 /// source (`text`, `eol`, `filter` such as LFS, `ident`, encodings), a
-/// case-insensitive or Unicode-precomposing name match. `None` when git fails.
-fn conversion_risk(root: &Path, repo: &Repo, config: &BTreeMap<String, String>) -> Option<bool> {
+/// case-insensitive or Unicode-precomposing name match. A filter is also a
+/// program the repository names, which `git status` runs, so a full build
+/// that finds any of these runs no `git status` either. `None` when git
+/// fails.
+///
+/// The attributes git reads come from the system, global and
+/// `info/attributes` files, `attr.tree` (any value: git 2.43 and later read
+/// the attributes from that tree), and every `.gitattributes` in the work
+/// tree, ignored or not, in a folder that holds a tracked file or one below
+/// it. A tracked path whose name is not UTF-8 counts too, as its folder
+/// cannot be named here ([`IndexFlags::lossy_paths`]).
+fn conversion_risk(
+    root: &Path,
+    repo: &Repo,
+    config: &BTreeMap<String, String>,
+    flags: &IndexFlags,
+) -> Option<bool> {
+    if flags.lossy_paths {
+        return Some(true);
+    }
     for (key, value) in config {
-        let truthy = value.is_empty() || matches!(value.as_str(), "true" | "yes" | "on" | "1");
         let falsy = matches!(value.as_str(), "false" | "no" | "off" | "0");
         let risky = match key.as_str() {
             "core.autocrlf" => !falsy,
-            "core.ignorecase" | "core.precomposeunicode" => truthy,
+            "core.ignorecase" | "core.precomposeunicode" => truthy(value),
             "core.attributesfile" => !value.is_empty(),
+            "attr.tree" => true,
             _ => false,
         };
         if risky {
@@ -504,7 +549,28 @@ fn conversion_risk(root: &Path, repo: &Repo, config: &BTreeMap<String, String>) 
             ":(glob)**/.gitattributes",
         ],
     )?;
-    Some(nul_fields(&attributes).next().is_some())
+    if nul_fields(&attributes).next().is_some() {
+        return Some(true);
+    }
+    // The query leaves out what git ignores, but `git status` reads an
+    // ignored `.gitattributes` beside a tracked file it compares; one in a
+    // folder with nothing tracked (a package's own, under `node_modules/`)
+    // applies to nothing git compares.
+    let top = Path::new(&repo.toplevel);
+    Some(flags.dirs.iter().any(|dir| {
+        let file = dir
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .fold(top.to_path_buf(), |path, segment| path.join(segment))
+            .join(".gitattributes");
+        match fs::symlink_metadata(file) {
+            Ok(_) => true,
+            Err(error) => !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ),
+        }
+    }))
 }
 
 /// Whether a `.gitattributes` sits in a directory between the work-tree root
@@ -541,11 +607,20 @@ fn attributes_file_applies(root: &Path, var: &str) -> bool {
 
 /// What the index file says that `git status` cannot: a gitlink (submodule),
 /// or an entry marked `assume-unchanged` or `skip-worktree`, whose working-tree
-/// changes git hides.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// changes git hides; and where git reads attributes from for the entries
+/// under the project.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct IndexFlags {
     submodules: bool,
     hidden_changes: bool,
+    /// The folder of every entry under the project and each folder above it,
+    /// relative to the work-tree root with `/`, which is `""`: where a
+    /// `.gitattributes` applies to an entry.
+    dirs: BTreeSet<String>,
+    /// Whether an entry's name is not UTF-8: read with replacement characters
+    /// it names another folder, so [`IndexFlags::dirs`] misses its own. Only
+    /// Unix has such names; git on Windows writes UTF-8.
+    lossy_paths: bool,
 }
 
 fn index_flags(root: &Path, repo: &Repo) -> Option<IndexFlags> {
@@ -553,17 +628,41 @@ fn index_flags(root: &Path, repo: &Repo) -> Option<IndexFlags> {
         root,
         &["ls-files", "-s", "-v", "-z", "--full-name", "--", "."],
     )?;
+    parse_index_flags(&out, Path::new(&repo.toplevel).join(".gitmodules").exists())
+}
+
+/// [`IndexFlags`] from the output of `git ls-files -s -v -z --full-name`,
+/// with `gitmodules` saying whether the work tree has a `.gitmodules`.
+fn parse_index_flags(out: &[u8], gitmodules: bool) -> Option<IndexFlags> {
     let mut flags = IndexFlags {
-        submodules: Path::new(&repo.toplevel).join(".gitmodules").exists(),
-        hidden_changes: false,
+        submodules: gitmodules,
+        ..IndexFlags::default()
     };
-    for entry in nul_fields(&out) {
+    for field in out
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty())
+    {
+        let exact = std::str::from_utf8(field).is_ok();
+        flags.lossy_paths |= !exact;
+        let entry = String::from_utf8_lossy(field);
         // `<tag> <mode> <object> <stage>\t<path>`.
         let mut fields = entry.split(' ');
         let tag = fields.next()?;
         let mode = fields.next()?;
         flags.submodules |= mode == "160000";
         flags.hidden_changes |= tag == "S" || tag.chars().all(|c| c.is_ascii_lowercase());
+        let (_, path) = entry.split_once('\t')?;
+        if exact {
+            let mut below = path;
+            while let Some((dir, _)) = below.rsplit_once('/') {
+                // Its own folders above are in already.
+                if !flags.dirs.insert(dir.to_string()) {
+                    break;
+                }
+                below = dir;
+            }
+            flags.dirs.insert(String::new());
+        }
     }
     Some(flags)
 }
@@ -654,11 +753,28 @@ impl GitIndexCapture {
     pub fn begin(root: &Path, options: &ExtractOptions) -> Option<Self> {
         let scope = scope_fingerprint(root, options);
         let repo = Repo::read(root)?;
+        let config = effective_config(root)?;
+        // `git status` and `git ls-tree` read objects, which a partial clone
+        // may fetch; `git status` runs the clean filters attributes name.
+        // The fast path declines in both cases, so no record is lost.
+        if lazy_fetch_possible(&config) {
+            return None;
+        }
+        let flags = index_flags(root, &repo)?;
+        if !flags.submodules && conversion_risk(root, &repo, &config, &flags) != Some(false) {
+            return None;
+        }
         // Read before the scan, so a checkout that changes shape while the
         // build runs leaves a record the fast path declines.
-        let sparse = sparse_checkout_stamp(&repo, &effective_config(root)?)?;
-        let status = status_paths(root, &repo)?;
-        let flags = index_flags(root, &repo)?;
+        let sparse = sparse_checkout_stamp(&repo, &config)?;
+        // With `--ignore-submodules=none`, `git status` runs `git status` in
+        // each submodule, its filters included; a record with submodules is
+        // one the fast path declines, so it needs no status.
+        let status = if flags.submodules {
+            BTreeSet::new()
+        } else {
+            status_paths(root, &repo)?
+        };
         let tracked = head_tree_paths(root, &repo)?;
         let capture = Self {
             repo,
@@ -674,7 +790,9 @@ impl GitIndexCapture {
     }
 
     /// Write the record after every row is written. A scope that changed
-    /// while the build ran, or any git failure, removes the record instead.
+    /// while the build ran, a submodule, a partial clone or a conversion risk
+    /// that appeared meanwhile (whose programs `git status` could run), or
+    /// any git failure, removes the record instead.
     pub fn record(
         self,
         store: &Store,
@@ -683,9 +801,15 @@ impl GitIndexCapture {
         links_followed: bool,
     ) -> Result<()> {
         test_hooks::before_git_record(root);
-        let after = (scope_fingerprint(root, options) == self.scope)
-            .then(|| status_paths(root, &self.repo))
-            .flatten();
+        let after = if scope_fingerprint(root, options) != self.scope {
+            None
+        } else if self.submodules {
+            Some(BTreeSet::new())
+        } else {
+            self.still_safe(root)
+                .then(|| status_paths(root, &self.repo))
+                .flatten()
+        };
         let Some(after) = after else {
             store.delete_project_metadata(GIT_PENDING_KEY)?;
             return Ok(());
@@ -732,6 +856,20 @@ impl GitIndexCapture {
         };
         store.set_project_metadata(GIT_PENDING_KEY, &serde_json::to_string(&record)?)?;
         Ok(())
+    }
+
+    /// Whether `git status` may run again as [`GitIndexCapture::begin`] let
+    /// it: still no submodule, partial clone or conversion risk.
+    fn still_safe(&self, root: &Path) -> bool {
+        let Some(config) = effective_config(root) else {
+            return false;
+        };
+        if lazy_fetch_possible(&config) {
+            return false;
+        }
+        index_flags(root, &self.repo).is_some_and(|flags| {
+            !flags.submodules && conversion_risk(root, &self.repo, &config, &flags) == Some(false)
+        })
     }
 }
 
@@ -795,6 +933,13 @@ pub(crate) fn git_fast_pending(
     if !repo.prefix.is_empty() && project_folder_ignored(root) != Some(false) {
         return Ok(None);
     }
+    // Before `cat-file`, which fetches a commit a partial clone lacks.
+    let Some(config) = effective_config(root) else {
+        return Ok(None);
+    };
+    if lazy_fetch_possible(&config) {
+        return Ok(None);
+    }
     let exists = format!("{}^{{commit}}", record.commit);
     if git(root, &["cat-file", "-e", &exists]).is_none() {
         return Ok(None);
@@ -805,10 +950,7 @@ pub(crate) fn git_fast_pending(
     if flags.submodules || flags.hidden_changes {
         return Ok(None);
     }
-    let Some(config) = effective_config(root) else {
-        return Ok(None);
-    };
-    if conversion_risk(root, &repo, &config) != Some(false)
+    if conversion_risk(root, &repo, &config, &flags) != Some(false)
         || sparse_checkout_stamp(&repo, &config).as_deref() != Some(record.sparse.as_str())
     {
         return Ok(None);
@@ -1084,8 +1226,10 @@ mod tests {
             sparse_checkout: dir.join("dot-git").join("info").join("sparse-checkout"),
         };
         test_hooks::set_git_program(Some(fake_git(&dir, &system)));
-        let risk =
-            || effective_config(&dir).and_then(|config| conversion_risk(&dir, &repo, &config));
+        let risk = || {
+            effective_config(&dir)
+                .and_then(|config| conversion_risk(&dir, &repo, &config, &IndexFlags::default()))
+        };
         let without = risk();
         fs::write(&system, "* text=auto\n").unwrap();
         let with = risk();
@@ -1123,5 +1267,72 @@ mod tests {
             });
         assert_eq!(fingerprint, absent);
         fs::remove_dir_all(&root).ok();
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn config(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_partial_clone_or_a_promisor_remote_may_fetch() {
+        assert!(!lazy_fetch_possible(&config(&[])));
+        assert!(!lazy_fetch_possible(&config(&[
+            ("remote.origin.url", "/x"),
+            ("core.repositoryformatversion", "1"),
+        ])));
+        for value in ["origin", ""] {
+            assert!(lazy_fetch_possible(&config(&[(
+                "extensions.partialclone",
+                value
+            )])));
+        }
+        for value in ["", "true", "yes", "on", "1"] {
+            assert!(
+                lazy_fetch_possible(&config(&[("remote.a.b.promisor", value)])),
+                "{value:?}"
+            );
+        }
+        for value in ["false", "no", "off", "0"] {
+            assert!(
+                !lazy_fetch_possible(&config(&[("remote.origin.promisor", value)])),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_index_flags_name_every_folder_above_an_entry() {
+        let out = b"H 100644 aa 0\tsrc/deep/a.ts\0H 100644 bb 0\tsrc/b.ts\0H 100644 cc 0\ttop.ts\0";
+        let flags = parse_index_flags(out, false).unwrap();
+        assert_eq!(
+            flags.dirs.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["", "src", "src/deep"]
+        );
+        assert!(!flags.lossy_paths && !flags.submodules && !flags.hidden_changes);
+
+        let flags = parse_index_flags(b"", false).unwrap();
+        assert!(flags.dirs.is_empty(), "no entry, no folder");
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_is_lossy_and_names_no_folder() {
+        let out = b"H 100644 aa 0\td\xff/x.ts\0H 160000 bb 0\tsub\0S 100644 cc 0\tok/y.ts\0";
+        let flags = parse_index_flags(out, false).unwrap();
+        assert!(flags.lossy_paths);
+        assert!(flags.submodules, "the gitlink still counts");
+        assert!(flags.hidden_changes, "the skip-worktree entry still counts");
+        assert_eq!(
+            flags.dirs.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["", "ok"]
+        );
+        assert!(parse_index_flags(b"", true).unwrap().submodules);
     }
 }
