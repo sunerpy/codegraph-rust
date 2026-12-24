@@ -7522,8 +7522,9 @@ pub(crate) fn occurrences<'t>(text: &'t str, needle: &'t str) -> impl Iterator<I
 }
 
 /// Whether `c` is a word character as the `regex` crate's Unicode `\w` and
-/// `\b` read one.
-fn is_regex_word_char(c: char) -> bool {
+/// `\b` read one. Shared with the sync's C/C++ lanes, which split a text
+/// into words by it.
+pub fn is_regex_word_char(c: char) -> bool {
     if c.is_ascii() {
         return c.is_ascii_alphanumeric() || c == '_';
     }

@@ -303,27 +303,136 @@ fn base_name(written: &str) -> String {
         .to_string()
 }
 
-/// Each identifier token of `text`, `[A-Za-z_][A-Za-z0-9_]*`.
-pub(crate) fn identifiers(text: &str) -> impl Iterator<Item = &str> {
-    let bytes = text.as_bytes();
+/// Whether `byte` is one of an ASCII name's (`[A-Za-z0-9_]`).
+fn is_ascii_name(byte: u8) -> bool {
+    byte == b'_' || byte.is_ascii_alphanumeric()
+}
+
+/// The length of the word character starting at byte `at` of `text`, when
+/// one does: a word character as the resolver's `\w` reads one
+/// ([`codegraph_resolve::name_matcher::is_regex_word_char`]). An ASCII byte
+/// is read as such; a character outside ASCII is decoded only there, and a
+/// byte inside one starts none.
+fn word_char_at(text: &str, at: usize) -> Option<usize> {
+    let byte = *text.as_bytes().get(at)?;
+    if byte.is_ascii() {
+        return is_ascii_name(byte).then_some(1);
+    }
+    let c = text.get(at..)?.chars().next()?;
+    codegraph_resolve::name_matcher::is_regex_word_char(c).then(|| c.len_utf8())
+}
+
+/// [`word_char_at`] of the character ending at byte `end` of `text`.
+fn word_char_before(text: &str, end: usize) -> Option<usize> {
+    let byte = *text.as_bytes().get(end.checked_sub(1)?)?;
+    if byte.is_ascii() {
+        return is_ascii_name(byte).then_some(1);
+    }
+    let c = text.get(..end)?.chars().next_back()?;
+    codegraph_resolve::name_matcher::is_regex_word_char(c).then(|| c.len_utf8())
+}
+
+/// How a scan reads the names a text writes: as the resolver's Unicode
+/// `\w` does ([`word_char_at`]), or by ASCII bytes (`[A-Za-z0-9_]`), as its
+/// ASCII readers do (the range-`for` type's `[A-Za-z_][0-9A-Za-z_:]*`, a
+/// using-directive's plain names). The two read an ASCII text alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Words,
+    Ascii,
+}
+
+/// The length of the name character ending at byte `end` of `text`, as
+/// `reading` reads one.
+fn name_char_before(text: &str, end: usize, reading: Reading) -> Option<usize> {
+    match reading {
+        Reading::Words => word_char_before(text, end),
+        Reading::Ascii => {
+            let byte = *text.as_bytes().get(end.checked_sub(1)?)?;
+            is_ascii_name(byte).then_some(1)
+        }
+    }
+}
+
+/// Where the name that ends at byte `end` of `text` starts, as `reading`
+/// reads it.
+fn name_start_before(text: &str, mut end: usize, reading: Reading) -> usize {
+    while let Some(len) = name_char_before(text, end, reading) {
+        end -= len;
+    }
+    end
+}
+
+/// Each run of word characters of `text` ([`word_char_at`]), as `(start,
+/// end, whether it is all ASCII)`.
+fn word_runs(text: &str) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
     let mut at = 0usize;
     std::iter::from_fn(move || {
-        while at < bytes.len() {
-            let start = at;
-            if bytes[at] == b'_' || bytes[at].is_ascii_alphabetic() {
+        while at < text.len() {
+            let Some(len) = word_char_at(text, at) else {
                 at += 1;
-                while at < bytes.len() && (bytes[at] == b'_' || bytes[at].is_ascii_alphanumeric()) {
-                    at += 1;
-                }
-                // A token right after a digit run (`0x1F`) is not one.
-                if start > 0 && bytes[start - 1].is_ascii_digit() {
-                    continue;
-                }
-                return Some(&text[start..at]);
+                continue;
+            };
+            let start = at;
+            let mut ascii = len == 1;
+            at += len;
+            while let Some(len) = word_char_at(text, at) {
+                ascii &= len == 1;
+                at += len;
             }
-            at += 1;
+            return Some((start, at, ascii));
         }
         None
+    })
+}
+
+/// Each word of `text` as the resolver's `\w` reads one: a run of word
+/// characters ([`word_char_at`]), any character outside it parting two
+/// (`·`, a no-break space), but one starting with an ASCII digit (`0x1F`),
+/// which no name is. A reference name's segments are these.
+pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
+    word_runs(text)
+        .filter(|&(start, _, _)| !text.as_bytes()[start].is_ascii_digit())
+        .map(|(start, end, _)| &text[start..end])
+}
+
+/// Every name the resolver may read in `text`: each of its words
+/// ([`words`]), and in a word holding a character outside ASCII, each run
+/// of ASCII name bytes not starting with a digit (`Gr` and `e` of `Größe`),
+/// which a reading by ASCII bytes takes for a name
+/// (`[A-Za-z_][A-Za-z0-9_]*`). In order of where they start, a word before
+/// the runs in it. On an ASCII text, just its words.
+pub(crate) fn identifiers(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut runs = word_runs(text);
+    // The ASCII runs left to read in a word outside ASCII: `(at, end)`.
+    let mut inner: Option<(usize, usize)> = None;
+    std::iter::from_fn(move || {
+        loop {
+            if let Some((at, end)) = &mut inner {
+                while *at < *end {
+                    if !is_ascii_name(bytes[*at]) {
+                        *at += 1;
+                        continue;
+                    }
+                    let start = *at;
+                    while *at < *end && is_ascii_name(bytes[*at]) {
+                        *at += 1;
+                    }
+                    if !bytes[start].is_ascii_digit() {
+                        return Some(&text[start..*at]);
+                    }
+                }
+                inner = None;
+            }
+            let (start, end, ascii) = runs.next()?;
+            if !ascii {
+                inner = Some((start, end));
+            }
+            if !bytes[start].is_ascii_digit() {
+                return Some(&text[start..end]);
+            }
+        }
     })
 }
 
@@ -2517,6 +2626,8 @@ impl Seeds {
         } else {
             texts.iter().map(|text| text.text).collect()
         };
+        // Whether each view is ASCII, where every reading of a name is one.
+        let ascii: Vec<bool> = views.iter().map(|view| view.is_ascii()).collect();
         let text_nodes: Vec<&[codegraph_store::queries::NodeNamesSpan]> = paths
             .iter()
             .map(|path| nodes.get(*path).map_or(&[][..], Vec::as_slice))
@@ -2550,6 +2661,7 @@ impl Seeds {
                 name,
                 lookups,
                 &views,
+                &ascii,
                 &offsets,
                 &text_nodes,
                 &usings,
@@ -2696,12 +2808,13 @@ fn writes_seed_through(
             }
         }
     };
-    // The name past a `::` at `at`, when it is none of the members.
+    // The name past a `::` at `at`, when it is none of the members: the
+    // word there, outside ASCII too.
     let past_no_member = |at: usize| {
         let start = skip(at + 2);
         let mut end = start;
-        while end < bytes.len() && (bytes[end] == b'_' || bytes[end].is_ascii_alphanumeric()) {
-            end += 1;
+        while let Some(len) = word_char_at(text, end) {
+            end += len;
         }
         let past = &text[start..end];
         !past.is_empty()
@@ -3305,6 +3418,7 @@ fn name_may_change_file<'u>(
     name: &str,
     lookups: &Lookups,
     texts: &[&str],
+    ascii: &[bool],
     offsets: &[&[usize]],
     nodes: &[&[codegraph_store::queries::NodeNamesSpan]],
     usings: &dyn Fn(usize) -> &'u UsingReading,
@@ -3368,9 +3482,9 @@ fn name_may_change_file<'u>(
         }
     }
     let mut firsts: BTreeSet<&str> = BTreeSet::new();
-    for (text, offsets) in texts.iter().zip(offsets) {
+    for ((text, offsets), &ascii) in texts.iter().zip(offsets).zip(ascii) {
         step!(offsets.len());
-        match qualified_writing(text, offsets) {
+        match qualified_firsts(text, offsets, ascii) {
             Some(written) => firsts.extend(written),
             None => return true,
         }
@@ -3746,8 +3860,17 @@ fn skip_code_space(bytes: &[u8], ends: &CommentEnds<'_>, mut at: usize) -> usize
 /// one did, whose first segments are in already: it takes that one's
 /// reading, so writings that qualify each other are read back once.
 fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'t str>> {
+    qualified_writing_by(text, offsets, Reading::Words)
+}
+
+/// [`qualified_writing`] with each segment's name read as `reading` reads
+/// it.
+fn qualified_writing_by<'t>(
+    text: &'t str,
+    offsets: &[usize],
+    reading: Reading,
+) -> Option<BTreeSet<&'t str>> {
     let bytes = text.as_bytes();
-    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
     let back = |at: usize| back_space(text, at);
     let mut firsts = BTreeSet::new();
     // A block comment ending right before may hide a `::`.
@@ -3783,7 +3906,7 @@ fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'
             if comment_ends(before) || (before > 0 && bytes[before - 1] == b'>') {
                 return None;
             }
-            let named = before > 0 && is_name(bytes[before - 1]);
+            let named = name_char_before(text, before, reading).is_some();
             let spaced_left = before != cursor - 2;
             let stops = !named || spaced_left || cursor != right;
             adds.get_or_insert(stops);
@@ -3800,10 +3923,7 @@ fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'
                     break;
                 }
             }
-            let mut start = before;
-            while start > 0 && is_name(bytes[start - 1]) {
-                start -= 1;
-            }
+            let start = name_start_before(text, before, reading);
             first = Some(&text[start..before]);
             if let Some(&adds_there) = reached.get(&start) {
                 step!(before - start);
@@ -3819,6 +3939,28 @@ fn qualified_writing<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'
         }
         firsts.extend(first);
         reached.insert(at, adds.unwrap_or(true));
+    }
+    Some(firsts)
+}
+
+/// The first segments of `text`'s qualified writings at `offsets` for
+/// every way the resolver reads a qualifier ([`qualified_writing`]): its
+/// words, and on a text holding a byte outside ASCII (`ascii` false) its
+/// ASCII runs too ([`Reading::Ascii`], `e` of `Größe::Slice`); `None` (any)
+/// where one reads by its own writing, or a first segment starts outside
+/// ASCII, which the declarator pattern's `[A-Za-z_][\w:]*` reads from its
+/// first ASCII name character on, or not at all.
+fn qualified_firsts<'t>(
+    text: &'t str,
+    offsets: &[usize],
+    ascii: bool,
+) -> Option<BTreeSet<&'t str>> {
+    let mut firsts = qualified_writing(text, offsets)?;
+    if firsts.iter().any(|first| !first.as_bytes()[0].is_ascii()) {
+        return None;
+    }
+    if !ascii {
+        firsts.extend(qualified_writing_by(text, offsets, Reading::Ascii)?);
     }
     Some(firsts)
 }
@@ -6385,8 +6527,9 @@ fn site_may_change(
                 })
             })
     };
+    // A reference name's segments are whole identifiers: its words.
     if let Some(spelled) = constructor_spelling(reference_name) {
-        let segments: Vec<&str> = identifiers(spelled).collect();
+        let segments: Vec<&str> = words(spelled).collect();
         let Some((name, qualifiers)) = segments.split_last() else {
             return false;
         };
@@ -6405,7 +6548,7 @@ fn site_may_change(
                 })
             });
     }
-    let words: Vec<&str> = identifiers(reference_name).collect();
+    let words: Vec<&str> = words(reference_name).collect();
     let Some((last, heads)) = words.split_last() else {
         return false;
     };
@@ -7635,14 +7778,20 @@ fn gained_method_sites(
 /// (`[A-Za-z_][\w:]*`). [`written_path`] reads past white space too, as a
 /// range-`for`'s type and the extracted references are read.
 fn contiguous_path(line: &str, start: usize, end: usize) -> String {
+    contiguous_path_by(line, start, end, Reading::Words)
+}
+
+/// [`contiguous_path`] with each qualifier's name read as `reading` reads
+/// it: by ASCII bytes, as the range-`for` type's `[A-Za-z_][0-9A-Za-z_:]*`
+/// reads a qualifier (`e::Iterator` of `Größe::Iterator`).
+fn contiguous_path_by(line: &str, start: usize, end: usize, reading: Reading) -> String {
     let bytes = line.as_bytes();
-    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
     let mut begin = start;
-    while begin >= 3 && &bytes[begin - 2..begin] == b"::" && is_name(bytes[begin - 3]) {
-        begin -= 2;
-        while begin > 0 && is_name(bytes[begin - 1]) {
-            begin -= 1;
-        }
+    while begin >= 3
+        && &bytes[begin - 2..begin] == b"::"
+        && name_char_before(line, begin - 2, reading).is_some()
+    {
+        begin = name_start_before(line, begin - 2, reading);
     }
     line[begin..end].to_string()
 }
@@ -7670,8 +7819,18 @@ fn written_path(
     end: usize,
     budget: usize,
 ) -> (Option<Vec<String>>, usize) {
+    written_path_by(line, start, end, budget, Reading::Words)
+}
+
+/// [`written_path`] with each qualifier's name read as `reading` reads it.
+fn written_path_by(
+    line: &str,
+    start: usize,
+    end: usize,
+    budget: usize,
+    reading: Reading,
+) -> (Option<Vec<String>>, usize) {
     let bytes = line.as_bytes();
-    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
     // The names and `::`s read back, the name first, and their bytes.
     let mut tokens: Vec<&str> = vec![&line[start..end]];
     let mut spelled = end - start;
@@ -7689,7 +7848,7 @@ fn written_path(
         }
         let mut before = back_space(line, at - 2);
         took += at - before;
-        if before > 0 && is_name(bytes[before - 1]) {
+        if name_char_before(line, before, reading).is_some() {
             tokens.push("::");
             spelled += 2;
             if before != at - 2 {
@@ -7700,9 +7859,7 @@ fn written_path(
                 paths.push(spell(&tokens));
             }
             let name_end = before;
-            while before > 0 && is_name(bytes[before - 1]) {
-                before -= 1;
-            }
+            before = name_start_before(line, before, reading);
             took += name_end - before;
             if took > budget {
                 return (None, took);
@@ -7740,6 +7897,9 @@ fn seeds_written(line: &str, words: &[&str], seeds: &Seeds, local: &HashSet<&str
     let mut written = Readings::default();
     let mut sequences = SequenceArguments::new(line);
     let mut budget = COPY_BUDGET * line.len();
+    // On a line holding a byte outside ASCII the readings of a qualifier
+    // may differ: each is a path ([`Reading`]).
+    let ascii = line.is_ascii();
     for word in words {
         if local.contains(word) || seeds.open.contains(word) {
             written.any = true;
@@ -7756,8 +7916,32 @@ fn seeds_written(line: &str, words: &[&str], seeds: &Seeds, local: &HashSet<&str
                     let contiguous = contiguous_path(line, start, start + word.len());
                     step!(contiguous.len());
                     budget = budget.saturating_sub(contiguous.len());
+                    // The declarator pattern's `[A-Za-z_][\w:]*` reads a path
+                    // starting outside ASCII from its first ASCII name
+                    // character on, or not at all: any.
+                    written.any |= !contiguous.as_bytes()[0].is_ascii();
                     written.written.insert(contiguous);
                     written.written.extend(paths);
+                    if !ascii {
+                        let (paths, took) = written_path_by(
+                            line,
+                            start,
+                            start + word.len(),
+                            budget,
+                            Reading::Ascii,
+                        );
+                        step!(took);
+                        budget = budget.saturating_sub(took);
+                        match paths {
+                            Some(paths) => written.written.extend(paths),
+                            None => written.any = true,
+                        }
+                        let contiguous =
+                            contiguous_path_by(line, start, start + word.len(), Reading::Ascii);
+                        step!(contiguous.len());
+                        budget = budget.saturating_sub(contiguous.len());
+                        written.written.insert(contiguous);
+                    }
                 }
                 None => written.any = true,
             }
@@ -9543,7 +9727,9 @@ pub(crate) mod tests {
             let resolver_code = &read.resolver_code(&["Iterator"], &seeds.open).text;
             for view in [line.as_str(), resolver_code.as_str()] {
                 let offsets: Vec<usize> = name_offsets(view, "Iterator").collect();
-                let firsts = qualified_writing(view, &offsets);
+                // As the file-level test reads them, every reading of a
+                // qualifier outside ASCII among them.
+                let firsts = qualified_firsts(view, &offsets, view.is_ascii());
                 if segments.len() >= 2 && segments[segments.len() - 2] == "inner" {
                     assert!(
                         writes_namespace_path(view, "inner", "Iterator").path,
@@ -10138,9 +10324,12 @@ pub(crate) mod tests {
 
     /// [`qualified_writing`] as it read each writing back on its own: the
     /// account its taking an earlier writing's reading is held to.
-    fn qualified_writing_alone<'t>(text: &'t str, offsets: &[usize]) -> Option<BTreeSet<&'t str>> {
+    fn qualified_writing_alone<'t>(
+        text: &'t str,
+        offsets: &[usize],
+        reading: Reading,
+    ) -> Option<BTreeSet<&'t str>> {
         let bytes = text.as_bytes();
-        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
         let back = |at: usize| back_space(text, at);
         let mut firsts = BTreeSet::new();
         // A block comment ending right before may hide a `::`.
@@ -10167,7 +10356,7 @@ pub(crate) mod tests {
                 if comment_ends(before) || (before > 0 && bytes[before - 1] == b'>') {
                     return None;
                 }
-                let named = before > 0 && is_name(bytes[before - 1]);
+                let named = name_char_before(text, before, reading).is_some();
                 let spaced_left = before != cursor - 2;
                 if !named || spaced_left || cursor != right {
                     match first {
@@ -10182,10 +10371,7 @@ pub(crate) mod tests {
                         break;
                     }
                 }
-                let mut start = before;
-                while start > 0 && is_name(bytes[start - 1]) {
-                    start -= 1;
-                }
+                let start = name_start_before(text, before, reading);
                 first = Some(&text[start..before]);
                 right = start;
                 cursor = back(start);
@@ -10208,8 +10394,13 @@ pub(crate) mod tests {
         for _ in 0..DIFFERENTIAL_CASES {
             let text = texts.text(&code, &[], 24);
             let offsets: Vec<usize> = name_offsets(&text, "Slice").collect();
-            let alone = qualified_writing_alone(&text, &offsets);
+            let alone = qualified_writing_alone(&text, &offsets, Reading::Words);
             assert_eq!(qualified_writing(&text, &offsets), alone, "{text:?}");
+            assert_eq!(
+                qualified_writing_by(&text, &offsets, Reading::Ascii),
+                qualified_writing_alone(&text, &offsets, Reading::Ascii),
+                "{text:?}"
+            );
             read += usize::from(alone.as_ref().is_some_and(|firsts| !firsts.is_empty()));
             // A writing a seed qualifies, which reaches the seed's.
             chained += usize::from(
@@ -10480,9 +10671,13 @@ pub(crate) mod tests {
 
     /// [`written_path`] as it spelled each path from the line's text: the
     /// account its spelling from the names read back is held to.
-    fn written_path_alone(line: &str, start: usize, end: usize) -> Option<Vec<String>> {
+    fn written_path_alone(
+        line: &str,
+        start: usize,
+        end: usize,
+        reading: Reading,
+    ) -> Option<Vec<String>> {
         let bytes = line.as_bytes();
-        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
         let spelled = |begin: usize| line[begin..end].split_whitespace().collect::<String>();
         let mut paths = Vec::new();
         let mut begin = start;
@@ -10491,15 +10686,12 @@ pub(crate) mod tests {
             if at < 2 || &bytes[at - 2..at] != b"::" {
                 break;
             }
-            let mut before = back_space(line, at - 2);
-            if before > 0 && is_name(bytes[before - 1]) {
+            let before = back_space(line, at - 2);
+            if name_char_before(line, before, reading).is_some() {
                 if before != at - 2 {
                     paths.push(spelled(at - 2));
                 }
-                while before > 0 && is_name(bytes[before - 1]) {
-                    before -= 1;
-                }
-                begin = before;
+                begin = name_start_before(line, before, reading);
                 continue;
             }
             if before > 0 && bytes[before - 1] == b'>' {
@@ -10530,9 +10722,14 @@ pub(crate) mod tests {
             for word in identifiers(&line).filter(|word| *word == "Slice") {
                 let start = word.as_ptr() as usize - line.as_ptr() as usize;
                 let end = start + word.len();
-                let alone = written_path_alone(&line, start, end);
+                let alone = written_path_alone(&line, start, end, Reading::Words);
                 let (read, took) = written_path(&line, start, end, usize::MAX);
                 assert_eq!(read, alone, "{line:?} at {start}");
+                assert_eq!(
+                    written_path_by(&line, start, end, usize::MAX, Reading::Ascii).0,
+                    written_path_alone(&line, start, end, Reading::Ascii),
+                    "{line:?} at {start}"
+                );
                 paths += read.as_ref().map_or(0, Vec::len);
                 parted += usize::from(read.as_ref().is_some_and(|read| read.len() > 1));
                 // Short of what it took, none.
@@ -15853,6 +16050,43 @@ pub(crate) mod tests {
         );
     }
 
+    /// A reference name's words are its whole identifiers, outside ASCII
+    /// too; a character that is no word character parts two, and a run
+    /// starting with a digit is none.
+    #[test]
+    fn a_name_s_words_are_its_whole_identifiers() {
+        assert_eq!(
+            words("GrößeFoo::Make(迭代器->方法甲, a·b, 1öx 0x1F _1 é\u{301}t)").collect::<Vec<_>>(),
+            [
+                "GrößeFoo",
+                "Make",
+                "迭代器",
+                "方法甲",
+                "a",
+                "b",
+                "_1",
+                "é\u{301}t"
+            ]
+        );
+    }
+
+    /// On an ASCII text the words and the identifiers are the names a
+    /// reading by ASCII bytes takes, in order, as they were before either
+    /// read a character outside ASCII.
+    #[test]
+    fn on_an_ascii_text_words_and_identifiers_are_its_ascii_names() {
+        let code = [
+            "Slice", "a", "_", "1", "0x1F", "a1", "::", ".", "->", "(", " ", "\t", "\n", "//", "*/",
+        ];
+        let mut texts = RandomTexts(0x9b05_688c_2b3e_6c1f);
+        for _ in 0..DIFFERENTIAL_CASES {
+            let text = texts.text(&code, &[], 16);
+            let ascii = ascii_runs_alone(&text);
+            assert_eq!(identifiers(&text).collect::<Vec<_>>(), ascii, "{text:?}");
+            assert_eq!(words(&text).collect::<Vec<_>>(), ascii, "{text:?}");
+        }
+    }
+
     /// A receiver whose name is outside ASCII, or a call of a method whose
     /// name is, reads its declared type as an ASCII one does, and a seed
     /// named outside ASCII is a declared type too.
@@ -16020,5 +16254,67 @@ pub(crate) mod tests {
         assert!(through("void W() { Foo::größeMake(); }", "größeMake"));
         assert!(through("void W() { Foo::方法甲(); }", "方法甲"));
         assert!(!through("void W() { Foo::größeMake(); }", "größe"));
+    }
+
+    /// The file-level test reads a qualifier outside ASCII as every reading
+    /// of it may: the words, the ASCII runs a range-`for` type's ASCII
+    /// pattern reads (`e` of `Größe::Slice`, `a` of `ns::öa::Slice`), and as
+    /// any where the declarator pattern reads a first segment starting
+    /// outside ASCII from a later character, or not at all.
+    #[test]
+    fn the_file_level_test_reads_every_reading_of_a_qualifier_outside_ascii() {
+        fn firsts(text: &str) -> Option<BTreeSet<&str>> {
+            let offsets: Vec<usize> = name_offsets(text, "Slice").collect();
+            qualified_firsts(text, &offsets, text.is_ascii())
+        }
+        assert_eq!(firsts("Größe::Slice x;\n"), Some(["Größe", "e"].into()));
+        assert_eq!(firsts("ns::öa::Slice x;\n"), Some(["a", "ns"].into()));
+        assert_eq!(firsts("é::Slice x;\n"), None);
+        assert_eq!(firsts("内部::Slice x;\n"), None);
+        assert_eq!(firsts("ns::Slice x;\n"), Some(["ns"].into()));
+    }
+
+    /// A seed's writing qualified outside ASCII gives its receivers each
+    /// reading of its path: the words (the declarator pattern, the
+    /// extracted references), the ASCII runs (the range-`for` type), and
+    /// any where the declarator reads a path starting outside ASCII from a
+    /// later character.
+    #[test]
+    fn a_qualifier_outside_ascii_gives_each_reading_of_its_path() {
+        let seeds = Seeds {
+            targets: [(
+                "Iterator".to_string(),
+                vec![target("ns::inner::Iterator", "ns/inner/iter2.h")],
+            )]
+            .into(),
+            open: OpenNames::default(),
+            qualified: std::sync::OnceLock::new(),
+        };
+        let readings = |text: &str, name: &str| {
+            let receivers = receivers_reading(&[text], &seeds);
+            let given = receivers.get(name).cloned().unwrap_or_default();
+            let mut out = Readings::default();
+            for given in &given {
+                out.add(&given.readings);
+            }
+            out
+        };
+        let read = readings("void F() {\n  Größe::Iterator* it = nullptr;\n}\n", "it");
+        assert!(!read.any, "{read:?}");
+        for path in ["Größe::Iterator", "e::Iterator"] {
+            assert!(read.written.contains(path), "{path}: {read:?}");
+        }
+        let read = readings(
+            "void F(const V& xs) {\n  for (Größe::Iterator* x : xs) x->Next();\n}\n",
+            "x",
+        );
+        assert!(read.written.contains("e::Iterator"), "{read:?}");
+        let read = readings("void F() {\n  é::Iterator* it = nullptr;\n}\n", "it");
+        assert!(read.any, "{read:?}");
+        let read = readings("void F() {\n  ns::Iterator* it = nullptr;\n}\n", "it");
+        assert!(
+            !read.any && read.written.contains("ns::Iterator"),
+            "{read:?}"
+        );
     }
 }
