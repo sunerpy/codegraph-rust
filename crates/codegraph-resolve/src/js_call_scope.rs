@@ -921,6 +921,64 @@ pub(crate) fn namespace_lines(
     blocks
 }
 
+/// A bare JS/TS call's candidates without the calling file's declarations
+/// of the name that are out of scope where the call is written, when the
+/// file declares the name more than once (upstream #3352
+/// `jsDeclarationsInScope`): two `setup` helpers, each in its own
+/// `describe(…)` callback, which is no node, so neither has a container
+/// that lexical reachability could read, and the nearer one took both
+/// blocks' calls. A declaration is the `function`, `class` or `const` /
+/// `let` of the name alone written on the node's first line, in scope
+/// through the block it is written in. A `var` (scoped to its function,
+/// not its block), a named function or class expression (whose name binds
+/// only inside it) and a declaration the reader doesn't find stay
+/// candidates.
+pub(crate) fn declarations_in_scope(
+    mut candidates: Vec<Arc<Node>>,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Vec<Arc<Node>> {
+    if candidates
+        .iter()
+        .filter(|node| node.file_path == reference.file_path)
+        .nth(1)
+        .is_none()
+    {
+        return candidates;
+    }
+    let (Some(file), Some(facts)) = (
+        scope_file(&reference.file_path, context),
+        context.source_facts(&reference.file_path),
+    ) else {
+        return candidates;
+    };
+    let Some(at) = reference_offset(reference, &facts) else {
+        return candidates;
+    };
+    let sites = file.sites(&reference.reference_name);
+    let line_of = |offset: usize| {
+        i64::try_from(facts.lines().line_of(offset)).map_or(i64::MAX, |line| line + 1)
+    };
+    candidates.retain(|node| {
+        if node.file_path != reference.file_path {
+            return true;
+        }
+        let Some(site) = sites.iter().find(|site| {
+            matches!(
+                site.kind,
+                SiteKind::Function { .. } | SiteKind::Declaration { .. }
+            ) && line_of(site.at) == node.start_line
+        }) else {
+            return true;
+        };
+        matches!(
+            site.kind,
+            SiteKind::Declaration { var: true } | SiteKind::Function { expression: true }
+        ) || site.holds(at)
+    });
+    candidates
+}
+
 /// The byte offset of a reference's column in its file.
 pub(crate) fn reference_offset(reference: &RefView, facts: &SourceFacts) -> Option<usize> {
     let index = usize::try_from(reference.line).ok()?.checked_sub(1)?;

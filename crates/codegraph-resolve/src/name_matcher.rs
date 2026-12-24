@@ -2190,6 +2190,12 @@ fn is_receiver_less_call(reference: &RefView, context: &dyn ResolutionContext) -
     if !(is_ascii_word_char(tail) || matches!(tail, '.' | '$' | ']' | ')')) {
         return true;
     }
+    // Nor is a spread's or a rest's `...` a member access: `{...register(
+    // 'email')}` calls `register` as bare as `register('email')` does
+    // (upstream #3352).
+    if before.ends_with("...") && is_js_family(reference.language) {
+        return true;
+    }
     if tail == ')'
         && is_js_family(reference.language)
         && crate::js_call_scope::scope_file(&reference.file_path, context).is_some_and(|file| {
@@ -4257,7 +4263,11 @@ pub(crate) fn match_by_exact_name_as(
     // global` still wins (upstream #2726).
     let candidates =
         crate::ts_global_scope::ts_global_type_candidates(reference, candidates, context);
-    let candidates = if kotlin_bare {
+    let candidates = if bare_js {
+        // Of the calling file's declarations of the name, those whose block
+        // holds the call (upstream #3352).
+        crate::js_call_scope::declarations_in_scope(candidates, reference, context)
+    } else if kotlin_bare {
         kotlin_site.lexical(candidates, context)
     } else if dart_bare {
         // Of those, the library's own (upstream #2386), then the nearest:
