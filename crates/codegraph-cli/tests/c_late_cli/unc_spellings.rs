@@ -158,6 +158,7 @@ impl Fixture {
             .env_remove("RUST_LOG")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
+            .env_remove("ZUNO_HOME")
             .env_remove("APPDATA")
             .stdin(input)
             .stdout(File::create(&stdout).unwrap())

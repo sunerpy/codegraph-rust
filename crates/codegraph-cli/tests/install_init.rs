@@ -58,6 +58,7 @@ impl Fixture {
             .env("HERMES_HOME", self.root.join("hermes"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
+            .env_remove("ZUNO_HOME")
             .env_remove("APPDATA");
         for (name, value) in env {
             command.env(name, value);
