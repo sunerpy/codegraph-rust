@@ -190,8 +190,10 @@ impl AgentTarget for ZunoTarget {
         let already_configured = read_file_to_string(&toml_path)
             .map(|content| contains_toml_table(&content, TOML_HEADER))
             .unwrap_or(false);
+        // Global: the Zuno home. Local: the project's `.codex` folder, the
+        // layer Zuno shares with Codex, so a project set up for either counts.
         DetectionResult {
-            installed: zuno_home(ctx).exists() || toml_path.exists(),
+            installed: config_dir(ctx, loc).exists() || toml_path.exists(),
             already_configured,
         }
     }
