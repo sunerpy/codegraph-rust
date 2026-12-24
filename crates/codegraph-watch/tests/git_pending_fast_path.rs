@@ -1051,6 +1051,77 @@ fn an_ancestor_gitattributes_above_a_subdirectory_project_declines() {
     assert!(repo.assert_fast("attributes removed again").is_empty());
 }
 
+/// A tracked folder whose name is not UTF-8 holds an ignored `.gitattributes`
+/// that marks a clean filter: git reads it for the folder's files, but a name
+/// read as UTF-8 with replacement characters points elsewhere. Neither a full
+/// build's capture nor the fast path runs `git status`, which would run the
+/// filter; the full inventory answers.
+#[cfg(unix)]
+#[test]
+fn an_ignored_attributes_file_in_a_folder_named_in_no_utf8_declines() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("no-utf8-folder");
+    let folder = repo.root.join(std::ffi::OsStr::from_bytes(b"d\xff"));
+    if let Err(error) = fs::create_dir(&folder) {
+        eprintln!("skipped: this file system takes no name that is not UTF-8 ({error})");
+        return;
+    }
+    fs::write(folder.join("x.ts"), "export const x = 1;\n").unwrap();
+    repo.write(".gitignore", "d*/.gitattributes\n");
+    repo.commit("init");
+    repo.sync();
+    fs::write(folder.join(".gitattributes"), "* filter=evil\n").unwrap();
+    let marker = repo.top.with_extension("marker");
+    let clean = format!("echo hit >> '{}'; cat", git_path(&marker));
+    repo.git(&["config", "filter.evil.clean", &clean]);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(folder.join("x.ts"))
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(86_400))
+        .unwrap();
+    let mut control = Command::new("git");
+    control.current_dir(&repo.top);
+    for var in GIT_ENV {
+        control.env_remove(var);
+    }
+    let _ = control
+        .args(["--no-optional-locks", "status", "--porcelain"])
+        .output();
+    let ran = marker.exists();
+    let _ = fs::remove_file(&marker);
+    if !ran {
+        skip("plain `git status` did not run the clean filter");
+        return;
+    }
+
+    let capture = codegraph_watch::GitIndexCapture::begin(
+        &repo.root,
+        &codegraph_extract::ExtractOptions::default(),
+    );
+    let captured_hit = marker.exists();
+    let (pending, source) = repo.pending();
+    let hit = marker.exists();
+    let _ = fs::remove_file(&marker);
+    assert!(
+        !captured_hit,
+        "the capture of a full build ran the clean filter"
+    );
+    assert!(!hit, "the fast path ran the clean filter");
+    assert!(
+        capture.is_none(),
+        "the folder's attributes may convert content"
+    );
+    assert_eq!(source, PendingSource::FullInventory, "declined");
+    assert_eq!(pending, repo.full());
+}
+
 /// W4-LIQ-01: a Shopify theme marker among git's candidates declines, since
 /// its coming or going makes the theme's unchanged JSON templates source or
 /// not, which git never reports; an edit of other JSON stays fast.
