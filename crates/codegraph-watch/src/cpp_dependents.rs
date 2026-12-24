@@ -10281,6 +10281,29 @@ pub(crate) mod tests {
         );
     }
 
+    /// A name receiver inference reads past digits right after a character
+    /// outside ASCII (`Größe` of `é1Größe`, `a::Slice` of `é1a::Slice`,
+    /// `Slice` of `x·1Slice`) is written there, an identifier or not, by
+    /// [`writes_name`] and by an open set's [`OpenNames::written_in`]; one
+    /// past a digit that follows ASCII or another name byte is not.
+    #[test]
+    fn a_name_read_past_digits_after_a_character_outside_ascii_is_written() {
+        let samples = [
+            ("é1Größe* g;", "Größe", true),
+            ("é1a::Slice* s;", "a::Slice", true),
+            ("x·1Slice* s;", "Slice", true),
+            ("é12Slice s;", "Slice", true),
+            ("1Slice* s;", "Slice", false),
+            ("x 1Slice", "Slice", false),
+            ("é1xSlice", "Slice", false),
+        ];
+        for (text, name, written) in samples {
+            assert_eq!(writes_name(text, name), written, "{name:?} in {text:?}");
+            let open = OpenNames::from([name.to_string()].into_iter().collect::<HashSet<String>>());
+            assert_eq!(open.written_in(text), written, "{name:?} in {text:?}");
+        }
+    }
+
     #[test]
     fn the_file_test_reads_every_reference_the_extractor_makes_through_a_seed() {
         let code = [
