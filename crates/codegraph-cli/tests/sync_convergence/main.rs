@@ -4661,11 +4661,13 @@ literal_cases! {
 /// An index built before the module-surface rows existed (W4a-F3) can hold
 /// an edge an older sync left stale: such a sync re-extracted a barrel that
 /// came to forward another module and never refreshed the barrel's importers.
-/// The test fakes that index (the barrel's file row says its new text, its
-/// importer's edge still goes the old way, no marker and no rows), then an
-/// unrelated edit is synced: both drivers must reconcile every
+/// The test fakes that index (the barrel indexed with its new text, its
+/// importer's edges set back to go the old way, no marker and no rows), then
+/// an unrelated edit is synced: both drivers must reconcile every
 /// JavaScript-family file, match a fresh index, and leave the rows and marker
-/// a fresh index writes.
+/// a fresh index writes. A re-export is an import node of its barrel since
+/// upstream #2526, so the barrel is indexed with its new text rather than its
+/// file row alone made to say it.
 #[test]
 fn surface_bootstrap_reconciles_an_index_built_before_the_rows() {
     const A: &str = "export function safeParse(value: unknown) {\n  return value;\n}\n";
@@ -4676,7 +4678,7 @@ fn surface_bootstrap_reconciles_an_index_built_before_the_rows() {
     let before = [
         ("src/a.ts", A),
         ("src/b.ts", B),
-        ("src/index.ts", "export * from './a';\n"),
+        ("src/index.ts", TO_B),
         ("src/use.ts", USE),
         ("src/other.ts", "export const other = 1;\n"),
     ];
@@ -4688,27 +4690,25 @@ fn surface_bootstrap_reconciles_an_index_built_before_the_rows() {
                 |project, (path, contents)| project.file(path, contents),
             )
             .index();
-        project.write("src/index.ts", TO_B);
+        let id_of = |selector: &str| {
+            let nodes = project.graph().nodes_matching(selector);
+            assert_eq!(nodes.len(), 1, "{selector}");
+            nodes[0].id.clone()
+        };
+        let old_target = id_of("function safeParse @src/a.ts");
+        let new_target = id_of("function safeParse @src/b.ts");
+        let check = id_of("function check");
         let db = project.db();
-        let disk = fs::metadata(project.root().join("src/index.ts")).unwrap();
-        let modified = disk
-            .modified()
-            .unwrap()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
         let conn = rusqlite::Connection::open(&db).unwrap();
+        // The importer's call and its import binding, as the older sync
+        // left them: on the module the barrel no longer forwards.
         let updated = conn
             .execute(
-                "UPDATE files SET content_hash = ?1, size = ?2, modified_at = ?3 WHERE path = 'src/index.ts'",
-                rusqlite::params![
-                    codegraph_core::node_id::hash_content(TO_B),
-                    TO_B.len() as i64,
-                    modified
-                ],
+                "UPDATE edges SET target = ?1 WHERE target = ?2 AND source IN (?3, 'file:src/use.ts')",
+                rusqlite::params![old_target, new_target, check],
             )
             .unwrap();
-        assert_eq!(updated, 1);
+        assert_eq!(updated, 2);
         conn.execute(
             "DELETE FROM project_metadata WHERE substr(key, 1, 17) = 'js_module_surface'",
             [],
