@@ -611,14 +611,31 @@ is found, and it is kept. The file keeps its line breaks and is written only
 when something changed. Uninstall also removes a `- codegraph` line from
 `platform_toolsets.cli`.
 
-**Zuno.** `--target=zuno` supports both locations. Global files are
-`$XDG_CONFIG_HOME/zuno/zuno.json[c]` and
-`$XDG_CONFIG_HOME/zuno/AGENTS.md` (normally under `~/.config/zuno/`);
-project files are `.zuno/zuno.json[c]` and the project-root `AGENTS.md`. The MCP
-entry uses Zuno's `mcp.<name>` wrapper with
-`"command": ["codegraph", "serve", "--mcp"]`. Install migrates the older
-`mcp.codegraph-mcp-server` key to `mcp.codegraph` while preserving JSONC
-comments and sibling entries.
+**Zuno.** `--target=zuno` supports both locations and writes the same
+`[mcp_servers.codegraph]` table as Codex CLI, with `command` and `args` only.
+Global files are `$ZUNO_HOME/config.toml` and `$ZUNO_HOME/AGENTS.md`, or
+`~/.zuno/config.toml` and `~/.zuno/AGENTS.md` when `ZUNO_HOME` is unset or
+blank. Zuno resolves a relative `ZUNO_HOME` against the folder Zuno starts in
+and requires that folder to exist; the installer resolves it against the
+install command's working directory and prints a note, so set `ZUNO_HOME` to an
+absolute path. Project files are `.codex/config.toml` and the project-root
+`AGENTS.md`: Zuno reads the same project layer as Codex and applies it only
+after the project is marked trusted, which a local install says. Because Zuno
+and Codex share that file, a local uninstall of either target removes the entry
+for both. Detection looks at the Zuno home for a global install and at the
+project's `.codex` folder for a local one, so `--target=auto --local` in a
+project set up for Codex CLI selects Zuno as well. The table is edited by the rules of **Codex `config.toml`** above. When
+a global `AGENTS.override.md` holds more than whitespace, Zuno reads it instead
+of `AGENTS.md`, and install says that the CodeGraph block in `AGENTS.md` is not
+read.
+
+Older Zuno releases read `mcp.codegraph` from
+`$XDG_CONFIG_HOME/zuno/zuno.json[c]`, or `.zuno/zuno.json[c]` in a project,
+where older installs wrote it (once as `mcp.codegraph-mcp-server`). Install
+leaves such a file as it is and notes an entry it still holds. Uninstall removes
+both keys from it, keeping JSONC comments and the other entries, and a global
+uninstall also removes the CodeGraph block from
+`$XDG_CONFIG_HOME/zuno/AGENTS.md`.
 
 **`--prompt-hook` (opt-in, Claude Code only).** Passing `--prompt-hook` writes an
 additional `UserPromptSubmit` hook into Claude Code's config. Before each prompt
@@ -826,7 +843,7 @@ opencode's file gets opencode's section. For example:
 
 ```bash
 codegraph skill update --target=zuno --global
-# refreshes ~/.config/zuno/AGENTS.md by default
+# refreshes ~/.zuno/AGENTS.md by default
 ```
 
 `--dry-run` previews this instructions action as well as the Skill change and

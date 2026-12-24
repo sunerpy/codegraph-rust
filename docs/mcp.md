@@ -163,33 +163,34 @@ a project, one that leads out of the project is left unchanged with a note.
 
 ---
 
-## Zuno — `mcp` config
+## Zuno — `config.toml`
 
-Zuno uses an `mcp.<name>` wrapper and a string-array command:
+Zuno reads the same `[mcp_servers.codegraph]` table as Codex CLI:
 
-```jsonc
-{
-  "mcp": {
-    "codegraph": {
-      "type": "local",
-      "command": ["codegraph", "serve", "--mcp"],
-      "enabled": true,
-    },
-  },
-}
+```toml
+[mcp_servers.codegraph]
+command = "codegraph"
+args = ["serve", "--mcp"]
 ```
 
-Run `codegraph install --target=zuno --global` for
-`$XDG_CONFIG_HOME/zuno/zuno.json[c]` (normally
-`~/.config/zuno/zuno.json[c]`), or `--local` for
-`.zuno/zuno.json[c]`. Existing JSONC comments and sibling MCP entries are
-preserved. A pre-existing `mcp.codegraph-mcp-server` entry is migrated to the
-canonical `mcp.codegraph` key.
+Run `codegraph install --target=zuno --global` for `$ZUNO_HOME/config.toml`
+(`~/.zuno/config.toml` when `ZUNO_HOME` is unset), or `--local` for the
+project's `.codex/config.toml`, which Zuno shares with Codex and applies only to
+a trusted project. Set `ZUNO_HOME` to an absolute path: Zuno resolves a relative
+one against the folder Zuno starts in. Other tables, comments and line breaks
+are preserved, and
+[`codegraph install`](cli.md#codegraph-install--uninstall--wire-up-ai-agents)
+lists the entry shapes install leaves alone. An entry that an older install
+left in `$XDG_CONFIG_HOME/zuno/zuno.json[c]`, which current Zuno does not read,
+is left there by install with a note and removed by
+`codegraph uninstall --target=zuno`.
 
 The installer also manages only the fenced CodeGraph block in Zuno's
-`AGENTS.md`: global `$XDG_CONFIG_HOME/zuno/AGENTS.md`, or the project-root
-`AGENTS.md` for a local install. `codegraph skill update --target=zuno` refreshes
-that block together with the shared `.agents/skills/codegraph/SKILL.md`.
+`AGENTS.md`: global `$ZUNO_HOME/AGENTS.md` (`~/.zuno/AGENTS.md`), or the
+project-root `AGENTS.md` for a local install. Zuno reads a global
+`AGENTS.override.md` that holds more than whitespace instead, and install says
+so. `codegraph skill update --target=zuno` refreshes that block together with
+the shared `.agents/skills/codegraph/SKILL.md`.
 
 ---
 
