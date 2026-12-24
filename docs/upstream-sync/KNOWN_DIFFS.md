@@ -1021,9 +1021,12 @@ to match.
   Whichever strategy chose a result, a framework resolver's included, it is
   dropped when its target sits in another file's ES module that has imports
   but exports nothing (`gate_js_visibility`); colby holds only name matching to
-  such a module (`isVisibleAcrossFiles`). Letting framework results through
-  was measured on LibreChat and typescript-large: every edge it added ended
-  in a test file or a compiler-test baseline, React tags such as `<Wrapper>`
+  such a module (`isVisibleAcrossFiles`). The file the import resolver reads
+  from a module path or a bare module passes, as in colby: `import './setup'`
+  and `export * from './fixA'` link a module that only imports and runs code.
+  Letting framework results through was measured on LibreChat and
+  typescript-large: every edge it added ended in a test file or a
+  compiler-test baseline, React tags such as `<Wrapper>`
   and `<Icon>` bound to another spec file's function and navigations bound
   to a test fixture's route. The cost: a route of a router declared in such
   a module, a `main.tsx` that builds `createBrowserRouter([...])` or a
