@@ -5,6 +5,8 @@
 //! - a group is a strongly connected component of the file import graph, so
 //!   a knot is reported once with every file in it, however many loops run
 //!   through it;
+//! - a loop through a barrel holds the barrel, whose `export * from` imports
+//!   the module it re-exports;
 //! - only `imports` edges count: an interface's call reaching a test's fake,
 //!   two pages linking to each other and the files of one Go package calling
 //!   each other are not circular imports;
@@ -57,6 +59,21 @@ const KNOT: &[(&str, &str)] = &[
     (
         "src/c.ts",
         "import { b } from './b';\nexport function c() { return b(); }\n",
+    ),
+];
+
+/// `index.ts` re-exports `./a`, `a.ts` imports `./helper` and `helper.ts`
+/// imports `a` from `./index`: a loop through a barrel (upstream
+/// `file-cycles.test.ts`, "finds a loop that runs through a barrel").
+const THROUGH_A_BARREL: &[(&str, &str)] = &[
+    ("src/index.ts", "export * from './a';\n"),
+    (
+        "src/a.ts",
+        "import { helper } from './helper';\nexport function a() { return helper(); }\n",
+    ),
+    (
+        "src/helper.ts",
+        "import { a } from './index';\nexport function helper() { return a; }\n",
     ),
 ];
 
@@ -296,6 +313,27 @@ fn a_knot_of_two_loops_is_one_group_holding_every_file_in_it() {
     assert_eq!(
         report,
         json!({ "count": 1, "cycles": [["src/a.ts", "src/b.ts", "src/c.ts"]] })
+    );
+}
+
+#[test]
+fn a_loop_through_a_barrel_is_one_group_holding_the_barrel() {
+    let fixture = Fixture::indexed(THROUGH_A_BARREL);
+
+    let text = fixture.cycles();
+    assert_exit(&text, 1);
+    assert_eq!(
+        String::from_utf8_lossy(&text.stdout),
+        "Circular imports: 1 group, 3 files\n\n  1. 3 files: src/a.ts, src/helper.ts, src/index.ts\n",
+        "{}",
+        describe(&text)
+    );
+
+    let (json_output, report) = fixture.cycles_json();
+    assert_exit(&json_output, 1);
+    assert_eq!(
+        report,
+        json!({ "count": 1, "cycles": [["src/a.ts", "src/helper.ts", "src/index.ts"]] })
     );
 }
 
