@@ -896,8 +896,78 @@ fn auth_none_on_loopback_warns_and_refuses_writes() {
     viewer.stop();
 }
 
+/// `--auth none` beside an `--allowed-host` on loopback is a reverse proxy
+/// with no token: the banner says other machines may reach it, and never
+/// "this machine only".
+#[test]
+fn auth_none_behind_a_proxy_does_not_say_this_machine_only() {
+    let isolated = Isolated::new("auth-none-proxy");
+    let project = indexed_project_with("auth-none-proxy", &isolated.env(&[]));
+    let root = project.path.to_str().unwrap();
+    let mut viewer = Viewer::start(
+        &[
+            "--no-open",
+            "--port",
+            "0",
+            "--allowed-host",
+            "viewer.test:443",
+            "--auth",
+            "none",
+            root,
+        ],
+        &isolated.env(&[]),
+    );
+    assert!(
+        viewer.read_until("Press Ctrl+C to stop", Duration::from_secs(10)),
+        "{}",
+        viewer.output
+    );
+    assert!(viewer.token.is_none(), "{}", viewer.output);
+    for line in [
+        "           https://viewer.test",
+        "  Access   listens on this machine; other machines may reach it through a proxy, with no \
+         token — read-only",
+    ] {
+        assert!(viewer.output.contains(line), "{line} in {}", viewer.output);
+    }
+    assert!(
+        !viewer.output.contains("this machine only"),
+        "{}",
+        viewer.output
+    );
+    viewer.stop();
+}
+
+/// `--auth token` with no other host name or frame source still listens on
+/// this machine only, and says so.
+#[test]
+fn auth_token_alone_on_loopback_is_this_machine_only() {
+    let isolated = Isolated::new("auth-token");
+    let project = indexed_project_with("auth-token", &isolated.env(&[]));
+    let root = project.path.to_str().unwrap();
+    let mut viewer = Viewer::start(
+        &["--no-open", "--port", "0", "--auth", "token", root],
+        &isolated.env(&[]),
+    );
+    assert!(
+        viewer.read_until("Press Ctrl+C to stop", Duration::from_secs(10)),
+        "{}",
+        viewer.output
+    );
+    assert!(viewer.token.is_some(), "{}", viewer.output);
+    assert!(
+        viewer.output.contains(
+            "  Access   listens on this machine only; requests need its token — saved trails are \
+             the only thing written"
+        ),
+        "{}",
+        viewer.output
+    );
+    viewer.stop();
+}
+
 /// An `--allowed-host` on loopback is a reverse proxy's shape: the viewer
-/// wants its token, though it listens on this machine only.
+/// wants its token, and the banner does not call it this machine's only.
 #[test]
 fn an_allowed_host_on_loopback_needs_the_token() {
     let isolated = Isolated::new("allowed-loopback");
@@ -925,10 +995,17 @@ fn an_allowed_host_on_loopback_needs_the_token() {
     for line in [
         format!("  URL      http://127.0.0.1:{port}/?token={token}"),
         format!("           http://viewer.test:{port}/?token={token}"),
-        "  Access   listens on this machine only; requests need its token".to_string(),
+        "  Access   listens on this machine; other machines may reach it through a proxy, and \
+         requests need its token — saved trails are the only thing written"
+            .to_string(),
     ] {
         assert!(viewer.output.contains(&line), "{line} in {}", viewer.output);
     }
+    assert!(
+        !viewer.output.contains("this machine only"),
+        "{}",
+        viewer.output
+    );
     let refused = request(port, "GET", "/", &[], None);
     assert_eq!(refused.status, 401, "{}", refused.body);
     assert_eq!(
@@ -990,6 +1067,14 @@ fn a_frame_source_other_than_none_needs_the_token_and_none_alone_changes_nothing
         framed.output
     );
     let token = framed.token.clone().expect("the URL carries a token");
+    assert!(
+        framed.output.contains(
+            "  Access   listens on this machine; other machines may reach it through a proxy, \
+             and requests need its token"
+        ),
+        "{}",
+        framed.output
+    );
     assert_eq!(request(framed.port, "GET", "/", &[], None).status, 401);
     let bearer = format!("Bearer {token}");
     let page = request(framed.port, "GET", "/", &[("authorization", &bearer)], None);
