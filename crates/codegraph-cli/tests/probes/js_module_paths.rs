@@ -221,23 +221,26 @@ fn a_side_effect_import_of_a_module_with_no_export_links_its_file() {
 }
 
 /// The file a side-effect import links still keeps its bindings from other
-/// files: `hidden()` called by name from the importing file, or from a file
-/// that imports nothing, takes no edge to the module's unexported function.
+/// files: `hidden()` and `listed()` called by name from the importing file,
+/// or from a file that imports nothing, take no edge to the module's
+/// functions. `listed` is handed out through a returned object literal,
+/// which makes a top-level binding of a module that exports something
+/// reachable, so only the rule for a module with no export keeps it.
 #[test]
 fn a_module_with_no_export_keeps_its_bindings_from_a_name_match() {
     let project = Project::new()
         .file("src/other.ts", "export function zzz() { return 1; }\n")
         .file(
             "src/sealed.ts",
-            "import { zzz } from './other';\nfunction hidden() { return zzz(); }\nhidden();\n",
+            "import { zzz } from './other';\nfunction hidden() { return zzz(); }\nfunction listed() { return 2; }\nfunction make() { return { listed }; }\nhidden();\nmake();\n",
         )
         .file(
             "src/main.ts",
-            "import './sealed';\nexport function run() { return hidden(); }\n",
+            "import './sealed';\nexport function run() { return hidden() + listed(); }\n",
         )
         .file(
             "src/elsewhere.ts",
-            "export function call() { return hidden(); }\n",
+            "export function call() { return hidden() + listed(); }\n",
         )
         .index();
     let graph = project.graph();
@@ -247,9 +250,12 @@ fn a_module_with_no_export_keeps_its_bindings_from_a_name_match() {
         "{}",
         graph.report()
     );
-    assert_no_edge!(project, "function run" => calls => "function hidden");
-    assert_no_edge!(project, "function call" => calls => "function hidden");
+    for function in ["function run", "function call"] {
+        assert_no_edge!(project, function => calls => "function hidden");
+        assert_no_edge!(project, function => calls => "function listed");
+    }
     assert_unresolved!(project, "function run" => calls => "hidden");
+    assert_unresolved!(project, "function run" => calls => "listed");
 }
 
 // ----- 986de95c (#2633): vue-module-imports.test.ts -----------------------
