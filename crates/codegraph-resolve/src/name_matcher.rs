@@ -3879,7 +3879,8 @@ pub(crate) fn match_by_exact_name_as(
     // other file's same-named symbol (upstream #2120). A declaration of the
     // name nested in a function of the calling file still shadows the
     // import, and the call is that declaration's where it is in scope
-    // (upstream `428b3c48`).
+    // (upstream `428b3c48`;
+    // [`crate::js_call_scope::declarations_in_scope`]).
     let out_of_repo_call =
         bare_js && is_out_of_repo_binding(&reference.reference_name, reference, context);
     // KEEP-RUST (P15): a bare-named Rust call's shape, read from its source. A
@@ -4271,8 +4272,14 @@ pub(crate) fn match_by_exact_name_as(
         crate::ts_global_scope::ts_global_type_candidates(reference, candidates, context);
     let candidates = if bare_js {
         // Of the calling file's declarations of the name, those whose block
-        // holds the call (upstream #3352).
-        crate::js_call_scope::declarations_in_scope(candidates, reference, context)
+        // holds the call (upstream #3352); of a package's name, those in
+        // scope at all.
+        crate::js_call_scope::declarations_in_scope(
+            candidates,
+            reference,
+            context,
+            out_of_repo_call,
+        )
     } else if kotlin_bare {
         kotlin_site.lexical(candidates, context)
     } else if dart_bare {

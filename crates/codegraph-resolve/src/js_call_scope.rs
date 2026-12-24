@@ -958,26 +958,38 @@ pub(crate) fn namespace_lines(
 /// not its block), a named function or class expression (whose name binds
 /// only inside it) and a declaration the reader doesn't find stay
 /// candidates.
+///
+/// For a bare call of a name the file imports from a package
+/// (`package_import`), the candidates are the calling file's declarations
+/// of the name nested in its functions (upstream `428b3c48`), and one
+/// shadows the import only where it is in scope: a single candidate is
+/// read too, a named function or class expression holds inside itself
+/// only, and in a file the readers don't read none is left (KEEP-RUST:
+/// upstream keeps a lone nested declaration by its span).
 pub(crate) fn declarations_in_scope(
     mut candidates: Vec<Arc<Node>>,
     reference: &RefView,
     context: &dyn ResolutionContext,
+    package_import: bool,
 ) -> Vec<Arc<Node>> {
-    if candidates
+    let mut local = candidates
         .iter()
-        .filter(|node| node.file_path == reference.file_path)
-        .nth(1)
-        .is_none()
-    {
+        .filter(|node| node.file_path == reference.file_path);
+    let read = if package_import {
+        local.next().is_some()
+    } else {
+        local.nth(1).is_some()
+    };
+    if !read {
         return candidates;
     }
-    let (Some(file), Some(facts)) = (
-        scope_file(&reference.file_path, context),
-        context.source_facts(&reference.file_path),
-    ) else {
-        return candidates;
-    };
-    let Some(at) = reference_offset(reference, &facts) else {
+    let scope = scope_file(&reference.file_path, context)
+        .zip(context.source_facts(&reference.file_path))
+        .and_then(|(file, facts)| Some((reference_offset(reference, &facts)?, file, facts)));
+    let Some((at, file, facts)) = scope else {
+        if package_import {
+            candidates.retain(|node| node.file_path != reference.file_path);
+        }
         return candidates;
     };
     let sites = file.sites(&reference.reference_name);
@@ -991,12 +1003,22 @@ pub(crate) fn declarations_in_scope(
         let Some(site) = declaration_on_line(&sites, node.start_line, line_of) else {
             return true;
         };
-        matches!(
-            site.kind,
-            SiteKind::Declaration { var: true } | SiteKind::Function { expression: true }
-        ) || site.holds(at)
+        match site.kind {
+            SiteKind::Declaration { var: true } => true,
+            SiteKind::Function { expression: true } => {
+                !package_import || spans_reference(node, reference)
+            }
+            _ => site.holds(at),
+        }
     });
     candidates
+}
+
+/// Whether `node`'s span, from its start through its end, holds the
+/// reference's line and column.
+fn spans_reference(node: &Node, reference: &RefView) -> bool {
+    let at = (reference.line, reference.column);
+    (node.start_line, node.start_column) <= at && at <= (node.end_line, node.end_column)
 }
 
 /// The first declaration (a `function`, `class`, `const`, `let` or `var`
