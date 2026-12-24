@@ -15736,4 +15736,289 @@ pub(crate) mod tests {
             "{indexed} indexed, {found} found"
         );
     }
+
+    /// The runs of ASCII name bytes in `text` not starting with a digit, as
+    /// a reading by ASCII bytes (`[A-Za-z_][A-Za-z0-9_]*`) takes names: what
+    /// [`identifiers`] still yields besides each word outside ASCII.
+    fn ascii_runs_alone(text: &str) -> Vec<&str> {
+        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
+        let bytes = text.as_bytes();
+        let mut runs = Vec::new();
+        let mut at = 0usize;
+        while at < bytes.len() {
+            if !is_name(bytes[at]) {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            while at < bytes.len() && is_name(bytes[at]) {
+                at += 1;
+            }
+            if !bytes[start].is_ascii_digit() {
+                runs.push(&text[start..at]);
+            }
+        }
+        runs
+    }
+
+    /// A name outside ASCII is one of a text's identifiers, and the text
+    /// mentions it, wherever the resolver reads it as a word (`\b{name}\b`,
+    /// Unicode word characters on either side): receiver inference's
+    /// declarator pattern and its `writes_word` read a line so. Every ASCII
+    /// run a reading by ASCII bytes takes for a name is one too (the
+    /// resolver's ASCII readers, as the range-`for` variable's), and none
+    /// holds a character that parts words (`·`, a no-break space, a
+    /// full-width parenthesis).
+    #[test]
+    fn a_name_outside_ascii_is_an_identifier_wherever_the_resolver_reads_it_as_a_word() {
+        let names = ["Größe", "迭代器", "größeMake", "Éa", "a_é_b", "Slice"];
+        let parting = ["·", "\u{a0}", "（", "\u{3000}"];
+        let code = [
+            "Größe",
+            "迭代器",
+            "größeMake",
+            "Éa",
+            "a_é_b",
+            "Slice",
+            "Gr",
+            "e",
+            "a",
+            "x",
+            "_",
+            "1",
+            "::",
+            ".",
+            "->",
+            "(",
+            "·",
+            "\u{a0}",
+            "（",
+            "\u{3000}",
+            "é",
+            "内",
+            "ö",
+            "\u{301}",
+        ];
+        let mut texts = RandomTexts(0x3c6e_f372_fe94_f82b);
+        let mut written = 0usize;
+        for _ in 0..DIFFERENTIAL_CASES {
+            let text = texts.text(&code, &NOISE, 10);
+            let all: Vec<&str> = identifiers(&text).collect();
+            for run in ascii_runs_alone(&text) {
+                assert!(all.contains(&run), "{run:?} of {text:?} in {all:?}");
+            }
+            for word in &all {
+                assert!(
+                    !parting.iter().any(|part| word.contains(part)),
+                    "{word:?} of {text:?}"
+                );
+            }
+            for name in names {
+                if !codegraph_resolve::name_matcher::writes_word(&text, name) {
+                    continue;
+                }
+                written += usize::from(!name.is_ascii());
+                assert!(all.contains(&name), "{name:?} in {text:?}: {all:?}");
+                assert!(
+                    mentions(&text, &[name.to_string()].into()),
+                    "{name:?} in {text:?}"
+                );
+            }
+        }
+        assert!(written > 10_000, "{written} written");
+    }
+
+    /// A word outside ASCII is one identifier, with the ASCII runs in it (a
+    /// reading by ASCII bytes takes those), and a character that is no word
+    /// character parts two; a run after a digit is none, as in ASCII.
+    #[test]
+    fn identifiers_outside_ascii_are_words_and_the_ascii_runs_in_them() {
+        assert_eq!(
+            identifiers("GrößeFoo::Make(迭代器->方法甲, a·b, 1öx)").collect::<Vec<_>>(),
+            [
+                "GrößeFoo",
+                "Gr",
+                "eFoo",
+                "Make",
+                "迭代器",
+                "方法甲",
+                "a",
+                "b",
+                "x"
+            ]
+        );
+        assert_eq!(
+            identifiers("Table t = 0x1F + Lookup_2;").collect::<Vec<_>>(),
+            ["Table", "t", "Lookup_2"]
+        );
+    }
+
+    /// A receiver whose name is outside ASCII, or a call of a method whose
+    /// name is, reads its declared type as an ASCII one does, and a seed
+    /// named outside ASCII is a declared type too.
+    #[test]
+    fn a_receiver_or_a_method_named_outside_ascii_reads_its_declared_type() {
+        let from = FromNode {
+            qualified: "ns::F".to_string(),
+            is_file: false,
+            function_start: None,
+        };
+        let reads_of = |text: &str, seeds: &Seeds| FileReads {
+            receivers: receivers_reading(&[text], seeds),
+            usings: Arc::new(Usings::default()),
+            headers: Vec::new(),
+            loose: Arc::new(Usings::default()),
+            ..FileReads::default()
+        };
+        let changes = |seeds: &Seeds, reads: &FileReads, name: &str| {
+            site_may_change(
+                seeds,
+                &Lookups::default(),
+                reads,
+                &[],
+                "a.cc",
+                name,
+                EdgeKind::Calls,
+                Some(&from),
+                1,
+            )
+        };
+        let seeds = open_seeds(&["Iterator"]);
+        let reads = reads_of(
+            "void F(Iterator* 迭代器, Iterator* größe_it, Iterator* it) {\n}\n",
+            &seeds,
+        );
+        for name in ["迭代器", "größe_it", "it"] {
+            assert!(
+                reads.receivers.contains_key(name),
+                "{name}: {:?}",
+                reads.receivers
+            );
+        }
+        for name in [
+            "迭代器.Next",
+            "größe_it.Next",
+            "it.方法甲",
+            "it.größeNext",
+            "迭代器.方法甲",
+        ] {
+            assert!(changes(&seeds, &reads, name), "{name}");
+        }
+        // A method alone has no receiver; a qualifier is none.
+        assert!(!changes(&seeds, &reads, "方法甲"));
+        assert!(!changes(&seeds, &reads, "迭代器::Next"));
+        let seeds = open_seeds(&["GrößeIterator"]);
+        let reads = reads_of(
+            "void F() {\n  ns::inner::GrößeIterator* it = nullptr;\n}\n",
+            &seeds,
+        );
+        assert!(reads.receivers.contains_key("it"), "{:?}", reads.receivers);
+        assert!(changes(&seeds, &reads, "it.Next"));
+    }
+
+    /// A name qualified past a seed named outside ASCII, or past a seed by
+    /// a member named outside ASCII, and a construction of a seed named
+    /// outside ASCII, read the path through the seed as ASCII ones do.
+    #[test]
+    fn a_name_qualified_past_a_class_named_outside_ascii_reaches_its_targets() {
+        let mut foo = target("ns::Foo", "foo.h");
+        foo.members = ["größeMake".to_string()].into();
+        let seeds = Seeds {
+            targets: [
+                (
+                    "GrößeFoo".to_string(),
+                    vec![target("ns::GrößeFoo", "foo.h")],
+                ),
+                ("Foo".to_string(), vec![foo]),
+            ]
+            .into(),
+            open: OpenNames::default(),
+            qualified: std::sync::OnceLock::new(),
+        };
+        let reads = FileReads {
+            usings: Arc::new(Usings::default()),
+            loose: Arc::new(Usings::default()),
+            ..FileReads::default()
+        };
+        let from = FromNode {
+            qualified: "ns::Walk".to_string(),
+            is_file: false,
+            function_start: None,
+        };
+        let changes = |name: &str| {
+            site_may_change(
+                &seeds,
+                &Lookups::default(),
+                &reads,
+                &[],
+                "walk.cc",
+                name,
+                EdgeKind::Calls,
+                Some(&from),
+                4,
+            )
+        };
+        assert!(changes("GrößeFoo::Make"));
+        assert!(changes("Foo::größeMake"));
+        assert!(changes("codegraph:cpp-constructor:GrößeFoo#0"));
+        assert!(changes("codegraph:cpp-constructor:ns::GrößeFoo#1"));
+        // Past the seed, only a member of the target's reaches it.
+        assert!(!changes("Foo::größePrev"));
+        assert!(!changes("GrößeFoo::Prev"));
+    }
+
+    /// A qualifier outside ASCII before a seed's `::` is read back whole: it
+    /// is the first segment a lookup of the writing reads past.
+    #[test]
+    fn a_qualified_writing_reads_back_a_qualifier_outside_ascii_whole() {
+        fn firsts(text: &str) -> Option<BTreeSet<&str>> {
+            let offsets: Vec<usize> = name_offsets(text, "Slice").collect();
+            qualified_writing(text, &offsets)
+        }
+        assert_eq!(
+            firsts("void W() {\n  Größe::Slice* s;\n}\n"),
+            Some(["Größe"].into())
+        );
+        assert_eq!(firsts("Größ::ns::Slice x;\n"), Some(["Größ"].into()));
+        assert_eq!(firsts("内部::Slice x;\n"), Some(["内部"].into()));
+        assert!(qualified_writing_may_reach(
+            "  Größe::Slice* s;\n",
+            "Slice",
+            &|first| first == "Größe"
+        ));
+    }
+
+    /// The path a seed's declaration writes reads its qualifiers outside
+    /// ASCII back whole, as the declarator pattern's `[A-Za-z_][\w:]*` reads
+    /// them.
+    #[test]
+    fn a_seed_s_path_reads_back_a_qualifier_outside_ascii_whole() {
+        for (line, path) in [
+            ("  Größe::Iterator* it;", "Größe::Iterator"),
+            ("  ns::内部::Iterator* it;", "ns::内部::Iterator"),
+            ("  Größ::Iterator it;", "Größ::Iterator"),
+        ] {
+            let start = line.find("Iterator").unwrap();
+            let end = start + "Iterator".len();
+            assert_eq!(contiguous_path(line, start, end), path, "{line:?}");
+            assert_eq!(
+                written_path(line, start, end, usize::MAX).0,
+                Some(vec![path.to_string()]),
+                "{line:?}"
+            );
+        }
+    }
+
+    /// A seed qualifying a member named outside ASCII writes the seed
+    /// through when that member is one of the targets'.
+    #[test]
+    fn a_member_named_outside_ascii_past_a_seed_is_read_whole() {
+        let through = |text: &str, member: &str| {
+            let offsets: Vec<usize> = name_offsets(text, "Foo").collect();
+            writes_seed_through(text, "Foo", &[member.to_string()].into(), &offsets)
+        };
+        assert!(through("void W() { Foo::größeMake(); }", "größeMake"));
+        assert!(through("void W() { Foo::方法甲(); }", "方法甲"));
+        assert!(!through("void W() { Foo::größeMake(); }", "größe"));
+    }
 }

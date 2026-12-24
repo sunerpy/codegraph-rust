@@ -545,6 +545,19 @@ mod tests {
         );
     }
 
+    /// A name outside ASCII is scanned for whole, as a call spelling it
+    /// writes it, and a body names it whole beside the ASCII runs in it.
+    #[test]
+    fn a_name_outside_ascii_is_scanned_for_whole() {
+        assert_eq!(scan_key("Größe").as_deref(), Some("Größe"));
+        assert_eq!(scan_key("~迭代器").as_deref(), Some("迭代器"));
+        let names: Vec<String> = body_names("namespace Größe { inline namespace 内部 {").collect();
+        assert!(
+            names.iter().any(|name| name == "Größe") && names.iter().any(|name| name == "内部"),
+            "{names:?}"
+        );
+    }
+
     #[test]
     fn moved_lines_are_no_changed_use() {
         let at = |line: i64| UsageLine {

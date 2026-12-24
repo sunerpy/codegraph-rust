@@ -6145,6 +6145,169 @@ pub fn cpp_base_of_a_held_class_gains_a_method_past_the_tail_ceiling() -> Case {
         .edge_after("function ns::Walk", "calls", "method ns::Base::Next")
 }
 
+/// More unresolved calls of `method` than one tail retries in a sync, each
+/// `n{index}.{method}()` through a Python receiver nothing types.
+fn untyped_python_calls(method: &str) -> String {
+    let mut text = String::from("def noise():\n");
+    for index in 0..501 {
+        text.push_str(&format!("    n{index}.{method}()\n"));
+    }
+    text
+}
+
+static UNTYPED_PYTHON_CJK_METHOD_CALLS: LazyLock<String> =
+    LazyLock::new(|| untyped_python_calls("方法甲"));
+static UNTYPED_PYTHON_MAKE_AND_GROSSE_MAKE_CALLS: LazyLock<String> = LazyLock::new(|| {
+    untyped_python_calls("Make")
+        + &untyped_python_calls("größeMake").replace("def noise", "def more")
+});
+
+/// Upstream #2493, with names outside ASCII: an unchanged walker's
+/// parameter `迭代器` and another's call of `方法甲` read their declared
+/// `Iterator`; a nearer class of its name comes, lacking both methods, and
+/// neither call has an edge, as on a fresh index.
+pub fn cpp_receiver_and_method_named_outside_ascii_gain_a_nearer_class() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file(
+            "ns/iter.h",
+            "namespace ns {\nclass Iterator {\n public:\n  void Next() {}\n  void 方法甲() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "ns/inner/walk.cc",
+            "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nvoid Walk(Iterator* 迭代器) {\n  迭代器->Next();\n}\nvoid Step(Iterator* it) {\n  it->方法甲();\n}\n}  // namespace inner\n}  // namespace ns\n",
+        )
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_before(
+            "function ns::inner::Step",
+            "calls",
+            "method ns::Iterator::方法甲",
+        )
+        .no_edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "function ns::inner::Step",
+            "calls",
+            "method ns::Iterator::方法甲",
+        )
+}
+
+/// Upstream #2530, with names outside ASCII: `甲->方法甲()` on a `Foo*`
+/// that lacks the method waits unresolved; `Foo` gains it, and the call
+/// reaches it however many parked calls share the method's tail, as on a
+/// fresh index.
+pub fn cpp_class_gains_a_method_named_outside_ascii_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file(
+            "foo.h",
+            "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "other.h",
+            "namespace ns {\nclass Other {\n public:\n  void 方法甲() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "walk.cc",
+            "#include \"foo.h\"\nnamespace ns {\nvoid Walk(Foo* 甲) {\n  甲->方法甲();\n}\n}  // namespace ns\n",
+        )
+        .file("noise.py", UNTYPED_PYTHON_CJK_METHOD_CALLS.as_str())
+        .write(
+            "foo.h",
+            "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n  void 方法甲() {}\n};\n}  // namespace ns\n",
+        )
+        .no_edge_before("function ns::Walk", "calls", "method ns::Other::方法甲")
+        .edge_after("function ns::Walk", "calls", "method ns::Foo::方法甲")
+}
+
+/// Upstream #2530, with names outside ASCII: `GrößeFoo::Make()` and
+/// `Foo::größeMake()` wait unresolved; each class gains its static method,
+/// and each call, qualified past its class, reaches it however many parked
+/// calls share the method's tail, as on a fresh index.
+pub fn cpp_classes_gain_static_methods_named_outside_ascii_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file(
+            "foo.h",
+            "namespace ns {\nclass GrößeFoo {\n public:\n  void Prev() {}\n};\nclass Foo {\n public:\n  void größePrev() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "walk.cc",
+            "#include \"foo.h\"\nnamespace ns {\nvoid Walk() {\n  GrößeFoo::Make();\n  Foo::größeMake();\n}\n}  // namespace ns\n",
+        )
+        .file("noise.py", UNTYPED_PYTHON_MAKE_AND_GROSSE_MAKE_CALLS.as_str())
+        .write(
+            "foo.h",
+            "namespace ns {\nclass GrößeFoo {\n public:\n  void Prev() {}\n  static void Make() {}\n};\nclass Foo {\n public:\n  void größePrev() {}\n  static void größeMake() {}\n};\n}  // namespace ns\n",
+        )
+        .edge_after("function ns::Walk", "calls", "method ns::GrößeFoo::Make")
+        .edge_after("function ns::Walk", "calls", "method ns::Foo::größeMake")
+}
+
+/// Upstream #2493, with a name outside ASCII: a walker in `zzz` writes
+/// `ns::inner::GrößeIterator`, which no class is until one comes in
+/// `ns::inner`; the call reaches its method however many parked calls share
+/// the method's tail, as on a fresh index.
+pub fn cpp_qualified_type_named_outside_ascii_reaches_a_class_that_comes() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file(
+            "ns/iter.h",
+            "namespace ns {\nclass GrößeIterator {\n public:\n  void Next() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "w.cc",
+            "#include \"ns/iter.h\"\nnamespace zzz {\nvoid Walk() {\n  ns::inner::GrößeIterator* it = nullptr;\n  it->Next();\n}\n}  // namespace zzz\n",
+        )
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .write(
+            "ns/inner/iter2.h",
+            "namespace ns {\nnamespace inner {\nclass GrößeIterator {\n public:\n  void Next() {}\n};\n}  // namespace inner\n}  // namespace ns\n",
+        )
+        .edge_after(
+            "function zzz::Walk",
+            "calls",
+            "method ns::inner::GrößeIterator::Next",
+        )
+}
+
+/// Upstream #2399, with a name outside ASCII: a class's base changes, and
+/// the inherited alias of `GrößeParser::NewMsg`, whose out-of-line
+/// definition names only its class, moves, as on a fresh index.
+pub fn cpp_base_change_reaches_an_out_of_line_method_of_a_class_named_outside_ascii() -> Case {
+    const TRAITS: &str = "#include \"proto/descriptor.hpp\"\nnamespace proto {\nstruct Proto2Descriptor {\n  using Field = const FieldDescriptor*;\n};\nstruct Proto3Descriptor {\n  using Field = const OneofDescriptor*;\n};\nstruct GrößeParser : Proto2Descriptor {\n  static bool NewMsg(Field f);\n};\n}  // namespace proto\n";
+    Case::new(Change::EditHeritage, &[Language::Cpp])
+        .file("proto/descriptor.hpp", "namespace proto {\nclass FieldDescriptor {\n public:\n  bool is_repeated() const { return false; }\n};\nclass OneofDescriptor {\n public:\n  bool is_repeated() const { return false; }\n};\n}  // namespace proto\n")
+        .file("proto/traits.hpp", TRAITS)
+        .file(
+            "proto/parse.cc",
+            "#include \"proto/traits.hpp\"\nnamespace proto {\nbool GrößeParser::NewMsg(Field f) { return f->is_repeated(); }\n}  // namespace proto\n",
+        )
+        .write(
+            "proto/traits.hpp",
+            "#include \"proto/descriptor.hpp\"\nnamespace proto {\nstruct Proto2Descriptor {\n  using Field = const FieldDescriptor*;\n};\nstruct Proto3Descriptor {\n  using Field = const OneofDescriptor*;\n};\nstruct GrößeParser : Proto3Descriptor {\n  static bool NewMsg(Field f);\n};\n}  // namespace proto\n",
+        )
+        .edge_before(
+            "method proto::GrößeParser::NewMsg @proto/parse.cc",
+            "calls",
+            "method proto::FieldDescriptor::is_repeated",
+        )
+        .edge_after(
+            "method proto::GrößeParser::NewMsg @proto/parse.cc",
+            "calls",
+            "method proto::OneofDescriptor::is_repeated",
+        )
+        .no_edge_after(
+            "method proto::GrößeParser::NewMsg @proto/parse.cc",
+            "calls",
+            "method proto::FieldDescriptor::is_repeated",
+        )
+}
+
 const CPP_ALIAS_USING_ITERATOR: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nusing IterPtr = Iterator*;\n}  // namespace inner\n}  // namespace ns\n";
 const CPP_WALK_THROUGH_ALIAS_USING: &str = "#include \"ns/alias.h\"\nnamespace ns {\nnamespace inner {\nvoid Walk(IterPtr it) {\n  it->Next();\n}\n}  // namespace inner\n}  // namespace ns\n";
 const CPP_ALIAS_TYPEDEF_ITERATOR: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\ntypedef Iterator Iter;\n}  // namespace inner\n}  // namespace ns\n";
