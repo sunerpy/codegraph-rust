@@ -15,9 +15,16 @@
 //!   balanced group, so a parameter after one typed as a function, defaulted
 //!   to one or destructured is still one (upstream #2732), in time linear in
 //!   the list, which it reads no further than [`MAX_LIST`] bytes.
+//! - [`namespace_members`] lists what each `namespace` block at a file's
+//!   top level declares directly in it (upstream #3345's `typeMemberIn`).
 //!
-//! The readers answer from the calling file alone: an edit of it re-extracts
-//! and re-resolves it, so sync needs no lane of its own.
+//! The block, binding and statement-head readers answer from the calling
+//! file alone: an edit of it re-extracts and re-resolves it. The namespace
+//! reader answers from an imported function's file for a member call
+//! written in another: sync's lane B digests each file's top-level
+//! namespaces and their members (`codegraph-watch` `binding_facts.rs`), so
+//! an edit that moves them re-resolves the calls through the imports of
+//! the file.
 
 use std::borrow::Borrow;
 use std::collections::HashMap;

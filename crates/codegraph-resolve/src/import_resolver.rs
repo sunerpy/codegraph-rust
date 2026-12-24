@@ -2535,7 +2535,9 @@ pub fn resolve_via_import(
 /// members are indexed under their own names, so they are found by the
 /// file's top-level namespace blocks, a member being a declaration written
 /// directly in one ([`crate::js_call_scope::namespace_members`]); the
-/// first by line wins. A deeper path (`f.a.b`) names none.
+/// first by line wins. A deeper path (`f.a.b`) names none. Sync follows the
+/// namespaces through lane B's digest of the file (`codegraph-watch`
+/// `binding_facts.rs`, [`top_level_namespace_members`]).
 fn merged_namespace_member(
     function: &Node,
     member: &str,
@@ -2567,6 +2569,31 @@ fn merged_namespace_member(
             .then_with(|| a.id.cmp(&b.id))
     });
     members.first().map(|node| Arc::clone(node))
+}
+
+/// The declarations among `nodes` written directly in each `namespace`
+/// block at the top level of `file_path`'s `source`, with the namespace's
+/// name, in the blocks' order and the nodes': what
+/// [`merged_namespace_member`] reads of an imported function's file, for
+/// the sync lane that follows it (`codegraph-watch` `binding_facts.rs`).
+/// Empty for a file with no such block, or one past the scope readers'
+/// 1,000,000 bytes.
+pub fn top_level_namespace_members<'n>(
+    file_path: &str,
+    source: &str,
+    nodes: &'n [Node],
+) -> Vec<(String, Vec<&'n Node>)> {
+    if !source.contains("namespace") {
+        return Vec::new();
+    }
+    let Some(file) = crate::js_call_scope::JsScopeFile::read(file_path, source) else {
+        return Vec::new();
+    };
+    let lines = crate::source_facts::LineIndex::new(source);
+    crate::js_call_scope::namespace_members(&file, &lines, nodes)
+        .into_iter()
+        .map(|(name, members)| (name.to_string(), members))
+        .collect()
 }
 
 /// Resolve a whole-MODULE import to its file (`resolveModuleImportToFile`,
