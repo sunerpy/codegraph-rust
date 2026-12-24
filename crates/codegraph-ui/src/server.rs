@@ -614,8 +614,9 @@ fn describe_bind_failure(
         std::io::ErrorKind::PermissionDenied => anyhow::anyhow!(
             "Not allowed to listen on port {port}: the system refused permission. Pick another with --port, or omit --port to let codegraph ui find a free one."
         ),
-        std::io::ErrorKind::AddrNotAvailable => anyhow::anyhow!(
-            "{host} is not an address of this machine; pick one with --host, such as 0.0.0.0 for every interface."
+        // On loopback, the default's words, whatever the error.
+        std::io::ErrorKind::AddrNotAvailable if !host.is_loopback() => anyhow::anyhow!(
+            "{host} is not an address of this machine ({err}). Pick one it has with --host, or every interface with --host 0.0.0.0 and an --allowed-host for each name clients use."
         ),
         _ => anyhow::anyhow!("Could not listen on {}: {err}", SocketAddr::new(host, port)),
     }
