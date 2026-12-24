@@ -16271,6 +16271,10 @@ pub(crate) mod tests {
         assert_eq!(firsts("ns::öa::Slice x;\n"), Some(["a", "ns"].into()));
         assert_eq!(firsts("é::Slice x;\n"), None);
         assert_eq!(firsts("内部::Slice x;\n"), None);
+        // The declarator reads `ns_é::inner::Slice` from its first ASCII
+        // letter on: neither the words (`öns_é`) nor the ASCII runs
+        // (`inner`, cut at `é`) read that first segment.
+        assert_eq!(firsts("öns_é::inner::Slice x;\n"), None);
         assert_eq!(firsts("ns::Slice x;\n"), Some(["ns"].into()));
     }
 
@@ -16310,6 +16314,9 @@ pub(crate) mod tests {
         );
         assert!(read.written.contains("e::Iterator"), "{read:?}");
         let read = readings("void F() {\n  é::Iterator* it = nullptr;\n}\n", "it");
+        assert!(read.any, "{read:?}");
+        // The declarator's `ns_é::Iterator`, which no other reading spells.
+        let read = readings("void F() {\n  öns_é::Iterator* it = nullptr;\n}\n", "it");
         assert!(read.any, "{read:?}");
         let read = readings("void F() {\n  ns::Iterator* it = nullptr;\n}\n", "it");
         assert!(
