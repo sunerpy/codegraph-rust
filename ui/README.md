@@ -47,7 +47,7 @@ to `src/` lands together with the bundle `make ui` rebuilt from it.
 `npm run dev` serves the app on its own, so every `/api/…` request it makes
 fails. To work against a real index, add a `server.proxy` for `/api` to your
 local `vite.config.ts` that points at a running
-`CODEGRAPH_UI=1 codegraph ui --no-open --port <N>`. Or rebuild with `make ui`
+`codegraph ui --no-open --port <N>`. Or rebuild with `make ui`
 and run the binary.
 
 ## Layout

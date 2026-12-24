@@ -13,16 +13,17 @@ restyled to the selected design ([`design/viewer-d.md`](design/viewer-d.md),
 direction D) with a dark and a light theme, and the JSON API behind it is the
 `codegraph-ui` crate.
 
-The viewer is a **preview**, gated exactly as upstream gates it: unless
-`CODEGRAPH_UI=1` is set, `ui`, its alias `web`, `help ui` and `ui --help` are
-refused before any startup work, and the command is left out of `--help`.
+`ui` and its alias `web` are listed in `--help` and run without any setting.
+Earlier releases refused them unless `CODEGRAPH_UI=1` was set; the variable is
+now ignored. Upstream still gates its viewer that way
+([Differences from upstream](#differences-from-upstream)).
 
 ```bash
-CODEGRAPH_UI=1 codegraph ui                    # the indexed project you are standing in
-CODEGRAPH_UI=1 codegraph ui ~/code/my-app      # a specific indexed project
-CODEGRAPH_UI=1 codegraph ui --port 8080        # one specific port (fails if it is taken)
-CODEGRAPH_UI=1 codegraph ui --no-open          # print the URL; do not open a browser
-CODEGRAPH_UI=1 codegraph ui --read-only        # refuse every write, saved trails included
+codegraph ui                    # the indexed project you are standing in
+codegraph ui ~/code/my-app      # a specific indexed project
+codegraph ui --port 8080        # one specific port (fails if it is taken)
+codegraph ui --no-open          # print the URL; do not open a browser
+codegraph ui --read-only        # refuse every write, saved trails included
 ```
 
 `[path]` walks up to the nearest directory with an index, like the lifecycle
@@ -560,6 +561,11 @@ Rust graph holds different facts, the viewer shows what this index holds:
   would have been dropped too, upstream's list rightly reads as whole and this
   one says `truncated`. The window breaks a tie of file and line by node id,
   where upstream leaves the order of such routes to SQLite.
+- The viewer runs without a setting. Upstream still gates it: its
+  `src/bin/viewer-gate.ts` (last changed in `2c4d4eb9`) refuses `ui`, `web`,
+  `help ui` and `ui --help` before any startup work unless `CODEGRAPH_UI=1` is
+  set, and leaves the command out of `--help`. This port has no gate and
+  ignores `CODEGRAPH_UI`.
 - `--host`, `--allowed-host`, `--frame-ancestors`, `--auth` and `--open` have
   no upstream counterpart. Upstream binds `127.0.0.1` only, and its
   `src/ui-server/constants.ts` (last changed in `0196c2e5`) says of
