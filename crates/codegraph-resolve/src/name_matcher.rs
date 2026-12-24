@@ -3737,6 +3737,39 @@ fn binds_at_sites(facts: &SourceFacts, name: &str) -> bool {
     })
 }
 
+/// The functions and methods of a calling file, as line spans, for a bare
+/// call to a name the file imports from outside the repository: only a
+/// declaration of the name nested in one of them can shadow the import
+/// (upstream `428b3c48` `innerScopeShadows`). A top-level one is the
+/// import's own binding (`request = require('supertest')`), not a shadow.
+struct InnerScopes {
+    spans: Vec<(String, i64, i64)>,
+}
+
+impl InnerScopes {
+    fn of(reference: &RefView, context: &dyn ResolutionContext) -> Self {
+        let spans = context
+            .get_nodes_in_file_shared(&reference.file_path)
+            .into_iter()
+            .filter(|node| matches!(node.kind, NodeKind::Function | NodeKind::Method))
+            .map(|node| (node.id.clone(), node.start_line, node.end_line))
+            .collect();
+        Self { spans }
+    }
+
+    /// Whether `node` is a declaration of the calling file that another of
+    /// its functions holds.
+    fn shadows(&self, node: &Node, reference: &RefView) -> bool {
+        node.file_path == reference.file_path
+            && self.spans.iter().any(|(id, start, end)| {
+                *id != node.id
+                    && *start <= node.start_line
+                    && *end >= node.end_line
+                    && (*start < node.start_line || *end > node.end_line)
+            })
+    }
+}
+
 /// Try to resolve a reference by exact name match (`matchByExactName`,
 /// `name-matcher.ts:173-209`).
 pub fn match_by_exact_name(
@@ -3786,10 +3819,12 @@ pub(crate) fn match_by_exact_name_as(
     }
     // `import { useQuery } from '@tanstack/react-query'`, a CommonJS
     // `require('supertest')`: the bare call means the package's, and no
-    // same-named project symbol (upstream #2120).
-    if bare_js && is_out_of_repo_binding(&reference.reference_name, reference, context) {
-        return None;
-    }
+    // other file's same-named symbol (upstream #2120). A declaration of the
+    // name nested in a function of the calling file still shadows the
+    // import, and the call is that declaration's where it is in scope
+    // (upstream `428b3c48`).
+    let out_of_repo_call =
+        bare_js && is_out_of_repo_binding(&reference.reference_name, reference, context);
     // KEEP-RUST (P15): a bare-named Rust call's shape, read from its source. A
     // method call whose receiver the extractor dropped never binds a std
     // method's name (R3).
@@ -3820,6 +3855,7 @@ pub(crate) fn match_by_exact_name_as(
             .any(|n| crate::c_macro_visibility::is_define_constant(n));
     drop(same_name);
     let gated = reference.reference_kind == EdgeKind::References;
+    let inner_shadows = out_of_repo_call.then(|| InnerScopes::of(reference, context));
     let reachable: Vec<Arc<Node>> = named
         .iter()
         // The language gate ([`apply_language_gate`]).
@@ -3837,6 +3873,11 @@ pub(crate) fn match_by_exact_name_as(
         // W7-19b).
         .filter(|(n, _)| n.kind != NodeKind::Route)
         .filter(|(n, _)| !macro_call || matches!(n.kind, NodeKind::Function | NodeKind::Method))
+        .filter(|(n, _)| {
+            inner_shadows
+                .as_ref()
+                .is_none_or(|scopes| scopes.shadows(n, reference))
+        })
         // Nested locals are only reachable from inside their container (#1230).
         .filter(|(n, reach)| is_reachable_within(n, reference, context, reach))
         .map(|(n, _)| Arc::clone(n))
