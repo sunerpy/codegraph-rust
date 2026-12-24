@@ -1889,7 +1889,7 @@ the sync's files and framework nodes are written (W7-23). A parked module
 reference goes back when its module path's stem is an import path key of a
 module file the sync added, re-extracted or removed (a file of a language
 with a module surface), or of a barrel forwarding one, found through the
-module-surface rows since an `export … from` makes no import edge; a
+module-surface rows, which record what each barrel forwards; a
 resolved one when its module now resolves into those files. A `references`
 reference naming a module-level constant or variable of its own file
 (`const Docs = lazy(() => import('./pages/Docs'))`, rendered by a route's

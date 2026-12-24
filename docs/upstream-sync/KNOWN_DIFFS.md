@@ -3140,8 +3140,9 @@ no name tail (a tail is computed when it is read, so no schema change
 rewrites old ones); none of its lanes has a ceiling (colby skips a key or a
 name more than 500 references share); a reference is re-resolved at its
 site rather than put back in the pending set for the sync's sweep; and the
-barrels come from the module-surface rows, since an `export … from` makes
-no import edge here. Beyond colby: Vue Router's and Angular's module
+barrels come from the module-surface rows, which record what each barrel
+forwards, where colby follows the import edge an `export … from` makes
+(since #2526 the port's re-export makes that edge too). Beyond colby: Vue Router's and Angular's module
 references wait under their stems as React Router's do; a resolved route or
 value reference whose barrel re-points goes back; the static JSX tag edge to
 a lazy value, which colby draws in its jsx-render pass, follows the module
