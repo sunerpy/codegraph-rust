@@ -15,6 +15,7 @@ pub mod git_pending;
 pub mod go_heads;
 mod godot_addons;
 pub mod java_heads;
+mod js_module_retry;
 pub mod kotlin_surfaces;
 pub mod laravel_routes;
 mod link_state;

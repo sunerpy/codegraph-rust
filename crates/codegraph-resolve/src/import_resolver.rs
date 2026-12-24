@@ -100,6 +100,18 @@ fn extension_resolution(language: Language) -> &'static [&'static str] {
             "/index.js",
             "/index.vue",
         ],
+        // An Astro component's frontmatter imports as a Svelte or Vue
+        // script does (upstream `EXTENSION_RESOLUTION.astro`, #815).
+        Language::Astro => &[
+            ".ts",
+            ".js",
+            ".astro",
+            ".tsx",
+            ".jsx",
+            "/index.ts",
+            "/index.js",
+            "/index.astro",
+        ],
         Language::Python => &[".py", "/__init__.py"],
         Language::Go => &[".go"],
         Language::Rust => &[".rs", "/mod.rs"],
@@ -643,46 +655,25 @@ fn resolve_cpp_include_path(
 }
 
 /// A JS/TS module specifier written as a path (upstream `isJsPathSpecifier`,
-/// #2263): relative (`./x`, `../x`, `.`, `..`), rooted, or an alias with a
-/// folder in it (`@/lib/x`, `~/x`, `$lib/x`), rather than an imported
-/// binding's name or a bare or scoped package (`react`, `@scope/pkg`).
+/// #2263, #2528): relative (`./x`, `../x`, `.`, `..`), rooted, an alias with
+/// a folder in it (`@/lib/x`, `~/x`, `$lib/x`), or a scoped package
+/// (`@acme/common`), which no binding can be named and which a `tsconfig`
+/// path or a workspace member can map to a project file; rather than an
+/// imported binding's name or a bare package (`react`, `lodash`).
 fn is_js_path_specifier(name: &str) -> bool {
     if name.starts_with("./") || name.starts_with("../") || name == "." || name == ".." {
         return true;
     }
-    if !name.contains('/') || name.chars().any(char::is_whitespace) {
-        return false;
-    }
-    // `@scope/pkg`: exactly one `/`, after an `@`-prefixed segment.
-    let scoped_package = name.strip_prefix('@').is_some_and(|rest| {
-        let mut parts = rest.split('/');
-        let (Some(scope), Some(pkg), None) = (parts.next(), parts.next(), parts.next()) else {
-            return false;
-        };
-        let word = |part: &str| {
-            !part.is_empty()
-                && part
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
-        };
-        word(scope) && word(pkg)
-    });
-    !scoped_package
+    name.contains('/') && !name.chars().any(char::is_whitespace)
 }
 
 /// A JS/TS `imports` reference that names a module by path (upstream
-/// `isJsPathImportRef`, #2263). It names a FILE, not a symbol, so it skips the
+/// `isJsPathImportRef`, #2263): from a script, or from a Vue, Svelte or Astro
+/// component's (#2528). It names a FILE, not a symbol, so it skips the
 /// name-exists pre-filter.
 pub fn is_js_path_import_ref(reference: &RefView) -> bool {
     reference.reference_kind == codegraph_core::types::EdgeKind::Imports
-        && matches!(
-            reference.language,
-            Language::JavaScript
-                | Language::Jsx
-                | Language::TypeScript
-                | Language::Tsx
-                | Language::ArkTs
-        )
+        && is_js_specifier_language(reference.language)
         && is_js_path_specifier(&reference.reference_name)
 }
 

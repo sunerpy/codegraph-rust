@@ -1,0 +1,68 @@
+//! The failed JS-family imports a sync that adds files resolves again where
+//! they are written (upstream #2528's `getFailedScopedImports` and
+//! `getFailedFolderImports`).
+//!
+//! A failed import waits for a file under the keys an added file can be
+//! imported as ([`codegraph_store::import_path_keys`]): its name, its stem
+//! and its folder's. Two shapes never meet those keys. A scoped package
+//! (`@acme/common`) that a `tsconfig` path or a workspace member maps to a
+//! project file names it under another name than its last segment
+//! (`packages/common/src/index.ts`). An import of the importing file's own
+//! folder or the one above (`.`, `..`) names a folder only through where it
+//! is written. So each such import is resolved again over the store the
+//! sync has written, and its file goes down the whole-file lane when it now
+//! names one of the files the sync added, as a fresh index binds it.
+//!
+//! Cost: one scan of the failed imports of these shapes, and one resolution
+//! per distinct name, importing directory and language, since the import
+//! resolver reads an import's file only through its directory (the nearest
+//! config, the manifests above it). Both are linear in those rows; no
+//! ceiling leaves a matching row out (memory `name-tail-retry-ceiling`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::Result;
+use codegraph_core::types::Language;
+use codegraph_resolve::ResolutionContext;
+use codegraph_resolve::import_resolver::resolve_import_path;
+use codegraph_store::Store;
+
+/// The files holding a failed scoped-package or folder import that now
+/// resolves to one of `added`, the files a sync added (or whose file node
+/// came back), in path order.
+pub(crate) fn js_module_retry_files(
+    store: &Store,
+    context: &dyn ResolutionContext,
+    added: &BTreeSet<&str>,
+) -> Result<BTreeSet<String>> {
+    let mut files = BTreeSet::new();
+    if added.is_empty() {
+        return Ok(files);
+    }
+    // name, importing directory, language -> the language and the files
+    // written there.
+    let mut groups: BTreeMap<(String, String, &'static str), (Language, Vec<String>)> =
+        BTreeMap::new();
+    for (name, file, language) in store.failed_js_module_imports()? {
+        let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir).to_string();
+        groups
+            .entry((name, dir, language.as_str()))
+            .or_insert_with(|| (language, Vec::new()))
+            .1
+            .push(file);
+    }
+    for ((name, _, _), (language, written)) in groups {
+        let Some(representative) = written.first() else {
+            continue;
+        };
+        let Some(target) = resolve_import_path(&name, representative, language, context) else {
+            continue;
+        };
+        // An import that names its own file binds nothing (`.` in the
+        // folder's index), in whichever file of the group it is.
+        if added.contains(target.as_str()) {
+            files.extend(written.into_iter().filter(|file| *file != target));
+        }
+    }
+    Ok(files)
+}

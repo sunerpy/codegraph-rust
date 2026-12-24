@@ -91,6 +91,45 @@ pub fn component_import_target_appears() -> Case {
     )
 }
 
+/// An import of the importing file's own folder (`.`) and of the one above
+/// (`..`), whose module appears after them: neither waits under a key an
+/// added file gives, so each is resolved again where it is written.
+pub fn typescript_folder_index_appears_beside_and_above_its_importers() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}")
+        .file(
+            "src/components/Panel.ts",
+            "import { Button } from '.';\nexport function panel() { return Button(); }\n",
+        )
+        .file(
+            "src/components/inner/Card.ts",
+            "import { Button } from '..';\nexport function card() { return Button(); }\n",
+        )
+        .file(
+            "src/other/Button.ts",
+            "export function Button() { return 2; }\n",
+        )
+        .write(
+            "src/components/index.ts",
+            "export function Button() { return 1; }\n",
+        )
+        .edge_after(
+            "file:src/components/Panel.ts",
+            "imports",
+            "file:src/components/index.ts",
+        )
+        .edge_after(
+            "file:src/components/inner/Card.ts",
+            "imports",
+            "file:src/components/index.ts",
+        )
+        .edge_after(
+            "function card",
+            "calls",
+            "function Button @src/components/index.ts",
+        )
+}
+
 /// The upstream `TS` tree of `sync-module-importers.test.ts`: an `index.ts`
 /// re-exporting under the same name and under another, barrels passing it
 /// on in turn (an outer `index.ts`, a module passing one name on, read

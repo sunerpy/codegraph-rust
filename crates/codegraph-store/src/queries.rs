@@ -3671,6 +3671,33 @@ impl Store {
             .collect()
     }
 
+    /// The failed `imports` references a sync that adds files resolves
+    /// again where they are written (upstream #2528), which no added file's
+    /// key finds: a scoped package (`@acme/common`), which a `tsconfig` path
+    /// or a workspace member maps to a file under another name than its last
+    /// segment, and an import of the importing file's own folder or the one
+    /// above (`.`, `./`, `..`, `../`), whose tail names nothing. Each
+    /// distinct name, file and language once, by name then file: one scan of
+    /// the failed imports, through no per-key ceiling, since the caller keeps
+    /// only those that now resolve to an added file.
+    pub fn failed_js_module_imports(&self) -> rusqlite::Result<Vec<(String, String, Language)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT DISTINCT reference_name, file_path, language FROM unresolved_refs \
+             WHERE reference_kind = 'imports' \
+             AND (reference_name IN ('.', './', '..', '../') \
+             OR (reference_name GLOB '@?*/?*' AND reference_name NOT GLOB '@*/*/*')) \
+             ORDER BY reference_name, file_path, language",
+        )?;
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                parse_language(row.get::<_, String>(2)?)?,
+            ))
+        })?
+        .collect()
+    }
+
     /// The resolved imports a sync that adds files reads again (W7-27, the
     /// resolved counterpart of [`Self::retryable_failed_imports`]): an added
     /// file can come ahead of a resolved import's answer, which no edge into

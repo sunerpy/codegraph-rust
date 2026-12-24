@@ -2604,6 +2604,29 @@ fn sync_paths_with_store(
                 dependent_fallbacks.insert(parked.file_path);
             }
         }
+        // #2528 — a failed scoped-package or folder import no added file's
+        // key finds, resolved again where it is written.
+        let added_targets: BTreeSet<&str> = changed_names
+            .added_files
+            .iter()
+            .chain(&changed_names.file_nodes_changed)
+            .map(String::as_str)
+            .collect();
+        if !added_targets.is_empty() {
+            let context = codegraph_resolve::StoreResolutionContext::new(
+                store,
+                project_root.to_string_lossy(),
+            )
+            .with_max_file_size(scope.options.max_file_size)
+            .with_lua_loaders(Arc::clone(&scope.options.lua_loaders));
+            for file in
+                crate::js_module_retry::js_module_retry_files(store, &context, &added_targets)?
+            {
+                if !reindexed.contains(&file) {
+                    dependent_fallbacks.insert(file);
+                }
+            }
+        }
         // W7-27 — the resolved counterpart: such a file can come ahead of a
         // resolved import's answer, which no edge into a changed file and no
         // touched name reaches. Each resolved import those keys can name, in

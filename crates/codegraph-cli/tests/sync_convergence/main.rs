@@ -4513,6 +4513,7 @@ matrix! {
     typescript_namespace_rename_takes_501_calls_through_an_import,
     typescript_scoped_package_module_appears_after_its_importer,
     component_import_target_appears,
+    typescript_folder_index_appears_beside_and_above_its_importers,
     module_importers_of_a_barrel_converge_when_it_is_deleted,
     module_importers_of_a_barrel_converge_when_it_comes_back,
     module_importers_of_a_barrel_converge_when_it_appears,
