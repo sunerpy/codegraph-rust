@@ -4505,6 +4505,11 @@ matrix! {
     typescript_param_renamed_unshadows_an_import,
     javascript_local_added_shadows_an_import,
     typescript_imported_function_becomes_an_object_with_the_member,
+    typescript_namespace_renamed_merges_with_an_imported_function,
+    typescript_namespace_renamed_off_an_imported_function,
+    typescript_merged_namespace_moves_into_another,
+    typescript_nested_namespace_moves_to_the_top_level,
+    typescript_namespace_rename_takes_501_calls_through_an_import,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

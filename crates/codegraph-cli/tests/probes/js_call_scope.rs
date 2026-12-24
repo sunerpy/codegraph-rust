@@ -689,6 +689,81 @@ fn n46_a_nested_declaration_takes_a_call_to_a_name_imported_from_a_package() {
     assert_eq!(call_sites(graph, "c6/app.js", "run"), none);
 }
 
+/// A callback's local of the imported name, its own call and a call after
+/// the callback.
+const IN_CALLBACK: &str = "import { resolve } from 'node:path';\nexport function inCallback(xs: string[]) {\n  xs.forEach(() => {\n    const resolve = (p: string) => p;\n    resolve('in');\n  });\n  return resolve('out');\n}\n";
+
+/// Beyond upstream: the one nested declaration of a name the file imports
+/// from a package takes the bare calls its scope holds and no other: a
+/// callback's `const`, an `if` block's function, a named function
+/// expression (whose name binds only inside it) and an object literal's
+/// method, and in a file too large for the scope readers none.
+fn nested_scope_project() -> super::support::Indexed {
+    let pad: String = (0..9950)
+        .map(|_| format!("// {}\n", "x".repeat(97)))
+        .collect();
+    let big = format!("{IN_CALLBACK}{pad}");
+    assert!(
+        big.len() > 1_000_000 && big.len() < 1_048_576,
+        "{}",
+        big.len()
+    );
+    Project::new()
+        .file("s1/callback.ts", IN_CALLBACK)
+        .file(
+            "s2/block.ts",
+            "import { resolve } from 'node:path';\nexport function laterBlock(x: boolean) {\n  if (x) {\n    function resolve() { return 'local'; }\n    resolve();\n  }\n  return resolve('b');\n}\n",
+        )
+        .file(
+            "s3/expr.ts",
+            "import { resolve } from 'node:path';\ndeclare function run(f: (n: number) => number): void;\nexport function a(file: string) {\n  run(function resolve(n: number): number { return n > 0 ? resolve(n - 1) : 0; });\n  return resolve(file);\n}\n",
+        )
+        .file(
+            "s4/object.ts",
+            "import { resolve } from 'node:path';\nexport function viaObject(p: string) {\n  const api = { resolve(q: string): string { return q; } };\n  const first = resolve(p);\n  return first + api.resolve(p);\n}\n",
+        )
+        .file("s5/big.ts", &big)
+        .index()
+}
+
+/// The `calls` edges [`calls_in`] lists out of `file` into a `resolve`.
+fn resolve_calls(graph: &Graph, file: &str) -> Vec<String> {
+    calls_in(graph, file)
+        .into_iter()
+        .filter(|call| call.contains("resolve@"))
+        .collect()
+}
+
+#[test]
+fn n46_a_nested_declaration_takes_the_calls_its_scope_holds() {
+    let project = nested_scope_project();
+    let graph = project.graph();
+    let none = Vec::<String>::new();
+    // The callback's `const` holds through the callback only.
+    assert_eq!(
+        resolve_calls(graph, "s1/callback.ts"),
+        ["5 -> inCallback::resolve@s1/callback.ts:4"]
+    );
+    // A function declared in a block, through the block only.
+    assert_eq!(
+        resolve_calls(graph, "s2/block.ts"),
+        ["5 -> laterBlock::resolve@s2/block.ts:4"]
+    );
+    // A named function expression's name, inside the expression only.
+    assert_eq!(
+        resolve_calls(graph, "s3/expr.ts"),
+        ["4 -> a::resolve@s3/expr.ts:4"]
+    );
+    // An object literal's method binds no name.
+    let bare: Vec<String> = calls_in(graph, "s4/object.ts")
+        .into_iter()
+        .filter(|call| call.starts_with("4 -> "))
+        .collect();
+    assert_eq!(bare, none);
+    // A file the scope readers don't read keeps the package's name.
+    assert_eq!(resolve_calls(graph, "s5/big.ts"), none);
+}
+
 // ---------------------------------------------------------------------------
 // js-import-binding-scope (#3345)
 
@@ -862,6 +937,47 @@ fn pr3345_a_local_around_the_call_shadows_a_project_import() {
         .filter(|t| t.contains("skipString"))
         .collect();
     assert_eq!(outer, ["function skipString (shadow/lib.ts:1)"]);
+}
+
+/// Beyond upstream's fixture, as upstream's `typeMemberIn` reads it: a
+/// namespace merges with the function of its name at the file's top level,
+/// and its members are what is written directly in it.
+fn merged_namespace_project() -> super::support::Indexed {
+    Project::new()
+        .file(
+            "deep/obs.ts",
+            "export function observe(): number { return 1; }\nexport namespace observe {\n  export function batch(): number { return 2; }\n  export namespace inner {\n    export function deep(): number { return 3; }\n  }\n  export class Box {\n    open(): number { return 4; }\n  }\n}\n",
+        )
+        .file(
+            "deep/use.ts",
+            "import { observe } from './obs';\nexport function runBatch() {\n  return observe.batch();\n}\nexport function runDeep() {\n  return observe.deep();\n}\nexport function runOpen() {\n  return observe.open();\n}\n",
+        )
+        .file(
+            "outer/obs.ts",
+            "export function observe(): number { return 1; }\nexport namespace Outer {\n  export namespace observe {\n    export function batch(): number { return 2; }\n  }\n}\n",
+        )
+        .file(
+            "outer/use.ts",
+            "import { observe } from './obs';\nexport function runOuterBatch() {\n  return observe.batch();\n}\n",
+        )
+        .index()
+}
+
+#[test]
+fn pr3345_a_namespace_merges_with_an_imported_function_at_the_top_level_only() {
+    let project = merged_namespace_project();
+    let graph = project.graph();
+    let none = Vec::<String>::new();
+    assert_eq!(
+        calls_described(graph, "runBatch"),
+        ["function batch (deep/obs.ts:3)"]
+    );
+    // A nested namespace's member and a class's method are no member of
+    // the merged namespace.
+    assert_eq!(calls_described(graph, "runDeep"), none);
+    assert_eq!(calls_described(graph, "runOpen"), none);
+    // A namespace of the function's name inside another merges with none.
+    assert_eq!(calls_described(graph, "runOuterBatch"), none);
 }
 
 // ---------------------------------------------------------------------------

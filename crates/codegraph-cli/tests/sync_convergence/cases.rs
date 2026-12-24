@@ -43646,3 +43646,91 @@ pub fn typescript_imported_function_becomes_an_object_with_the_member() -> Case 
         .no_edge_before("function abort", "calls", "function stream @src/streaming.ts")
         .edge_after("function abort", "calls", "function stream::onAbort @src/streaming.ts")
 }
+
+/// A function `observe` and, in its file, a namespace of another name that
+/// declares `batch` on line 3.
+const NS_OTHER: &str = "export function observe(): number { return 1; }\nexport namespace other {\n  export function batch(): number { return 2; }\n}\n";
+
+/// [`NS_OTHER`] with the namespace renamed `observe`: merged with the
+/// function, `batch` on the same line.
+const NS_MERGED: &str = "export function observe(): number { return 1; }\nexport namespace observe {\n  export function batch(): number { return 2; }\n}\n";
+
+/// [`NS_MERGED`] with the namespace inside another, `batch` on the same
+/// line.
+const NS_NESTED: &str = "export function observe(): number { return 1; }\nexport namespace Outer { export namespace observe {\n  export function batch(): number { return 2; }\n} }\n";
+
+/// The member call through the import of the function.
+const NS_USE: &str = "import { observe } from './obs';\nexport function runBatch() {\n  return observe.batch();\n}\n";
+
+const NS_BATCH: &str = "function batch @src/obs.ts:3";
+
+/// B-TS7 (upstream #3345): the namespace beside an imported function is
+/// renamed after it and merges with it, so the unchanged caller's member
+/// call through the import is the namespace's `batch`, whose node the edit
+/// leaves as it was. The rule reads the function's file: lane B's digest
+/// holds its top-level namespaces and their members.
+pub fn typescript_namespace_renamed_merges_with_an_imported_function() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/obs.ts", NS_OTHER)
+        .file("src/use.ts", NS_USE)
+        .write("src/obs.ts", NS_MERGED)
+        .no_edge_before("function runBatch", "calls", NS_BATCH)
+        .edge_after("function runBatch", "calls", NS_BATCH)
+}
+
+/// B-TS7: [`typescript_namespace_renamed_merges_with_an_imported_function`]
+/// the other way: the namespace is renamed off the function, and the
+/// member call links nothing.
+pub fn typescript_namespace_renamed_off_an_imported_function() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/obs.ts", NS_MERGED)
+        .file("src/use.ts", NS_USE)
+        .write("src/obs.ts", NS_OTHER)
+        .edge_before("function runBatch", "calls", NS_BATCH)
+        .no_edge_after("function runBatch", "calls", NS_BATCH)
+}
+
+/// B-TS7: the namespace merged with an imported function moves into
+/// another namespace on the same lines, and merges with it no longer.
+pub fn typescript_merged_namespace_moves_into_another() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/obs.ts", NS_MERGED)
+        .file("src/use.ts", NS_USE)
+        .write("src/obs.ts", NS_NESTED)
+        .edge_before("function runBatch", "calls", NS_BATCH)
+        .no_edge_after("function runBatch", "calls", NS_BATCH)
+}
+
+/// B-TS7: [`typescript_merged_namespace_moves_into_another`] the other way:
+/// the namespace of the function's name comes out to the top level and
+/// merges with it.
+pub fn typescript_nested_namespace_moves_to_the_top_level() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/obs.ts", NS_NESTED)
+        .file("src/use.ts", NS_USE)
+        .write("src/obs.ts", NS_MERGED)
+        .no_edge_before("function runBatch", "calls", NS_BATCH)
+        .edge_after("function runBatch", "calls", NS_BATCH)
+}
+
+/// 501 member calls through one import of the function, more than a
+/// name-tail retry takes.
+static NS_501_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("import { observe } from './obs';\nexport function runBatch() {\n");
+    for _ in 0..501 {
+        text.push_str("  observe.batch();\n");
+    }
+    text.push_str("}\n");
+    text
+});
+
+/// B-TS7: [`typescript_namespace_renamed_merges_with_an_imported_function`]
+/// with 501 calls through the import; lane B has no ceiling.
+pub fn typescript_namespace_rename_takes_501_calls_through_an_import() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/obs.ts", NS_OTHER)
+        .file("src/use.ts", NS_501_CALLS.as_str())
+        .write("src/obs.ts", NS_MERGED)
+        .no_edge_before("function runBatch", "calls", NS_BATCH)
+        .edge_after("function runBatch", "calls", NS_BATCH)
+}

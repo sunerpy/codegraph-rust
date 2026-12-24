@@ -415,4 +415,72 @@ mod tests {
             None
         );
     }
+
+    /// A member call on an imported function links a member of a namespace
+    /// merged with it (upstream #3345), read from the function's file: its
+    /// top-level namespaces and the kind and name of each declaration
+    /// written directly in one are facts. A rename, a move into another
+    /// namespace and a member's move out are; a member's body, a line shift
+    /// and a nested namespace's member are not.
+    #[test]
+    fn the_digest_reads_top_level_namespaces_and_their_members() {
+        let other = "export function observe(): number { return 1; }\nexport namespace other {\n  export function batch(): number { return 2; }\n  export namespace inner {\n    export function deep(): number { return 3; }\n  }\n}\n";
+        let nodes = [
+            node(
+                "file:src/logging.ts",
+                NodeKind::File,
+                "src/logging.ts",
+                (1, 8),
+            ),
+            node("function:observe", NodeKind::Function, "observe", (1, 1)),
+            node("function:batch", NodeKind::Function, "batch", (3, 3)),
+            node("function:deep", NodeKind::Function, "deep", (5, 5)),
+        ];
+        let edges = [
+            contains("file:src/logging.ts", "function:observe"),
+            contains("file:src/logging.ts", "function:batch"),
+            contains("file:src/logging.ts", "function:deep"),
+        ];
+        let base = digest(other, &nodes, &edges).expect("facts");
+        let same = |text: &str, nodes: &[Node]| {
+            assert_eq!(
+                digest(text, nodes, &edges).as_deref(),
+                Some(base.as_str()),
+                "{text}"
+            );
+        };
+        same(&other.replace("return 2", "return 5"), &nodes);
+        let renamed: Vec<Node> = nodes
+            .iter()
+            .cloned()
+            .map(|mut node| {
+                if node.name == "deep" {
+                    node.name = "deeper".to_string();
+                }
+                node
+            })
+            .collect();
+        same(&other.replace("deep()", "deeper()"), &renamed);
+        let shifted: Vec<Node> = nodes
+            .iter()
+            .cloned()
+            .map(|mut node| {
+                node.start_line += 1;
+                node.end_line += 1;
+                node
+            })
+            .collect();
+        same(&format!("// one line down\n{other}"), &shifted);
+        for moved in [
+            other.replace("namespace other", "namespace observe"),
+            "export function observe(): number { return 1; }\nexport namespace Outer { export namespace other {\n  export function batch(): number { return 2; }\n  export namespace inner {\n    export function deep(): number { return 3; }\n  }\n} }\n".to_string(),
+            "export function observe(): number { return 1; }\nexport namespace other {}\n  export function batch(): number { return 2; }\n  export namespace inner {\n    export function deep(): number { return 3; }\n  }\n\n".to_string(),
+        ] {
+            assert_ne!(
+                digest(&moved, &nodes, &edges),
+                Some(base.clone()),
+                "{moved}"
+            );
+        }
+    }
 }
