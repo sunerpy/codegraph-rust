@@ -6,11 +6,12 @@
 //! `aa016926` #2740, `a38a1ec0` #3028), a JavaScript file importing a
 //! TypeScript module (`bf6995e9` #2674), a workspace member's path spelled
 //! with a trailing slash or a `.` segment (`8651990a` #2792), and `paths`
-//! tried in the order the config declares them. Ports the upstream test
+//! tried in the order the config declares them, and a side-effect import of
+//! a module that exports nothing. Ports the upstream test
 //! files at `461a5d87`; their `resolveImportPath` unit cases over a stub
 //! context are each rebuilt as a project whose config is the stub's map.
 
-use super::support::{Graph, Project, assert_edge, assert_no_edge};
+use super::support::{Graph, Project, assert_edge, assert_no_edge, assert_unresolved};
 
 /// The distinct `imports` edges from the nodes of `file` to file nodes, as
 /// `target path by resolvedBy`, sorted.
@@ -179,6 +180,76 @@ fn pr2528_a_side_effect_import_of_a_mapped_scoped_package_links_the_module_file(
         graph.report()
     );
     assert_no_edge!(project, "file:apps/web/src/main.ts" => imports => "file:src/jest-dom.ts");
+}
+
+// ----- a module that imports and exports nothing ------------------------------
+
+/// A module that only imports and runs code exports nothing, and a side-effect
+/// import of it still links its file, spelled with the `.js` a TypeScript
+/// ES module writes or without an extension: the module path names the file,
+/// whatever the file declares (upstream checks a module with no export only
+/// when a name is matched, `isVisibleAcrossFiles` at `461a5d87`).
+#[test]
+fn a_side_effect_import_of_a_module_with_no_export_links_its_file() {
+    let project = Project::new()
+        .file("src/other.ts", "export function zzz() { return 1; }\n")
+        .file(
+            "src/sealed.ts",
+            "import { zzz } from './other.js';\nfunction f() { zzz(); }\nf();\n",
+        )
+        .file(
+            "src/setup.ts",
+            "import { zzz } from './other';\nzzz();\n",
+        )
+        .file("src/open.ts", "export const q = 1;\n")
+        .file(
+            "src/main.ts",
+            "import './sealed.js';\nimport './setup';\nimport './open.js';\nexport const started = true;\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        module_links(graph, "src/main.ts"),
+        [
+            "src/open.ts by import",
+            "src/sealed.ts by import",
+            "src/setup.ts by import",
+        ],
+        "{}",
+        graph.report()
+    );
+}
+
+/// The file a side-effect import links still keeps its bindings from other
+/// files: `hidden()` called by name from the importing file, or from a file
+/// that imports nothing, takes no edge to the module's unexported function.
+#[test]
+fn a_module_with_no_export_keeps_its_bindings_from_a_name_match() {
+    let project = Project::new()
+        .file("src/other.ts", "export function zzz() { return 1; }\n")
+        .file(
+            "src/sealed.ts",
+            "import { zzz } from './other';\nfunction hidden() { return zzz(); }\nhidden();\n",
+        )
+        .file(
+            "src/main.ts",
+            "import './sealed';\nexport function run() { return hidden(); }\n",
+        )
+        .file(
+            "src/elsewhere.ts",
+            "export function call() { return hidden(); }\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        module_files(graph, "src/main.ts"),
+        ["src/sealed.ts"],
+        "{}",
+        graph.report()
+    );
+    assert_no_edge!(project, "function run" => calls => "function hidden");
+    assert_no_edge!(project, "function call" => calls => "function hidden");
+    assert_unresolved!(project, "function run" => calls => "hidden");
 }
 
 // ----- 986de95c (#2633): vue-module-imports.test.ts -----------------------

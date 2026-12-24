@@ -3,10 +3,11 @@
 //! `sync-module-importers.test.ts`), a Vue project's `@/` barrel (`986de95c`
 //! #2633), a module read from a `baseUrl` or a rooted path that appears
 //! after its importers (`de3eb71d` #2649, `aa016926` #2740), the nearest
-//! config's `baseUrl` and the order of `paths` edited, and a barrel's
-//! re-exports edited (`041db101` #2526, `951d575e` #2685). `cases.rs`
-//! re-exports them, so `main.rs` registers them in its `matrix!` list like
-//! the rest.
+//! config's `baseUrl` and the order of `paths` edited, a barrel's
+//! re-exports edited (`041db101` #2526, `951d575e` #2685), and a module
+//! that imports and exports nothing gaining an export and losing it.
+//! `cases.rs` re-exports them, so `main.rs` registers them in its `matrix!`
+//! list like the rest.
 
 use std::sync::LazyLock;
 
@@ -1003,4 +1004,56 @@ pub fn typescript_aliased_imported_binding_stops_being_handed_on() -> Case {
     )
     .edge_before("function main", "calls", "function Card @src/card.ts")
     .no_edge_after("function main", "calls", "function Card @src/card.ts")
+}
+
+// ----- a module that imports and exports nothing ------------------------------
+
+const SIDE_EFFECT_MODULE: &str = "import { reg } from './reg';\nreg();\n";
+const SIDE_EFFECT_MODULE_EXPORTING: &str =
+    "import { reg } from './reg';\nreg();\nexport function fxName() { return 1; }\n";
+
+/// A module a barrel's `export *` and a side-effect import name, which
+/// imports and runs code, changes from `before` to `after`; an unchanged
+/// file imports `fxName` through the barrel, which a namesake elsewhere
+/// also declares.
+fn side_effect_module(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/reg.ts", "export function reg() { return 1; }\n")
+        .file("src/fx.ts", before)
+        .file("src/barrel.ts", "export * from './fx';\n")
+        .file(
+            "src/main.ts",
+            "import './fx';\nexport const started = true;\n",
+        )
+        .file(
+            "src/elsewhere.ts",
+            "export function fxName() { return 2; }\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { fxName } from './barrel';\nexport function use() { return fxName(); }\n",
+        )
+        .write("src/fx.ts", after)
+}
+
+/// The module gains an export: the barrel and the side-effect import keep
+/// their edges to its file, and the name through the barrel moves to it.
+pub fn typescript_side_effect_module_gains_an_export() -> Case {
+    side_effect_module(SIDE_EFFECT_MODULE, SIDE_EFFECT_MODULE_EXPORTING)
+        .edge_before("file:src/barrel.ts", "imports", "file:src/fx.ts")
+        .edge_before("file:src/main.ts", "imports", "file:src/fx.ts")
+        .edge_after("file:src/barrel.ts", "imports", "file:src/fx.ts")
+        .edge_after("file:src/main.ts", "imports", "file:src/fx.ts")
+        .edge_after("function use", "calls", "function fxName @src/fx.ts")
+}
+
+/// And loses it: both edges stay, and the name through the barrel no
+/// longer reaches the module.
+pub fn typescript_side_effect_module_loses_its_export() -> Case {
+    side_effect_module(SIDE_EFFECT_MODULE_EXPORTING, SIDE_EFFECT_MODULE)
+        .edge_before("file:src/barrel.ts", "imports", "file:src/fx.ts")
+        .edge_before("file:src/main.ts", "imports", "file:src/fx.ts")
+        .edge_before("function use", "calls", "function fxName @src/fx.ts")
+        .edge_after("file:src/barrel.ts", "imports", "file:src/fx.ts")
+        .edge_after("file:src/main.ts", "imports", "file:src/fx.ts")
 }

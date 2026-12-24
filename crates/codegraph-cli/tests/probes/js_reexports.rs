@@ -6,7 +6,9 @@
 //! #2844), and a module namespace handed on by name (`bff60e89` #3353,
 //! G24's third shape) or a binding re-exported under another name (G24's
 //! second shape). Ports the upstream test files at `461a5d87`; the G22 and
-//! G24 cases are written after the 2026-10-22 audit's probes.
+//! G24 cases are written after the 2026-10-22 audit's probes, and the
+//! `export *` of a module that exports nothing after TypeScript's codefix
+//! barrel.
 
 use super::support::{Graph, Project, assert_edge, assert_no_edge};
 
@@ -662,5 +664,38 @@ fn g24_a_binding_reexported_under_another_name_is_what_it_imports() {
         ["function Card (src/card.ts:1)"],
         "{}",
         project.graph().report()
+    );
+}
+
+// ----- a module that imports and exports nothing ------------------------------
+
+/// TypeScript's codefix barrel: `export * from './fixA'` names a module that
+/// only imports and runs code (`registerCodeFix({ … })`) and exports
+/// nothing. The barrel still imports it, as it imports a module that exports
+/// something: the module path names the file, whatever the file declares
+/// (upstream checks a module with no export only when a name is matched,
+/// `isVisibleAcrossFiles` at `461a5d87`).
+#[test]
+fn an_export_star_of_a_module_with_no_export_imports_its_file() {
+    let project = Project::new()
+        .file(
+            "src/reg.ts",
+            "export function registerCodeFix(fix: { name: string }) { return fix; }\n",
+        )
+        .file(
+            "src/fixA.ts",
+            "import { registerCodeFix } from './reg';\nregisterCodeFix({ name: 'a' });\n",
+        )
+        .file(
+            "src/barrel.ts",
+            "export * from './reg';\nexport * from './fixA';\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        import_targets(graph, "src/barrel.ts"),
+        ["file fixA.ts@src/fixA.ts", "file reg.ts@src/reg.ts"],
+        "{}",
+        graph.report()
     );
 }
