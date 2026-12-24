@@ -149,9 +149,8 @@ pub fn scope_fingerprint(root: &Path, options: &ExtractOptions) -> String {
     hash_content(&identity.to_string())
 }
 
-/// Run `git --no-optional-locks <args>` in `root`, with the ambient
-/// repository-selection environment stripped. `None` on any failure, a
-/// timeout, or output over the cap.
+/// Run `git <args>` in `root`, started by [`crate::git::git_command`]. `None`
+/// on any failure, a timeout, or output over the cap.
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let run = run_git(root, args, Warnings::Discard)?;
     run.status.success().then_some(run.stdout)
@@ -204,18 +203,8 @@ fn run_git(root: &Path, args: &[&str], on_stderr: Warnings) -> Option<GitRun> {
         Warnings::Read => Stdio::piped(),
         Warnings::Discard => Stdio::null(),
     };
-    let mut command = std::process::Command::new(test_hooks::git_program());
-    command.current_dir(root);
-    for var in crate::git::GIT_REPO_SELECTION_ENV {
-        command.env_remove(var);
-    }
-    command
-        .arg("--no-optional-locks")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(stderr_to);
-    crate::git::hide_console_window(&mut command);
+    let mut command = crate::git::git_command(root);
+    command.args(args).stdout(Stdio::piped()).stderr(stderr_to);
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take();
@@ -948,6 +937,11 @@ pub mod test_hooks {
 
     #[cfg(feature = "test-hooks")]
     static GIT_PROGRAM: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+    /// Held for writing by a unit test that puts a stand-in in git's place,
+    /// and for reading by one that runs the real git: every git this crate
+    /// starts reads [`git_program`].
+    #[cfg(test)]
+    pub(crate) static GIT_PROGRAM_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
     #[cfg(feature = "test-hooks")]
     static GIT_TIMEOUT: std::sync::Mutex<Option<std::time::Duration>> = std::sync::Mutex::new(None);
 
@@ -967,7 +961,7 @@ pub mod test_hooks {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = timeout;
     }
 
-    pub(super) fn git_program() -> std::ffi::OsString {
+    pub(crate) fn git_program() -> std::ffi::OsString {
         #[cfg(feature = "test-hooks")]
         if let Some(program) = GIT_PROGRAM
             .lock()
@@ -1070,6 +1064,10 @@ mod tests {
 
     #[test]
     fn a_system_attributes_file_is_a_conversion_risk() {
+        // The stand-in answers every git, `crate::git`'s too.
+        let _stand_in = test_hooks::GIT_PROGRAM_LOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("cg_fake_git_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();

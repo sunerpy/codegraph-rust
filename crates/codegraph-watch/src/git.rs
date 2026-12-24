@@ -48,12 +48,33 @@ pub(crate) const GIT_REPO_SELECTION_ENV: &[&str] = &[
     "GIT_PREFIX",
 ];
 
-/// Build a `git` [`Command`] rooted at `dir` with the ambient repo-selection
-/// environment stripped, so discovery happens from `dir` alone, and no console
-/// window of its own on Windows.
-pub(crate) fn git_command(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir);
+/// Build a `git` [`Command`] rooted at `dir` that runs no program the
+/// repository configures for git, the one way CodeGraph starts git
+/// (`tests/git_hardening_guard.rs` checks the source for others):
+///
+/// - `-c core.fsmonitor=` turns the fsmonitor hook off, which every command
+///   that reads the index would otherwise start. The value is empty, not
+///   `false`: git 2.34 reads the setting as a path and runs `false` as the
+///   hook (`fsmonitor.c` v2.34.1:151-163), and every git reads an empty value
+///   as off;
+/// - `--no-optional-locks` keeps `git status` from rewriting `.git/index`;
+/// - `GIT_NO_LAZY_FETCH=1` keeps git 2.45 and later from fetching an object a
+///   partial clone lacks, which runs the remote's upload-pack program. Older
+///   git ignores it, so `git_pending` runs no command that reads objects in a
+///   partial clone;
+/// - `GIT_TERMINAL_PROMPT=0` and a null stdin: git never waits for an answer;
+/// - the ambient repo-selection environment is stripped, so discovery happens
+///   from `dir` alone, and there is no console window of its own on Windows.
+///
+/// A clean or process filter runs in spite of all this; `git_pending` skips
+/// `git status` wherever a filter may be configured.
+pub fn git_command(dir: &Path) -> Command {
+    let mut cmd = Command::new(crate::git_pending::test_hooks::git_program());
+    cmd.current_dir(dir)
+        .args(["-c", "core.fsmonitor=", "--no-optional-locks"])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
     for var in GIT_REPO_SELECTION_ENV {
         cmd.env_remove(var);
     }
@@ -102,9 +123,9 @@ const TRACKING_STDERR_KEPT: u64 = 4 * 1024;
 /// in `setup.c`). A repository may hold the folder in both cases.
 const NO_REPOSITORY: &str = "fatal: not a git repository (or any of the parent directories)";
 
-/// Whether git tracks the entry `name` of the folder `dir`: `git
-/// --no-optional-locks ls-files --error-unmatch -- <name>` run in `dir` as
-/// [`git_command`] runs git, under the deadline of the other git calls
+/// Whether git tracks the entry `name` of the folder `dir`: `git ls-files
+/// --error-unmatch -- <name>` run in `dir` by [`git_command`], under the
+/// deadline of the other git calls
 /// (`git_pending`), and killed at it. Git looks for the repository in every
 /// folder above `dir`: across file systems (`GIT_DISCOVERY_ACROSS_FILESYSTEM`
 /// set), so an index folder mounted on its own inside a checkout is still
@@ -126,7 +147,7 @@ pub fn git_tracks(dir: &Path, name: &str) -> GitTracking {
     // git word it differently, the answer is Unknown, never Untracked.
     command.env("LC_ALL", "C").env_remove("LANGUAGE");
     command
-        .args(["--no-optional-locks", "ls-files", "--error-unmatch", "--"])
+        .args(["ls-files", "--error-unmatch", "--"])
         .arg(name);
     tracking(command, crate::git_pending::GIT_TIMEOUT)
 }
@@ -346,6 +367,15 @@ mod tests {
     use super::*;
     use crate::sync::tests::TestDir;
 
+    /// Run the real git: a test elsewhere in this binary may put a stand-in in
+    /// its place ([`crate::git_pending::test_hooks::GIT_PROGRAM_LOCK`]), which
+    /// [`git_command`] would start too.
+    fn real_git() -> std::sync::RwLockReadGuard<'static, ()> {
+        crate::git_pending::test_hooks::GIT_PROGRAM_LOCK
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Initialize a real git repo in `dir` via `git init`. Configures a local
     /// user so any commit-adjacent git command works; returns whether git init
     /// succeeded (tests skip themselves cleanly if git is unavailable).
@@ -368,6 +398,7 @@ mod tests {
 
     #[test]
     fn is_git_repo_true_inside_repo_false_outside() {
+        let _git = real_git();
         let repo = TestDir::new("git-is-repo");
         if !git_init(repo.path()) {
             eprintln!("skipping: git init unavailable");
@@ -387,6 +418,7 @@ mod tests {
 
     #[test]
     fn install_then_detect_then_remove_sync_hooks_roundtrip() {
+        let _git = real_git();
         let repo = TestDir::new("git-hooks-roundtrip");
         if !git_init(repo.path()) {
             eprintln!("skipping: git init unavailable");
@@ -424,6 +456,7 @@ mod tests {
 
     #[test]
     fn install_preserves_existing_hook_body_and_remove_keeps_it() {
+        let _git = real_git();
         let repo = TestDir::new("git-hooks-preserve");
         if !git_init(repo.path()) {
             eprintln!("skipping: git init unavailable");
@@ -452,6 +485,7 @@ mod tests {
 
     #[test]
     fn install_idempotent_does_not_duplicate_marker_block() {
+        let _git = real_git();
         let repo = TestDir::new("git-hooks-idempotent");
         if !git_init(repo.path()) {
             eprintln!("skipping: git init unavailable");
@@ -470,6 +504,7 @@ mod tests {
 
     #[test]
     fn hook_ops_skip_when_not_a_git_repo() {
+        let _git = real_git();
         let plain = TestDir::new("git-hooks-nonrepo");
         let install = install_git_sync_hooks(plain.path()).unwrap();
         assert!(install.installed.is_empty());
@@ -485,6 +520,7 @@ mod tests {
 
     #[test]
     fn remove_is_noop_when_hooks_absent_or_lack_marker() {
+        let _git = real_git();
         let repo = TestDir::new("git-hooks-remove-noop");
         if !git_init(repo.path()) {
             eprintln!("skipping: git init unavailable");
@@ -545,6 +581,7 @@ mod tests {
 
     #[test]
     fn install_removes_empty_hook_files_on_remove() {
+        let _git = real_git();
         // A hook file that is JUST a shebang plus the marker collapses to empty
         // after stripping, so remove deletes the file entirely.
         let repo = TestDir::new("git-hooks-empty-remove");
@@ -565,6 +602,7 @@ mod tests {
 
     #[test]
     fn git_tracks_a_file_in_the_index_and_not_one_outside_it() {
+        let _git = real_git();
         let repo = TestDir::new("git-tracks");
         if !git_init(repo.path()) {
             eprintln!("skipping: git init unavailable");
@@ -587,6 +625,7 @@ mod tests {
 
     #[test]
     fn git_tracks_nothing_outside_a_repository() {
+        let _git = real_git();
         let plain = TestDir::new("git-tracks-plain");
         let runs = git_command(plain.path())
             .arg("--version")

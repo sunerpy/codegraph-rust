@@ -1533,6 +1533,7 @@ mod real_git_tests {
         }
 
         fn command(&self, dir: &Path) -> Command {
+            // git-hardening-guard: test-only git with no system or user configuration
             let mut command = Command::new("git");
             command
                 .current_dir(dir)
@@ -1541,12 +1542,7 @@ mod real_git_tests {
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
-                .args([
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-c",
-                    "init.defaultBranch=main",
-                ]);
+                .args(["-c", "core.fsmonitor=", "-c", "init.defaultBranch=main"]);
             command
         }
 

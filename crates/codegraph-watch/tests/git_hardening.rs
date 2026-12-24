@@ -25,8 +25,8 @@ use codegraph_core::IndexPaths;
 use codegraph_extract::ExtractOptions;
 use codegraph_store::Store;
 use codegraph_watch::{
-    GIT_PENDING_KEY, GitIndexCapture, GitTracking, PendingSource, git_pending_hooks, git_tracks,
-    pending_project_changes_detailed, sync_project_once,
+    GIT_PENDING_KEY, GitIndexCapture, GitTracking, PendingSource, git_command, git_pending_hooks,
+    git_tracks, pending_project_changes_detailed, sync_project_once,
 };
 
 /// Repository-selection variables a git hook exports; a test repo must ignore
@@ -387,6 +387,63 @@ fn a_repository_fsmonitor_hook_never_runs() {
     let source = repo.pending_source();
     assert!(!repo.hit(), "the fast path ran the fsmonitor hook");
     assert_eq!(source, PendingSource::GitFastPath);
+
+    // Each command CodeGraph runs that reads the index, on its own.
+    let src = repo.root.join("src");
+    for (dir, args) in [
+        (
+            &repo.root,
+            &["ls-files", "-s", "-v", "-z", "--full-name", "--", "."][..],
+        ),
+        (
+            &repo.root,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "-uall",
+                "--ignore-submodules=none",
+                "--",
+                ".",
+            ][..],
+        ),
+        (&src, &["check-ignore", "-q", "--", "."][..]),
+        (
+            &repo.root,
+            &[
+                "ls-files",
+                "--full-name",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                ":(glob)**/.gitattributes",
+            ][..],
+        ),
+        (
+            &repo.root,
+            &[
+                "ls-files",
+                "--full-name",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "--",
+                ".",
+            ][..],
+        ),
+    ] {
+        let ran = git_command(dir).args(args).output().expect("run git");
+        assert!(
+            !repo.hit(),
+            "git_command {args:?} ran the fsmonitor hook: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
 }
 
 /// A clean filter runs in `git status` for each marked file whose stat
@@ -610,6 +667,36 @@ fn a_partial_clone_never_fetches() {
         );
         assert_eq!(source, PendingSource::FullInventory);
         assert!(capture.is_none());
+    }
+}
+
+/// From git 2.45, the builder alone keeps git from fetching an object a
+/// partial clone lacks (`GIT_NO_LAZY_FETCH`); [`a_partial_clone_never_fetches`]
+/// covers older git, which needs CodeGraph's own check.
+#[test]
+fn the_builder_alone_turns_lazy_fetch_off() {
+    let _hooks = hooks_guard();
+    if let Some(reason) = git_older_than(2, 45, "GIT_NO_LAZY_FETCH") {
+        eprintln!("not run: {reason}");
+        return;
+    }
+    let Some(repo) = Repo::committed("builder-lazy-fetch") else {
+        return;
+    };
+    make_partial_clone(&repo);
+    if !repo.control(&["ls-tree", "-r", "HEAD"], "the lazy fetch") {
+        return;
+    }
+    for args in [
+        &["ls-tree", "-r", "HEAD"][..],
+        &["status", "--porcelain"][..],
+    ] {
+        let ran = git_command(&repo.root)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(!repo.hit(), "git_command {args:?} fetched");
+        assert!(!ran.status.success(), "{args:?} read no missing object");
     }
 }
 

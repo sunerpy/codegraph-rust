@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codegraph_core::source_file::read_regular_file_nofollow;
@@ -993,28 +993,16 @@ fn trail_author(ctx: &Ctx<'_>) -> String {
         .clone()
 }
 
-/// The variables that point git at a repository other than the one `cwd` is
-/// in (a hook exports them); the project's own configuration should answer.
-const GIT_LOCATION_VARS: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_COMMON_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_PREFIX",
-];
-
+/// The project's own `user.name`: git is started as every git CodeGraph runs
+/// ([`codegraph_watch::git_command`]), with no variable pointing it at
+/// another repository (a hook exports them) and nothing the repository
+/// configures run.
 fn git_user_name(project_root: &Path) -> Option<String> {
-    let mut command = Command::new("git");
+    let mut command = codegraph_watch::git_command(project_root);
     command
         .args(["config", "user.name"])
-        .current_dir(project_root)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    for var in GIT_LOCATION_VARS {
-        command.env_remove(var);
-    }
-    codegraph_watch::hide_console_window(&mut command);
     let mut child = command.spawn().ok()?;
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
