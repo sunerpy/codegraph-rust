@@ -504,7 +504,9 @@ core.fsmonitor=` (empty, as git 2.34 runs the value `false` as a hook),
 `--no-ext-diff --no-textconv`. As no switch turns a filter off, and older git
 fetches regardless, a full `index` or `sync` runs no `git status` and leaves
 no record in a partial clone or wherever a gitattributes source may apply
-(`attr.tree` and an ignored `.gitattributes` beside a tracked file now count),
+(`attr.tree`, an ignored `.gitattributes` beside a tracked file, and one that
+git's index holds though the work tree lacks it, in a folder above a subfolder
+project too, now count),
 records a repository with submodules without it, and the fast path declines
 in all three, reading no object in a partial clone
 ([`cli.md`](../cli.md#full-subcommand-table)). There is no graph or schema change. It is on
@@ -524,7 +526,8 @@ on Linux the switches of every git call),
 `an_ignored_attributes_file_in_a_folder_named_in_no_utf8_declines` in
 `git_pending_fast_path.rs`, the static guard `git_hardening_guard.rs`, and
 `crates/codegraph-cli/tests/c_late_cli/git_hardening.rs` for `init`, `status`
-and `init --local-only`.
+and `init --local-only` with an fsmonitor hook, and `init` and `status` with a
+clean filter an index-only `.gitattributes` names.
 
 ### 2026-12-21 — The C-late rows with no ledger disposition recorded: eight `DEFER`, `17395382` KEEP-RUST, `6500a378` for B, `b95b3168` N/A and the launcher half of `1040d09f` ALREADY-HAVE
 
