@@ -783,6 +783,40 @@ pub fn typescript_named_reexport_module_appears() -> Case {
         )
 }
 
+/// "follows a module that passes the name on itself", edited: the inner
+/// barrel re-points `Button` from one module to another, and the outer
+/// barrel's own `export { Button } from './inner'` follows it.
+pub fn typescript_reexport_follows_an_inner_barrel_that_repoints_the_name() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/kit/index.ts", "export { Button } from './inner';\n")
+        .file(
+            "src/kit/inner.ts",
+            "export { Button } from './button/button';\n",
+        )
+        .file(
+            "src/kit/button/button.tsx",
+            "export function Button() {\n  return null;\n}\n",
+        )
+        .file(
+            "src/kit/button/legacy.tsx",
+            "export function Button() {\n  return 1;\n}\n",
+        )
+        .write(
+            "src/kit/inner.ts",
+            "export { Button } from './button/legacy';\n",
+        )
+        .edge_before(
+            "file:src/kit/index.ts",
+            "imports",
+            "function Button @src/kit/button/button.tsx",
+        )
+        .edge_after(
+            "file:src/kit/index.ts",
+            "imports",
+            "function Button @src/kit/button/legacy.tsx",
+        )
+}
+
 /// 501 failed imports in one file whose name ends like the barrel's
 /// folder, more than sync's failed-import retry looks up by one name tail.
 static NOISY_COMPONENTS: LazyLock<String> = LazyLock::new(|| {

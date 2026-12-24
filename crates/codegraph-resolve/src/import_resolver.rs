@@ -1670,7 +1670,7 @@ pub fn is_bound_to_out_of_repo_module(
     }
 
     if is_js_specifier_language(reference.language) {
-        return context
+        let bound = context
             .get_import_mappings(&reference.file_path, reference.language)
             .into_iter()
             .filter(|m| m.local_name == head)
@@ -1682,6 +1682,18 @@ pub fn is_bound_to_out_of_repo_module(
                     context,
                 )
             });
+        // So does a barrel's `export { name } from 'pkg'`: its `imports`
+        // reference names the package's export (upstream #2685).
+        return bound
+            || (reference.reference_kind == codegraph_core::types::EdgeKind::Imports
+                && re_export_source(head, reference, context).is_some_and(|source| {
+                    is_out_of_repo_js_import(
+                        &source,
+                        &reference.file_path,
+                        reference.language,
+                        context,
+                    )
+                }));
     }
 
     if reference.language == Language::Rust {
@@ -2672,6 +2684,38 @@ pub fn resolve_via_import(
         }
     }
 
+    // A barrel's own `export { A, B as C } from './x'` names `A` and `B` the
+    // way the module calls them, and binds neither, so no import above holds
+    // them. Each resolves through the module the statement names, as an
+    // import does (upstream #2685): looked up by its name alone, it reached
+    // a namesake elsewhere in the project.
+    if reference.reference_kind == codegraph_core::types::EdgeKind::Imports
+        && is_js_specifier_language(reference.language)
+        && let Some(source) = re_export_source(&reference.reference_name, reference, context)
+        && let Some(path) =
+            resolve_import_path(&source, &reference.file_path, reference.language, context)
+        && let Some(target) = find_exported_symbol(
+            &path,
+            &Want {
+                is_default: false,
+                is_namespace: false,
+                exported_name: reference.reference_name.clone(),
+                member_name: None,
+            },
+            reference.language,
+            context,
+            &mut BTreeSet::new(),
+            0,
+        )
+    {
+        return Some(ResolvedRef::new(
+            reference.clone(),
+            target.id,
+            0.9,
+            ResolvedBy::Import,
+        ));
+    }
+
     None
 }
 
@@ -2740,6 +2784,37 @@ pub fn top_level_namespace_members<'n>(
         .into_iter()
         .map(|(name, members)| (name.to_string(), members))
         .collect()
+}
+
+/// The module the file passes `name` on from with `export { name } from
+/// './x'` (or `export { name as alias } from './x'`), `name` being what that
+/// module calls it, when exactly one module of the file's re-exports does
+/// (upstream `reExportSource`, #2685). A re-export binds no local name, so
+/// the file's import bindings never hold it.
+pub(crate) fn re_export_source(
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    let mut found: Option<String> = None;
+    for rex in context.get_re_exports(&reference.file_path, reference.language) {
+        let ReExport::Named {
+            original_name,
+            source,
+            ..
+        } = rex
+        else {
+            continue;
+        };
+        if original_name != name {
+            continue;
+        }
+        match &found {
+            Some(seen) if *seen != source => return None,
+            _ => found = Some(source),
+        }
+    }
+    found
 }
 
 /// Resolve a whole-MODULE import to its file (`resolveModuleImportToFile`,

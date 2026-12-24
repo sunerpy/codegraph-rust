@@ -2927,15 +2927,24 @@ fn import_binding_named(
 }
 
 /// Does the file bind `name` by importing it from outside the repository
-/// (upstream #2120 `isOutOfRepoBinding`)?
+/// (upstream #2120 `isOutOfRepoBinding`)? So does a barrel's `export { name }
+/// from 'pkg'`: its `imports` reference names the package's export
+/// (upstream #2685).
 fn is_out_of_repo_binding(
     name: &str,
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> bool {
-    import_binding_named(name, reference, context).is_some_and(|mapping| {
+    let source = import_binding_named(name, reference, context)
+        .map(|mapping| mapping.source)
+        .or_else(|| {
+            (reference.reference_kind == EdgeKind::Imports)
+                .then(|| crate::import_resolver::re_export_source(name, reference, context))
+                .flatten()
+        });
+    source.is_some_and(|source| {
         crate::import_resolver::is_out_of_repo_import(
-            &mapping.source,
+            &source,
             &reference.file_path,
             reference.language,
             context,
