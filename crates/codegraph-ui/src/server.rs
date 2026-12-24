@@ -808,7 +808,8 @@ mod tests {
     }
 
     /// The address a bind failed on is the one asked for, and one this
-    /// machine does not have says so; on loopback the words do not move.
+    /// machine does not have says so, with the system's error and what every
+    /// interface needs; on loopback the words do not move, whatever the error.
     #[test]
     fn a_bind_failure_names_the_address_it_was_on() {
         let other = Error::other("boom");
@@ -832,10 +833,36 @@ mod tests {
             message("::1", &other),
             "Could not listen on [::1]:4747: boom"
         );
+        let missing = Error::from(ErrorKind::AddrNotAvailable);
         assert_eq!(
-            message("192.0.2.10", &Error::from(ErrorKind::AddrNotAvailable)),
-            "192.0.2.10 is not an address of this machine; pick one with --host, such as 0.0.0.0 \
-             for every interface."
+            message("192.0.2.10", &missing),
+            format!(
+                "192.0.2.10 is not an address of this machine ({missing}). Pick one it has with \
+                 --host, or every interface with --host 0.0.0.0 and an --allowed-host for each \
+                 name clients use."
+            )
+        );
+        assert_eq!(
+            message("127.0.0.1", &missing),
+            format!("Could not listen on 127.0.0.1:4747: {missing}")
+        );
+        assert_eq!(
+            message("::1", &missing),
+            format!("Could not listen on [::1]:4747: {missing}")
+        );
+        // The default walk stops at this error too, with the default's words.
+        assert_eq!(
+            describe_bind_failure(
+                LOOPBACK_ADDRESS,
+                &missing,
+                4747,
+                4747,
+                true,
+                BindPlatform::Posix,
+                false,
+            )
+            .to_string(),
+            format!("Could not listen on 127.0.0.1:4747: {missing}")
         );
     }
 
