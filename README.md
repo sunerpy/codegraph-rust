@@ -214,7 +214,9 @@ explicit per-call `projectPath`, client roots, or deterministic workspace
 adoption. First explicit access to an existing index waits for catch-up and
 retains that project's shared daemon/watcher; multiple child projects remain
 separate and multiple MCP sessions share one writer per project. Pin `--path`
-when a project should be the default rather than supplied per call. Explicit
+when a project should be the default rather than supplied per call; a server
+started with `--path` answers only for that project and refuses a `projectPath`
+naming another one. Explicit
 direct mode (`CODEGRAPH_NO_DAEMON=1`) opts out of lazy cross-project daemon
 services, permits one direct writer, and rejects a second.
 

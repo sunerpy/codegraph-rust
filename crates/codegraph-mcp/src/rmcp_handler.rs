@@ -49,9 +49,10 @@ use crate::opencode::tools_for_client;
 use crate::project_services::ProjectServiceBroker;
 use crate::protocol::ToolResult;
 use crate::roots::{
-    ServerRootDiscovery, WorkspaceRoots, db_exists_for, db_path_for, default_refused_message,
-    format_subproject_candidates, has_indexed_default, not_indexed_message_noting, refusal_message,
-    reported_root_paths,
+    Pin, PinScope, ServerRootDiscovery, WorkspaceRoots, db_exists_for, db_path_for,
+    default_refused_message, has_indexed_default, not_indexed_message_noting, pin_admits,
+    pin_anchor, pin_refusal, pin_refusal_message, refusal_message, reported_root_paths,
+    subproject_candidates_notice,
 };
 use crate::schemas;
 use crate::server_info::server_info;
@@ -195,6 +196,9 @@ pub struct CodeGraphHandler {
     start_path: Option<PathBuf>,
     /// What a relative `projectPath` is read against ([`Self::relative_base`]).
     relative_paths: RelativePaths,
+    /// The `--path` the server was started with, which pins it to one
+    /// project ([`Self::pinned_by_path`]).
+    pin: Option<Pin>,
     roots_exchange: watch::Sender<RootsExchange>,
     /// What a test holds each tool call with after the call resolved its
     /// project ([`Self::hold_calls_after_resolution`]).
@@ -225,6 +229,7 @@ impl CodeGraphHandler {
             boundaries: Arc::default(),
             start_path: None,
             relative_paths: RelativePaths::WorkingDirectory,
+            pin: None,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -272,9 +277,41 @@ impl CodeGraphHandler {
         self
     }
 
-    /// What a relative `projectPath` of this session is read against.
-    fn relative_base(&self) -> crate::roots::RelativeBase<'_> {
+    /// This handler, for a server started with `--path` `folder`, as given
+    /// and made absolute: a `projectPath` is answered only when it names the
+    /// project the session answers for, and a relative one is read against
+    /// [`Pin::relative_base`] ([`crate::roots::pin_refusal`]). `None` changes
+    /// nothing. It does not matter whether [`Self::proxied`] or
+    /// [`Self::over_http`] came before or after.
+    #[must_use]
+    pub fn pinned_by_path(self, folder: Option<PathBuf>) -> Self {
+        self.with_pin(folder.map(Pin::new))
+    }
+
+    /// [`Self::pinned_by_path`] with the pin made already.
+    pub(crate) fn with_pin(mut self, pin: Option<Pin>) -> Self {
+        if pin.is_some()
+            && let Some(discovery) = &self.root_discovery
+        {
+            discovery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pin();
+        }
+        self.pin = pin;
+        self
+    }
+
+    /// What a relative `projectPath` of this session is read against, while
+    /// its default project is `default_project`.
+    fn relative_base<'a>(
+        &'a self,
+        default_project: Option<&'a Path>,
+    ) -> crate::roots::RelativeBase<'a> {
         use crate::roots::RelativeBase;
+        if let Some(pin) = &self.pin {
+            return RelativeBase::SessionStart(pin.relative_base(pin_anchor(default_project)));
+        }
         match (self.relative_paths, self.start_path.as_deref()) {
             (RelativePaths::WorkingDirectory, _) => {
                 RelativeBase::WorkingDirectory(self.cwd.as_deref())
@@ -292,11 +329,12 @@ impl CodeGraphHandler {
     fn not_indexed_note(
         &self,
         raw_project: Option<&str>,
+        default_project: Option<&Path>,
         auto_init_note: Option<&str>,
     ) -> Option<String> {
         let index_root_only = raw_project.is_some_and(|raw| !Path::new(raw).is_absolute())
             && matches!(
-                self.relative_base(),
+                self.relative_base(default_project),
                 crate::roots::RelativeBase::ServerFolder(_)
             );
         let relative = crate::roots::RELATIVE_AS_INDEX_ROOT_ONLY;
@@ -450,6 +488,7 @@ impl CodeGraphHandler {
             boundaries: Arc::default(),
             start_path: None,
             relative_paths: RelativePaths::WorkingDirectory,
+            pin: None,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -492,10 +531,11 @@ impl CodeGraphHandler {
                 );
                 if !resolution.candidates.is_empty() {
                     eprintln!(
-                        "[CodeGraph MCP] Indexed sub-projects found: {}. Pass `projectPath` per call, or launch with --path.",
-                        format_subproject_candidates(
-                            Some(&resolution.search_from),
-                            &resolution.candidates
+                        "{}",
+                        subproject_candidates_notice(
+                            &resolution.search_from,
+                            &resolution.candidates,
+                            false,
                         )
                     );
                 }
@@ -512,6 +552,7 @@ impl CodeGraphHandler {
             boundaries: Arc::default(),
             start_path: None,
             relative_paths: RelativePaths::WorkingDirectory,
+            pin: None,
             roots_exchange: watch::Sender::new(RootsExchange::Pending),
             #[cfg(test)]
             resolution_gate: None,
@@ -588,6 +629,7 @@ impl CodeGraphHandler {
     /// candidate order AND on the invalid-config vs absent-index distinction: an
     /// unsafe configured root fails closed with the real diagnostic instead of a
     /// generic miss (the Failure-B fix).
+    #[cfg(test)]
     fn resolve_project_arg(&self, raw: Option<&str>) -> crate::roots::ProjectArg {
         self.resolve_project_arg_against(raw, self.default_project_snapshot().as_deref())
     }
@@ -608,10 +650,42 @@ impl CodeGraphHandler {
         });
         crate::roots::resolve_project_arg_from(
             raw,
-            self.relative_base(),
+            self.relative_base(default_project),
             default_project,
             default_refusal.as_ref(),
         )
+    }
+
+    /// Whether the server was started with `--path`.
+    fn pinned(&self) -> bool {
+        self.pin.is_some()
+    }
+
+    /// The refusal a session pinned by `--path` gives a call whose
+    /// `projectPath`, `raw`, did not name what it answers for
+    /// ([`Pin::scope`]): before resolution, by the lexical check
+    /// ([`pin_refusal`]); after it, when `resolved_root`, the index that
+    /// would answer, is not the project the session answers for
+    /// ([`pin_admits`]), or the session has none. `None` in a session without
+    /// a pin, for a call without `projectPath`, and for a call that may go on.
+    fn pin_refusal_for(
+        &self,
+        raw: Option<&str>,
+        default_project: Option<&Path>,
+        resolved_root: Option<&Path>,
+    ) -> Option<ToolResult> {
+        let (Some(pin), Some(raw)) = (&self.pin, raw) else {
+            return None;
+        };
+        let scope = pin.scope(default_project, !self.discovery_snapshot().1.is_empty());
+        let refusal = match resolved_root {
+            None => pin_refusal(pin, scope, raw),
+            Some(root) => match scope {
+                PinScope::Project(anchor) if pin_admits(anchor, root) => None,
+                _ => Some(pin_refusal_message(pin, scope, raw)),
+            },
+        };
+        refusal.map(ToolResult::error)
     }
 
     /// Adopt an indexed client workspace root when the current default is
@@ -773,7 +847,9 @@ impl CodeGraphHandler {
         // folded.
         let target = match raw_project.map(Path::new) {
             None => default_project.map(Path::to_path_buf),
-            Some(raw) => crate::roots::named_candidate(raw, self.relative_base().folder()),
+            Some(raw) => {
+                crate::roots::named_candidate(raw, self.relative_base(default_project).folder())
+            }
         };
         // A call that cannot start a build whatever the client's roots are
         // does not wait for them.
@@ -877,6 +953,7 @@ fn not_indexed_answer(
     raw_project: Option<&str>,
     discovery: &(Option<PathBuf>, Vec<PathBuf>, bool),
     note: Option<&str>,
+    pin: Option<&Pin>,
 ) -> ToolResult {
     let (search_from, candidates, truncated) = discovery;
     let message = not_indexed_message_noting(
@@ -885,6 +962,7 @@ fn not_indexed_answer(
         candidates,
         *truncated,
         note,
+        pin,
     );
     answer_for(raw_project.is_some(), message)
 }
@@ -924,6 +1002,15 @@ fn tools_from_schema(tools_json: Value) -> Vec<Tool> {
             Some(built)
         })
         .collect()
+}
+
+/// The `tools/call` result of an `isError` answer with `text`, as a session
+/// serializes it in the `initialize` lifecycle: `Error: ` before `text`
+/// ([`ToolResult::error`]). The daemon proxy answers a call it refuses with
+/// it, so its answer is the one the daemon would give.
+pub fn tool_error_call_result(text: &str) -> Value {
+    serde_json::to_value(tool_result_to_call_result(&ToolResult::error(text)))
+        .unwrap_or(Value::Null)
 }
 
 /// Map an owned engine [`ToolResult`] to an rmcp [`CallToolResult`], preserving
@@ -1197,7 +1284,9 @@ impl ServerHandler for CodeGraphHandler {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         self.retry_default_project();
-        let defs = if self.has_default_codegraph() {
+        // A session pinned by `--path` answers no `projectPath` it would
+        // otherwise need, so it never lists one as required.
+        let defs = if self.pinned() || self.has_default_codegraph() {
             schemas::visible_tool_definitions()
         } else {
             schemas::visible_tool_definitions_requiring_project_path()
@@ -1234,7 +1323,9 @@ impl ServerHandler for CodeGraphHandler {
             .unwrap_or_else(|| json!({}));
 
         let raw_project = args.get("projectPath").and_then(Value::as_str);
-        if raw_project.is_none() {
+        // A pinned session's project is its default one, so a call naming a
+        // `projectPath` looks for it as well.
+        if raw_project.is_none() || self.pinned() {
             self.retry_default_project();
         }
         // The call is resolved, and checked by automatic initialization,
@@ -1247,8 +1338,16 @@ impl ServerHandler for CodeGraphHandler {
         // automatic initialization waits for the roots, finds the adoption,
         // and the call is resolved again, to the adopted root.
         let default_project = self.default_project_snapshot();
+        // A session pinned by `--path` refuses a `projectPath` outside its
+        // project before anything is asked about the folder: no index is
+        // probed or built, and no daemon started, for another project.
+        if let Some(refusal) = self.pin_refusal_for(raw_project, default_project.as_deref(), None) {
+            return Ok(tool_result_to_call_result(&refusal).into());
+        }
         let mut resolved =
             self.resolve_project_arg_against(raw_project, default_project.as_deref());
+        // The default project the call was resolved against last.
+        let mut resolved_against = default_project.clone();
         #[cfg(test)]
         self.hold_after_resolution().await;
         // Only a call that found no index may build one, in a session the
@@ -1274,7 +1373,9 @@ impl ServerHandler for CodeGraphHandler {
                     if raw_project.is_none() {
                         self.retry_default_project();
                     }
-                    resolved = self.resolve_project_arg(raw_project);
+                    resolved_against = self.default_project_snapshot();
+                    resolved =
+                        self.resolve_project_arg_against(raw_project, resolved_against.as_deref());
                     auto_init_note = note;
                 }
             }
@@ -1290,9 +1391,17 @@ impl ServerHandler for CodeGraphHandler {
                 .into());
             }
             crate::roots::ProjectArg::NotIndexed => {
-                let note = self.not_indexed_note(raw_project, auto_init_note.as_deref());
-                let result =
-                    not_indexed_answer(raw_project, &self.discovery_snapshot(), note.as_deref());
+                let note = self.not_indexed_note(
+                    raw_project,
+                    resolved_against.as_deref(),
+                    auto_init_note.as_deref(),
+                );
+                let result = not_indexed_answer(
+                    raw_project,
+                    &self.discovery_snapshot(),
+                    note.as_deref(),
+                    self.pin.as_ref(),
+                );
                 return Ok(tool_result_to_call_result(&result).into());
             }
             crate::roots::ProjectArg::Refused(refused) => {
@@ -1300,10 +1409,19 @@ impl ServerHandler for CodeGraphHandler {
                 return Ok(tool_result_to_call_result(&result).into());
             }
             crate::roots::ProjectArg::DefaultRefused(refused) => {
-                let result = ToolResult::text(default_refused_message(&refused));
+                let result = ToolResult::text(default_refused_message(&refused, self.pinned()));
                 return Ok(tool_result_to_call_result(&result).into());
             }
         };
+        // The index that would answer is checked too: a nested project with
+        // an index of its own is another project.
+        if let Some(refusal) = self.pin_refusal_for(
+            raw_project,
+            resolved_against.as_deref(),
+            Some(&project_path),
+        ) {
+            return Ok(tool_result_to_call_result(&refusal).into());
+        }
         // Handler half of the debug split (paired with the `debug_log_requests`
         // middleware): logs the resolved tool + projectPath — values already in
         // hand here, so no request-body buffering is needed. Emitted at debug
@@ -1345,6 +1463,7 @@ impl ServerHandler for CodeGraphHandler {
         // What a not-indexed answer lists, for a call about an index a failed
         // build of this session left.
         let discovery = auto_init.as_ref().map(|_| self.discovery_snapshot());
+        let pin = self.pin.clone();
         let join_future = tokio::task::spawn_blocking(move || {
             if let Some(session) = &auto_init {
                 // The index this session's build is writing is not read until
@@ -1365,7 +1484,12 @@ impl ServerHandler for CodeGraphHandler {
                     Some(Unfinished::Failed(note)) => {
                         let raw_project = args.get("projectPath").and_then(Value::as_str);
                         let discovery = discovery.unwrap_or_default();
-                        return not_indexed_answer(raw_project, &discovery, Some(&note));
+                        return not_indexed_answer(
+                            raw_project,
+                            &discovery,
+                            Some(&note),
+                            pin.as_ref(),
+                        );
                     }
                     None => {}
                 }
@@ -1571,20 +1695,23 @@ pub fn serve_stdio_rmcp_with_project_services(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
 ) -> anyhow::Result<()> {
-    serve_stdio(project, project_services, None, None)
+    serve_stdio(project, project_services, None, None, None)
 }
 
 /// [`serve_stdio_rmcp_with_project_services`] for a session that builds an
 /// index for the folder it started in when `auto_init.policy` turns that on
 /// ([`crate::auto_init`]). `start` is the folder the session started in, which
-/// `project` was resolved from ([`CodeGraphHandler::started_in`]).
+/// `project` was resolved from ([`CodeGraphHandler::started_in`]). `pin` is
+/// the `--path` the server was started with, as given and made absolute
+/// ([`CodeGraphHandler::pinned_by_path`]).
 pub fn serve_stdio_rmcp_with_auto_init(
     project: Option<PathBuf>,
     project_services: Option<ProjectServiceBroker>,
     auto_init: AutoInit,
     start: Option<PathBuf>,
+    pin: Option<PathBuf>,
 ) -> anyhow::Result<()> {
-    serve_stdio(project, project_services, Some(auto_init), start)
+    serve_stdio(project, project_services, Some(auto_init), start, pin)
 }
 
 fn serve_stdio(
@@ -1592,6 +1719,7 @@ fn serve_stdio(
     project_services: Option<ProjectServiceBroker>,
     auto_init: Option<AutoInit>,
     start: Option<PathBuf>,
+    pin: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     use rmcp::ServiceExt;
 
@@ -1615,7 +1743,8 @@ fn serve_stdio(
                 project_services,
             ),
         }
-        .started_in(start);
+        .started_in(start)
+        .pinned_by_path(pin);
         let (stdin, stdout) = rmcp::transport::stdio();
         let stdout = BrokenPipeAwareWriter::new(stdout, reader_gone.clone());
         // A child token: the running service cancels its own token when it
@@ -1721,13 +1850,17 @@ pub fn serve_http(
     default_project: Option<PathBuf>,
     addr: std::net::SocketAddr,
 ) -> anyhow::Result<()> {
-    serve_http_with_project_services(default_project, addr, None)
+    serve_http_with_project_services(default_project, addr, None, None)
 }
 
+/// [`serve_http`] with `project_services` for per-call projects. `pinned` is
+/// the `--path` the server was started with, as given and made absolute:
+/// every session is pinned by it ([`CodeGraphHandler::pinned_by_path`]).
 pub fn serve_http_with_project_services(
     default_project: Option<PathBuf>,
     addr: std::net::SocketAddr,
     project_services: Option<ProjectServiceBroker>,
+    pinned: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     use rmcp::transport::streamable_http_server::StreamableHttpService;
     use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -1742,7 +1875,10 @@ pub fn serve_http_with_project_services(
             .as_deref()
             .and_then(codegraph_core::root_guard::sensitive_refusal);
         if let Some(refused) = &refused_default {
-            eprintln!("{}", crate::roots::default_refusal_notice(refused));
+            eprintln!(
+                "{}",
+                crate::roots::default_refusal_notice(refused, pinned.is_some())
+            );
         }
         match &default_project {
             Some(project) if refused_default.is_some() => {
@@ -1787,6 +1923,7 @@ pub fn serve_http_with_project_services(
 
         let handler_default = default_project.clone();
         let handler_project_services = project_services.clone();
+        let handler_pin = pinned.map(crate::roots::Pin::new);
         let service: StreamableHttpService<CodeGraphHandler, LocalSessionManager> =
             StreamableHttpService::new(
                 move || {
@@ -1794,7 +1931,8 @@ pub fn serve_http_with_project_services(
                         handler_default.clone(),
                         handler_project_services.clone(),
                     )
-                    .over_http())
+                    .over_http()
+                    .with_pin(handler_pin.clone()))
                 },
                 Arc::new(LocalSessionManager::default()),
                 build_http_config(addr, guard),
@@ -1971,6 +2109,7 @@ mod timeout_tests {
 #[cfg(test)]
 mod handler_tests {
     use super::*;
+    use crate::roots::{RelativeBase, format_subproject_candidates};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2645,7 +2784,7 @@ mod handler_tests {
             let own = own.to_path_buf();
             let server = tokio::spawn(async move {
                 let _ = crate::rmcp_session::serve_daemon_session_rmcp_async(
-                    server_io, own, None, start,
+                    server_io, own, None, start, false,
                 )
                 .await;
             });
@@ -2996,6 +3135,145 @@ mod handler_tests {
     }
 
     static TIMEOUT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A pinned handler reads a relative `projectPath` against the pin's
+    /// base whether [`CodeGraphHandler::proxied`] or
+    /// [`CodeGraphHandler::over_http`] came before or after the pin.
+    #[test]
+    fn a_pin_reads_relative_paths_alike_in_either_builder_order() {
+        let anchor = placeholder_indexed("pin-order");
+        let folder = anchor.path.join("sub");
+        let default = Some(anchor.path.as_path());
+        let base = |handler: CodeGraphHandler| format!("{:?}", handler.relative_base(default));
+        let expected = format!("{:?}", RelativeBase::SessionStart(&folder));
+        let new = || CodeGraphHandler::new(Some(anchor.path.clone()));
+        for (order, seen) in [
+            (
+                "pin, then proxied",
+                base(new().pinned_by_path(Some(folder.clone())).proxied()),
+            ),
+            (
+                "proxied, then pin",
+                base(new().proxied().pinned_by_path(Some(folder.clone()))),
+            ),
+            (
+                "pin, then over HTTP",
+                base(new().pinned_by_path(Some(folder.clone())).over_http()),
+            ),
+            (
+                "over HTTP, then pin",
+                base(new().over_http().pinned_by_path(Some(folder.clone()))),
+            ),
+        ] {
+            assert_eq!(seen, expected, "{order}");
+        }
+        // Without a pin, a session over HTTP reads them its own way.
+        assert_ne!(base(new().over_http()), expected);
+        assert_eq!(
+            format!("{:?}", new().pinned_by_path(None).relative_base(default)),
+            format!("{:?}", new().relative_base(default))
+        );
+    }
+
+    /// A pinned handler refuses a `projectPath` naming another indexed
+    /// project before it asks for that project's live services, and names
+    /// the project it answers for.
+    #[test]
+    fn a_pinned_handler_refuses_another_project_before_its_services() {
+        rt().block_on(async {
+            let pinned = placeholder_indexed("pin-own");
+            let other = placeholder_indexed("pin-other");
+            let handler = CodeGraphHandler::new_with_project_services(
+                Some(pinned.path.clone()),
+                Some(failing_project_services()),
+            )
+            .pinned_by_path(Some(pinned.path.clone()));
+            let (is_error, text) = call_text(handler, &other.path).await;
+            assert_eq!(is_error, Some(true), "{text}");
+            let raw = other.path.to_str().unwrap();
+            assert_eq!(
+                text,
+                format!(
+                    "Error: This server was started with --path and answers only for {anchor}; projectPath {raw:?} names another project. Omit projectPath to query {anchor}, or start another server for that project.",
+                    anchor = crate::auto_init::shown(&pinned.path)
+                )
+            );
+        });
+    }
+
+    /// A nested project with an index of its own passes the lexical check
+    /// and is refused once it resolves.
+    #[test]
+    fn a_pinned_handler_refuses_a_nested_project() {
+        rt().block_on(async {
+            let pinned = placeholder_indexed("pin-nesting");
+            let nested = placeholder_indexed_child(&pinned, "inner");
+            let handler = CodeGraphHandler::new(Some(pinned.path.clone()))
+                .pinned_by_path(Some(pinned.path.clone()));
+            let (is_error, text) = call_text(handler, &nested).await;
+            assert_eq!(is_error, Some(true), "{text}");
+            assert!(
+                text.starts_with("Error: This server was started with --path and answers only for"),
+                "{text}"
+            );
+        });
+    }
+
+    /// A pinned handler with no project yet lets a `projectPath` naming its
+    /// `--path` folder through the lexical check, and still refuses it once
+    /// it resolves to an index, here the one above the folder: that index is
+    /// not the session's project.
+    #[test]
+    fn a_pinned_handler_without_a_project_refuses_its_folder_resolved_to_an_index() {
+        rt().block_on(async {
+            let above = placeholder_indexed("pin-above");
+            let folder = above.path.join("plain");
+            std::fs::create_dir_all(&folder).unwrap();
+            let pin = Pin::new(folder.clone());
+            let raw = folder.to_str().unwrap();
+            assert_eq!(pin_refusal(&pin, PinScope::Unindexed, raw), None);
+            let handler =
+                CodeGraphHandler::new(Some(folder.clone())).pinned_by_path(Some(folder.clone()));
+            let (is_error, text) = call_text(handler, &folder).await;
+            assert_eq!(is_error, Some(true), "{text}");
+            assert_eq!(
+                text,
+                format!(
+                    "Error: {}",
+                    pin_refusal_message(&pin, PinScope::Unindexed, raw)
+                )
+            );
+        });
+    }
+
+    /// A pinned handler with no project to answer for lists `projectPath`
+    /// as optional, as it would answer none.
+    #[test]
+    fn a_pinned_handler_without_a_project_lists_project_path_as_optional() {
+        rt().block_on(async {
+            let empty = unique_dir("pin-empty");
+            let required = |defs: Vec<Tool>| {
+                defs.iter()
+                    .find(|tool| tool.name == "codegraph_search")
+                    .and_then(|tool| tool.input_schema.get("required").cloned())
+            };
+            let list = |handler: CodeGraphHandler| async move {
+                let (client, task) = connect(handler).await;
+                let tools = client.list_all_tools().await.expect("tools/list");
+                let _ = client.cancel().await;
+                let _ = task.await;
+                tools
+            };
+            let unpinned = list(CodeGraphHandler::new(Some(empty.path.clone()))).await;
+            let pinned = list(
+                CodeGraphHandler::new(Some(empty.path.clone()))
+                    .pinned_by_path(Some(empty.path.clone())),
+            )
+            .await;
+            assert_eq!(required(unpinned), Some(json!(["query", "projectPath"])));
+            assert_eq!(required(pinned), Some(json!(["query"])));
+        });
+    }
 }
 
 #[cfg(test)]

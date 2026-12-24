@@ -81,20 +81,27 @@ where
 /// against it, not against the daemon's current folder, which is the folder
 /// of whichever process started the daemon; without it, a relative
 /// `projectPath` is used only when it names an index root.
+///
+/// `pinned` (the hello says the session was started with `--path`) pins the
+/// session to `project_root`, from its start folder, or `project_root` when
+/// the hello gave none ([`CodeGraphHandler::pinned_by_path`]).
 pub async fn serve_daemon_session_rmcp_async<T>(
     transport: T,
     project_root: PathBuf,
     project_services: Option<ProjectServiceBroker>,
     start_path: Option<PathBuf>,
+    pinned: bool,
 ) -> anyhow::Result<()>
 where
     T: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    let pin = pinned.then(|| start_path.clone().unwrap_or_else(|| project_root.clone()));
     serve_handler_async(
         CodeGraphHandler::new_with_project_services(Some(project_root.clone()), project_services)
             .folding_own_index(project_root)
             .started_in(start_path)
-            .proxied(),
+            .proxied()
+            .pinned_by_path(pin),
         transport,
     )
     .await
@@ -136,21 +143,26 @@ where
     R: BufRead + Send + 'static,
     W: Write + Send + 'static,
 {
-    serve_session_rmcp_with_project_services(reader, writer, project_root, None)
+    serve_session_rmcp_with_project_services(reader, writer, project_root, None, None)
 }
 
+/// [`serve_session_rmcp`] with `project_services` for per-call projects,
+/// pinned by `pin`, the `--path` folder, when it is given
+/// ([`CodeGraphHandler::pinned_by_path`]).
 pub fn serve_session_rmcp_with_project_services<R, W>(
     reader: R,
     writer: W,
     project_root: PathBuf,
     project_services: Option<ProjectServiceBroker>,
+    pin: Option<PathBuf>,
 ) -> anyhow::Result<()>
 where
     R: BufRead + Send + 'static,
     W: Write + Send + 'static,
 {
     serve_handler_blocking(
-        CodeGraphHandler::new_with_project_services(Some(project_root), project_services),
+        CodeGraphHandler::new_with_project_services(Some(project_root), project_services)
+            .pinned_by_path(pin),
         reader,
         writer,
     )

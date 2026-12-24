@@ -26,9 +26,10 @@ use crate::protocol::{
     tool_call_arguments,
 };
 use crate::roots::{
-    ROOTS_LIST_REQUEST_ID, ServerRootDiscovery, WorkspaceRoots, db_path_for,
-    default_refused_message, format_subproject_candidates, format_tool_debug_line,
-    has_indexed_default, not_indexed_message, refusal_message, roots_list_request,
+    Pin, PinScope, ROOTS_LIST_REQUEST_ID, ServerRootDiscovery, WorkspaceRoots, db_path_for,
+    default_refusal_notice, default_refused_message, format_tool_debug_line, has_indexed_default,
+    not_indexed_message, pin_admits, pin_anchor, pin_refusal, pin_refusal_message, refusal_message,
+    roots_list_request, subproject_candidates_notice,
 };
 use crate::schemas;
 use crate::server_info::server_info;
@@ -240,6 +241,12 @@ pub struct McpServer {
     boundaries: std::sync::Arc<crate::git_boundary::BoundaryCache>,
     /// The folder the session started in ([`Self::started_in`]).
     start_path: Option<PathBuf>,
+    /// The `--path` the server was started with ([`Self::pinned_by_path`]).
+    pin: Option<Pin>,
+    /// The default project refused at startup, whose stderr notice
+    /// [`Self::run_until_adoption`] gives once it knows whether the server
+    /// is pinned.
+    startup_refusal: Option<codegraph_core::root_guard::Refused>,
 }
 
 impl McpServer {
@@ -270,6 +277,7 @@ impl McpServer {
             .or_else(|| use_cwd_for_discovery.then(|| cwd.clone()).flatten());
         let mut root_discovery = ServerRootDiscovery::new(search_from);
         let mut resolved_default = default_project;
+        let mut startup_refusal = None;
         if let Some(resolution) = root_discovery.startup_resolution() {
             if let Some(root) = resolution.root {
                 if resolution.via_subproject_scan {
@@ -286,8 +294,10 @@ impl McpServer {
             } else if let Some(refused) = &resolution.refusal {
                 // A folder CodeGraph never opens: the session has no default
                 // project, and a tool call without `projectPath` says why.
-                if let Some(notice) = root_discovery.refusal_notice(refused) {
-                    eprintln!("{notice}");
+                // The notice waits for the loop, which knows whether the
+                // server was started with `--path`.
+                if root_discovery.refusal_notice(refused).is_some() {
+                    startup_refusal = Some(refused.clone());
                 }
                 resolved_default = None;
             } else {
@@ -297,10 +307,11 @@ impl McpServer {
                 );
                 if !resolution.candidates.is_empty() {
                     eprintln!(
-                        "[CodeGraph MCP] Indexed sub-projects found: {}. Pass `projectPath` per call, or launch with --path.",
-                        format_subproject_candidates(
-                            Some(&resolution.search_from),
-                            &resolution.candidates
+                        "{}",
+                        subproject_candidates_notice(
+                            &resolution.search_from,
+                            &resolution.candidates,
+                            false,
                         )
                     );
                 }
@@ -320,6 +331,8 @@ impl McpServer {
             explore_settings: None,
             boundaries: std::sync::Arc::default(),
             start_path: None,
+            pin: None,
+            startup_refusal,
         }
     }
 
@@ -374,6 +387,9 @@ impl McpServer {
         mut reader: R,
         mut writer: W,
     ) -> anyhow::Result<RunUntilAdoption<R>> {
+        if let Some(refused) = self.startup_refusal.take() {
+            eprintln!("{}", default_refusal_notice(&refused, self.pin.is_some()));
+        }
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line)? == 0 {
@@ -538,8 +554,11 @@ impl McpServer {
                     // reverses the c450fd95 "empty list when unindexed" behavior.
                     // An OpenCode client reads the descriptions naming the tools
                     // the way OpenCode lists them.
+                    // A server pinned by `--path` answers no `projectPath`
+                    // it would otherwise need, so it never lists one as
+                    // required.
                     "tools": tools_for_client(
-                        if self.has_default_codegraph() {
+                        if self.pin.is_some() || self.has_default_codegraph() {
                             schemas::visible_tool_definitions()
                         } else {
                             schemas::visible_tool_definitions_requiring_project_path()
@@ -636,10 +655,16 @@ impl McpServer {
         let args = Value::Object(args);
 
         let raw_project = args.get("projectPath").and_then(Value::as_str);
-        let adopted = raw_project
-            .is_none()
+        // A pinned server's project is its default one, so a call naming a
+        // `projectPath` looks for it as well.
+        let adopted = (raw_project.is_none() || self.pin.is_some())
             .then(|| self.retry_default_project())
             .flatten();
+        // A server pinned by `--path` refuses a `projectPath` outside its
+        // project before anything is asked about the folder.
+        if let Some(refusal) = self.pin_refusal_for(raw_project, None) {
+            return Self::reply_adopting(refusal, adopted);
+        }
         let resolved = self.resolve_project_arg(raw_project);
         tracing::debug!(
             "{}",
@@ -668,6 +693,7 @@ impl McpServer {
                     self.root_discovery.search_from(),
                     self.root_discovery.known_candidates(),
                     self.root_discovery.scan_truncated(),
+                    self.pin.as_ref(),
                 );
                 let result = if raw_project.is_some() {
                     ToolResult::error(message)
@@ -686,11 +712,19 @@ impl McpServer {
             }
             crate::roots::ProjectArg::DefaultRefused(refused) => {
                 return Dispatch::Reply(
-                    serde_json::to_value(ToolResult::text(default_refused_message(&refused)))
-                        .expect("ToolResult serializes"),
+                    serde_json::to_value(ToolResult::text(default_refused_message(
+                        &refused,
+                        self.pin.is_some(),
+                    )))
+                    .expect("ToolResult serializes"),
                 );
             }
         };
+        // The index that would answer is checked too: a nested project with
+        // an index of its own is another project.
+        if let Some(refusal) = self.pin_refusal_for(raw_project, Some(&project_path)) {
+            return Self::reply_adopting(refusal, adopted);
+        }
         if raw_project.is_some()
             && let Some(project_services) = &self.project_services
             && let Err(error) = project_services.ensure(&project_path)
@@ -769,13 +803,79 @@ impl McpServer {
     /// yields `InvalidConfig` (the Failure-B fix), not a generic miss.
     /// Delegates to the shared [`crate::roots::resolve_project_arg`] so this
     /// front-end and the rmcp handler stay byte-identical.
+    ///
+    /// In a server pinned by `--path`, a relative `projectPath` is read
+    /// against [`Pin::relative_base`] instead of the working directory, as
+    /// the lexical check reads it.
     fn resolve_project_arg(&self, raw: Option<&str>) -> crate::roots::ProjectArg {
+        if let Some(pin) = &self.pin {
+            let default_project = self.default_project.as_deref();
+            return crate::roots::resolve_project_arg_from(
+                raw,
+                crate::roots::RelativeBase::SessionStart(
+                    pin.relative_base(pin_anchor(default_project)),
+                ),
+                default_project,
+                self.root_discovery.default_refusal(),
+            );
+        }
         crate::roots::resolve_project_arg(
             raw,
             self.cwd.as_deref(),
             self.default_project.as_deref(),
             self.root_discovery.default_refusal(),
         )
+    }
+
+    /// The refusal a server pinned by `--path` gives a call whose
+    /// `projectPath`, `raw`, did not name what it answers for
+    /// ([`Pin::scope`]): before resolution, by the lexical check
+    /// ([`pin_refusal`]); after it, when `resolved_root`, the index that
+    /// would answer, is not that project ([`pin_admits`]), or the server has
+    /// none.
+    fn pin_refusal_for(
+        &self,
+        raw: Option<&str>,
+        resolved_root: Option<&Path>,
+    ) -> Option<ToolResult> {
+        let (Some(pin), Some(raw)) = (&self.pin, raw) else {
+            return None;
+        };
+        let scope = pin.scope(
+            self.default_project.as_deref(),
+            !self.root_discovery.known_candidates().is_empty(),
+        );
+        let refusal = match resolved_root {
+            None => pin_refusal(pin, scope, raw),
+            Some(root) => match scope {
+                PinScope::Project(anchor) if pin_admits(anchor, root) => None,
+                _ => Some(pin_refusal_message(pin, scope, raw)),
+            },
+        };
+        refusal.map(ToolResult::error)
+    }
+
+    /// `result` as this call's reply, handing the session over when the
+    /// call adopted a project.
+    fn reply_adopting(result: ToolResult, adopted: Option<PathBuf>) -> Dispatch {
+        let reply = serde_json::to_value(result).expect("ToolResult serializes");
+        adopted.map_or(Dispatch::Reply(reply.clone()), |adopted| {
+            Dispatch::ReplyWithAdoption { reply, adopted }
+        })
+    }
+
+    /// This server, started with `--path` `folder`, as given and made
+    /// absolute: a `projectPath` is answered only when it names the project
+    /// the session answers for ([`crate::roots::pin_refusal`]), and a
+    /// session this loop hands to the rmcp handler keeps the pin. `None`
+    /// changes nothing.
+    #[must_use]
+    pub fn pinned_by_path(mut self, folder: Option<PathBuf>) -> Self {
+        if let Some(folder) = folder {
+            self.root_discovery.pin();
+            self.pin = Some(Pin::new(folder));
+        }
+        self
     }
 
     /// This server, for a session that started in `start`, the folder its
@@ -860,7 +960,8 @@ impl McpServer {
             self.root_discovery,
             self.project_services,
         )
-        .started_in(self.start_path);
+        .started_in(self.start_path)
+        .with_pin(self.pin);
         let reader = std::io::BufReader::new(std::io::Read::chain(
             std::io::Cursor::new(first_line.into_bytes()),
             reader,
@@ -976,6 +1077,7 @@ pub fn initialize_result() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::roots::format_subproject_candidates;
     use crate::server_info::SERVER_NAME;
     use std::io::{Cursor, Read};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1422,6 +1524,79 @@ mod tests {
             .run_until_adoption(Cursor::new(line.into_bytes()), Cursor::new(&mut out))
             .unwrap();
         parse_json_lines(&out)
+    }
+
+    /// A server pinned by `--path` reads a relative `projectPath` against
+    /// its project, not its working directory, refuses another project and a
+    /// nested project with an index of its own alike, and lists
+    /// `projectPath` as optional.
+    #[test]
+    fn a_pinned_server_answers_only_for_its_project() {
+        let pinned = indexed_project("pin-server");
+        let nested = indexed_child(&pinned, "inner");
+        let other = indexed_project("pin-server-other");
+        let elsewhere = workspace("pin-server-cwd");
+        let new = || {
+            McpServer::new_with_cwd(
+                Some(pinned.path().to_path_buf()),
+                Some(elsewhere.path.clone()),
+            )
+            .pinned_by_path(Some(pinned.path().to_path_buf()))
+        };
+        let resolved = new().resolve_project_arg(Some("src"));
+        assert!(
+            matches!(&resolved, crate::roots::ProjectArg::Walked { root, .. } if root == pinned.path()),
+            "{resolved:?}"
+        );
+        let call = |raw: &str| {
+            let out = one_line(
+                &mut new(),
+                json!({
+                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": { "name": "codegraph_search", "arguments": { "query": "x", "projectPath": raw } }
+                }),
+            );
+            out[0]["result"].clone()
+        };
+        for raw in [
+            other.path().to_str().unwrap(),
+            nested.to_str().unwrap(),
+            "../elsewhere",
+        ] {
+            let result = call(raw);
+            assert_eq!(result["isError"], json!(true), "{raw}: {result}");
+            assert_eq!(
+                result["content"][0]["text"],
+                json!(format!(
+                    "Error: {}",
+                    crate::roots::pin_refusal_message(
+                        &Pin::new(pinned.path().to_path_buf()),
+                        PinScope::Project(pinned.path()),
+                        raw
+                    )
+                )),
+                "{raw}"
+            );
+        }
+        let empty = workspace("pin-server-empty");
+        let mut server = McpServer::new_with_cwd(Some(empty.path.clone()), None)
+            .pinned_by_path(Some(empty.path.clone()));
+        let listed = one_line(
+            &mut server,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        );
+        let search = listed[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "codegraph_search")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            search["inputSchema"]["required"],
+            json!(["query"]),
+            "{search}"
+        );
     }
 
     #[test]

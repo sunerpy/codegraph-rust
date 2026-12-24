@@ -2319,3 +2319,27 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
     untracked;
   - colby calls a lone `*` without a final newline your own rules; the port
     says it already ignores itself.
+
+## Rust-only MCP behavior: project pin, output cap, node ids
+
+MCP behavior this port has and upstream does not, by the owner's decision. The
+tool schemas stay upstream's byte for byte (`golden_mcp.rs` compares each
+`inputSchema`), so the differences are in what a call answers.
+
+### `--path` pins the project
+
+A server started with `--path`, over stdio, through the shared daemon or as
+`serve --http --path`, answers a `projectPath` only when it names the project
+that server answers for; any other, a nested project with an index of its own
+included, gets an `isError` result whose text depends only on that project and
+the path as given. A `--path` folder that is no single project answers no
+`projectPath`, and such a server never lists `projectPath` as required.
+Upstream's `projectPath` handling (`getCodeGraph` in `src/mcp/tools.ts` @
+`494b061c`) refuses only sensitive folders: a `--path` server there opens any
+indexed project a call names, as this port's servers started without `--path`
+still do. The tool descriptions keep
+upstream's `Use this to query other codebases`, which does not hold for a
+pinned server. Where it lives: `Pin`, `pin_refusal` and `pin_admits` in
+`codegraph-mcp/src/roots.rs`, both MCP front ends, the daemon proxy and the
+client hello's `pinned` field
+([`mcp.md`](../mcp.md#a-server-started-with---path)).
