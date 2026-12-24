@@ -640,6 +640,64 @@ pub fn javascript_import_of_a_typescript_module_loses_its_javascript_twin() -> C
     )
 }
 
+// ----- 8651990a (#2792) -----------------------------------------------------
+
+/// A module imported under a trailing slash, a `.` segment, a doubled slash
+/// and a `..` segment, and a workspace member's `@acme/ui/`, appears after
+/// its importers: each spelling links it, as a fresh index does.
+pub fn typescript_module_imported_under_other_spellings_appears() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file(
+            "package.json",
+            "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"packages/*\"]}",
+        )
+        .file(
+            "src/TrailingSlash.ts",
+            "import { Legend } from '@/widgets/Chart/';\nexport function trailing() { return Legend(); }\n",
+        )
+        .file(
+            "src/DotSegment.ts",
+            "import { Legend } from 'src/widgets/./Chart';\nexport function dot() { return Legend(); }\n",
+        )
+        .file(
+            "src/DoubleSlash.ts",
+            "import { Legend } from '@/widgets//Chart';\nexport function double() { return Legend(); }\n",
+        )
+        .file(
+            "src/DotDot.ts",
+            "import { Legend } from '@/other/../widgets/Chart';\nexport function dotdot() { return Legend(); }\n",
+        )
+        .file("src/other/x.ts", "export const x = 1;\n")
+        .file("packages/ui/package.json", "{\"name\":\"@acme/ui\"}")
+        .file(
+            "packages/app/src/Member.ts",
+            "import { Legend } from '@acme/ui/';\nexport function member() { return Legend(); }\n",
+        )
+        .write(
+            "src/widgets/Chart/index.ts",
+            "export function Legend() { return 1; }\n",
+        )
+        .write(
+            "packages/ui/index.ts",
+            "export function Legend() { return 3; }\n",
+        )
+        .edge_after(
+            "function trailing",
+            "calls",
+            "function Legend @src/widgets/Chart/index.ts",
+        )
+        .edge_after(
+            "function dotdot",
+            "calls",
+            "function Legend @src/widgets/Chart/index.ts",
+        )
+        .edge_after(
+            "function member",
+            "calls",
+            "function Legend @packages/ui/index.ts",
+        )
+}
+
 // ----- 041db101 (#2526) and 951d575e (#2685) --------------------------------
 
 const STAR_BARREL_BEFORE: &str = "export * from './a';\n";

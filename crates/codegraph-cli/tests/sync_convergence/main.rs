@@ -4527,6 +4527,7 @@ matrix! {
     javascript_base_url_only_config_goes,
     javascript_import_of_a_typescript_module_meets_a_javascript_twin,
     javascript_import_of_a_typescript_module_loses_its_javascript_twin,
+    typescript_module_imported_under_other_spellings_appears,
     typescript_paths_declaration_order_swaps,
     typescript_paths_declaration_order_swaps_back,
     typescript_barrel_gains_an_export_star_line,

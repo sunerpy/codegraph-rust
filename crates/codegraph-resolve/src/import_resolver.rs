@@ -191,7 +191,7 @@ fn resolve_source_candidate(
 
     if let Some((stem, extensions)) = substitution {
         for extension in extensions {
-            let candidate = format!("{stem}{extension}");
+            let candidate = indexed_spelling(format!("{stem}{extension}"), language);
             if context.is_indexed_file(&candidate) {
                 return Some(candidate);
             }
@@ -199,15 +199,37 @@ fn resolve_source_candidate(
     }
 
     for extension in extension_resolution(language) {
-        let candidate = format!("{base_path}{extension}");
+        let candidate = indexed_spelling(format!("{base_path}{extension}"), language);
         if context.is_indexed_file(&candidate) {
             return Some(candidate);
         }
     }
 
-    context
-        .is_indexed_file(base_path)
-        .then(|| base_path.to_string())
+    let as_is = indexed_spelling(base_path.to_string(), language);
+    context.is_indexed_file(&as_is).then_some(as_is)
+}
+
+/// A candidate path as the index keys its files (upstream `indexedSpelling`,
+/// #2792). The alias, workspace and direct-path branches join a specifier as
+/// written, so `@/widgets/Chart/` made `src/widgets/Chart//index.tsx` and
+/// `src/widgets/./Chart` made `src/widgets/./Chart/index.tsx`, which no file
+/// is keyed by. An ES module specifier is read lexically (by Node, tsc and
+/// the bundlers alike), so `.` and empty segments drop out and `..` folds.
+/// A trailing slash still names a folder: `Chart/` gives `Chart/index.tsx`
+/// and never `Chart.tsx`, whose candidate `Chart/.tsx` has no such segment.
+/// Other languages keep the path as found: a C include's `a/../b.h` follows
+/// the folder `a` on disk.
+fn indexed_spelling(path: String, language: Language) -> String {
+    if is_js_specifier_language(language)
+        && (path.contains("//")
+            || path
+                .split('/')
+                .any(|segment| segment == "." || segment == ".."))
+    {
+        pathutil::normalize(&path)
+    } else {
+        path
+    }
 }
 
 /// Resolve an import path to an actual file (`resolveImportPath`,

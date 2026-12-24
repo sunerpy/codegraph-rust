@@ -793,20 +793,42 @@ fn pr2674_a_javascript_module_beside_its_typescript_twin_keeps_its_importers() {
     assert_edge!(project, "function title" => calls => "function slugify @lib/helpers.js", resolved_by = "import");
 }
 
-// ----- 8651990a (#2792): import-path-spelling.test.ts, the workspace case --
+// ----- 8651990a (#2792): import-path-spelling.test.ts ---------------------
 
-/// "through a workspace member": `@acme/ui/` names the member's folder, and
-/// `@acme/ui/./widgets/legend` the file under it, as the plain spellings do.
-#[test]
-fn pr2792_a_workspace_members_path_spelled_with_a_trailing_slash_or_a_dot_links_its_file() {
-    let chart = "export default function ChartView() { return null; }\nexport function Legend() { return 1; }\n";
-    let project = Project::new()
+const CHART: &str = "export default function ChartView() { return null; }\nexport function Legend() { return 1; }\n";
+
+/// An app that imports and lazily loads `Chart` through `spec`.
+fn chart_app(spec: &str) -> String {
+    format!(
+        "import {{ lazy }} from 'react';\nimport {{ Legend }} from '{spec}';\nconst Chart = lazy(() => import('{spec}'));\nexport function App() {{ Legend(); return <Chart />; }}\n"
+    )
+}
+
+/// The upstream `FILES`: one module imported under each spelling, through
+/// the `@/` and `src/` conventions, and a workspace member imported as
+/// `@acme/ui/` and through a `.` segment.
+fn import_spellings() -> super::support::Indexed {
+    Project::new()
         .file(
             "package.json",
             "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"packages/*\"],\"dependencies\":{\"react\":\"^18.0.0\"}}",
         )
+        .file("src/widgets/Chart/index.tsx", CHART)
+        .file("src/Plain.tsx", &chart_app("@/widgets/Chart"))
+        .file("src/TrailingSlash.tsx", &chart_app("@/widgets/Chart/"))
+        .file("src/DotSegment.tsx", &chart_app("src/widgets/./Chart"))
+        .file("src/DoubleSlash.tsx", &chart_app("@/widgets//Chart"))
+        .file("src/DotDot.tsx", &chart_app("@/other/../widgets/Chart"))
+        .file("src/other/x.ts", "export const x = 1;\n")
+        // A trailing slash names the folder, not the file beside it.
+        .file(
+            "src/cards/Card.tsx",
+            "export function Legend() { return 2; }\n",
+        )
+        .file("src/cards/Card/index.tsx", CHART)
+        .file("src/Folder.tsx", &chart_app("@/cards/Card/"))
         .file("packages/ui/package.json", "{\"name\":\"@acme/ui\"}")
-        .file("packages/ui/index.tsx", chart)
+        .file("packages/ui/index.tsx", CHART)
         .file(
             "packages/ui/widgets/legend.ts",
             "export function Legend() { return 3; }\n",
@@ -815,23 +837,72 @@ fn pr2792_a_workspace_members_path_spelled_with_a_trailing_slash_or_a_dot_links_
             "packages/app/package.json",
             "{\"name\":\"app\",\"dependencies\":{\"@acme/ui\":\"workspace:*\",\"react\":\"^18.0.0\"}}",
         )
-        .file(
-            "packages/app/src/Member.tsx",
-            "import { Legend } from '@acme/ui/';\nexport function App() { return Legend(); }\n",
-        )
+        .file("packages/app/src/Member.tsx", &chart_app("@acme/ui/"))
         .file(
             "packages/app/src/MemberPath.ts",
             "import { Legend } from '@acme/ui/./widgets/legend';\nexport function show() { return Legend(); }\n",
         )
-        .index();
-    let graph = project.graph();
+        .index()
+}
+
+/// What the plain spelling gives (upstream's `expectLinked`): the file
+/// import, the lazily loaded component, and the named import by import.
+#[track_caller]
+fn expect_linked(graph: &Graph, file: &str, module: &str) {
     assert_eq!(
-        module_files(graph, "packages/app/src/Member.tsx"),
-        ["packages/ui/index.tsx"],
-        "{}",
+        module_files(graph, file),
+        [module],
+        "{file}\n{}",
         graph.report()
     );
-    assert_edge!(project, "function App" => calls => "function Legend @packages/ui/index.tsx", resolved_by = "import");
+    let callees = callees_of(graph, &format!("function App @{file}"));
+    for wanted in [
+        format!("ChartView @ {module}"),
+        format!("Legend @ {module}"),
+    ] {
+        assert!(
+            callees.contains(&wanted),
+            "{file}: {wanted} in {callees:?}\n{}",
+            graph.report()
+        );
+    }
+    assert!(
+        !callees.iter().any(|callee| callee.starts_with("Chart @")),
+        "{file}: {callees:?}"
+    );
+}
+
+/// "links like the plain spelling", "with a trailing slash", "with a `.`
+/// segment, a doubled slash and a `..` segment", and "a trailing slash
+/// names the folder, not a same-named file beside it".
+#[test]
+fn pr2792_an_import_spelled_with_a_trailing_slash_or_a_dot_segment_links_its_file() {
+    let project = import_spellings();
+    let graph = project.graph();
+    for file in [
+        "src/Plain.tsx",
+        "src/TrailingSlash.tsx",
+        "src/DotSegment.tsx",
+        "src/DoubleSlash.tsx",
+        "src/DotDot.tsx",
+    ] {
+        expect_linked(graph, file, "src/widgets/Chart/index.tsx");
+    }
+    expect_linked(graph, "src/Folder.tsx", "src/cards/Card/index.tsx");
+    assert_no_edge!(project, "function App @src/Folder.tsx" => calls => "function Legend @src/cards/Card.tsx");
+}
+
+/// "through a workspace member": `@acme/ui/` names the member's folder, and
+/// `@acme/ui/./widgets/legend` the file under it, as the plain spellings do.
+#[test]
+fn pr2792_a_workspace_members_path_spelled_with_a_trailing_slash_or_a_dot_links_its_file() {
+    let project = import_spellings();
+    let graph = project.graph();
+    expect_linked(
+        graph,
+        "packages/app/src/Member.tsx",
+        "packages/ui/index.tsx",
+    );
     assert_eq!(
         module_files(graph, "packages/app/src/MemberPath.ts"),
         ["packages/ui/widgets/legend.ts"],
