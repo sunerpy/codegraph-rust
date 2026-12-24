@@ -441,8 +441,17 @@ Node built-in, `@std/…`, a runtime scheme (`node:`, `npm:`, `jsr:`) or a
 framework's virtual module (`$app/…`, `astro:…`); an alias the resolver does
 not follow (`$lib/…`, `~/…`) stays the project's. A JS-family import's path
 alias comes from the `tsconfig.json` or `jsconfig.json` nearest the importing
-file below the root that declares `paths` (a monorepo app's own `@/*`, upstream
-#2165), then from the root's. A bare JS-family import of a workspace member's
+file below the root that declares `paths` or a `baseUrl` (a monorepo app's own
+`@/*`, upstream #2165; a nested Vite app's `"baseUrl": "src"`, #2649), then from
+the root's. A specifier shaped like a package is also read through that config
+(the most specific `paths` pattern, then a declared `baseUrl`; a rooted
+`/imports/x` through `paths` only), binding only an indexed file and, for a
+package a manifest declares, only a declaration file the project keeps for it.
+A sync that adds files resolves again, where it is written, each failed import of
+a scoped package (`@acme/common`) or of the importing file's own folder or the
+one above (`.`, `..`): no added file's name key finds those, so each distinct
+name, directory and language is resolved once over the written store, and a
+file whose import now names an added file is re-resolved whole. A bare JS-family import of a workspace member's
 package resolves into the member's folder. The members are the folders the root
 `package.json`'s `workspaces` (an array, or Yarn's `{ "packages": [...] }`) and
 `pnpm-workspace.yaml`'s `packages` name, a glob matched folder by folder: `*`,
@@ -2082,8 +2091,10 @@ it.
 A `tsconfig.json`, a `jsconfig.json` or a config an `extends` chain reaches is
 digested by what the alias loaders read of it, parsed as they parse it (comments
 and trailing commas stripped, then JSON whose top level is an object): its
-`extends` parents, `compilerOptions.baseUrl` and `compilerOptions.paths`, as
-`fields1:` and the sha256 of those values (`alias_config_fields`). A `go.mod`
+`extends` parents, `compilerOptions.baseUrl` and `compilerOptions.paths` (its
+patterns in the order the config declares them, which decides between two of
+one specificity), as `fields1:` and the sha256 of those values
+(`alias_config_fields`). A `go.mod`
 below the root is digested the same way by its module path, the one line the
 module readers read (`go_module_path`). An edit that moves none of them, such as
 a `strict` flag, a comment, a line-ending change or a requirement, moves no row:
