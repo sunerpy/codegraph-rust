@@ -3375,16 +3375,28 @@ fn find_exported_symbol_with(
                     // hands an imported binding on under another name: the
                     // alias is what that import binds, so the walk follows
                     // the import (G24). A namespace import handed on so is
-                    // the module (`namespace_export_module`).
-                    if let Some(found) = through_imported_binding(
-                        file_path,
-                        original_name,
-                        language,
-                        context,
-                        visited,
-                        depth,
-                        members,
-                    ) {
+                    // the module (`namespace_export_module`). A value alias,
+                    // `import { shared } from './one'; export const aliasName
+                    // = shared;`, declares the name itself: that constant is
+                    // the answer (the direct hit below), as upstream's
+                    // `alias-binding-resolution` test keeps it ("does not
+                    // hop when the aliased name is ambiguous across files").
+                    let declared_here = nodes_in_file.iter().any(|node| {
+                        node.name == *exported_name
+                            && node.kind != NodeKind::Import
+                            && node.qualified_name == node.name
+                    });
+                    if !declared_here
+                        && let Some(found) = through_imported_binding(
+                            file_path,
+                            original_name,
+                            language,
+                            context,
+                            visited,
+                            depth,
+                            members,
+                        )
+                    {
                         return Some(found);
                     }
                 }
