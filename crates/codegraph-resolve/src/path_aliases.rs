@@ -147,8 +147,9 @@ pub struct AliasMap {
 struct EffectiveOptions {
     /// Already resolved against the config file that declared it.
     base_url: Option<String>,
-    /// `paths` replaces its inherited value wholesale, matching TypeScript.
-    paths: Option<serde_json::Map<String, Value>>,
+    /// `paths` replaces its inherited value wholesale, matching TypeScript;
+    /// its patterns in the order the config declares them ([`DeclaredPaths`]).
+    paths: Option<DeclaredPaths>,
     /// Directory of the config that declared `paths`; used when no `baseUrl`
     /// exists anywhere in the effective chain.
     paths_dir: Option<String>,
@@ -293,36 +294,211 @@ fn resolve_extends_target(spec: &str, from_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn read_tsconfig_like(path: &Path) -> Option<Value> {
+fn read_tsconfig_like(path: &Path) -> Option<ParsedConfig> {
     note_probe(path);
     let text = codegraph_core::source_file::read_regular_to_string(
         path,
         codegraph_core::source_file::CONFIG_READ_LIMIT,
     )
     .ok()?;
-    parse_tsconfig_like(&text)
+    parse_config(&text)
 }
 
 /// A config's text as the loaders parse it: comments and trailing commas
 /// stripped ([`strip_jsonc`]), then JSON whose top level is an object;
 /// `None` for any other text, which they read as no config.
 fn parse_tsconfig_like(text: &str) -> Option<Value> {
-    let parsed = serde_json::from_str::<Value>(&strip_jsonc(text)).ok()?;
-    parsed.is_object().then_some(parsed)
+    parse_config(text).map(|config| config.raw)
+}
+
+/// One config as [`load_effective_options`] reads it: the parsed JSON, and
+/// its `compilerOptions.paths` in declaration order.
+struct ParsedConfig {
+    raw: Value,
+    paths: Option<DeclaredPaths>,
+}
+
+fn parse_config(text: &str) -> Option<ParsedConfig> {
+    let cleaned = strip_jsonc(text);
+    let raw = serde_json::from_str::<Value>(&cleaned).ok()?;
+    if !raw.is_object() {
+        return None;
+    }
+    let paths = declared_paths(&cleaned);
+    Some(ParsedConfig { raw, paths })
+}
+
+/// A config's `compilerOptions.paths` entries in the order tsc tries
+/// patterns of equal specificity (G30): the order JavaScript reads the
+/// object's keys in, the canonical array indices (`"0"`, `"1"`) first in
+/// ascending order, then every other key where it first appears, holding
+/// the value of its last appearance. The workspace's `serde_json` keeps an
+/// object's keys sorted by name (its `preserve_order` feature is off), so
+/// this one field is read by its own visitor rather than through [`Value`].
+type DeclaredPaths = Vec<(String, Value)>;
+
+fn declared_paths(cleaned: &str) -> Option<DeclaredPaths> {
+    use serde::Deserialize as _;
+    let mut deserializer = serde_json::Deserializer::from_str(cleaned);
+    ordered_paths::TopLevel::deserialize(&mut deserializer)
+        .ok()
+        .and_then(|top| top.0)
+}
+
+/// The visitors [`declared_paths`] reads a config with: the top-level
+/// object's last `compilerOptions`, that object's last `paths`, and that
+/// object's entries, each other value skipped unread. A `compilerOptions`
+/// or `paths` that is no object reads as none, as [`ConfigFields`] reads it.
+mod ordered_paths {
+    use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
+    use serde_json::Value;
+    use std::fmt;
+
+    use super::DeclaredPaths;
+
+    pub(super) struct TopLevel(pub(super) Option<DeclaredPaths>);
+    struct Options(Option<DeclaredPaths>);
+    struct Entries(Option<DeclaredPaths>);
+
+    /// The visit methods of a visitor that reads every value but an object
+    /// as `$none`, consuming it unread.
+    macro_rules! skip_non_maps {
+        ($none:expr) => {
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok($none)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok($none)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok($none)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok($none)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok($none)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok($none)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok($none)
+            }
+        };
+    }
+
+    impl<'de> Deserialize<'de> for TopLevel {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = TopLevel;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a config object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<TopLevel, A::Error> {
+                    let mut paths = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "compilerOptions" {
+                            paths = map.next_value::<Options>()?.0;
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(TopLevel(paths))
+                }
+            }
+            deserializer.deserialize_map(V)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Options {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Options;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("compiler options")
+                }
+                skip_non_maps!(Options(None));
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Options, A::Error> {
+                    let mut paths = None;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "paths" {
+                            paths = map.next_value::<Entries>()?.0;
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(Options(paths))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for Entries {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Entries;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("paths")
+                }
+                skip_non_maps!(Entries(None));
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries, A::Error> {
+                    let mut entries: DeclaredPaths = Vec::new();
+                    let mut at = std::collections::HashMap::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        let value = map.next_value::<Value>()?;
+                        match at.get(&key) {
+                            Some(&index) => entries[index] = (key, value),
+                            None => {
+                                at.insert(key.clone(), entries.len());
+                                entries.push((key, value));
+                            }
+                        }
+                    }
+                    // JavaScript lists an object's array-index keys first,
+                    // ascending; the sort is stable for the rest.
+                    entries.sort_by_key(|(key, _)| array_index(key).map_or((1, 0), |i| (0, i)));
+                    Ok(Entries(Some(entries)))
+                }
+            }
+            deserializer.deserialize_any(V)
+        }
+    }
+
+    /// `key` as an ECMAScript array index: a canonical decimal below
+    /// 2^32 - 1.
+    fn array_index(key: &str) -> Option<u64> {
+        if key.is_empty() || (key.len() > 1 && key.starts_with('0')) {
+            return None;
+        }
+        if !key.bytes().all(|b| b.is_ascii_digit()) || key.len() > 10 {
+            return None;
+        }
+        key.parse::<u64>().ok().filter(|&i| i < u64::from(u32::MAX))
+    }
 }
 
 /// What [`load_effective_options`] reads of one parsed config, and nothing
 /// else: the `extends` parents (a string, or the strings of an array),
 /// `compilerOptions.baseUrl` when it is a string, and
-/// `compilerOptions.paths` when it is an object.
+/// `compilerOptions.paths` when it is an object, in declaration order.
 struct ConfigFields<'a> {
     parents: Vec<&'a str>,
     base_url: Option<&'a str>,
-    paths: Option<&'a serde_json::Map<String, Value>>,
+    paths: Option<&'a DeclaredPaths>,
 }
 
 impl<'a> ConfigFields<'a> {
-    fn of(raw: &'a Value) -> Self {
+    fn of(config: &'a ParsedConfig) -> Self {
+        let raw = &config.raw;
         let parents = match raw.get("extends") {
             Some(Value::String(parent)) => vec![parent.as_str()],
             Some(Value::Array(parents)) => parents.iter().filter_map(Value::as_str).collect(),
@@ -334,22 +510,21 @@ impl<'a> ConfigFields<'a> {
             base_url: compiler_options
                 .and_then(|options| options.get("baseUrl"))
                 .and_then(Value::as_str),
-            paths: compiler_options
-                .and_then(|options| options.get("paths"))
-                .and_then(Value::as_object),
+            paths: config.paths.as_ref(),
         }
     }
 }
 
 /// What the alias loaders read of a config whose text is `text`, parsed as
 /// they parse it ([`parse_tsconfig_like`]): its `extends` parents, its
-/// `compilerOptions.baseUrl` and its `compilerOptions.paths`, as one JSON
-/// array. `None` when they read no config from the text. A sync compares it
-/// to tell an edit that may move the aliases from one that moves nothing
-/// they read, such as a `strict` flag or a comment (upstream #2977).
+/// `compilerOptions.baseUrl` and its `compilerOptions.paths` in declaration
+/// order, as one JSON array. `None` when they read no config from the text.
+/// A sync compares it to tell an edit that may move the aliases from one
+/// that moves nothing they read, such as a `strict` flag or a comment
+/// (upstream #2977); reordering two `paths` patterns moves them (G30).
 pub fn alias_config_fields(text: &str) -> Option<String> {
-    let raw = parse_tsconfig_like(text)?;
-    let fields = ConfigFields::of(&raw);
+    let config = parse_config(text)?;
+    let fields = ConfigFields::of(&config);
     serde_json::to_string(&(fields.parents, fields.base_url, fields.paths)).ok()
 }
 
@@ -365,8 +540,8 @@ fn load_effective_options(
     if depth > MAX_EXTENDS_DEPTH || stack.contains(&key) {
         return None;
     }
-    let raw = read_tsconfig_like(file_path)?;
-    let fields = ConfigFields::of(&raw);
+    let config = read_tsconfig_like(file_path)?;
+    let fields = ConfigFields::of(&config);
     stack.insert(key.clone());
 
     let dir = file_path.parent().unwrap_or_else(|| Path::new(""));
@@ -1474,6 +1649,54 @@ mod tests {
         );
         assert!(candidates("pages/auth/Register").is_empty());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// G30: `paths` reads in the order JavaScript reads an object's keys:
+    /// array-index keys first, ascending, then the rest where each first
+    /// appears, with its last value; a `paths` or `compilerOptions` that is
+    /// no object reads as none, and a reorder moves the fields a sync
+    /// compares.
+    #[test]
+    fn declared_paths_keep_javascripts_key_order() {
+        let keys = |text: &str| {
+            declared_paths(&strip_jsonc(text))
+                .map(|entries| entries.into_iter().map(|(key, _)| key).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            keys(
+                r#"{"compilerOptions":{"paths":{"b/*":["1"],"a/*":["2"],"10":["3"],"2":["4"],"02":["5"]}}}"#
+            ),
+            Some(vec![
+                "2".into(),
+                "10".into(),
+                "b/*".into(),
+                "a/*".into(),
+                "02".into()
+            ])
+        );
+        let entries = declared_paths(
+            r#"{"compilerOptions":{"paths":{"b/*":["first"],"a/*":["x"],"b/*":["last"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(entries[0], ("b/*".to_string(), serde_json::json!(["last"])));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(keys(r#"{"compilerOptions":{"paths":["src/*"]}}"#), None);
+        assert_eq!(keys(r#"{"compilerOptions":7}"#), None);
+        assert_eq!(
+            keys(
+                r#"{"compilerOptions":{"paths":{"a/*":["x"]}},"compilerOptions":{"strict":true}}"#
+            ),
+            None,
+            "the last compilerOptions is the one read"
+        );
+        assert_ne!(
+            alias_config_fields(
+                r#"{"compilerOptions":{"paths":{"@x/*/index":["w/*"],"@x/*":["l/*"]}}}"#
+            ),
+            alias_config_fields(
+                r#"{"compilerOptions":{"paths":{"@x/*":["l/*"],"@x/*/index":["w/*"]}}}"#
+            ),
+        );
     }
 
     #[test]
