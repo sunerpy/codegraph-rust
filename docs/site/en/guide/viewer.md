@@ -17,8 +17,10 @@ CODEGRAPH_UI=1 codegraph ui --no-open      # print the address; do not open a br
 CODEGRAPH_UI=1 codegraph ui --read-only    # also refuse to save trails
 ```
 
-Without `CODEGRAPH_UI=1` the command is refused and left out of `--help`. The viewer listens on `127.0.0.1`, on port
-4747 or the next free one after it (`--port` picks one), and stops with `Ctrl+C`.
+Without `CODEGRAPH_UI=1` the command is refused and left out of `--help`. The viewer listens on `127.0.0.1` unless
+`--host` names another address, on port 4747 or the next free one after it (`--port` picks one), and stops with
+`Ctrl+C`. To serve it to other machines behind a token, see
+[Serving to other machines](../../../ui.md#serving-to-other-machines).
 
 It never builds or changes the index: index the project first with `codegraph init`. The only thing it writes is a
 **trail** you choose to save, a walk through the code kept under `.codegraph/ui/trails/`.

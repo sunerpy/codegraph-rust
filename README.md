@@ -273,9 +273,11 @@ CODEGRAPH_UI=1 codegraph ui              # the indexed project you are in
 CODEGRAPH_UI=1 codegraph ui --read-only  # also refuse saving trails
 ```
 
-It binds `127.0.0.1` only, never builds or changes the index, and writes nothing but
-the trails you choose to save under `.codegraph/ui/trails/`. It has a dark and a light
-theme and follows the system's until you pick one.
+It binds `127.0.0.1` by default, never builds or changes the index, and writes nothing
+but the trails you choose to save under `.codegraph/ui/trails/`. `--host` serves it to
+other machines behind a token; see
+[Serving to other machines](docs/ui.md#serving-to-other-machines). It has a dark and a
+light theme and follows the system's until you pick one.
 
 <table>
   <tr>

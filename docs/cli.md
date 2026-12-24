@@ -49,7 +49,7 @@
 | `context`         | Build task context: entry points, related symbols, code blocks and call paths, as Markdown or JSON                            | `<task...>`, `-p`, `-f/--format markdown\|json`, `-n/--max-nodes <N>`, `--no-code`                                                         |
 | `http`            | Inspect or stop detached HTTP MCP servers                                                                                     | `<action>` (`list`, `status`, `stop`)                                                                                                      |
 | `mcp`             | Inspect foreground stdio MCP processes                                                                                        | `list`, optional `--json`                                                                                                                  |
-| `ui`              | Open the browser viewer over the existing index (preview: refused unless `CODEGRAPH_UI=1`; see [the viewer reference](ui.md)) | `[path]`, `--port <N>`, `--no-open`, `--read-only`; alias `web`                                                                            |
+| `ui`              | Open the browser viewer over the existing index (preview: refused unless `CODEGRAPH_UI=1`; see [the viewer reference](ui.md)) | `[path]`, `--port <N>`, `--host <IP>`, `--allowed-host`, `--frame-ancestors`, `--auth`, `--open`, `--no-open`, `--read-only`; alias `web`  |
 | `version`         | Print the codegraph version (same as `--version`)                                                                             | —                                                                                                                                          |
 | `self-update`     | Update the binary in place from the latest GitHub release                                                                     | `--check`, `--force`, `--tag <vX.Y.Z>`                                                                                                     |
 | `completions`     | Print or install shell completions                                                                                            | `<shell>` (bash, zsh, fish, powershell, elvish), `--install`                                                                               |
@@ -1966,6 +1966,17 @@ indexes or syncs; the one thing it writes is a trail a reader saves, under the
 index root's `ui/trails/` (`--read-only` refuses that too). Without `--port` it
 takes 4747 or the next free of the 20 ports after it; an explicit `--port` never
 moves. `CODEGRAPH_BROWSER` picks the browser, `--no-open` prints the URL only.
+
+`--host <IP>` listens on another address (`0.0.0.0` or `::` for every
+interface, which needs an `--allowed-host`), `--allowed-host <HOST[:PORT]>`
+names a host clients use, and `--frame-ancestors <SOURCE>` lets another page
+frame the viewer; both repeat. Off loopback, or with either of the last two, the
+viewer wants a token: the printed URL carries it, the browser trades it for a
+cookie, and scripts send `Authorization: Bearer <token>`. Such a URL opens in
+the browser only with `--open`. `--auth token` asks for the token anywhere;
+`--auth none` asks for none anywhere and makes the viewer read-only, with a
+warning on stderr. The rules, the token flow and the risks of plain HTTP are in
+[Serving to other machines](ui.md#serving-to-other-machines).
 
 Until the viewer leaves preview, `ui` and its alias `web` — also as `help ui` or
 `ui --help` — exit 1 unless `CODEGRAPH_UI=1` is set, and the command is hidden

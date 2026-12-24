@@ -245,8 +245,9 @@ CODEGRAPH_UI=1 codegraph ui              # 当前所在的已建立索引的项�
 CODEGRAPH_UI=1 codegraph ui --read-only  # 同时拒绝保存 Trail
 ```
 
-它只监听 `127.0.0.1`，从不建立或修改索引，唯一写入的是你主动保存在
-`.codegraph/ui/trails/` 下的 Trail。它有深色和浅色两种主题，在你选择之前跟随系统设置。
+它默认只监听 `127.0.0.1`，从不建立或修改索引，唯一写入的是你主动保存在
+`.codegraph/ui/trails/` 下的 Trail。`--host` 可以在令牌保护下把它提供给其他机器，见
+[Serving to other machines](../ui.md#serving-to-other-machines)。它有深色和浅色两种主题，在你选择之前跟随系统设置。
 
 <table>
   <tr>

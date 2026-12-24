@@ -13,7 +13,7 @@ CODEGRAPH_UI=1 codegraph ui --no-open      # 只打印地址，不打开浏览�
 CODEGRAPH_UI=1 codegraph ui --read-only    # 同时拒绝保存 Trail
 ```
 
-未设置 `CODEGRAPH_UI=1` 时，这个命令会被拒绝，也不会出现在 `--help` 中。查看器监听 `127.0.0.1`，使用 4747 端口或其后第一个空闲端口（`--port` 可以指定），按 `Ctrl+C` 停止。
+未设置 `CODEGRAPH_UI=1` 时，这个命令会被拒绝，也不会出现在 `--help` 中。查看器默认监听 `127.0.0.1`（`--host` 可以改用其他地址），使用 4747 端口或其后第一个空闲端口（`--port` 可以指定），按 `Ctrl+C` 停止。要在令牌保护下把它提供给其他机器，请参阅 [Serving to other machines](../../ui.md#serving-to-other-machines)。
 
 它从不建立或修改索引：请先用 `codegraph init` 为项目建立索引。它唯一会写入的内容是你主动保存的 **Trail**（在代码中的一段浏览路径），保存在 `.codegraph/ui/trails/` 下。
 
