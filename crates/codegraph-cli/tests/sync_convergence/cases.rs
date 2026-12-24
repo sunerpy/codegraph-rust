@@ -6308,6 +6308,34 @@ pub fn cpp_base_change_reaches_an_out_of_line_method_of_a_class_named_outside_as
         )
 }
 
+static UNTYPED_PYTHON_FLUSH_CALLS: LazyLock<String> =
+    LazyLock::new(|| untyped_python_calls("Flush"));
+
+/// Upstream #2530, with a class name receiver inference reads from inside
+/// a word outside ASCII: its declarator pattern's `[A-Za-z_][\w:]*` has no
+/// left boundary, so `ÖGröße* f` and `é1Größe* g` declare a `Größe`, and
+/// `f->Flush()`, `g->Flush()` wait unresolved; `Größe` gains the method,
+/// and both calls reach it however many parked calls share the method's
+/// tail, as on a fresh index.
+pub fn cpp_class_read_from_inside_a_word_gains_a_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file(
+            "db/base.h",
+            "namespace ns {\nclass Größe {\n public:\n  void Other() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "db/use.cc",
+            "#include \"db/base.h\"\nnamespace ns {\nclass ÖGröße {};\nclass é1Größe {};\nvoid Use(ÖGröße* f) {\n  f->Flush();\n}\nvoid Use2(é1Größe* g) {\n  g->Flush();\n}\n}  // namespace ns\n",
+        )
+        .file("noise.py", UNTYPED_PYTHON_FLUSH_CALLS.as_str())
+        .write(
+            "db/base.h",
+            "namespace ns {\nclass Größe {\n public:\n  void Flush() {}\n  void Other() {}\n};\n}  // namespace ns\n",
+        )
+        .edge_after("function ns::Use", "calls", "method ns::Größe::Flush")
+        .edge_after("function ns::Use2", "calls", "method ns::Größe::Flush")
+}
+
 const CPP_ALIAS_USING_ITERATOR: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nusing IterPtr = Iterator*;\n}  // namespace inner\n}  // namespace ns\n";
 const CPP_WALK_THROUGH_ALIAS_USING: &str = "#include \"ns/alias.h\"\nnamespace ns {\nnamespace inner {\nvoid Walk(IterPtr it) {\n  it->Next();\n}\n}  // namespace inner\n}  // namespace ns\n";
 const CPP_ALIAS_TYPEDEF_ITERATOR: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\ntypedef Iterator Iter;\n}  // namespace inner\n}  // namespace ns\n";

@@ -1953,6 +1953,7 @@ matrix! {
     cpp_classes_gain_static_methods_named_outside_ascii_past_the_tail_ceiling,
     cpp_qualified_type_named_outside_ascii_reaches_a_class_that_comes,
     cpp_base_change_reaches_an_out_of_line_method_of_a_class_named_outside_ascii,
+    cpp_class_read_from_inside_a_word_gains_a_method_past_the_tail_ceiling,
     cpp_using_alias_of_a_declared_type_gains_a_nearer_class,
     cpp_using_alias_of_a_declared_type_loses_a_nearer_class,
     cpp_typedef_of_a_declared_type_gains_a_nearer_class,

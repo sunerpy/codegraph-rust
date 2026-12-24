@@ -9197,6 +9197,8 @@ pub(crate) mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut texts = vec![
             "Slice s; DB* db; 1Status x; Status_ y; a::Env e; Options\nIterator\u{e9}Env Env\u{e9} DB".to_string(),
+            // Names read from inside a word outside ASCII, past a digit too.
+            "é1Status ÖSlice x·1Env 内DB é1x·1s Make1é Iteratoré1Next 0x1 1Make".to_string(),
             String::new(),
         ];
         texts.push(std::fs::read_to_string(root.join("src/cpp_dependents.rs")).unwrap());
@@ -9755,6 +9757,111 @@ pub(crate) mod tests {
             }
         }
         assert!(declared > 5_000, "{declared} declared");
+    }
+
+    /// `a_receiver_is_given_every_declared_type_receiver_inference_reads`
+    /// for a type written glued to a word outside ASCII, which receiver
+    /// inference reads from inside the word: its declarator pattern's
+    /// `[A-Za-z_][\w:]*` has no left boundary (`Größe` of `ÖGröße* it`, of
+    /// `é1Größe* it`), nor has the range-`for` type's ASCII
+    /// `[A-Za-z_][0-9A-Za-z_:]*` (`ns::Iterator` of `xé1ns::Iterator* it :`,
+    /// `Iterator` alone of `xé12::Iterator* it :`). The lane gives the
+    /// receiver a reading of each such type, and the file-level test reads
+    /// the lookup there.
+    #[test]
+    fn a_type_receiver_inference_reads_from_inside_a_word_is_given_to_its_receiver() {
+        let parts: [&[&str]; 7] = [
+            &["", "x; ", "for (", "void f(", "const ", "{ "],
+            &[
+                "", "", "ns::", "xé1ns::", "xé12::", "·1ns::", "é1ns::", "内ns::", "ns::é1",
+            ],
+            &["", "Ö", "内", "é1", "x·1", "é", "Ö1", "xé1", "·1"],
+            &["Größe", "Iterator"],
+            &["* ", "& ", " ", "* const ", "*"],
+            &["it"],
+            &[";", " = x;", ")", ",", " : xs)", " :"],
+        ];
+        let mut seeds = Seeds::default();
+        for (name, qualified) in [("Größe", "ns::Größe"), ("Iterator", "ns::Iterator")] {
+            seeds
+                .targets
+                .entry(name.to_string())
+                .or_default()
+                .push(target(qualified, "ns/iter.h"));
+        }
+        let mut texts = RandomTexts(0x2f8b_c3d1_7e65_a049);
+        let pick = |texts: &mut RandomTexts, atoms: &[&str]| {
+            atoms[usize::try_from(texts.next()).unwrap_or(0) % atoms.len()].to_string()
+        };
+        let (mut declared, mut inside) = (0usize, 0usize);
+        for _ in 0..DIFFERENTIAL_CASES / 5 {
+            let mut line = String::new();
+            for part in parts {
+                line.push_str(&pick(&mut texts, part));
+            }
+            let Some(Some(code_line)) = codegraph_resolve::name_matcher::cpp_code_lines(&line)
+                .into_iter()
+                .next()
+            else {
+                continue;
+            };
+            let Some(normalized) =
+                codegraph_resolve::name_matcher::cpp_declared_type_on_line(&code_line, "it")
+            else {
+                continue;
+            };
+            let Some(segments) = cpp_type_segments(&normalized) else {
+                continue;
+            };
+            let Some(last) = segments
+                .last()
+                .map(String::as_str)
+                .filter(|last| seeds.targets.contains_key(*last))
+            else {
+                continue;
+            };
+            declared += 1;
+            // Read from inside a word: a word character right before it.
+            let first = segments[0].as_str();
+            inside += usize::from(
+                line.find(segments.join("::").as_str())
+                    .and_then(|at| line[..at].chars().next_back())
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_'),
+            );
+            let receivers = receivers_reading(&[line.as_str()], &seeds);
+            let given =
+                receivers.get("it").is_some_and(|given| {
+                    given.iter().any(|given| {
+                        given.readings.any
+                            || given.readings.written.iter().any(|written| {
+                                cpp_type_segments(written).as_ref() == Some(&segments)
+                            })
+                    })
+                });
+            assert!(given, "{line:?}: {normalized:?} {receivers:?}");
+            assert!(
+                mentions(&line, &[last.to_string()].into()),
+                "{line:?}: {normalized:?}"
+            );
+            let offsets: Vec<usize> = name_offsets(&line, last).collect();
+            assert!(!offsets.is_empty(), "{line:?}: {normalized:?}");
+            let firsts = qualified_firsts(&line, &offsets, line.is_ascii());
+            if segments.len() >= 2 {
+                assert!(
+                    firsts.as_ref().is_none_or(|firsts| firsts.contains(first)),
+                    "{line:?}: {normalized:?} {firsts:?}"
+                );
+            } else if firsts.is_some() {
+                assert!(
+                    offsets.iter().any(|&at| written_alone(line.as_bytes(), at)),
+                    "{line:?}: {normalized:?} {firsts:?}"
+                );
+            }
+        }
+        assert!(
+            declared > 2_500 && inside > 2_000,
+            "{declared} declared, {inside} read from inside a word"
+        );
     }
 
     #[test]
@@ -16048,6 +16155,37 @@ pub(crate) mod tests {
             identifiers("Table t = 0x1F + Lookup_2;").collect::<Vec<_>>(),
             ["Table", "t", "Lookup_2"]
         );
+    }
+
+    /// Receiver inference's declarator pattern reads a type as
+    /// `[A-Za-z_][\w:]*` with no left boundary, so in a word that starts
+    /// outside ASCII, or with a digit right after a character outside ASCII,
+    /// it reads the type from the word's first ASCII letter or `_` on
+    /// (`Größe` of `ÖGröße`); the range-`for` type's ASCII pattern reads an
+    /// ASCII run past its digits (`b` of `éaé1b`). Each of those is an
+    /// identifier, written where [`name_offsets`] finds it; a word starting
+    /// with a digit after ASCII (a number, `0x1F`) is still none.
+    #[test]
+    fn identifiers_read_a_word_from_its_first_ascii_letter_as_the_declarator_does() {
+        let samples: [(&str, &[&str]); 8] = [
+            ("ÖGröße* f", &["ÖGröße", "Größe", "Gr", "e", "f"]),
+            ("内Größe", &["内Größe", "Größe", "Gr", "e"]),
+            ("é1Größe", &["é1Größe", "Größe", "Gr", "e"]),
+            ("éa_é_b", &["éa_é_b", "a_é_b", "a_", "_b"]),
+            ("é1ab x·1cd", &["é1ab", "ab", "x", "cd"]),
+            ("éaé1b", &["éaé1b", "aé1b", "a", "b"]),
+            ("1öxé ·1éyé", &["x", "yé", "y"]),
+            ("0x1F 1ab x1 _1", &["x1", "_1"]),
+        ];
+        for (text, want) in samples {
+            assert_eq!(identifiers(text).collect::<Vec<_>>(), want, "{text:?}");
+            for name in want.iter().filter(|name| name.is_ascii()) {
+                assert!(
+                    name_offsets(text, name).next().is_some(),
+                    "{name:?} of {text:?}"
+                );
+            }
+        }
     }
 
     /// A reference name's words are its whole identifiers, outside ASCII
