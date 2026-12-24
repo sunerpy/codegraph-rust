@@ -738,8 +738,7 @@ fn refuses_flags_it_cannot_read_with_a_plain_message() {
     let isolated = Isolated::new("flags");
     let project = indexed_project_with("flags", &isolated.env(&[]));
     let root = project.path.to_str().unwrap();
-    let takes_frame =
-        "--frame-ancestors takes 'self', 'none', or an http(s) origin such as https://portal.example";
+    let takes_frame = "--frame-ancestors takes 'self', 'none', or an http(s) origin such as https://portal.example";
     for (flags, expected) in [
         (
             &["--host", "example.com"][..],
@@ -859,7 +858,10 @@ fn an_allowed_host_on_loopback_needs_the_token() {
     }
     let refused = request(port, "GET", "/", &[], None);
     assert_eq!(refused.status, 401, "{}", refused.body);
-    assert_eq!(refused.header("www-authenticate").as_deref(), Some("Bearer"));
+    assert_eq!(
+        refused.header("www-authenticate").as_deref(),
+        Some("Bearer")
+    );
     assert!(
         refused.body.contains("this viewer needs its token"),
         "{}",
@@ -919,7 +921,10 @@ fn a_frame_source_other_than_none_needs_the_token_and_none_alone_changes_nothing
     let bearer = format!("Bearer {token}");
     let page = request(framed.port, "GET", "/", &[("authorization", &bearer)], None);
     assert_eq!(page.status, 200, "{}", page.head);
-    assert_eq!(page.header("x-frame-options").as_deref(), Some("SAMEORIGIN"));
+    assert_eq!(
+        page.header("x-frame-options").as_deref(),
+        Some("SAMEORIGIN")
+    );
     assert!(
         page.header("content-security-policy")
             .unwrap()
@@ -988,7 +993,14 @@ fn a_token_viewer_opens_the_browser_only_with_open() {
     let tools = TestDir::new("opener-token-b");
     let (script, marker) = opener(&tools);
     let mut opened = Viewer::start(
-        &["--port", "0", "--open", "--allowed-host", "viewer.test", root],
+        &[
+            "--port",
+            "0",
+            "--open",
+            "--allowed-host",
+            "viewer.test",
+            root,
+        ],
         &isolated.env(&[("CODEGRAPH_BROWSER", script.to_str().unwrap())]),
     );
     let url = wait_for_file(&marker, Duration::from_secs(10)).expect("the opener ran");
