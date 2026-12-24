@@ -20,6 +20,21 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes the scanner has looked at on this thread ([`step!`]).
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `$n` bytes looked at, in a test build only, so a test bounds the
+/// scan by its input however loaded the machine is.
+macro_rules! step {
+    ($n:expr) => {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get().saturating_add($n)));
+    };
+}
+
 /// One `import` statement's bindings, as written.
 pub(crate) struct EsImport<'a> {
     /// The default binding (`import X from`).
@@ -51,11 +66,15 @@ pub(crate) enum EsReExport<'a> {
 /// `$` or `_`, then `ID_Continue`, `$`, ZWNJ or ZWJ (upstream `JS_IDENT`).
 fn identifier(text: &str) -> Option<&str> {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"^[$_\p{ID_Start}][$\x{200C}\x{200D}\p{ID_Continue}]*").expect("JS identifier")
-    })
-    .find(text)
-    .map(|m| m.as_str())
+    let found = RE
+        .get_or_init(|| {
+            Regex::new(r"^[$_\p{ID_Start}][$\x{200C}\x{200D}\p{ID_Continue}]*")
+                .expect("JS identifier")
+        })
+        .find(text)
+        .map(|m| m.as_str());
+    step!(1 + found.map_or(0, str::len));
+    found
 }
 
 /// Whether `c` continues an identifier (upstream's `[$\p{ID_Continue}]`
@@ -73,7 +92,9 @@ fn continues_identifier(c: char) -> bool {
 
 /// The byte offset past the whitespace at `at`.
 fn skip_ws(text: &str, at: usize) -> usize {
-    at + text[at..].len() - text[at..].trim_start().len()
+    let skipped = text[at..].len() - text[at..].trim_start().len();
+    step!(1 + skipped);
+    at + skipped
 }
 
 /// Whether the keyword at `at` stands alone: no identifier character (nor,
@@ -109,7 +130,9 @@ fn from_clause(text: &str, at: usize) -> Option<(&str, usize)> {
         return None;
     }
     let start = quote_at + 1;
-    let len = text[start..].find(['\'', '"'])?;
+    let len = text[start..].find(['\'', '"']);
+    step!(len.unwrap_or(text.len() - start));
+    let len = len?;
     (len > 0).then(|| (&text[start..start + len], start + len + 1))
 }
 
@@ -120,7 +143,9 @@ fn braced_list(text: &str, at: usize) -> Option<(&str, usize)> {
         return None;
     }
     let start = at + 1;
-    let len = text[start..].find(['{', '}'])?;
+    let len = text[start..].find(['{', '}']);
+    step!(len.unwrap_or(text.len() - start));
+    let len = len?;
     (len > 0 && text[start + len..].starts_with('}'))
         .then(|| (&text[start..start + len], skip_ws(text, start + len + 1)))
 }
@@ -128,6 +153,7 @@ fn braced_list(text: &str, at: usize) -> Option<(&str, usize)> {
 /// Every `import … from '…'` of `content`, in order (upstream `ES_IMPORT_RE`).
 pub(crate) fn es_imports(content: &str) -> Vec<EsImport<'_>> {
     let mut out = Vec::new();
+    step!(content.len());
     for (at, _) in content.match_indices("import") {
         if content[..at]
             .chars()
@@ -234,6 +260,7 @@ fn after_default<'a>(
 pub(crate) fn es_re_exports(content: &str) -> Vec<EsReExport<'_>> {
     let mut stars = Vec::new();
     let mut named = Vec::new();
+    step!(content.len());
     for (at, _) in content.match_indices("export") {
         if !is_word_at(content, at, "export") {
             continue;
@@ -502,15 +529,45 @@ mod tests {
         assert_eq!(unquote("plain"), "plain");
     }
 
-    /// Long whitespace runs after `import` stay linear: each run is read a
-    /// bounded number of times.
+    /// The bytes the scanner looks at reading `content`, both passes.
+    fn steps_of(content: &str) -> usize {
+        STEPS.with(|steps| steps.set(0));
+        es_imports(content);
+        es_re_exports(content);
+        STEPS.with(std::cell::Cell::get)
+    }
+
+    /// Long whitespace runs after `import` (upstream's "stays fast on long
+    /// whitespace"), keywords back to back, unclosed lists and statements
+    /// cut off before their source: the scan looks at each byte a bounded
+    /// number of times.
     #[test]
-    fn a_long_whitespace_run_after_import_reads_nothing() {
-        let content = format!(
-            "import type{}\n// we import them{}",
-            " ".repeat(40_000),
-            "\n".repeat(40_000)
-        );
-        assert!(es_imports(&content).is_empty());
+    fn the_scan_is_linear_in_its_input() {
+        let shapes: [fn(usize) -> String; 6] = [
+            |n| {
+                format!(
+                    "import type{}\n// we import them{}",
+                    " ".repeat(n),
+                    "\n".repeat(n)
+                )
+            },
+            |n| "import ".repeat(n),
+            |n| "import { a, ".repeat(n),
+            |n| "export { a ".repeat(n),
+            |n| "import a, b from ".repeat(n),
+            |n| "export * as ".repeat(n),
+        ];
+        for (i, shape) in shapes.iter().enumerate() {
+            let small = shape(1_000);
+            let large = shape(10_000);
+            let (a, b) = (steps_of(&small), steps_of(&large));
+            assert!(
+                b <= 12 * large.len(),
+                "shape {i}: {b} steps for {} bytes",
+                large.len()
+            );
+            assert!(b <= 12 * a, "shape {i}: {a} -> {b} steps for 10x the input");
+        }
+        assert!(es_imports(&shapes[0](40_000)).is_empty());
     }
 }
