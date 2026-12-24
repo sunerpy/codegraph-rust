@@ -35,8 +35,10 @@ pub const VERSION_KEY: &str = "js_module_surface_version";
 /// The row format this build writes. 2: `targets` is the union over the
 /// JavaScript-family resolution languages (W4a-F4). 3: the digest covers the
 /// bindings a module's own exports name and the imports they forward, which
-/// are among the sources (W7-09e).
-pub const VERSION: &str = "3";
+/// are among the sources (W7-09e). 4: the digest covers a namespace import
+/// the module exports by clause (`import * as z from './x'; export { z }`),
+/// whose specifier is among the sources (upstream #2951).
+pub const VERSION: &str = "4";
 
 /// The canonical encoding of the default surface: an ES module none of whose
 /// text another file's resolution reads. No row records it.
@@ -182,7 +184,8 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
     let mut sources: Vec<String> = Vec::new();
     // `get_re_exports` reads a JS-family barrel with the TypeScript rules,
     // and any other file with the importer's: TypeScript is the superset.
-    for re_export in import_resolver::extract_re_exports(text, Language::TypeScript) {
+    let re_exports = import_resolver::extract_re_exports(text, Language::TypeScript);
+    for re_export in &re_exports {
         let _ = match &re_export {
             ReExport::Wildcard { source } => {
                 forward(source, &mut sources);
@@ -212,6 +215,28 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
                 original_name,
             } => writeln!(out, "commonjs\t{exported_name}\t{original_name}"),
         };
+    }
+    // A namespace import an export clause hands on, zod's `import * as z from
+    // './external'; export { z }`, is that module to an importer of `z`
+    // (`namespace_export_module`, upstream #2951).
+    let clause_locals: std::collections::BTreeSet<&str> = re_exports
+        .iter()
+        .filter_map(|re_export| match re_export {
+            ReExport::LocalAlias { original_name, .. } => Some(original_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !clause_locals.is_empty() {
+        for mapping in import_resolver::extract_import_mappings(text, Language::TypeScript) {
+            if mapping.is_namespace && clause_locals.contains(mapping.local_name.as_str()) {
+                forward(&mapping.source, &mut sources);
+                let _ = writeln!(
+                    out,
+                    "namespace-import\t{}\t{}",
+                    mapping.local_name, mapping.source
+                );
+            }
+        }
     }
     if import_resolver::is_js_family_file(file_path) {
         let _ = match import_resolver::commonjs_default_of(text) {

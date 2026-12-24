@@ -903,3 +903,67 @@ pub fn typescript_barrel_of_barrels_repoints_a_name_past_a_noisy_name() -> Case 
             "function Button @src/components/Other.ts",
         )
 }
+
+// ----- bff60e89 (#3353) -----------------------------------------------------
+
+fn namespace_by_name(barrel_before: &'static str, barrel_after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("schemas.ts", "export function ipv4() { return 1; }\n")
+        .file("other.ts", "export function ipv4() { return 2; }\n")
+        .file("index3.ts", barrel_before)
+        .file(
+            "d.ts",
+            "import { ns3 } from './index3';\nexport function fd() { return ns3.ipv4(); }\n",
+        )
+        .write("index3.ts", barrel_after)
+}
+
+/// A namespace a barrel hands on by name, `export * as ns3 from`, comes to
+/// name another module: the unchanged importer's `ns3.ipv4()` follows it.
+pub fn typescript_namespace_reexport_repoints_its_module() -> Case {
+    namespace_by_name(
+        "export * as ns3 from './schemas';\n",
+        "export * as ns3 from './other';\n",
+    )
+    .edge_before("function fd", "calls", "function ipv4 @schemas.ts")
+    .edge_after("function fd", "calls", "function ipv4 @other.ts")
+}
+
+/// The same through zod's form, a namespace import the barrel exports by
+/// clause.
+pub fn typescript_namespace_import_exported_by_clause_repoints_its_module() -> Case {
+    namespace_by_name(
+        "import * as ns3 from './schemas';\nexport { ns3 };\n",
+        "import * as ns3 from './other';\nexport { ns3 };\n",
+    )
+    .edge_before("function fd", "calls", "function ipv4 @schemas.ts")
+    .edge_after("function fd", "calls", "function ipv4 @other.ts")
+}
+
+/// An `export *` barrel's lines swap places: the module's own export still
+/// answers before the object's member, in either order.
+pub fn typescript_export_star_lines_swap_around_an_objects_member() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file(
+            "fx/deaf.ts",
+            "export const DEAF = {\n  log: async () => undefined,\n  mark: async () => undefined,\n}\n",
+        )
+        .file(
+            "fx/mark.ts",
+            "export const mark = (entry: unknown): string => String(entry)\n",
+        )
+        .file(
+            "fx/index.ts",
+            "export * from './deaf'\nexport * from './mark'\n",
+        )
+        .file(
+            "c.ts",
+            "import { mark } from './fx'\nexport function useNamed() { return mark(1) }\n",
+        )
+        .write(
+            "fx/index.ts",
+            "export * from './mark'\nexport * from './deaf'\n",
+        )
+        .edge_before("function useNamed", "calls", "function mark @fx/mark.ts")
+        .edge_after("function useNamed", "calls", "function mark @fx/mark.ts")
+}

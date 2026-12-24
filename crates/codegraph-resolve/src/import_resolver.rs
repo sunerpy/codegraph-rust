@@ -2472,7 +2472,7 @@ pub fn resolve_via_import(
                 };
                 let wanted_python_name =
                     member_name.clone().unwrap_or_else(|| exported_name.clone());
-                if let Some(target_node) = find_exported_symbol(
+                let found = find_exported_symbol(
                     &resolved_path,
                     &Want {
                         is_default: imp.is_default,
@@ -2489,7 +2489,68 @@ pub fn resolve_via_import(
                     (reference.language == Language::Python)
                         .then(|| python_symbol(&wanted_python_name))
                         .flatten()
-                }) {
+                });
+                // A name the module exports as a module namespace, `export *
+                // as ns from './m'` or zod's `import * as z from
+                // './external.js'; export { z }`, is that module, as `import *
+                // as` of it is (upstream #2951, #3353): `z.ipv4()` is what the
+                // module exports as `ipv4` and nothing else, and the import
+                // itself links the module's file.
+                if found.is_none()
+                    && !imp.is_namespace
+                    && !imp.is_default
+                    && is_js_specifier_language(reference.language)
+                    && let Some(namespace) = namespace_export_module(
+                        &resolved_path,
+                        &imp.exported_name,
+                        reference.language,
+                        context,
+                        0,
+                        &mut BTreeSet::new(),
+                    )
+                {
+                    let prefix = format!("{}.", imp.local_name);
+                    if let Some(member) = reference.reference_name.strip_prefix(&prefix) {
+                        if let Some(target) = find_exported_symbol(
+                            &namespace,
+                            &Want {
+                                is_default: false,
+                                is_namespace: true,
+                                exported_name: member
+                                    .split('.')
+                                    .next()
+                                    .unwrap_or(member)
+                                    .to_string(),
+                                member_name: Some(member.to_string()),
+                            },
+                            reference.language,
+                            context,
+                            &mut BTreeSet::new(),
+                            0,
+                        ) {
+                            return Some(ResolvedRef::new(
+                                reference.clone(),
+                                target.id,
+                                0.9,
+                                ResolvedBy::Import,
+                            ));
+                        }
+                    } else if reference.reference_kind == codegraph_core::types::EdgeKind::Imports
+                        && let Some(file_node) = context
+                            .get_nodes_in_file_shared(&namespace)
+                            .into_iter()
+                            .find(|n| n.kind == NodeKind::File)
+                    {
+                        return Some(ResolvedRef::new(
+                            reference.clone(),
+                            file_node.id.clone(),
+                            0.9,
+                            ResolvedBy::Import,
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(target_node) = found {
                     // `Foo.bar()` on a NAMED class import resolves the receiver to the
                     // class container; descend to the static member so the edge stays a
                     // `calls`/etc. to `method:bar` rather than mislinking to the class
@@ -3099,6 +3160,87 @@ fn esm_default_export(
 /// `import-resolver.ts:1798`).
 const REEXPORT_MAX_DEPTH: u32 = 8;
 
+/// The module whose namespace object `file` exports as `name`, when that
+/// export is one (upstream `namespaceExportModule`, #2951): `export * as
+/// name from './m'`, or a namespace import the file exports by clause, zod's
+/// `import * as z from './external.js'; export { z }`, through named
+/// re-exports and `export *` lines, as the barrels that pass the name on
+/// write them. `None` when the file declares the name itself, or exports no
+/// namespace by it. Each file is read once per walk (`seen`), at most
+/// [`REEXPORT_MAX_DEPTH`] barrels deep.
+fn namespace_export_module(
+    file: &str,
+    name: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+    depth: u32,
+    seen: &mut BTreeSet<String>,
+) -> Option<String> {
+    if depth > REEXPORT_MAX_DEPTH || !seen.insert(file.to_string()) {
+        return None;
+    }
+    let nodes = context.get_nodes_in_file_shared(file);
+    let declares = |local: &str| {
+        nodes
+            .iter()
+            .any(|n| n.name == local && n.kind != NodeKind::Import && n.qualified_name == n.name)
+    };
+    if nodes
+        .iter()
+        .any(|n| n.name == name && n.is_exported && n.qualified_name == n.name)
+    {
+        return None;
+    }
+    let re_exports = context.get_re_exports(file, language);
+    for rex in &re_exports {
+        if let ReExport::Namespace {
+            exported_name,
+            source,
+        } = rex
+            && exported_name == name
+        {
+            return resolve_import_path(source, file, language, context);
+        }
+    }
+    for rex in &re_exports {
+        if let ReExport::LocalAlias {
+            exported_name,
+            original_name,
+        } = rex
+            && exported_name == name
+        {
+            if declares(original_name) {
+                return None;
+            }
+            if let Some(imported) = context
+                .get_import_mappings_shared(file, language)
+                .iter()
+                .find(|m| m.is_namespace && m.local_name == *original_name)
+            {
+                return resolve_import_path(&imported.source, file, language, context);
+            }
+        }
+    }
+    for rex in &re_exports {
+        let (source, next_name) = match rex {
+            ReExport::Wildcard { source } => (source, name),
+            ReExport::Named {
+                exported_name,
+                original_name,
+                source,
+            } if exported_name == name => (source, original_name.as_str()),
+            _ => continue,
+        };
+        if let Some(next) = resolve_import_path(source, file, language, context)
+            && let Some(found) =
+                namespace_export_module(&next, next_name, language, context, depth + 1, seen)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 struct Want {
     is_default: bool,
     is_namespace: bool,
@@ -3115,6 +3257,45 @@ fn find_exported_symbol(
     context: &dyn ResolutionContext,
     visited: &mut BTreeSet<String>,
     depth: u32,
+) -> Option<Node> {
+    find_exported_symbol_with(
+        file_path,
+        want,
+        language,
+        context,
+        visited,
+        depth,
+        MemberAnswers::After,
+    )
+}
+
+/// When a member of something else in a JS/TS file (an object's method,
+/// `DEAF::mark`, which extraction marks exported) may answer a lookup by
+/// name (upstream `MemberAnswers`, #3233): `Yes` where the walk finds one,
+/// `No` never, and `After` only once no module an `export *` reaches exports
+/// the name itself: a walk over the wildcard sources with no members, then
+/// one with them, whichever order the `export *` lines come in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemberAnswers {
+    After,
+    No,
+    Yes,
+}
+
+/// A node of a JS-family file that is a member of something else in it: its
+/// qualified name is not its name (upstream's `idx.members`).
+fn is_js_member(node: &Node) -> bool {
+    node.qualified_name != node.name && is_js_family_file(&node.file_path)
+}
+
+fn find_exported_symbol_with(
+    file_path: &str,
+    want: &Want,
+    language: Language,
+    context: &dyn ResolutionContext,
+    visited: &mut BTreeSet<String>,
+    depth: u32,
+    members: MemberAnswers,
 ) -> Option<Node> {
     if depth > REEXPORT_MAX_DEPTH {
         return None;
@@ -3209,13 +3390,14 @@ fn find_exported_symbol(
         match commonjs_default_export(file_path, context) {
             Some(CommonJsDefault::Forward(source)) => {
                 if let Some(next) = resolve_import_path(&source, file_path, language, context) {
-                    return find_exported_symbol(
+                    return find_exported_symbol_with(
                         &next,
                         want,
                         language,
                         context,
                         visited,
                         depth + 1,
+                        members,
                     );
                 }
             }
@@ -3242,20 +3424,22 @@ fn find_exported_symbol(
         }
     } else if want.is_namespace {
         if let Some(member) = &want.member_name {
-            if let Some(direct) = nodes_in_file
-                .iter()
-                .find(|n| &n.name == member && n.is_exported)
-            {
+            if let Some(direct) = nodes_in_file.iter().find(|n| {
+                &n.name == member
+                    && n.is_exported
+                    && (members != MemberAnswers::No || !is_js_member(n))
+            }) {
                 return Some(direct.as_ref().clone());
             }
             if let Some(aliased) = commonjs_alias_target(member, &re_exports, &nodes_in_file) {
                 return Some(aliased);
             }
         }
-    } else if let Some(direct) = nodes_in_file
-        .iter()
-        .find(|n| n.name == want.exported_name && n.is_exported)
-    {
+    } else if let Some(direct) = nodes_in_file.iter().find(|n| {
+        n.name == want.exported_name
+            && n.is_exported
+            && (members != MemberAnswers::No || !is_js_member(n))
+    }) {
         return Some(direct.as_ref().clone());
     } else if let Some(aliased) =
         commonjs_alias_target(&want.exported_name, &re_exports, &nodes_in_file)
@@ -3301,7 +3485,7 @@ fn find_exported_symbol(
             } => {
                 if exported_name == target_name {
                     if let Some(next) = resolve_import_path(source, file_path, language, context) {
-                        let chained = find_exported_symbol(
+                        let chained = find_exported_symbol_with(
                             &next,
                             &Want {
                                 is_default: original_name == "default",
@@ -3313,6 +3497,7 @@ fn find_exported_symbol(
                             context,
                             visited,
                             depth + 1,
+                            members,
                         );
                         if chained.is_some() {
                             return chained;
@@ -3341,7 +3526,7 @@ fn find_exported_symbol(
         })
     {
         let next = resolve_import_path(source, file_path, language, context)?;
-        return find_exported_symbol(
+        return find_exported_symbol_with(
             &next,
             &Want {
                 is_default: want.is_default,
@@ -3353,24 +3538,49 @@ fn find_exported_symbol(
             context,
             visited,
             depth + 1,
+            members,
         );
     }
 
-    for rex in &re_exports {
-        match rex {
-            ReExport::Wildcard { source } => {
-                if let Some(next) = resolve_import_path(source, file_path, language, context) {
-                    let chained =
-                        find_exported_symbol(&next, want, language, context, visited, depth + 1);
-                    if chained.is_some() {
-                        return chained;
-                    }
+    // `export * from './other'`: every forwarding source, the barrel-of-
+    // barrels case. A source's own export of the name answers before any
+    // source's member of an object, whichever `export *` line comes first
+    // (upstream #3233): the members are a second pass, over the same sources
+    // afresh. At most two passes, and only at the top of a walk.
+    let wildcards: Vec<&String> = re_exports
+        .iter()
+        .filter_map(|rex| match rex {
+            ReExport::Wildcard { source } => Some(source),
+            _ => None,
+        })
+        .collect();
+    let passes: &[MemberAnswers] = if members == MemberAnswers::After && !wildcards.is_empty() {
+        &[MemberAnswers::No, MemberAnswers::Yes]
+    } else {
+        std::slice::from_ref(&members)
+    };
+    let before = (passes.len() > 1).then(|| visited.clone());
+    for (index, &pass) in passes.iter().enumerate() {
+        if index > 0
+            && let Some(before) = &before
+        {
+            visited.clone_from(before);
+        }
+        for source in &wildcards {
+            if let Some(next) = resolve_import_path(source, file_path, language, context) {
+                let chained = find_exported_symbol_with(
+                    &next,
+                    want,
+                    language,
+                    context,
+                    visited,
+                    depth + 1,
+                    pass,
+                );
+                if chained.is_some() {
+                    return chained;
                 }
             }
-            ReExport::Named { .. }
-            | ReExport::Namespace { .. }
-            | ReExport::LocalAlias { .. }
-            | ReExport::CommonJsAlias { .. } => {}
         }
     }
 
