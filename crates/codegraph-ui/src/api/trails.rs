@@ -781,14 +781,29 @@ pub fn build_list(ctx: &Ctx<'_>) -> ApiResult<Value> {
     }))
 }
 
+/// The refusal of a write on a read-only viewer, with a hint naming the flags
+/// that made it so: `--read-only`, `--auth none` (whose reason is its own
+/// unless `--read-only` was given too), or both.
 fn read_only_refusal(ctx: &Ctx<'_>) -> ApiError {
-    ApiError::refused(ctx.state.read_only_reason.clone().unwrap_or_else(|| {
+    let state = ctx.state;
+    let directory = trails_relative_dir(ctx);
+    let hint = if state.policy.auth != crate::Auth::ExplicitNone {
+        format!("Restart without --read-only to let the viewer write trails into {directory}.")
+    } else {
+        let flags = if state.read_only_reason.as_deref() == Some(crate::READ_ONLY_REASON) {
+            "--read-only and --auth none"
+        } else {
+            "--auth none"
+        };
+        format!(
+            "Restart without {flags} to let the viewer write trails into {directory}; wherever \
+             other machines can reach it, requests then need its token."
+        )
+    };
+    ApiError::refused(state.read_only_reason.clone().unwrap_or_else(|| {
         "This viewer is running read-only, so trails cannot be saved.".to_string()
     }))
-    .with_hint(format!(
-        "Restart without --read-only to let the viewer write trails into {}.",
-        trails_relative_dir(ctx)
-    ))
+    .with_hint(hint)
 }
 
 /// A POST body as JSON, with upstream's refusals for an empty or malformed one.

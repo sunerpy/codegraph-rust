@@ -42,6 +42,8 @@ regex = "1.10"
 form_urlencoded = "1.2"
 httpdate = "1"
 http-body-util = "0.1"
+# The viewer's token outside loopback: 32 bytes from the system's random source.
+getrandom = "0.3"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

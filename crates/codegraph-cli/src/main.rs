@@ -744,6 +744,21 @@ enum Command {
         /// Port to listen on (default: 4747, or the next free one).
         #[arg(long, value_name = "NUMBER")]
         port: Option<String>,
+        /// Address to listen on (default: 127.0.0.1; 0.0.0.0 or :: for every interface).
+        #[arg(long, value_name = "ADDRESS")]
+        host: Option<String>,
+        /// A host name clients reach the viewer by, with an optional :port; repeat for more.
+        #[arg(long = "allowed-host", value_name = "HOST[:PORT]")]
+        allowed_host: Vec<String>,
+        /// Who may show the viewer in a frame: 'self', 'none' (the default) or an http(s) origin; repeat for more.
+        #[arg(long = "frame-ancestors", value_name = "SOURCE")]
+        frame_ancestors: Vec<String>,
+        /// Whether requests need the printed token (default: token unless the viewer is on loopback with no --allowed-host or --frame-ancestors).
+        #[arg(long, value_enum)]
+        auth: Option<UiAuth>,
+        /// Open the browser even when the URL carries a token.
+        #[arg(long, conflicts_with = "no_open")]
+        open: bool,
         /// Print the URL instead of opening a browser.
         #[arg(long = "no-open")]
         no_open: bool,
@@ -783,6 +798,15 @@ enum Command {
         #[arg(value_name = "QUERY")]
         query_positional: Option<String>,
     },
+}
+
+/// `codegraph ui --auth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum UiAuth {
+    /// Every request needs the token the printed URL carries.
+    Token,
+    /// No token, to anyone who can reach the address; the viewer is read-only.
+    None,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1150,9 +1174,24 @@ fn run(cli: Cli) -> Result<()> {
         Command::Ui {
             path,
             port,
+            host,
+            allowed_host,
+            frame_ancestors,
+            auth,
+            open,
             no_open,
             read_only,
-        } => cmd_ui(path, port, no_open, read_only),
+        } => cmd_ui(UiArgs {
+            path,
+            port,
+            host,
+            allowed_host,
+            frame_ancestors,
+            auth,
+            open,
+            no_open,
+            read_only,
+        }),
         Command::Version => {
             println!("codegraph {VERSION}");
             Ok(())
@@ -11230,6 +11269,8 @@ const UI_AFTER_HELP: &str = "Examples:
   $ codegraph ui ~/code/my-app      Read a specific indexed project
   $ codegraph ui --port 8080        Use one specific port (fails if it's taken)
   $ codegraph ui --no-open          Just print the URL (headless boxes, SSH)
+  $ codegraph ui --host 0.0.0.0 --allowed-host devbox.lan
+                                    Serve other machines, behind a token
   $ codegraph web                   Same command under its alias
 
 Pick a symbol and you see who calls it on the left, its source in the middle,
@@ -11255,25 +11296,142 @@ the empty screen, and reopened at the symbol you left. Hops are remembered by
 name rather than by position, so a saved trail survives re-indexing and says
 which hop moved when one does. Pass --read-only to refuse every write.
 
-The viewer listens on 127.0.0.1 only, so nothing on your network can reach it.
-It opens an index that already exists, never indexes, and never changes a line
-of your code — the one thing it writes is a trail you asked it to save.
-Requests from any other host are refused, and nothing is sent anywhere: no code,
-no paths, no analytics.
+The viewer listens on 127.0.0.1 unless --host says otherwise, so by default
+nothing on your network can reach it. It opens an index that already exists,
+never indexes, and never changes a line of your code — the one thing it writes
+is a trail you asked it to save. Requests from any other host are refused, and
+nothing is sent anywhere: no code, no paths, no analytics.
+
+To serve other machines, pass --host (0.0.0.0 or :: for every interface) and an
+--allowed-host for each name clients use. The viewer then wants a token: the
+URL it prints carries one, which the browser trades for a cookie, and scripts
+send Authorization: Bearer <token>. It opens no browser at a token URL unless
+you pass --open. The viewer speaks plain HTTP, which shows the token and your
+code to the network: put it behind an HTTPS proxy, an SSH tunnel or a VPN.
+--auth none drops the token and makes the viewer read-only. Quote a frame
+source so the shell keeps its quotes: --frame-ancestors \"'self'\".
 
 Without --port it takes 4747, or the next free port if that one is busy.
 
 Set CODEGRAPH_BROWSER=<command> to choose which browser opens, or
 CODEGRAPH_BROWSER=none to never open one.";
 
-/// `codegraph ui [path]` (alias `web`): serve the embedded viewer over
-/// loopback and open it. Reads an index that already exists; never indexes.
-fn cmd_ui(
+/// `codegraph ui`'s arguments as clap read them.
+struct UiArgs {
     path: Option<PathBuf>,
     port: Option<String>,
+    host: Option<String>,
+    allowed_host: Vec<String>,
+    frame_ancestors: Vec<String>,
+    auth: Option<UiAuth>,
+    open: bool,
     no_open: bool,
     read_only: bool,
-) -> Result<()> {
+}
+
+/// Where `codegraph ui` listens and whom it answers, from its flags: each
+/// value parsed, then the whole checked ([`codegraph_ui::NetworkPolicy::check`]).
+/// Without `--auth`, [`codegraph_ui::default_auth`] decides.
+fn ui_network(
+    host: Option<&str>,
+    allowed_host: &[String],
+    frame_ancestors: &[String],
+    auth: Option<UiAuth>,
+) -> std::result::Result<codegraph_ui::NetworkPolicy, String> {
+    use codegraph_ui::security;
+    let host = match host {
+        None => codegraph_ui::server::LOOPBACK_ADDRESS,
+        Some(raw) => security::parse_host(raw)?,
+    };
+    let allowed_hosts = allowed_host
+        .iter()
+        .map(|raw| security::parse_allowed_host(raw))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut frame_ancestors = frame_ancestors
+        .iter()
+        .map(|raw| security::parse_frame_ancestor(raw))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if frame_ancestors.is_empty() {
+        frame_ancestors.push(codegraph_ui::FrameSource::None);
+    }
+    let auth = match auth {
+        Some(UiAuth::Token) => codegraph_ui::Auth::Token,
+        Some(UiAuth::None) => codegraph_ui::Auth::ExplicitNone,
+        None => codegraph_ui::default_auth(host, &allowed_hosts, &frame_ancestors),
+    };
+    let network = codegraph_ui::NetworkPolicy {
+        host,
+        allowed_hosts,
+        frame_ancestors,
+        auth,
+    };
+    network.check()?;
+    Ok(network)
+}
+
+/// The banner's Access line: who can reach the viewer, whether it wants its
+/// token, and what it writes. The default's words do not move. On loopback,
+/// an `--allowed-host` or a frame source other than `'none'` is a reverse
+/// proxy's or an embedding page's shape, which other machines may reach, so
+/// the line does not say "this machine only" then.
+fn ui_access(network: &codegraph_ui::NetworkPolicy, read_only: bool) -> String {
+    use codegraph_ui::{Auth, FrameSource};
+    let loopback = network.host.is_loopback();
+    let proxied = !network.allowed_hosts.is_empty()
+        || !matches!(network.frame_ancestors.as_slice(), [] | [FrameSource::None]);
+    let local_only = loopback && !proxied;
+    let writes = if read_only {
+        "read-only"
+    } else {
+        "saved trails are the only thing written"
+    };
+    match network.auth {
+        Auth::Loopback => format!(
+            "this machine only — {}",
+            if read_only {
+                "read-only, nothing leaves your computer"
+            } else {
+                "nothing leaves your computer; saved trails are the only thing written"
+            }
+        ),
+        Auth::Token if local_only => {
+            format!("listens on this machine only; requests need its token — {writes}")
+        }
+        Auth::Token if loopback => format!(
+            "listens on this machine; other machines may reach it through a proxy, and requests \
+             need its token — {writes}"
+        ),
+        Auth::Token => {
+            format!("other machines can reach this viewer; requests need its token — {writes}")
+        }
+        Auth::ExplicitNone if local_only => {
+            "this machine only — read-only, nothing leaves your computer".to_string()
+        }
+        Auth::ExplicitNone if loopback => String::from(
+            "listens on this machine; other machines may reach it through a proxy, with no token \
+             — read-only",
+        ),
+        Auth::ExplicitNone => {
+            "other machines can reach this viewer with no token — read-only".to_string()
+        }
+    }
+}
+
+/// `codegraph ui [path]` (alias `web`): serve the embedded viewer — over
+/// loopback unless `--host` names another address — and open it. Reads an
+/// index that already exists; never indexes.
+fn cmd_ui(args: UiArgs) -> Result<()> {
+    let UiArgs {
+        path,
+        port,
+        host,
+        allowed_host,
+        frame_ancestors,
+        auth,
+        open,
+        no_open,
+        read_only,
+    } = args;
     // An explicit --port stays explicit: a scripted `--port 8080` that quietly
     // lands on 8081 is worse than one that says the port is busy.
     let requested_port = match port {
@@ -11285,6 +11443,8 @@ fn cmd_ui(
             )),
         },
     };
+    let network = ui_network(host.as_deref(), &allowed_host, &frame_ancestors, auth)
+        .unwrap_or_else(|reason| ui_refusal(reason));
     let start = given_path(path.unwrap_or_else(|| PathBuf::from(".")))
         .unwrap_or_else(|error| ui_refusal(error));
     // A folder the root guard refuses is refused as given, before anything
@@ -11322,27 +11482,43 @@ fn cmd_ui(
              If you are working from a source checkout, run: npm run build --prefix ui",
         );
     }
+    // `--auth none` is read-only wherever it listens (the viewer enforces it).
+    let unauthenticated = network.auth == codegraph_ui::Auth::ExplicitNone;
+    let tokened = network.auth == codegraph_ui::Auth::Token;
+    let access = ui_access(&network, read_only || unauthenticated);
+    let bound = network.host;
     let options = codegraph_ui::UiOptions {
         project_root: project.clone(),
         port: requested_port,
         read_only,
+        network,
     };
-    let served = codegraph_ui::serve_until_shutdown(options, |url| {
+    let served = codegraph_ui::serve_until_shutdown(options, |urls, port| {
+        if unauthenticated {
+            eprintln!(
+                "warning: --auth none serves {} on {} without a token, to anyone who can reach \
+                 that address; the viewer is read-only.",
+                project.display(),
+                std::net::SocketAddr::new(bound, port)
+            );
+        }
+        let (url, more) = urls
+            .split_first()
+            .expect("a viewer answers at least one URL");
         println!();
         println!("CodeGraph viewer");
         println!();
         println!("  Reading  {}", project.display());
         println!("  URL      {url}");
-        println!(
-            "  Access   this machine only — {}",
-            if read_only {
-                "read-only, nothing leaves your computer"
-            } else {
-                "nothing leaves your computer; saved trails are the only thing written"
-            }
-        );
+        for url in more {
+            println!("           {url}");
+        }
+        println!("  Access   {access}");
         println!();
-        let opened = !no_open && codegraph_ui::browser::open_browser(url);
+        // A token URL handed to a browser lands on its command line, which
+        // other users of this machine can read: only `--open` does that.
+        let wants_browser = if tokened { open } else { !no_open };
+        let opened = wants_browser && codegraph_ui::browser::open_browser(url);
         println!(
             "{}",
             if opened {

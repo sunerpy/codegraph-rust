@@ -13,7 +13,15 @@
 //! - GET/HEAD answer anywhere, POST/DELETE only under `/api/` and only for a
 //!   request a form could not have made (a custom header, JSON or no body type);
 //! - every project read resolves through [`resolve_project_file`].
+//!
+//! Served to other machines (`--host`, `--allowed-host`), the same checks also
+//! answer the bound address and the host names the user listed
+//! ([`HostPolicy`]); the loopback rules above stay as they are. A `Host` check
+//! stops a browser being pointed at the viewer under another name, not a
+//! client that writes any `Host` it likes, so outside loopback the viewer
+//! wants its token as well (`server`).
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 
 use codegraph_core::root_guard::{self, Refused};
@@ -111,25 +119,241 @@ fn is_loopback_name(hostname: &str) -> bool {
     LOOPBACK_HOSTNAMES.contains(&lower.as_str())
 }
 
+/// The port a URL scheme means when none is written.
+const HTTP_PORT: u16 = 80;
+const HTTPS_PORT: u16 = 443;
+
+/// A host name compared the way the checks compare one: an IP literal in its
+/// canonical spelling (IPv6 without brackets), anything else lower-cased.
+/// `bracketed` says the name came out of `[…]`, which only an IPv6 literal
+/// may.
+fn canonical_name(name: &str, bracketed: bool) -> Option<String> {
+    if let Ok(v6) = name.parse::<Ipv6Addr>() {
+        return Some(v6.to_string());
+    }
+    if bracketed {
+        return None;
+    }
+    if let Ok(v4) = name.parse::<Ipv4Addr>() {
+        return Some(v4.to_string());
+    }
+    Some(name.to_ascii_lowercase())
+}
+
+/// [`split_host_port`] with the name in [`canonical_name`]'s spelling.
+fn split_canonical(authority: &str) -> Option<(String, Option<u16>)> {
+    let (name, port) = split_host_port(authority)?;
+    let bracketed = authority.trim().starts_with('[');
+    Some((canonical_name(&name, bracketed)?, port))
+}
+
+/// Whether `name` is a DNS host name `--allowed-host` and `--frame-ancestors`
+/// accept: dot-separated labels of ASCII letters, digits, `-` and `_`.
+fn is_host_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+/// A name in a URL: an IPv6 literal goes in brackets.
+fn url_host(name: &str) -> String {
+    if name.contains(':') {
+        format!("[{name}]")
+    } else {
+        name.to_string()
+    }
+}
+
+/// `--host`: the address the viewer listens on. An IP literal (`::1` and
+/// `[::1]` both), or `localhost` for `127.0.0.1`; nothing is looked up. An
+/// IPv4-mapped address (`::ffff:0.0.0.0`) is its IPv4 address, so the
+/// every-interface and loopback rules see what the socket binds.
+pub fn parse_host(raw: &str) -> Result<IpAddr, String> {
+    let refused = || {
+        format!(
+            "--host must be an IP address such as 127.0.0.1, 0.0.0.0 or ::1, or localhost (got \"{raw}\")."
+        )
+    };
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    let parsed = match trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        Some(inner) => inner.parse::<Ipv6Addr>().map(IpAddr::V6),
+        None => trimmed.parse::<IpAddr>(),
+    };
+    parsed.map(|ip| ip.to_canonical()).map_err(|_| refused())
+}
+
+/// One `--allowed-host`: a name clients reach the viewer by, and the one port
+/// they use when the entry names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedHost {
+    name: String,
+    port: Option<u16>,
+}
+
+impl AllowedHost {
+    /// The name, in [`canonical_name`]'s spelling.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
+    /// The URL a client opens for this entry on a viewer bound to
+    /// `bound_port`, with `suffix` (a path and query, or nothing) after it.
+    /// An entry on 443 is an HTTPS proxy's, on 80 plain HTTP's, so neither
+    /// writes the port; with no port the client comes straight to the viewer.
+    pub fn url(&self, bound_port: u16, suffix: &str) -> String {
+        let host = url_host(&self.name);
+        match self.port {
+            None => format!("http://{host}:{bound_port}{suffix}"),
+            Some(HTTPS_PORT) => format!("https://{host}{suffix}"),
+            Some(HTTP_PORT) => format!("http://{host}{suffix}"),
+            Some(port) => format!("http://{host}:{port}{suffix}"),
+        }
+    }
+
+    /// Whether a `Host` port (none, or the one written) reaches this entry
+    /// on a viewer bound to `bound_port`. Without a port of its own the entry
+    /// takes the request straight (the bound port) or through a proxy on a
+    /// default port; with one it takes that port only, and none when that is
+    /// a default port.
+    fn takes_host_port(&self, host_port: Option<u16>, bound_port: u16) -> bool {
+        match (self.port, host_port) {
+            (None, None) => true,
+            (None, Some(p)) => p == HTTP_PORT || p == HTTPS_PORT || p == bound_port,
+            (Some(p), None) => p == HTTP_PORT || p == HTTPS_PORT,
+            (Some(p), Some(q)) => p == q,
+        }
+    }
+
+    /// Whether an `Origin` on `effective` (its written port, or its scheme's
+    /// when none is written) reaches this entry: without a port of its own,
+    /// the scheme's port or the bound one; with one, that port.
+    fn takes_origin_port(&self, effective: u16, scheme_port: u16, bound_port: u16) -> bool {
+        match self.port {
+            None => effective == scheme_port || effective == bound_port,
+            Some(p) => effective == p,
+        }
+    }
+}
+
+/// `--allowed-host`: `HOST[:PORT]`, a host name or an IP address, without a
+/// scheme, a path or a wildcard.
+pub fn parse_allowed_host(raw: &str) -> Result<AllowedHost, String> {
+    let refused = || {
+        format!(
+            "--allowed-host takes a host name or IP address with an optional :port, without a \
+             scheme or path (got \"{raw}\")."
+        )
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['/', '?', '#', '@', '*', '\\'])
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(refused());
+    }
+    if let Ok(v6) = trimmed.parse::<Ipv6Addr>() {
+        return Ok(AllowedHost {
+            name: v6.to_string(),
+            port: None,
+        });
+    }
+    let (name, port) = split_canonical(trimmed).ok_or_else(refused)?;
+    if port == Some(0) || !(name.contains(':') || is_host_name(&name)) {
+        return Err(refused());
+    }
+    Ok(AllowedHost { name, port })
+}
+
+/// Which names a server answers beyond loopback: the address it is bound to,
+/// when that is one address rather than every interface, and the
+/// `--allowed-host` entries. The default (bound to `127.0.0.1`, nothing
+/// listed) answers loopback names only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostPolicy {
+    bound: Option<IpAddr>,
+    allowed: Vec<AllowedHost>,
+}
+
+impl HostPolicy {
+    pub fn new(bound: IpAddr, allowed: Vec<AllowedHost>) -> Self {
+        let own = !bound.is_unspecified() && bound != IpAddr::V4(Ipv4Addr::LOCALHOST);
+        Self {
+            bound: own.then_some(bound),
+            allowed,
+        }
+    }
+
+    /// Whether this is the loopback-only default, whose refusals keep their
+    /// words.
+    pub fn is_default(&self) -> bool {
+        self.bound.is_none() && self.allowed.is_empty()
+    }
+
+    fn names_bound(&self, name: &str) -> bool {
+        self.bound.is_some_and(|ip| ip.to_string() == name)
+    }
+}
+
 /// Whether a request's `Host` header names this loopback server. A missing
 /// `Host` is rejected: HTTP/1.1 requires it.
 pub fn is_allowed_host(host: Option<&str>, port: u16) -> bool {
+    host_allowed(host, port, &HostPolicy::default())
+}
+
+/// Whether a request's `Host` header names this server under `policy`: a
+/// loopback name on our port or none, as by default; the bound address on
+/// our port; or an allowed host on a port it takes
+/// ([`AllowedHost::takes_host_port`]). A missing `Host` is rejected.
+pub fn host_allowed(host: Option<&str>, port: u16, policy: &HostPolicy) -> bool {
     let Some(host) = host else {
         return false;
     };
     let Some((hostname, host_port)) = split_host_port(host) else {
         return false;
     };
-    if !is_loopback_name(&hostname) {
-        return false;
+    if is_loopback_name(&hostname) && host_port.is_none_or(|p| p == port) {
+        return true;
     }
-    host_port.is_none_or(|p| p == port)
+    let Some((name, _)) = split_canonical(host) else {
+        return false;
+    };
+    if policy.names_bound(&name)
+        && (host_port == Some(port) || (host_port.is_none() && port == HTTP_PORT))
+    {
+        return true;
+    }
+    policy
+        .allowed
+        .iter()
+        .any(|entry| entry.name == name && entry.takes_host_port(host_port, port))
 }
 
 /// Whether a request's `Origin` header is acceptable. Absent or empty is fine
 /// (same-origin GETs omit it); the literal `null` origin is refused; otherwise it
 /// must be http(s) loopback on our port.
 pub fn is_allowed_origin(origin: Option<&str>, port: u16) -> bool {
+    origin_allowed(origin, port, &HostPolicy::default())
+}
+
+/// [`is_allowed_origin`] under `policy`: a loopback origin as by default, or
+/// one on the bound address or an allowed host whose effective port (written,
+/// or the scheme's) that name takes ([`AllowedHost::takes_origin_port`]; the
+/// bound address takes our port only).
+pub fn origin_allowed(origin: Option<&str>, port: u16, policy: &HostPolicy) -> bool {
     let Some(origin) = origin else {
         return true;
     };
@@ -140,10 +364,10 @@ pub fn is_allowed_origin(origin: Option<&str>, port: u16) -> bool {
     if trimmed == "null" {
         return false;
     }
-    let rest = if let Some(rest) = strip_prefix_ignore_case(trimmed, "http://") {
-        rest
+    let (rest, scheme_port) = if let Some(rest) = strip_prefix_ignore_case(trimmed, "http://") {
+        (rest, HTTP_PORT)
     } else if let Some(rest) = strip_prefix_ignore_case(trimmed, "https://") {
-        rest
+        (rest, HTTPS_PORT)
     } else {
         return false;
     };
@@ -155,10 +379,146 @@ pub fn is_allowed_origin(origin: Option<&str>, port: u16) -> bool {
     let Some((hostname, origin_port)) = split_host_port(authority) else {
         return false;
     };
-    if !is_loopback_name(&hostname) {
+    if is_loopback_name(&hostname) && origin_port.is_none_or(|p| p == port) {
+        return true;
+    }
+    let Some((name, _)) = split_canonical(authority) else {
+        return false;
+    };
+    let effective = origin_port.unwrap_or(scheme_port);
+    if policy.names_bound(&name) && effective == port {
+        return true;
+    }
+    policy
+        .allowed
+        .iter()
+        .any(|entry| entry.name == name && entry.takes_origin_port(effective, scheme_port, port))
+}
+
+/// One `--frame-ancestors` source: who may show the viewer in a frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameSource {
+    /// `'none'`, the default: nobody.
+    None,
+    /// `'self'`: the viewer's own pages.
+    SelfOrigin,
+    /// An origin, `http(s)://host[:port]` or `https://*.domain`, as the CSP
+    /// spells it.
+    Origin(String),
+}
+
+impl FrameSource {
+    /// The source as it stands in `frame-ancestors`.
+    pub fn as_csp(&self) -> &str {
+        match self {
+            Self::None => "'none'",
+            Self::SelfOrigin => "'self'",
+            Self::Origin(origin) => origin,
+        }
+    }
+}
+
+/// `--frame-ancestors`: `'self'`, `'none'`, an `http(s)://host[:port]` origin
+/// or `https://*.domain`. Anything that could end the directive or add a
+/// source of its own (`;`, `,`, white space, quotes, `*`) is refused, as is a
+/// scheme with no host.
+pub fn parse_frame_ancestor(raw: &str) -> Result<FrameSource, String> {
+    let refused = || {
+        format!(
+            "--frame-ancestors takes 'self', 'none', or an http(s) origin such as \
+             https://portal.example (got \"{raw}\")."
+        )
+    };
+    if raw.eq_ignore_ascii_case("'self'") {
+        return Ok(FrameSource::SelfOrigin);
+    }
+    if raw.eq_ignore_ascii_case("'none'") {
+        return Ok(FrameSource::None);
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | ',' | '\'' | '"'))
+    {
+        return Err(refused());
+    }
+    let lower = raw.to_ascii_lowercase();
+    let (scheme, rest) = if let Some(rest) = lower.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = lower.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return Err(refused());
+    };
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@', '\\']) {
+        return Err(refused());
+    }
+    let (wildcard, authority) = match authority.strip_prefix("*.") {
+        Some(domain) if scheme == "https" => ("*.", domain),
+        Some(_) => return Err(refused()),
+        None => ("", authority),
+    };
+    if authority.contains('*') {
+        return Err(refused());
+    }
+    let (name, port) = split_canonical(authority).ok_or_else(refused)?;
+    let ip = name.contains(':') || name.parse::<Ipv4Addr>().is_ok();
+    if port == Some(0) || (!ip && !is_host_name(&name)) || (ip && !wildcard.is_empty()) {
+        return Err(refused());
+    }
+    let port = port.map(|p| format!(":{p}")).unwrap_or_default();
+    Ok(FrameSource::Origin(format!(
+        "{scheme}://{wildcard}{}{port}",
+        url_host(&name)
+    )))
+}
+
+/// `'none'` means nobody, so it stands alone.
+pub fn check_frame_ancestors(sources: &[FrameSource]) -> Result<(), String> {
+    if sources.len() > 1 && sources.contains(&FrameSource::None) {
+        return Err("--frame-ancestors 'none' cannot be combined with other sources.".to_string());
+    }
+    Ok(())
+}
+
+/// Every directive of the viewer's content security policy but
+/// `frame-ancestors`.
+const CSP_BASE: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'";
+
+/// The content security policy for `frames` (none given is `'none'`).
+pub fn content_security_policy(frames: &[FrameSource]) -> String {
+    let sources: Vec<&str> = if frames.is_empty() {
+        vec![FrameSource::None.as_csp()]
+    } else {
+        frames.iter().map(FrameSource::as_csp).collect()
+    };
+    format!("{CSP_BASE}; frame-ancestors {}", sources.join(" "))
+}
+
+/// The `X-Frame-Options` that says what `frames` says, for a browser that
+/// reads no CSP: `DENY` for `'none'`, `SAMEORIGIN` for `'self'` alone, and
+/// none for a list it cannot spell (the CSP then speaks alone).
+pub fn frame_options(frames: &[FrameSource]) -> Option<&'static str> {
+    match frames {
+        [] | [FrameSource::None] => Some("DENY"),
+        [FrameSource::SelfOrigin] => Some("SAMEORIGIN"),
+        _ => None,
+    }
+}
+
+/// Whether a presented token is the viewer's, in time that does not depend on
+/// where the two first differ. Different lengths differ at once: the length
+/// of the token is no secret (64 hex digits).
+pub(crate) fn tokens_match(given: &[u8], token: &[u8]) -> bool {
+    if given.len() != token.len() {
         return false;
     }
-    origin_port.is_none_or(|p| p == port)
+    let difference = given
+        .iter()
+        .zip(token)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    std::hint::black_box(difference) == 0
 }
 
 fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
@@ -426,6 +786,372 @@ mod tests {
         assert!(!is_allowed_origin(Some("http://127.0.0.1:9999"), 4747));
         assert!(!is_allowed_origin(Some("file://"), 4747));
         assert!(!is_allowed_origin(Some("http://user@127.0.0.1:4747"), 4747));
+    }
+
+    fn allowed(entries: &[&str]) -> Vec<AllowedHost> {
+        entries
+            .iter()
+            .map(|raw| parse_allowed_host(raw).unwrap())
+            .collect()
+    }
+
+    fn policy(bound: &str, entries: &[&str]) -> HostPolicy {
+        HostPolicy::new(parse_host(bound).unwrap(), allowed(entries))
+    }
+
+    #[test]
+    fn host_takes_an_ip_literal_or_localhost_and_nothing_else() {
+        for (raw, expected) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("localhost", "127.0.0.1"),
+            ("LocalHost", "127.0.0.1"),
+            ("0.0.0.0", "0.0.0.0"),
+            ("::", "::"),
+            ("::1", "::1"),
+            ("[::1]", "::1"),
+            (" 192.0.2.10 ", "192.0.2.10"),
+            ("2001:DB8::1", "2001:db8::1"),
+            // An IPv4-mapped address is its IPv4 address: the wildcard and
+            // loopback rules then see what the socket really binds.
+            ("::ffff:0.0.0.0", "0.0.0.0"),
+            ("::ffff:127.0.0.1", "127.0.0.1"),
+            ("[::ffff:127.0.0.1]", "127.0.0.1"),
+            ("::FFFF:192.0.2.10", "192.0.2.10"),
+        ] {
+            assert_eq!(parse_host(raw).unwrap().to_string(), expected, "{raw}");
+        }
+        for raw in [
+            "",
+            "example.com",
+            "127.0.0.1:4747",
+            "[127.0.0.1]",
+            "[::1",
+            "::1]",
+            "fe80::1%eth0",
+            "http://127.0.0.1",
+        ] {
+            assert_eq!(
+                parse_host(raw),
+                Err(format!(
+                    "--host must be an IP address such as 127.0.0.1, 0.0.0.0 or ::1, or localhost (got \"{raw}\")."
+                )),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_allowed_host_is_a_name_or_address_with_an_optional_port() {
+        for (raw, name, port) in [
+            ("viewer.test", "viewer.test", None),
+            ("Viewer.TEST:8080", "viewer.test", Some(8080)),
+            ("my_box", "my_box", None),
+            ("192.0.2.10:4747", "192.0.2.10", Some(4747)),
+            ("[::1]", "::1", None),
+            ("::1", "::1", None),
+            ("[2001:DB8:0::1]:443", "2001:db8::1", Some(443)),
+        ] {
+            let entry = parse_allowed_host(raw).unwrap();
+            assert_eq!((entry.name(), entry.port()), (name, port), "{raw}");
+        }
+        for raw in [
+            "",
+            " ",
+            "http://viewer.test",
+            "viewer.test/ui",
+            "viewer.test?x",
+            "user@viewer.test",
+            "*",
+            "*.viewer.test",
+            "viewer.test:",
+            "viewer.test:0",
+            "viewer.test:65536",
+            "viewer.test:http",
+            "viewer test",
+            "viewer..test",
+            "viewer.test.",
+            "[viewer.test]",
+            "1:2:3",
+            "café.test",
+        ] {
+            assert_eq!(
+                parse_allowed_host(raw),
+                Err(format!(
+                    "--allowed-host takes a host name or IP address with an optional :port, \
+                     without a scheme or path (got \"{raw}\")."
+                )),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_allowed_hosts_url_says_how_a_client_reaches_it() {
+        for (raw, url) in [
+            ("viewer.test", "http://viewer.test:4747/?token=ab"),
+            ("viewer.test:443", "https://viewer.test/?token=ab"),
+            ("viewer.test:80", "http://viewer.test/?token=ab"),
+            ("viewer.test:9000", "http://viewer.test:9000/?token=ab"),
+            ("::1", "http://[::1]:4747/?token=ab"),
+        ] {
+            assert_eq!(
+                parse_allowed_host(raw).unwrap().url(4747, "/?token=ab"),
+                url,
+                "{raw}"
+            );
+        }
+    }
+
+    /// The loopback rules answer exactly as before under the default policy
+    /// and under any other.
+    #[test]
+    fn the_loopback_rules_do_not_move() {
+        let hosts = [
+            "localhost",
+            "127.0.0.1:4747",
+            "[::1]:4747",
+            "LOCALHOST:4747",
+            "127.0.0.1:4748",
+            "evil.example",
+            "::1",
+            "127.0.0.1:47a7",
+            "",
+        ];
+        let origins = [
+            "",
+            "http://127.0.0.1:4747",
+            "http://localhost",
+            "https://[::1]:4747",
+            "null",
+            "http://evil.example",
+            "http://127.0.0.1:9999",
+            "file://",
+            "http://user@127.0.0.1:4747",
+        ];
+        let remote = policy("0.0.0.0", &["viewer.test"]);
+        for host in hosts {
+            let before = is_allowed_host(Some(host), 4747);
+            assert_eq!(
+                host_allowed(Some(host), 4747, &HostPolicy::default()),
+                before,
+                "{host}"
+            );
+            assert_eq!(host_allowed(Some(host), 4747, &remote), before, "{host}");
+        }
+        for origin in origins {
+            let before = is_allowed_origin(Some(origin), 4747);
+            assert_eq!(
+                origin_allowed(Some(origin), 4747, &HostPolicy::default()),
+                before,
+                "{origin}"
+            );
+            assert_eq!(
+                origin_allowed(Some(origin), 4747, &remote),
+                before,
+                "{origin}"
+            );
+        }
+        assert!(HostPolicy::default().is_default());
+        assert!(policy("127.0.0.1", &[]).is_default());
+        assert!(!policy("::1", &[]).is_default());
+        assert!(!policy("127.0.0.1", &["viewer.test"]).is_default());
+    }
+
+    #[test]
+    fn a_host_entry_without_a_port_takes_the_default_ports_and_ours() {
+        let policy = policy("0.0.0.0", &["viewer.test"]);
+        for host in [
+            "viewer.test",
+            "viewer.test:80",
+            "viewer.test:443",
+            "viewer.test:4747",
+            "VIEWER.test:4747",
+        ] {
+            assert!(host_allowed(Some(host), 4747, &policy), "{host}");
+        }
+        for host in [
+            "viewer.test:9",
+            "viewer.test:4748",
+            "other.test",
+            "other.test:4747",
+            "[viewer.test]:4747",
+            "sub.viewer.test:4747",
+        ] {
+            assert!(!host_allowed(Some(host), 4747, &policy), "{host}");
+        }
+    }
+
+    #[test]
+    fn a_host_entry_with_a_port_takes_that_port_only() {
+        let https = policy("0.0.0.0", &["viewer.test:443"]);
+        assert!(host_allowed(Some("viewer.test"), 4747, &https));
+        assert!(host_allowed(Some("viewer.test:443"), 4747, &https));
+        assert!(!host_allowed(Some("viewer.test:4747"), 4747, &https));
+        assert!(!host_allowed(Some("viewer.test:80"), 4747, &https));
+        let tunnel = policy("127.0.0.1", &["localhost:9000"]);
+        assert!(host_allowed(Some("localhost:9000"), 4747, &tunnel));
+        assert!(!host_allowed(Some("localhost:9001"), 4747, &tunnel));
+        assert!(!host_allowed(Some("viewer.test:9000"), 4747, &tunnel));
+        let custom = policy("0.0.0.0", &["viewer.test:9000"]);
+        assert!(!host_allowed(Some("viewer.test"), 4747, &custom));
+        assert!(host_allowed(Some("viewer.test:9000"), 4747, &custom));
+    }
+
+    #[test]
+    fn the_bound_address_answers_on_our_port() {
+        let bound = policy("192.0.2.10", &[]);
+        assert!(host_allowed(Some("192.0.2.10:4747"), 4747, &bound));
+        assert!(!host_allowed(Some("192.0.2.10:9"), 4747, &bound));
+        assert!(!host_allowed(Some("192.0.2.10"), 4747, &bound));
+        assert!(!host_allowed(Some("192.0.2.11:4747"), 4747, &bound));
+        assert!(host_allowed(Some("192.0.2.10"), 80, &bound));
+        let v6 = policy("2001:db8::1", &[]);
+        assert!(host_allowed(Some("[2001:DB8:0::1]:4747"), 4747, &v6));
+        assert!(!host_allowed(Some("[2001:db8::2]:4747"), 4747, &v6));
+        // Every interface is no address of its own.
+        let wildcard = policy("0.0.0.0", &["viewer.test"]);
+        assert!(!host_allowed(Some("0.0.0.0:4747"), 4747, &wildcard));
+    }
+
+    #[test]
+    fn an_origin_is_matched_on_its_effective_port() {
+        let bare = policy("0.0.0.0", &["viewer.test"]);
+        for origin in [
+            "http://viewer.test",
+            "https://viewer.test",
+            "http://viewer.test:80",
+            "https://viewer.test:443/",
+            "http://viewer.test:4747",
+            "https://viewer.test:4747",
+        ] {
+            assert!(origin_allowed(Some(origin), 4747, &bare), "{origin}");
+        }
+        for origin in [
+            "http://viewer.test:9",
+            "http://viewer.test:443",
+            "https://viewer.test:80",
+            "http://other.test:4747",
+            "http://viewer.test:4747/path",
+            "ws://viewer.test:4747",
+        ] {
+            assert!(!origin_allowed(Some(origin), 4747, &bare), "{origin}");
+        }
+        let https = policy("0.0.0.0", &["viewer.test:443"]);
+        assert!(origin_allowed(Some("https://viewer.test"), 4747, &https));
+        assert!(origin_allowed(
+            Some("https://viewer.test:443"),
+            4747,
+            &https
+        ));
+        assert!(!origin_allowed(Some("http://viewer.test"), 4747, &https));
+        assert!(!origin_allowed(
+            Some("http://viewer.test:4747"),
+            4747,
+            &https
+        ));
+        let bound = policy("192.0.2.10", &[]);
+        assert!(origin_allowed(Some("http://192.0.2.10:4747"), 4747, &bound));
+        assert!(!origin_allowed(Some("http://192.0.2.10"), 4747, &bound));
+        assert!(!origin_allowed(Some("http://192.0.2.10:9"), 4747, &bound));
+    }
+
+    #[test]
+    fn a_frame_source_is_a_keyword_or_an_origin_and_nothing_more() {
+        for (raw, csp) in [
+            ("'self'", "'self'"),
+            ("'SELF'", "'self'"),
+            ("'none'", "'none'"),
+            ("https://portal.example", "https://portal.example"),
+            ("HTTPS://Portal.Example/", "https://portal.example"),
+            ("http://portal.example:8080", "http://portal.example:8080"),
+            ("https://*.example.com", "https://*.example.com"),
+            ("https://[::1]:8443", "https://[::1]:8443"),
+            ("http://192.0.2.10:4747", "http://192.0.2.10:4747"),
+        ] {
+            assert_eq!(parse_frame_ancestor(raw).unwrap().as_csp(), csp, "{raw}");
+        }
+        for raw in [
+            "*",
+            "",
+            "self",
+            "none",
+            "\"self\"",
+            "'unsafe-inline'",
+            "https:",
+            "https://",
+            "http://",
+            "data:",
+            "ftp://portal.example",
+            "https://portal.example; script-src *",
+            "https://portal.example;",
+            "https://a.example,https://b.example",
+            "'self' https://portal.example",
+            "https://portal.example/path",
+            "https://user@portal.example",
+            "http://*.example.com",
+            "https://*",
+            "https://*.",
+            "https://a*b.example",
+            "https://*.192.0.2.10",
+            "https://portal.example:0",
+            "https://portal.example\n",
+        ] {
+            assert_eq!(
+                parse_frame_ancestor(raw),
+                Err(format!(
+                    "--frame-ancestors takes 'self', 'none', or an http(s) origin such as \
+                     https://portal.example (got \"{raw}\")."
+                )),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn none_stands_alone_and_the_policy_spells_the_list() {
+        let parse = |raws: &[&str]| -> Vec<FrameSource> {
+            raws.iter()
+                .map(|raw| parse_frame_ancestor(raw).unwrap())
+                .collect()
+        };
+        assert_eq!(check_frame_ancestors(&[]), Ok(()));
+        assert_eq!(check_frame_ancestors(&parse(&["'none'"])), Ok(()));
+        assert_eq!(
+            check_frame_ancestors(&parse(&["'self'", "https://portal.example"])),
+            Ok(())
+        );
+        assert_eq!(
+            check_frame_ancestors(&parse(&["'none'", "'self'"])),
+            Err("--frame-ancestors 'none' cannot be combined with other sources.".to_string())
+        );
+        let upstream = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+                        img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; \
+                        form-action 'none'; frame-ancestors 'none'";
+        assert_eq!(content_security_policy(&[]), upstream);
+        assert_eq!(content_security_policy(&parse(&["'none'"])), upstream);
+        assert!(
+            content_security_policy(&parse(&["'self'", "https://portal.example"]))
+                .ends_with("; frame-ancestors 'self' https://portal.example")
+        );
+        assert_eq!(frame_options(&[]), Some("DENY"));
+        assert_eq!(frame_options(&parse(&["'none'"])), Some("DENY"));
+        assert_eq!(frame_options(&parse(&["'self'"])), Some("SAMEORIGIN"));
+        assert_eq!(frame_options(&parse(&["https://portal.example"])), None);
+        assert_eq!(
+            frame_options(&parse(&["'self'", "https://portal.example"])),
+            None
+        );
+    }
+
+    #[test]
+    fn tokens_match_only_byte_for_byte() {
+        assert!(tokens_match(b"0123abcd", b"0123abcd"));
+        assert!(!tokens_match(b"0123abce", b"0123abcd"));
+        assert!(!tokens_match(b"1123abcd", b"0123abcd"));
+        assert!(!tokens_match(b"0123abc", b"0123abcd"));
+        assert!(!tokens_match(b"0123abcdd", b"0123abcd"));
+        assert!(!tokens_match(b"", b"0123abcd"));
+        assert!(!tokens_match(b"0123ABCD", b"0123abcd"));
     }
 
     #[test]

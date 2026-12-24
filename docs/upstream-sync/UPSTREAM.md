@@ -532,6 +532,17 @@ and `init --local-only` with an fsmonitor hook, and `init` and `status` with a
 clean filter an index-only `.gitattributes` names, with and without
 `GIT_LITERAL_PATHSPECS=1` in the caller's environment.
 
+### 2026-12-24 — The viewer served to other machines, a KEEP-RUST addition: `codegraph ui --host`, `--allowed-host`, `--frame-ancestors`, `--auth` and `--open`
+
+Upstream binds its viewer to `127.0.0.1` and nothing else, on purpose. The
+port keeps that default and adds flags that serve the viewer further, behind a
+token, by the owner's decision OD-C151. Nothing of upstream's is ported or
+changed here.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `codegraph ui` beyond loopback | **KEEP-RUST** addition (OD-C151) | `LOOPBACK_ADDRESS` in `src/ui-server/constants.ts` @ `0196c2e5`: "The only interface the server ever binds. Not configurable, on purpose: this process serves the user's source code, and a `--host` flag is one typo away from publishing it to the local network."; upstream's viewer has no token | `NetworkPolicy`, `Auth`, `default_auth` and `viewer_urls` (`crates/codegraph-ui/src/lib.rs`); `parse_host`, `parse_allowed_host`, `parse_frame_ancestor`, `HostPolicy`, `host_allowed`, `origin_allowed` and `tokens_match` (`crates/codegraph-ui/src/security.rs`); `Policy`, `check_token` and `bind_on` (`crates/codegraph-ui/src/server.rs`); `ui_network`, `ui_access` and `cmd_ui` (`crates/codegraph-cli/src/main.rs`) | new `codegraph ui` flags; with none of them the viewer and its output are as before; off loopback, or on loopback with an `--allowed-host` or a frame source other than `'none'`, every request needs the token the printed URL carries, which the browser trades for an HttpOnly cookie; `--auth none` needs none and is read-only ([`ui.md`](../ui.md#serving-to-other-machines)); no graph, schema or extraction-version change; MCP goldens unchanged | `crates/codegraph-ui/tests/remote.rs`; the `security.rs`, `lib.rs` and `server.rs` unit tests of `codegraph-ui`; the cases under "serving other machines" in `crates/codegraph-cli/tests/cli_ui.rs` |
+
 ### 2026-12-21 — The C-late rows with no ledger disposition recorded: eight `DEFER`, `17395382` KEEP-RUST, `6500a378` for B, `b95b3168` N/A and the launcher half of `1040d09f` ALREADY-HAVE
 
 The v1.6.4 audit routed 41 rows to C-late, in

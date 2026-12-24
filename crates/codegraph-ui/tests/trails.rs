@@ -431,6 +431,12 @@ async fn refuses_every_write_under_read_only_but_still_lists_what_is_there() {
     .await;
     assert_eq!(save_reply.status, StatusCode::FORBIDDEN);
     assert_eq!(save_reply.json()["code"], "refused");
+    let hint = save_reply.json()["hint"].as_str().unwrap().to_string();
+    assert!(
+        hint.starts_with("Restart without --read-only to let the viewer write trails into ")
+            && !hint.contains("--auth none"),
+        "{hint}"
+    );
     let remove = viewer
         .write("DELETE", "/api/trails/how-a-request-is-served", None)
         .await;

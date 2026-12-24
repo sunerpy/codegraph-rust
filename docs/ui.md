@@ -35,7 +35,12 @@ holds it exclusively, or it is in a reserved range, which
 walk stops there. An explicit `--port` never moves, and its error names the
 platform's reason. `CODEGRAPH_BROWSER=<command>`
 picks the browser that opens, `CODEGRAPH_BROWSER=none` (or `0`, `false`, `off`)
-opens none. `Ctrl+C` or `SIGTERM` stops it: open streams end first, then the
+opens none. On Windows a command ending in `.cmd` or `.bat` runs as itself and
+gets the URL as one argument, quoted when it needs quoting (a token URL does),
+which a batch file reads with `%~1`. Name a batch shim with its `.cmd` or
+`.bat` extension: any other command runs through `cmd /c`, which cuts an
+unquoted token URL at its `=`, and a bare `open.cmd` in the current folder is
+not found. `Ctrl+C` or `SIGTERM` stops it: open streams end first, then the
 server drains.
 
 ## What it reads, and what it writes
@@ -100,13 +105,19 @@ best guess) or `missing`. `--read-only` refuses saving and deleting with HTTP
 
 ## Boundary
 
-The server binds `127.0.0.1` only and refuses, before anything else is read:
+By default the server binds `127.0.0.1` only;
+[Serving to other machines](#serving-to-other-machines) covers `--host` and the
+flags beside it. It refuses, before anything else is read:
 
 - a method other than `GET`, `HEAD`, `POST`, `DELETE` (405);
-- a `Host` that is not `localhost`, `127.0.0.1` or `[::1]` on its own port — the
-  DNS-rebinding guard (403);
-- an `Origin` that is not the viewer's own (403); no `Access-Control-*` header is
-  ever sent;
+- a `Host` that is not `localhost`, `127.0.0.1` or `[::1]` on its own port —
+  the DNS-rebinding guard (403). Served to other machines it also answers the
+  address it is bound to on its port and each `--allowed-host` on a port that
+  entry takes;
+- an `Origin` that is not the viewer's own (403): loopback on its port, or, when
+  served further, the bound address on its port or an allowed host. No
+  `Access-Control-*` header is ever sent;
+- with a token, a request that does not carry it (401);
 - a write without the `x-codegraph-ui: 1` header or with a non-JSON body type
   (403), a write outside `/api/` (405), or a body over 64 KB (400);
 - a raw path with a `..` segment however it is encoded, a control byte, a
@@ -135,9 +146,118 @@ through a link or in another spelling, with the MCP tools' words.
 turned away before the viewer looks above it, then looks for an index at or
 above the folder and checks the root it finds. The home directory and the
 folders above it are served.
-Every response carries `nosniff`, `X-Frame-Options: DENY`,
-`Referrer-Policy: no-referrer` and a content security policy that allows only
-the viewer's own scripts and connections.
+Every response carries `nosniff`, `Referrer-Policy: no-referrer` and a content
+security policy that allows only the viewer's own scripts and connections. By
+default the policy ends `frame-ancestors 'none'` and the response carries
+`X-Frame-Options: DENY`; `--frame-ancestors` changes both.
+
+## Serving to other machines
+
+`codegraph ui` listens on `127.0.0.1` unless `--host` names another address.
+These flags serve it to other machines; with none of them the viewer and its
+output are the defaults above.
+
+| Flag                           | Default   | What it does                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--host <ADDRESS>`             | 127.0.0.1 | The address to listen on: an IP literal (`::1` and `[::1]` both) or `localhost`; nothing is looked up, and an IPv4-mapped address such as `::ffff:0.0.0.0` is its IPv4 address. `0.0.0.0` or `::` listens on every interface and needs at least one `--allowed-host`; it then answers loopback names and the allowed hosts only, so an address clients use goes in an `--allowed-host` too. |
+| `--allowed-host <HOST[:PORT]>` | none      | A host name or address clients reach the viewer by; repeat for more. No scheme, path or wildcard. Without a port the entry is answered on no port, 80, 443 and the viewer's port; with one, on that port only, and on no port when it is 80 or 443.                                                                                                                                         |
+| `--frame-ancestors <SOURCE>`   | `'none'`  | Who may show the viewer in a frame; repeat for more: `'self'`, `'none'` (alone), `http(s)://host[:port]` or `https://*.domain`. Quote it so the shell keeps the quotes: `--frame-ancestors "'self'"`.                                                                                                                                                                                       |
+| `--auth token\|none`           | see below | Whether requests need the viewer's token.                                                                                                                                                                                                                                                                                                                                                   |
+| `--open`                       | off       | Open the browser at a URL that carries the token, too.                                                                                                                                                                                                                                                                                                                                      |
+
+A value the viewer cannot read, `'none'` beside another frame source, or every
+interface without an `--allowed-host` exits 1 with one sentence saying so,
+before anything binds.
+
+### Who needs the token
+
+- `--auth token` asks for the token on any address.
+- `--auth none` asks for none on any address, loopback included, and makes the
+  viewer read-only: Save is replaced by "This viewer was started with --auth
+  none, so trails cannot be saved.", and a refused save's hint says to restart
+  without `--auth none` (and `--read-only`, when given). Every start prints to
+  stderr
+  `warning: --auth none serves <project> on <address>:<port> without a token, to anyone who can reach that address; the viewer is read-only.`
+- Without `--auth`, the viewer asks for the token on any address that is not
+  loopback, and on loopback too once an `--allowed-host` is given or
+  `--frame-ancestors` is anything but `'none'`: that is the shape of a reverse
+  proxy or of a page that embeds the viewer, which other machines reach. With
+  none of those it asks for no token, as before.
+
+A Host check stops a browser being pointed at the viewer under another name; it
+does not stop a client that writes any `Host` it likes, which is why an address
+other machines can reach needs the token.
+
+### The token
+
+The token is 32 random bytes written as 64 lower-case hex digits, drawn afresh
+at every start. It appears only in the URLs the command prints on stdout and is
+never logged. The banner lists one URL per way in: the bound address first,
+unless it is every interface, then each allowed host. An entry without a port is
+`http://<host>:<port>/`, one on 443 `https://<host>/`, one on 80
+`http://<host>/` and one on another port P `http://<host>:P/`, each followed by
+`?token=<hex>`.
+
+- Opening the printed URL is a `GET` (or `HEAD`) of `/?token=<hex>`. The right
+  token is answered `303 See Other` to `./` with
+  `Set-Cookie: codegraph-ui-<port>=<hex>; HttpOnly; SameSite=Lax`; a wrong one
+  is refused. The cookie has no `Path`, so it follows a proxy's sub-path, no
+  `Max-Age`, so it ends with the browser session, and no `Secure` (below). A
+  `?token=` on any other path, `/api/*` included, counts for nothing.
+- Every other request carries the cookie, which the page's own requests and the
+  live channel send by themselves, or `Authorization: Bearer <hex>`, for a
+  script. That covers the bundle, `HEAD`, `/api/*` and `/api/events`. A request
+  without either is answered `401` with `WWW-Authenticate: Bearer`: under
+  `/api` as `{"error": …, "code": "unauthorized"}`, elsewhere as the text
+  `Refused: this viewer needs its token. Open the URL codegraph ui printed, or send Authorization: Bearer <token>.`
+  The comparison takes the same time
+  wherever the two first differ.
+- Writes still need the `x-codegraph-ui` header. A page on another site cannot
+  send it without a CORS preflight, which the viewer never answers, so
+  `SameSite=Lax` lets no cross-site write through.
+- With the token the viewer opens no browser unless `--open` is given: the URL
+  would be on the browser's command line, which other users of the machine can
+  read (`/proc/<pid>/cmdline` on Linux). Without the token it opens one unless
+  `--no-open` is given, as before.
+
+### Plain HTTP, and what to put in front
+
+The viewer speaks plain HTTP and has no TLS of its own. Off loopback the token,
+the cookie and your source code cross the network in clear text, where anyone on
+the way can read them and replay the token. Reach it through one of these:
+
+- **An HTTPS reverse proxy.** Run the viewer on loopback with the proxy's public
+  name, `codegraph ui --allowed-host viewer.example:443`, which prints
+  `https://viewer.example/?token=…`. The entry is needed whether the proxy
+  passes the client's `Host` or rewrites it (nginx's default
+  `proxy_set_header Host $proxy_host` sends `127.0.0.1:<port>`): the browser's
+  `Origin` is still `https://viewer.example`.
+- **An SSH tunnel.** On the remote machine run `codegraph ui --port 4747`, and
+  on yours `ssh -L 4747:127.0.0.1:4747 <host>`, then open the printed
+  `http://127.0.0.1:4747`. The local port must be the viewer's port, because the
+  Host check compares ports; a tunnel on another local port needs
+  `--allowed-host localhost:<local port>`, which turns the token on.
+- **A VPN**, with `--host` set to the viewer's address on it or `0.0.0.0`, and
+  `--allowed-host` set to the name or address clients use.
+
+### Limits
+
+- The cookie is `SameSite=Lax` and has no `Secure` attribute. Behind an HTTPS
+  proxy the browser also sends it on plain-HTTP requests to that host name.
+  Cookies do not tell ports apart either, so a server on another port of the
+  same host name can read it; the port in its name only keeps two viewers'
+  cookies apart. A cross-site frame does not get the cookie, so a page that
+  embeds a viewer with a token must be on the same site as the viewer.
+- `::` behaves differently by platform: Linux and macOS usually take IPv4
+  connections on it as well (unless Linux's `net.ipv6.bindv6only` is set),
+  Windows takes IPv6 only. Use `0.0.0.0` for IPv4.
+- Listening off loopback can bring up the Windows Defender Firewall prompt or
+  the macOS application firewall's.
+- Every client's saved trails are signed with the same name: git's `user.name`
+  in the project, else the account the viewer runs as.
+- The server sets no time limit on reading a request's headers, and the live
+  channel has no limit on subscribers: anyone who can reach the viewer can hold
+  connections open.
 
 ## Live updates
 
@@ -440,6 +560,15 @@ Rust graph holds different facts, the viewer shows what this index holds:
   would have been dropped too, upstream's list rightly reads as whole and this
   one says `truncated`. The window breaks a tie of file and line by node id,
   where upstream leaves the order of such routes to SQLite.
+- `--host`, `--allowed-host`, `--frame-ancestors`, `--auth` and `--open` have
+  no upstream counterpart. Upstream binds `127.0.0.1` only, and its
+  `src/ui-server/constants.ts` (last changed in `0196c2e5`) says of
+  `LOOPBACK_ADDRESS`: "The only interface the server ever binds. Not
+  configurable, on purpose: this process serves the user's source code, and a
+  `--host` flag is one typo away from publishing it to the local network." The
+  default here is the same, and
+  an address other machines can reach needs the token unless `--auth none`
+  says otherwise, which makes the viewer read-only.
 - The project-root check is the one every entry point shares, and it refuses
   more than upstream's `validateProjectPath` (`v1.6.4`): `.kube`, `.docker`,
   `%SystemRoot%`, a credential folder reached through a bind mount, which only

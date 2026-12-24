@@ -127,6 +127,7 @@ async fn listens_on_loopback_only() {
         project_root: project.root().to_path_buf(),
         port: Some(0),
         read_only: false,
+        network: codegraph_ui::NetworkPolicy::default(),
     })
     .await
     .unwrap();
