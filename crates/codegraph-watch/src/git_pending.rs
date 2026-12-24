@@ -370,13 +370,17 @@ fn status_paths(root: &Path, repo: &Repo) -> Option<BTreeSet<String>> {
     Some(paths)
 }
 
-/// Project-relative paths that differ between `commit` and HEAD.
+/// Project-relative paths that differ between `commit` and HEAD. A name-only
+/// diff runs no external diff or textconv program; the switches keep it so
+/// should the output ever change.
 fn committed_paths(root: &Path, repo: &Repo, commit: &str) -> Option<BTreeSet<String>> {
     let out = git(
         root,
         &[
             "diff",
             "--name-status",
+            "--no-ext-diff",
+            "--no-textconv",
             "--no-renames",
             "--no-relative",
             "-z",
