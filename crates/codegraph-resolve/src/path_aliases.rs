@@ -304,13 +304,6 @@ fn read_tsconfig_like(path: &Path) -> Option<ParsedConfig> {
     parse_config(&text)
 }
 
-/// A config's text as the loaders parse it: comments and trailing commas
-/// stripped ([`strip_jsonc`]), then JSON whose top level is an object;
-/// `None` for any other text, which they read as no config.
-fn parse_tsconfig_like(text: &str) -> Option<Value> {
-    parse_config(text).map(|config| config.raw)
-}
-
 /// One config as [`load_effective_options`] reads it: the parsed JSON, and
 /// its `compilerOptions.paths` in declaration order.
 struct ParsedConfig {
@@ -318,6 +311,9 @@ struct ParsedConfig {
     paths: Option<DeclaredPaths>,
 }
 
+/// A config's text as the loaders parse it: comments and trailing commas
+/// stripped ([`strip_jsonc`]), then JSON whose top level is an object;
+/// `None` for any other text, which they read as no config.
 fn parse_config(text: &str) -> Option<ParsedConfig> {
     let cleaned = strip_jsonc(text);
     let raw = serde_json::from_str::<Value>(&cleaned).ok()?;
@@ -516,7 +512,7 @@ impl<'a> ConfigFields<'a> {
 }
 
 /// What the alias loaders read of a config whose text is `text`, parsed as
-/// they parse it ([`parse_tsconfig_like`]): its `extends` parents, its
+/// they parse it ([`parse_config`]): its `extends` parents, its
 /// `compilerOptions.baseUrl` and its `compilerOptions.paths` in declaration
 /// order, as one JSON array. `None` when they read no config from the text.
 /// A sync compares it to tell an edit that may move the aliases from one
@@ -990,7 +986,7 @@ mod tests {
             "",
         ] {
             assert_eq!(alias_config_fields(unread), None, "{unread:?}");
-            assert_eq!(parse_tsconfig_like(unread), None, "{unread:?}");
+            assert!(parse_config(unread).is_none(), "{unread:?}");
         }
     }
 
