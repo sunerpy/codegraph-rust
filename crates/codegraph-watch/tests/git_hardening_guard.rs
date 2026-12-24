@@ -10,7 +10,9 @@
 //! `git_command` in `codegraph-watch/src/git.rs`, or carry a
 //! `git-hardening-guard:` comment within the two lines above it saying why.
 //! Test code is skipped item by item: an item under `#[cfg(test)]`,
-//! `#[cfg(all(test …` or `#[cfg(any(test …` is left out, and the scan goes on
+//! `#[cfg(all(test …` or `#[cfg(any(test …` is left out up to its closing
+//! brace, its `;`, or the `,` that ends a field, variant, parameter or match
+//! arm, never past the end of the block it sits in, and the scan goes on
 //! after it.
 
 use std::fs;
@@ -173,13 +175,47 @@ fn is_test_attribute(trimmed: &str) -> bool {
         .any(|start| trimmed.starts_with(start))
 }
 
-/// The last line of the item that starts on line `start` (of `code`, as
-/// [`code_only`] leaves it), at column `column`: the line where its braces
-/// close again, or where a `;` outside any bracket ends it before a `{`.
+/// Whether the item whose code starts with `text` declares something (`fn`,
+/// `impl`, `struct`, a `let` statement, …): a `,` before its first `{`
+/// separates generics, where-clause bounds or a pattern's parts instead of
+/// ending it. A field, variant, parameter or match arm cannot start with
+/// these keywords.
+fn is_declaration(text: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "async", "const", "enum", "extern", "fn", "impl", "let", "mod", "static", "struct",
+        "trait", "type", "unsafe", "use",
+    ];
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut rest = text.trim_start();
+    if let Some(after) = rest.strip_prefix("pub")
+        && !after.starts_with(is_word)
+    {
+        rest = after.trim_start();
+        if let Some(group) = rest.strip_prefix('(') {
+            rest = group
+                .split_once(')')
+                .map_or("", |(_, tail)| tail)
+                .trim_start();
+        }
+    }
+    let word = rest.split(|c: char| !is_word(c)).next().unwrap_or_default();
+    KEYWORDS.contains(&word)
+}
+
+/// The line after the last line of the item that starts on line `start` (of
+/// `code`, as [`code_only`] leaves it), at column `column`. The item ends on
+/// the line where its braces close again, where a `;` outside any bracket
+/// ends it before a `{`, or, unless it is a declaration
+/// ([`is_declaration`]), where a `,` outside any bracket does: a field, a
+/// struct-literal field, an enum variant, a parameter or a match arm. A `}`,
+/// `)` or `]` that would close the block the item sits in ends it before
+/// that line.
 fn item_end(code: &[&str], start: usize, column: usize) -> usize {
     let mut braces = 0usize;
     let mut brackets = 0usize;
     let mut opened = false;
+    let first = code.get(start).and_then(|line| line.get(column..));
+    let commas_end = !is_declaration(first.unwrap_or_default());
     for (index, line) in code.iter().enumerate().skip(start) {
         let text = if index == start {
             line.get(column..).unwrap_or_default()
@@ -192,22 +228,27 @@ fn item_end(code: &[&str], start: usize, column: usize) -> usize {
                     braces += 1;
                     opened = true;
                 }
-                '}' => braces = braces.saturating_sub(1),
+                '}' if braces == 0 => return index,
+                '}' => braces -= 1,
                 '(' | '[' => brackets += 1,
-                ')' | ']' => brackets = brackets.saturating_sub(1),
-                ';' if !opened && braces == 0 && brackets == 0 => return index,
+                ')' | ']' if brackets == 0 => return index,
+                ')' | ']' => brackets -= 1,
+                ';' if !opened && braces == 0 && brackets == 0 => return index + 1,
+                ',' if commas_end && !opened && braces == 0 && brackets == 0 => {
+                    return index + 1;
+                }
                 _ => {}
             }
             if opened && braces == 0 {
-                return index;
+                return index + 1;
             }
         }
     }
-    code.len().saturating_sub(1)
+    code.len()
 }
 
-/// The lines (0-based, inclusive ranges) of every item compiled only into
-/// tests.
+/// The lines (0-based, half-open ranges) of every item compiled only into
+/// tests, each from its first attribute.
 fn test_items(code: &[&str]) -> Vec<(usize, usize)> {
     let mut items = Vec::new();
     let mut index = 0;
@@ -250,14 +291,17 @@ fn test_items(code: &[&str]) -> Vec<(usize, usize)> {
         if start >= code.len() {
             break;
         }
+        // `end` is `index` when the item closes its block on the attribute's
+        // own line: nothing is skipped.
         let end = item_end(code, start, column);
         items.push((index, end));
-        index = end + 1;
+        index = end.max(index + 1);
     }
     items
 }
 
-/// The lines of `fn git_command(` in `code`, the builder's body included.
+/// The lines (half-open) of `fn git_command(` in `code`, the builder's body
+/// included.
 fn builder_lines(code: &[&str]) -> Option<(usize, usize)> {
     let start = code.iter().position(|line| line.contains(BUILDER_FN))?;
     Some((start, item_end(code, start, 0)))
@@ -285,12 +329,12 @@ fn unhardened_spawns(source: &str, label: &str) -> (Vec<String>, usize) {
         }
         if skipped
             .iter()
-            .any(|&(first, last)| (first..=last).contains(&index))
+            .any(|&(first, end)| (first..end).contains(&index))
         {
             continue;
         }
         seen += 1;
-        let in_builder = builder.is_some_and(|(first, last)| (first..=last).contains(&index));
+        let in_builder = builder.is_some_and(|(first, end)| (first..end).contains(&index));
         let justified = lines[index.saturating_sub(2)..index]
             .iter()
             .any(|above| above.contains("git-hardening-guard:"));
