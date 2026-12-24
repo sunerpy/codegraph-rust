@@ -34,7 +34,7 @@ parsed structure instead.
 | -------------- | ------------------------- | -------------------------------------------------------------------------- |
 | Command line   | you, scripts and CI       | `codegraph explore`, `codegraph search`, `codegraph impact`                |
 | MCP server     | coding agents and editors | `codegraph serve --mcp`, written into agent configs by `codegraph install` |
-| Browser viewer | reading unfamiliar code   | `CODEGRAPH_UI=1 codegraph ui` (preview)                                    |
+| Browser viewer | reading unfamiliar code   | `codegraph ui`                                                             |
 
 The command line and the MCP tools run the same engine. `codegraph explore` prints exactly what the
 `codegraph_explore` tool returns to an agent, so you can check what an agent was told.

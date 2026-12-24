@@ -26,7 +26,7 @@ CodeGraph 用 tree-sitter 解析一次仓库，把所有符号以及符号之间
 | ------------ | ------------------- | ------------------------------------------------------------------- |
 | 命令行       | 你本人、脚本和 CI   | `codegraph explore`、`codegraph search`、`codegraph impact`         |
 | MCP 服务     | 编码 Agent 和编辑器 | `codegraph serve --mcp`，由 `codegraph install` 写入各 Agent 的配置 |
-| 浏览器查看器 | 阅读不熟悉的代码    | `CODEGRAPH_UI=1 codegraph ui`（预览）                               |
+| 浏览器查看器 | 阅读不熟悉的代码    | `codegraph ui`                                                      |
 
 命令行和 MCP 工具运行的是同一个引擎。`codegraph explore` 打印的内容与 `codegraph_explore` 工具返回给 Agent 的内容完全一致，你可以直接核对 Agent 看到了什么。
 

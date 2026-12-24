@@ -36,7 +36,7 @@ home:
 
   index:
     title: What CodeGraph does
-    intro: The browser viewer is a preview and is switched off unless you turn it on; everything else is part of the regular command set.
+    intro: Everything below is part of the regular command set.
     groups:
       - name: Ask
         items:
@@ -84,7 +84,7 @@ home:
         items:
           - title: Browser viewer
             body: Symbols, files, call paths, a module map, type hierarchies and unreached code, in light and dark.
-            status: preview
+            status: available
             link: /en/guide/viewer
       - name: Languages
         items:
