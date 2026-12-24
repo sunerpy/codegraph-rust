@@ -11370,10 +11370,16 @@ fn ui_network(
 }
 
 /// The banner's Access line: who can reach the viewer, whether it wants its
-/// token, and what it writes. The default's words do not move.
+/// token, and what it writes. The default's words do not move. On loopback,
+/// an `--allowed-host` or a frame source other than `'none'` is a reverse
+/// proxy's or an embedding page's shape, which other machines may reach, so
+/// the line does not say "this machine only" then.
 fn ui_access(network: &codegraph_ui::NetworkPolicy, read_only: bool) -> String {
-    use codegraph_ui::Auth;
+    use codegraph_ui::{Auth, FrameSource};
     let loopback = network.host.is_loopback();
+    let proxied = !network.allowed_hosts.is_empty()
+        || !matches!(network.frame_ancestors.as_slice(), [] | [FrameSource::None]);
+    let local_only = loopback && !proxied;
     let writes = if read_only {
         "read-only"
     } else {
@@ -11388,15 +11394,23 @@ fn ui_access(network: &codegraph_ui::NetworkPolicy, read_only: bool) -> String {
                 "nothing leaves your computer; saved trails are the only thing written"
             }
         ),
-        Auth::Token if loopback => {
+        Auth::Token if local_only => {
             format!("listens on this machine only; requests need its token — {writes}")
         }
+        Auth::Token if loopback => format!(
+            "listens on this machine; other machines may reach it through a proxy, and requests \
+             need its token — {writes}"
+        ),
         Auth::Token => {
             format!("other machines can reach this viewer; requests need its token — {writes}")
         }
-        Auth::ExplicitNone if loopback => {
+        Auth::ExplicitNone if local_only => {
             "this machine only — read-only, nothing leaves your computer".to_string()
         }
+        Auth::ExplicitNone if loopback => String::from(
+            "listens on this machine; other machines may reach it through a proxy, with no token \
+             — read-only",
+        ),
         Auth::ExplicitNone => {
             "other machines can reach this viewer with no token — read-only".to_string()
         }
