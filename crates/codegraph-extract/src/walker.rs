@@ -1140,6 +1140,13 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             return;
         }
 
+        // A re-export (`export { X } from './y'`, `export * from './y'`) is
+        // a dependency on its module, as an import is; its children are
+        // still visited.
+        if crate::js_reexports::is_re_export(node, self.spec.language()) {
+            self.extract_re_export(node);
+        }
+
         if self.extract_c_function_macro(node) {
             return;
         }
@@ -7126,6 +7133,18 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         }
         if self.spec.language() == Language::Rust && node.kind() == "use_declaration" {
             self.emit_rust_use_binding_refs(node, &parent_id);
+        }
+    }
+
+    /// A re-export statement: an `imports` reference for each name it
+    /// passes on, the name its module declares (G22), from the scope it is
+    /// written in.
+    fn extract_re_export(&mut self, node: SyntaxNode<'tree>) {
+        let Some(parent_id) = self.node_stack.last().cloned() else {
+            return;
+        };
+        for (name, name_node) in crate::js_reexports::re_exported_names(node, self.source) {
+            self.push_ref(&parent_id, &name, EdgeKind::Imports, name_node);
         }
     }
 
