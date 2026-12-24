@@ -84,7 +84,15 @@ whenever git might not see a change:
 - there is no record, the commit no longer exists, or the repository has no commit;
 - the scope changed: config, root `.gitignore`, `.git/info/exclude`, extension
   overrides, index root, or binary version;
-- the index was built through symlinks, or the repository has submodules;
+- the index was built through symlinks, or the repository has submodules. A
+  full `index` or `sync` there records the submodules without running
+  `git status`, which would run `git status` in each submodule and with it the
+  submodule's own clean filters;
+- the repository is a partial clone (`extensions.partialClone`, or a
+  `remote.<name>.promisor` that is true): reading an object it lacks makes git
+  fetch it, running programs the repository names. Neither `status` nor a full
+  `index` or `sync` runs a git command that reads objects there, and the full
+  `index` or `sync` leaves no record;
 - an untracked nested repository or an `assume-unchanged` or `skip-worktree` entry
   is present;
 - the sparse checkout changed since the record: its patterns file (the one
@@ -109,11 +117,16 @@ whenever git might not see a change:
   full `index` or `sync` that meets such a warning records nothing, so the full
   inventory answers until one where git stays quiet;
 - git might call changed bytes or names clean: `core.autocrlf`, any gitattributes
-  source (`.gitattributes`, `info/attributes`, and the global and system attributes
-  files git resolves, including `core.attributesFile`), or a
+  source (`.gitattributes`, `info/attributes`, `attr.tree`, and the global and
+  system attributes files git resolves, including `core.attributesFile`), or a
   case-insensitive or Unicode-precomposing name match (`core.ignorecase`, the
-  macOS and Windows default; `core.precomposeunicode`). On those systems the full
-  inventory answers;
+  macOS and Windows default; `core.precomposeunicode`). A `.gitattributes` that
+  git's index holds, in the project or a folder above it, counts even once
+  deleted from disk: git then reads the index copy. One on disk counts
+  though git ignores it, when its folder or one below holds a tracked file, as
+  does any tracked path whose name is not UTF-8. On those systems the full
+  inventory answers, and a full `index` or `sync` neither runs `git status`,
+  which would run the clean filters those attributes may name, nor leaves a record;
 - a Shopify theme marker (`layout/theme.liquid`, `config/settings_schema.json`)
   is among the candidates, git may hide one (it ignores a marker, or a
   `config/` or `layout/` directory beside a `templates/` or `sections/` folder),
@@ -121,8 +134,8 @@ whenever git might not see a change:
   going makes the theme's unchanged JSON templates source or not;
 - git is missing, or has not exited with its output closed within 10 seconds. A
   process git leaves running that holds its output open, such as a background job
-  a `core.fsmonitor` hook or a `git` wrapper script starts, counts as git still
-  running. Only `git status` and the listing of ignored paths are read on stderr;
+  a `git` wrapper script starts, counts as git still running. Only `git status`
+  and the listing of ignored paths are read on stderr;
   every other git command's stderr goes to the null device, so a process holding
   it open delays nothing.
 
@@ -132,7 +145,19 @@ not list the file (see
 [Source files the index cannot read](#source-files-the-index-cannot-read)); the
 next `sync` still finds it.
 
-Git runs without optional locks, so `status` never rewrites `.git/index`.
+Git runs with `core.fsmonitor` off, without optional locks, without lazy fetches
+(git 2.45 and later), never prompts, and reads nothing from its standard input;
+`git diff` runs no external diff or textconv program. Git also starts without the
+pathspec and attribute-source variables the caller's environment may set
+(`GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`,
+`GIT_ICASE_PATHSPECS`, `GIT_ATTR_SOURCE`), so the checks above see every
+attributes source git reads. No program the repository
+configures for git runs: these switches turn the fsmonitor hook and, from git
+2.45, the lazy fetch off, and the checks above keep git from reading objects in a
+partial clone and `git status`, which would run a clean filter, from running
+where one may apply. Where a full `index` or `sync` skips `git status` for that
+reason, it leaves no record, or one the fast path declines, and the full
+inventory answers. `status` never rewrites `.git/index`.
 
 ### Search query syntax
 
