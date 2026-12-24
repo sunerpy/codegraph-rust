@@ -350,6 +350,63 @@ fn a_worktree_whose_files_the_main_index_holds_gets_no_notice() {
     session.finish();
 }
 
+/// A worktree `git worktree add` made in a main checkout with a `.git`
+/// directory is never in the main index, ignored or not: its `.git` file
+/// names a `.git/worktrees/` entry, which the scan skips whatever the
+/// ignore settings. So a main checkout that does not ignore it still gives
+/// the notice there, on the MCP read tools, `codegraph_status` and CLI
+/// `status`, as for an ignored one; only a worktree made another way, as
+/// with `--separate-git-dir` (the test above), is held and gets none. The
+/// index is built once the worktree's files are on disk, so only the scan
+/// keeps them out: should the scan ever index such a worktree, the fixture
+/// assertion fails first.
+#[test]
+fn a_plain_worktree_the_main_checkout_does_not_ignore_gets_the_notice() {
+    if !git_runs("a_plain_worktree_the_main_checkout_does_not_ignore_gets_the_notice") {
+        return;
+    }
+    let scratch = Scratch::new("not-ignored");
+    let main = scratch.path().join("main");
+    // No `.gitignore`: nothing in the main checkout ignores `wt/`.
+    repo(
+        &scratch,
+        &main,
+        &[("src/a.ts", "export function mainOnly() { return 1; }\n")],
+    );
+    git(
+        &scratch,
+        &main,
+        &["worktree", "add", "-q", "-b", "feature", "wt"],
+    );
+    let wt = main.join("wt");
+    init(&scratch, &main);
+    let files = stdout(&codegraph(
+        &scratch,
+        &main,
+        &["files", "--json", "-p", path_arg(&main)],
+    ));
+    assert!(files.contains("src/a.ts"), "{files}");
+    assert!(
+        !files.contains("wt/src/a.ts"),
+        "the scan skips a `.git/worktrees/` worktree whatever the ignore settings: {files}"
+    );
+
+    let mut session = Session::direct(&scratch, &wt, "not-ignored");
+    let search = session.call("codegraph_search", json!({ "query": "mainOnly" }));
+    assert_notice_first("not-ignored worktree", &search);
+    let status = session.call("codegraph_status", json!({}));
+    assert!(!is_error(&status), "{status}");
+    assert!(text(&status).contains(WARNING), "{status}");
+    session.finish();
+
+    let status = codegraph(&scratch, &wt, &["status", path_arg(&wt), "--json"]);
+    assert!(status.status.success(), "{status:?}");
+    let value: Value = serde_json::from_slice(&status.stdout).unwrap();
+    let mismatch = &value["worktreeMismatch"];
+    assert_eq!(mismatch["worktreeRoot"], json!(path_arg(&wt)), "{value}");
+    assert_eq!(mismatch["indexRoot"], json!(path_arg(&main)), "{value}");
+}
+
 /// A submodule and an embedded clone whose files the parent index holds are
 /// not worktrees of the parent: no notice (#1031, #1033), and the parent's
 /// index answers for them.
