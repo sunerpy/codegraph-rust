@@ -3,7 +3,7 @@
 //! inheritance or import reference binds only a target of a kind it can
 //! name, and a supertype from outside the repository binds nothing.
 
-use crate::support::{Graph, Project};
+use crate::support::{Graph, Project, assert_edge, assert_no_edge};
 
 /// `(source name, target name, target kind, edge kind)` of every
 /// `extends` and `implements` edge.
@@ -197,11 +197,11 @@ fn an_npm_supertype_in_a_single_file_component_is_dropped() {
     }
 }
 
-/// Upstream's Astro row of the same `it.each`: this port binds an npm
-/// supertype imported in an Astro frontmatter to a project namesake. No
-/// plan item takes the gap yet.
+/// Upstream's Astro row of the same `it.each`: an Astro frontmatter's
+/// imports are read as a Svelte or Vue script's are (upstream
+/// `extractImportMappings`, #815), so an npm supertype imported there binds
+/// no project namesake.
 #[test]
-#[ignore = "unscheduled: an Astro frontmatter import is not read as out of the repository"]
 fn an_npm_supertype_in_an_astro_frontmatter_is_dropped() {
     let project = index(&[
         ("package.json", "{\"name\":\"sfc\",\"version\":\"1.0.0\"}\n"),
@@ -223,6 +223,29 @@ fn an_npm_supertype_in_an_astro_frontmatter_is_dropped() {
         graph.report()
     );
     assert!(failed(graph, "Serializable"), "{}", graph.report());
+}
+
+/// A supertype an Astro frontmatter imports from a relative path is the
+/// class that module exports, not a namesake beside the component.
+#[test]
+fn an_astro_frontmatter_supertype_imported_from_a_relative_path_is_the_imported_class() {
+    let project = index(&[
+        ("package.json", "{\"name\":\"sfc\",\"version\":\"1.0.0\"}\n"),
+        (
+            "src/models.ts",
+            "export class Serializable {\n  a = 1;\n}\n",
+        ),
+        (
+            "src/legacy/models.ts",
+            "export class Serializable {\n  b = 2;\n}\n",
+        ),
+        (
+            "src/legacy/Box.astro",
+            "---\nimport { Serializable } from '../models';\nexport class SfcBox implements Serializable {\n  n = 1;\n}\n---\n<div/>\n",
+        ),
+    ]);
+    assert_edge!(project, "class SfcBox" => implements => "class Serializable @src/models.ts", resolved_by = "import");
+    assert_no_edge!(project, "class SfcBox" => implements => "class Serializable @src/legacy/models.ts");
 }
 
 #[test]
