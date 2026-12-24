@@ -2531,9 +2531,11 @@ pub fn resolve_via_import(
 
 /// The member `member` of a namespace merged with `function`, declared in
 /// the function's file: `function f() {}` beside `namespace f { export
-/// function a() {} }` (upstream #3345's `typeMemberIn`), read from the
-/// namespace blocks of the file's text, since a namespace's members are
-/// indexed under their own names. A deeper path (`f.a.b`) names none.
+/// function a() {} }` (upstream #3345's `typeMemberIn`). A namespace's
+/// members are indexed under their own names, so they are found by the
+/// file's top-level namespace blocks, a member being a declaration written
+/// directly in one ([`crate::js_call_scope::namespace_members`]); the
+/// first by line wins. A deeper path (`f.a.b`) names none.
 fn merged_namespace_member(
     function: &Node,
     member: &str,
@@ -2542,32 +2544,29 @@ fn merged_namespace_member(
     if member.contains('.') {
         return None;
     }
-    let blocks =
-        crate::js_call_scope::namespace_lines(&function.file_path, &function.name, context);
-    if blocks.is_empty() {
+    let file = crate::js_call_scope::scope_file(&function.file_path, context)?;
+    if !file
+        .top_level_namespaces()
+        .iter()
+        .any(|(name, _)| *name == function.name)
+    {
         return None;
     }
-    let mut members: Vec<Arc<Node>> = context
-        .get_nodes_in_file_shared(&function.file_path)
-        .into_iter()
-        .filter(|node| {
-            node.name == member
-                && node.id != function.id
-                && !matches!(
-                    node.kind,
-                    NodeKind::File | NodeKind::Import | NodeKind::Export
-                )
-                && blocks
-                    .iter()
-                    .any(|(start, end)| *start < node.start_line && node.start_line <= *end)
-        })
-        .collect();
+    let facts = context.source_facts(&function.file_path)?;
+    let nodes = context.get_nodes_in_file_shared(&function.file_path);
+    let mut members: Vec<&Arc<Node>> =
+        crate::js_call_scope::namespace_members(&file, facts.lines(), &nodes)
+            .into_iter()
+            .filter(|(name, _)| *name == function.name)
+            .flat_map(|(_, members)| members)
+            .filter(|node| node.name == member && node.id != function.id)
+            .collect();
     members.sort_by(|a, b| {
         a.start_line
             .cmp(&b.start_line)
             .then_with(|| a.id.cmp(&b.id))
     });
-    members.into_iter().next()
+    members.first().map(|node| Arc::clone(node))
 }
 
 /// Resolve a whole-MODULE import to its file (`resolveModuleImportToFile`,

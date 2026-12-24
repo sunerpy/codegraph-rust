@@ -19,12 +19,13 @@
 //! The readers answer from the calling file alone: an edit of it re-extracts
 //! and re-resolves it, so sync needs no lane of its own.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use codegraph_core::types::{Node, NodeKind};
 
-use crate::source_facts::SourceFacts;
+use crate::source_facts::{LineIndex, SourceFacts};
 use crate::types::{RefView, ResolutionContext};
 
 /// The largest file read (upstream `jsScopeFile`'s 1,000,000 characters): a
@@ -454,6 +455,8 @@ pub(crate) struct JsScopeFile {
     /// Every block, in start order, the whole file first.
     blocks: Vec<Block>,
     sites: Mutex<HashMap<String, Arc<[Site]>>>,
+    /// [`Self::top_level_namespaces`], read once.
+    namespaces: OnceLock<Vec<(String, usize)>>,
 }
 
 impl JsScopeFile {
@@ -498,6 +501,7 @@ impl JsScopeFile {
             code,
             blocks,
             sites: Mutex::new(HashMap::new()),
+            namespaces: OnceLock::new(),
         })
     }
 
@@ -508,6 +512,11 @@ impl JsScopeFile {
 
     /// The innermost block holding `offset` (upstream `jsScopeAt`).
     fn block_at(&self, offset: usize) -> Block {
+        self.blocks[self.block_index_at(offset)]
+    }
+
+    /// [`Self::block_at`]'s index in the blocks, 0 for the whole file.
+    fn block_index_at(&self, offset: usize) -> usize {
         let mut index = self
             .blocks
             .partition_point(|block| block.start < offset)
@@ -516,7 +525,38 @@ impl JsScopeFile {
             step!(1);
             index = self.blocks[index].parent;
         }
-        self.blocks[index]
+        index
+    }
+
+    /// The `namespace <name> { … }` blocks written at the file's top level
+    /// (an `export` or a `declare` before one or not), each name with the
+    /// offset of its block's `{`, in order: read once per file. A dotted
+    /// name (`namespace a.b`) is none.
+    pub(crate) fn top_level_namespaces(&self) -> &[(String, usize)] {
+        self.namespaces.get_or_init(|| {
+            let code = self.code.as_str();
+            let mut found = Vec::new();
+            for (at, keyword) in code.match_indices("namespace") {
+                step!(1);
+                if !is_whole_name_at(code, at, keyword) || self.block_index_at(at) != 0 {
+                    continue;
+                }
+                let rest = &code[at + keyword.len()..];
+                let spaced = rest.trim_start();
+                let name_len = spaced
+                    .bytes()
+                    .take_while(|&byte| is_js_word_byte(byte))
+                    .count();
+                if spaced.len() == rest.len() || name_len == 0 {
+                    continue;
+                }
+                let after = spaced[name_len..].trim_start();
+                if after.starts_with('{') {
+                    found.push((spaced[..name_len].to_string(), code.len() - after.len()));
+                }
+            }
+            found
+        })
     }
 
     /// Where the body that starts at `at` ends (upstream `jsBodyEnd`): a
@@ -907,43 +947,50 @@ pub(crate) fn closes_statement_head(file: &JsScopeFile, close: usize) -> bool {
     false
 }
 
-/// The first and last lines (1-based) of each `namespace <name> { … }`
-/// block `file_path` declares: a TypeScript namespace merged with the
-/// function or class of that name, whose members it declares (upstream
-/// #3345's `hasNamespace`).
-pub(crate) fn namespace_lines(
-    file_path: &str,
-    name: &str,
-    context: &dyn ResolutionContext,
-) -> Vec<(i64, i64)> {
-    let (Some(file), Some(facts)) = (
-        scope_file(file_path, context),
-        context.source_facts(file_path),
-    ) else {
-        return Vec::new();
-    };
-    let code = file.code();
-    let line =
-        |offset: usize| i64::try_from(facts.lines().line_of(offset)).map_or(i64::MAX, |l| l + 1);
-    let mut blocks = Vec::new();
-    for (at, keyword) in code.match_indices("namespace") {
-        if !is_whole_name_at(code, at, keyword) {
-            continue;
-        }
-        let rest = &code[at + keyword.len()..];
-        let spaced = rest.trim_start();
-        let name_at = code.len() - spaced.len();
-        if spaced.len() == rest.len() || !is_whole_name_at(code, name_at, name) {
-            continue;
-        }
-        let after = code[name_at + name.len()..].trim_start();
-        if !after.starts_with('{') {
-            continue;
-        }
-        let open = code.len() - after.len();
-        blocks.push((line(open), line(file.block_at(open + 1).end)));
+/// The declarations among `nodes` written directly in each `namespace`
+/// block at `file`'s top level ([`JsScopeFile::top_level_namespaces`]),
+/// with the namespace's name, in the blocks' order and the nodes': what a
+/// TypeScript namespace merged with the function or class of its name
+/// declares (upstream #3345's `typeMemberIn`, which reads a namespace's
+/// own members, at the file's top level). A declaration in a block inside
+/// one (a nested namespace's, a class's member) is none, and neither are
+/// a file, an import or an export node. `lines` are the file's source's
+/// lines, which a node's line and column are read against.
+pub(crate) fn namespace_members<'f, 'n, N: Borrow<Node>>(
+    file: &'f JsScopeFile,
+    lines: &LineIndex,
+    nodes: &'n [N],
+) -> Vec<(&'f str, Vec<&'n N>)> {
+    let namespaces = file.top_level_namespaces();
+    let mut members: Vec<(&str, Vec<&N>)> = namespaces
+        .iter()
+        .map(|(name, _)| (name.as_str(), Vec::new()))
+        .collect();
+    if namespaces.is_empty() {
+        return members;
     }
-    blocks
+    for held in nodes {
+        let node: &Node = held.borrow();
+        if matches!(
+            node.kind,
+            NodeKind::File | NodeKind::Import | NodeKind::Export
+        ) {
+            continue;
+        }
+        let Some(offset) = usize::try_from(node.start_line)
+            .ok()
+            .and_then(|line| line.checked_sub(1))
+            .and_then(|index| lines.raw_line_start(index))
+            .map(|start| start + usize::try_from(node.start_column).unwrap_or(0))
+        else {
+            continue;
+        };
+        let open = file.block_at(offset).start;
+        if let Ok(index) = namespaces.binary_search_by_key(&open, |(_, brace)| *brace) {
+            members[index].1.push(held);
+        }
+    }
+    members
 }
 
 /// A bare JS/TS call's candidates without the calling file's declarations
