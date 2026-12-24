@@ -8,17 +8,24 @@
 //!   project layer Zuno shares with Codex and applies once the project is
 //!   trusted.
 //!
-//! Zuno scans the standard `.agents/skills` directories, so this target
-//! deliberately reuses them instead of creating a duplicate
-//! `zuno/skills/codegraph` discovery path.
+//! Zuno's older v0.10 line read `mcp.<name>` from
+//! `$XDG_CONFIG_HOME/zuno/zuno.json[c]` (or `.zuno/zuno.json[c]` in a
+//! project), with instructions in `$XDG_CONFIG_HOME/zuno/AGENTS.md`. Install
+//! leaves such a file as it is and notes a CodeGraph entry it still holds;
+//! uninstall removes that entry too. Zuno scans the standard `.agents/skills`
+//! directories, so this target deliberately reuses them instead of creating a
+//! duplicate `zuno/skills/codegraph` discovery path.
 
 use std::path::{Path, PathBuf};
 
+use serde_json::{Map, Value};
+
 use super::super::shared::{
     self, CODEGRAPH_SECTION_END, CODEGRAPH_SECTION_START, TextRead, TomlConflictKind, TomlUpsert,
-    TomlValue, atomic_write_file, build_toml_table, contains_toml_table, create_dirs, is_blank,
-    mcp_server_config, read_file, read_file_to_string, read_text_file, remove_file_unless_linked,
-    remove_toml_table, reported, toml_line_break, toml_table_in_parent_value,
+    TomlValue, atomic_write_file, both_removals, build_toml_table, contains_toml_table,
+    create_dirs, is_blank, mcp_server_config, read_file, read_file_to_string, read_json_file,
+    read_text_file, remove_file_unless_linked, remove_nested_key_jsonc, remove_toml_table,
+    removed_jsonc, reported, toml_line_break, toml_table_in_parent_value, unreadable_note,
     upsert_instructions_entry, upsert_toml_table,
 };
 use super::super::types::{
@@ -29,6 +36,9 @@ use super::super::types::{
 pub struct ZunoTarget;
 
 const TOML_HEADER: &str = "mcp_servers.codegraph";
+/// The keys an older install wrote under `mcp` in Zuno's JSON config.
+const LEGACY_ENTRY_KEY: &str = "codegraph";
+const LEGACY_RENAMED_KEY: &str = "codegraph-mcp-server";
 /// The global instructions file Zuno reads instead of `AGENTS.md` when it
 /// holds more than whitespace.
 const AGENTS_OVERRIDE: &str = "AGENTS.override.md";
@@ -63,6 +73,40 @@ fn instructions_path(ctx: &InstallContext, loc: Location) -> PathBuf {
     }
 }
 
+/// The folder of the older JSON config.
+fn legacy_dir(ctx: &InstallContext, loc: Location) -> PathBuf {
+    match loc {
+        Location::Global => ctx
+            .xdg_config_home
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .cloned()
+            .unwrap_or_else(|| ctx.home.join(".config"))
+            .join("zuno"),
+        Location::Local => ctx.cwd.join(".zuno"),
+    }
+}
+
+/// The older JSON config: `zuno.jsonc` when it exists, else `zuno.json`.
+fn legacy_json_path(ctx: &InstallContext, loc: Location) -> PathBuf {
+    let dir = legacy_dir(ctx, loc);
+    let jsonc = dir.join("zuno.jsonc");
+    if jsonc.exists() {
+        return jsonc;
+    }
+    dir.join("zuno.json")
+}
+
+/// The older global instructions file.
+fn legacy_instructions_path(ctx: &InstallContext) -> PathBuf {
+    legacy_dir(ctx, Location::Global).join("AGENTS.md")
+}
+
+/// Whether anything is at `path`, a dangling link included.
+fn is_present(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 fn trust_note(ctx: &InstallContext) -> String {
     format!(
         "Zuno applies {} only after this project is marked trusted. Trust the project in Zuno to activate its local MCP configuration.",
@@ -82,6 +126,29 @@ fn override_note(ctx: &InstallContext) -> Option<String> {
     Some(format!(
         "{} takes precedence over AGENTS.md in Zuno, so the CodeGraph block in AGENTS.md is not read.",
         path.display()
+    ))
+}
+
+fn has_legacy_entry(config: &Map<String, Value>) -> bool {
+    config.get("mcp").is_some_and(|mcp| {
+        mcp.get(LEGACY_ENTRY_KEY).is_some() || mcp.get(LEGACY_RENAMED_KEY).is_some()
+    })
+}
+
+/// The note for an older JSON config that still holds CodeGraph's entry. The
+/// file is only read, never backed up or written.
+fn legacy_entry_note(ctx: &InstallContext, loc: Location) -> Option<String> {
+    let legacy = legacy_json_path(ctx, loc);
+    if !has_legacy_entry(&read_json_file(&legacy)) {
+        return None;
+    }
+    let uninstall = match loc {
+        Location::Global => "codegraph uninstall --target=zuno",
+        Location::Local => "codegraph uninstall --target=zuno --local",
+    };
+    Some(format!(
+        "{} still holds a CodeGraph entry from Zuno's older JSON configuration, which current Zuno does not read; it was left as it is. `{uninstall}` removes both entries.",
+        legacy.display()
     ))
 }
 
@@ -152,6 +219,7 @@ impl AgentTarget for ZunoTarget {
             }
             notes.extend(override_note(ctx));
         }
+        notes.extend(legacy_entry_note(ctx, loc));
         WriteResult {
             files: vec![mcp, instructions],
             notes,
@@ -160,13 +228,26 @@ impl AgentTarget for ZunoTarget {
 
     fn uninstall(&self, ctx: &InstallContext, loc: Location) -> WriteResult {
         let (mcp, mut notes) = remove_toml_entry(ctx, loc);
-        let (instructions, instructions_note) =
-            remove_instructions_entry(&instructions_path(ctx, loc));
+        let instructions = instructions_path(ctx, loc);
+        let (instructions_file, instructions_note) = remove_instructions_entry(&instructions);
         notes.extend(instructions_note);
-        WriteResult {
-            files: vec![mcp, instructions],
-            notes,
+        let mut files = vec![mcp, instructions_file];
+        // The older files are reported only when they are there.
+        let legacy = legacy_json_path(ctx, loc);
+        if is_present(&legacy) {
+            let (file, note) = remove_mcp_entry(&legacy);
+            files.push(file);
+            notes.extend(note);
         }
+        if loc == Location::Global {
+            let legacy_instructions = legacy_instructions_path(ctx);
+            if legacy_instructions != instructions && is_present(&legacy_instructions) {
+                let (file, note) = remove_instructions_entry(&legacy_instructions);
+                files.push(file);
+                notes.extend(note);
+            }
+        }
+        WriteResult { files, notes }
     }
 
     fn print_config(&self, ctx: &InstallContext, loc: Location) -> String {
@@ -307,6 +388,35 @@ fn remove_toml_entry(ctx: &InstallContext, loc: Location) -> (FileWrite, Vec<Str
     (file, notes)
 }
 
+// The older JSON config's action when uninstall removes both of CodeGraph's
+// keys, keeping JSONC comments and the other entries, with the note for one
+// that can't be read as UTF-8 text, which is left as it is, or can't be
+// written.
+fn remove_mcp_entry(file: &Path) -> (FileWrite, Option<String>) {
+    if let Some(note) = unreadable_note(file) {
+        let file = FileWrite {
+            path: file.to_path_buf(),
+            action: FileAction::Skipped,
+        };
+        return (file, Some(note));
+    }
+    let canonical = removed_jsonc(file, remove_nested_key_jsonc(file, "mcp", LEGACY_ENTRY_KEY));
+    let (action, note) = if canonical.0.left_alone() {
+        canonical
+    } else {
+        let renamed = removed_jsonc(
+            file,
+            remove_nested_key_jsonc(file, "mcp", LEGACY_RENAMED_KEY),
+        );
+        both_removals(canonical, renamed)
+    };
+    let file = FileWrite {
+        path: file.to_path_buf(),
+        action,
+    };
+    (file, note)
+}
+
 fn remove_instructions_entry(file: &Path) -> (FileWrite, Option<String>) {
     let (action, note) =
         shared::remove_marked_section(file, CODEGRAPH_SECTION_START, CODEGRAPH_SECTION_END);
@@ -323,6 +433,7 @@ pub static ZUNO_TARGET: ZunoTarget = ZunoTarget;
 mod tests {
     use std::fs;
 
+    use super::super::super::shared::parse_json_object;
     use super::*;
 
     struct Fixture {
@@ -392,6 +503,18 @@ mod tests {
             fx.ctx.cwd.join("AGENTS.md")
         );
         assert_eq!(
+            legacy_json_path(&fx.ctx, Location::Global),
+            fx.base.join("xdg/zuno/zuno.json")
+        );
+        assert_eq!(
+            legacy_json_path(&fx.ctx, Location::Local),
+            fx.ctx.cwd.join(".zuno/zuno.json")
+        );
+        assert_eq!(
+            legacy_instructions_path(&fx.ctx),
+            fx.base.join("xdg/zuno/AGENTS.md")
+        );
+        assert_eq!(
             ZunoTarget.skill_dir(&fx.ctx, Location::Global),
             Some(fx.ctx.home.join(".agents/skills"))
         );
@@ -421,6 +544,16 @@ mod tests {
             toml_config_path(&ctx, Location::Global),
             fx.ctx.cwd.join("profiles/zuno/config.toml")
         );
+    }
+
+    #[test]
+    fn existing_jsonc_is_preferred_over_json() {
+        let fx = Fixture::new("jsonc");
+        let dir = legacy_dir(&fx.ctx, Location::Global);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("zuno.json"), "{}\n").unwrap();
+        fs::write(dir.join("zuno.jsonc"), "{ // preferred\n}\n").unwrap();
+        assert!(legacy_json_path(&fx.ctx, Location::Global).ends_with("zuno.jsonc"));
     }
 
     #[test]
@@ -497,12 +630,51 @@ mod tests {
         assert!(!fx.ctx.cwd.join(".zuno").exists());
 
         let removed = ZunoTarget.uninstall(&fx.ctx, Location::Local);
+        assert_eq!(removed.files.len(), 2, "no older file: {:?}", removed.files);
         assert_eq!(removed.files[0].action, FileAction::Removed);
         assert!(!config.exists());
         assert_eq!(
             fs::read_to_string(&instructions).unwrap(),
             "project rules\n"
         );
+    }
+
+    #[test]
+    fn install_leaves_the_legacy_entry_and_uninstall_removes_it() {
+        let fx = Fixture::new("legacy");
+        let legacy = legacy_json_path(&fx.ctx, Location::Global);
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        let text = format!(
+            "{{\n  // mine\n  \"mcp\": {{\n    \"other\": {{ \"type\": \"local\" }},\n    \"{LEGACY_RENAMED_KEY}\": {{ \"type\": \"local\", \"command\": [\"codegraph\", \"serve\", \"--mcp\"] }}\n  }}\n}}\n"
+        );
+        fs::write(&legacy, &text).unwrap();
+        assert!(
+            !ZunoTarget
+                .detect(&fx.ctx, Location::Global)
+                .already_configured,
+            "only the table Zuno reads counts"
+        );
+
+        let result = ZunoTarget.install(&fx.ctx, Location::Global, opts());
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(result.files[0].action, FileAction::Created);
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), text);
+        assert!(!legacy.with_extension("backup").exists());
+        assert_eq!(
+            result.notes,
+            vec![legacy_entry_note(&fx.ctx, Location::Global).unwrap()]
+        );
+
+        let removed = ZunoTarget.uninstall(&fx.ctx, Location::Global);
+        assert_eq!(removed.files.len(), 3, "{:?}", removed.files);
+        assert_eq!(removed.files[2].path, legacy);
+        assert_eq!(removed.files[2].action, FileAction::Removed);
+        let written = fs::read_to_string(&legacy).unwrap();
+        assert!(written.contains("// mine"), "{written}");
+        let parsed = parse_json_object(&written).unwrap();
+        assert!(parsed["mcp"]["other"].is_object());
+        assert!(parsed["mcp"].get(LEGACY_RENAMED_KEY).is_none());
+        assert!(legacy_entry_note(&fx.ctx, Location::Global).is_none());
     }
 
     #[test]
