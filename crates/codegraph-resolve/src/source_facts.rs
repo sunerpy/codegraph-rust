@@ -217,6 +217,7 @@ pub struct SourceFacts {
     dart_local_scopes: OnceLock<Arc<crate::dart_local_scope::DartLocalScopes>>,
     erlang_imports: OnceLock<Arc<Vec<crate::erlang_imports::ErlangImport>>>,
     ts_global_scope: OnceLock<Arc<crate::ts_global_scope::GlobalScopeScan>>,
+    js_scope_file: OnceLock<Option<Arc<crate::js_call_scope::JsScopeFile>>>,
 }
 
 impl SourceFacts {
@@ -285,6 +286,7 @@ impl SourceFacts {
             dart_local_scopes: OnceLock::new(),
             erlang_imports: OnceLock::new(),
             ts_global_scope: OnceLock::new(),
+            js_scope_file: OnceLock::new(),
         }
     }
 
@@ -329,6 +331,17 @@ impl SourceFacts {
                 Arc::new(crate::ts_global_scope::GlobalScopeScan::of(&self.source))
             }),
         )
+    }
+
+    /// The file's JS/TS code for the scope readers
+    /// ([`crate::js_call_scope::JsScopeFile`]), read once by `read`.
+    pub(crate) fn js_scope_file(
+        &self,
+        read: impl FnOnce(&str) -> Option<crate::js_call_scope::JsScopeFile>,
+    ) -> Option<Arc<crate::js_call_scope::JsScopeFile>> {
+        self.js_scope_file
+            .get_or_init(|| read(&self.source).map(Arc::new))
+            .clone()
     }
 
     /// Whether a Rust `use` item visible at byte `offset` names `name` or is a

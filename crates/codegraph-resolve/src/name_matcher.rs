@@ -2105,8 +2105,8 @@ fn is_json_require_signature(signature: &str) -> bool {
 
 /// Keywords after which a name starts an expression, so the call that follows
 /// has no receiver (`BARE_CALL_KEYWORDS`, upstream v1.6.1; `go`/`defer` are the
-/// Go statement forms).
-const BARE_CALL_KEYWORDS: [&str; 18] = [
+/// Go statement forms, `do` a braceless `do` body's, upstream #2592).
+const BARE_CALL_KEYWORDS: [&str; 19] = [
     "return",
     "await",
     "yield",
@@ -2126,6 +2126,7 @@ const BARE_CALL_KEYWORDS: [&str; 18] = [
     "switch",
     "for",
     "range",
+    "do",
 ];
 
 fn is_ascii_word_char(ch: char) -> bool {
@@ -2144,6 +2145,14 @@ fn is_ascii_word_char(ch: char) -> bool {
 /// automatic semicolon insertion never splits `finish\n()`, so that is a real
 /// bare call. (Go inserts a semicolon after a line-final identifier, so no Go
 /// call takes that shape.)
+///
+/// In the JS family a `)` right before the name is a receiver's end only
+/// where no statement's head closes there: `if (e.key === "Escape")
+/// setOpen(false)`, `for (…) f()`, a head that wraps lines or holds a `)` in
+/// a string, is followed by a bare call (upstream #2592). KEEP-RUST:
+/// upstream reads every such `)` as a head's; Rust pairs it with its `(`
+/// and reads a head only after `if`, `while`, `for` or `with`
+/// ([`crate::js_call_scope::closes_statement_head`]).
 fn is_receiver_less_call(reference: &RefView, context: &dyn ResolutionContext) -> bool {
     if reference.reference_kind != EdgeKind::Calls || reference.reference_name.contains('.') {
         return false;
@@ -2179,6 +2188,14 @@ fn is_receiver_less_call(reference: &RefView, context: &dyn ResolutionContext) -
         return true;
     };
     if !(is_ascii_word_char(tail) || matches!(tail, '.' | '$' | ']' | ')')) {
+        return true;
+    }
+    if tail == ')'
+        && is_js_family(reference.language)
+        && crate::js_call_scope::scope_file(&reference.file_path, context).is_some_and(|file| {
+            crate::js_call_scope::closes_statement_head(&file, line_start + before.len() - 1)
+        })
+    {
         return true;
     }
     let word_len = before
