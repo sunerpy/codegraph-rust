@@ -1687,12 +1687,12 @@ that root, so a group that runs through a file outside the root keeps only the
 files that still import each other in a circle inside it, and can shrink, split
 or drop out.
 
-A loop through a barrel file is reported without the barrel. The index holds
-no edge from a file that re-exports (`export * from './a'`) to the module it
-re-exports; an import from the barrel gets an edge to the barrel and one to the
-module that declares the name. When `src/index.ts` re-exports `./a`, `src/a.ts`
-imports `./helper` and `src/helper.ts` imports `a` from `./index`, the group is
-`src/a.ts` and `src/helper.ts`, without `src/index.ts`.
+A loop through a barrel file holds the barrel. A re-export (`export * from
+'./a'`) imports the module it re-exports, as an import statement does, and an
+import from the barrel gets an edge to the barrel and one to the module that
+declares the name. When `src/index.ts` re-exports `./a`, `src/a.ts` imports
+`./helper` and `src/helper.ts` imports `a` from `./index`, the group is
+`src/a.ts`, `src/helper.ts` and `src/index.ts`.
 
 ---
 
