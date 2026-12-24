@@ -12,6 +12,7 @@ use super::component_folder::in_referencing_folder;
 use super::page_component::{page_component_ref, resolve_page_component};
 use super::{framework_node, sole};
 use crate::framework::FrameworkResolver;
+use crate::import_resolver::{is_js_path_import_ref, resolve_import_path};
 use crate::types::{
     FrameworkResolverExtractionResult, RefView, ResolutionContext, ResolvedBy, ResolvedRef,
 };
@@ -119,28 +120,48 @@ impl FrameworkResolver for VueResolver {
             return Some(self_resolved(reference, 1.0));
         }
 
-        // Pattern 3: Nuxt virtual module imports (vue.ts:124-134).
+        // A module an import names by path is the file the path names: the
+        // import resolver's to find, through tsconfig paths, workspace
+        // packages and the `@/` and `~/` conventions, and to link (upstream
+        // #2633). Answering here took that from it: this linked the first
+        // node of the file, and `#app/…` the importing file itself, so no
+        // importer's edge reached the module's file node for sync to follow.
+        if is_js_path_import_ref(reference) {
+            let path = &reference.reference_name;
+            let from = &reference.file_path;
+            if module_file_node(
+                resolve_import_path(path, from, reference.language, context),
+                reference,
+                context,
+            )
+            .is_some()
+            {
+                return None;
+            }
+            // What only a Vue app's bundler finds from a plain script: a
+            // component named without `.vue`, or a folder's `index.vue`
+            // (`import Layout from '@/layout'`). An SFC's own imports already
+            // look for those. Linked to the file, as the import resolver
+            // links one.
+            if reference.language != Language::Vue
+                && VUE_ALIAS_PREFIXES
+                    .iter()
+                    .any(|prefix| path.starts_with(prefix))
+                && let Some(file_node) = module_file_node(
+                    resolve_import_path(path, from, Language::Vue, context),
+                    reference,
+                    context,
+                )
+            {
+                return Some(framework_resolved(reference, file_node, 0.9));
+            }
+        }
+
+        // Pattern 3: Nuxt virtual module imports (vue.ts:124-134), which no
+        // file of the project is.
         if reference.reference_kind == EdgeKind::Imports && name.starts_with('#') {
             if NUXT_VIRTUAL_MODULES.iter().any(|p| name.starts_with(p)) {
                 return Some(self_resolved(reference, 1.0));
-            }
-        }
-
-        // Pattern 4: `@/` alias imports (vue.ts:136-153).
-        if reference.reference_kind == EdgeKind::Imports {
-            if let Some(rest) = name.strip_prefix("@/") {
-                if let Some(target) = resolve_alias(&format!("src/{rest}"), context) {
-                    return Some(framework_resolved(reference, target, 0.9));
-                }
-            }
-        }
-
-        // Pattern 5: `~/` alias imports (vue.ts:155-172).
-        if reference.reference_kind == EdgeKind::Imports {
-            if let Some(rest) = name.strip_prefix("~/") {
-                if let Some(target) = resolve_alias(&format!("src/{rest}"), context) {
-                    return Some(framework_resolved(reference, target, 0.9));
-                }
             }
         }
 
@@ -324,28 +345,24 @@ fn framework_resolved(reference: &RefView, target_node_id: String, confidence: f
     )
 }
 
-/// Resolve an `@/` or `~/` alias path through the extension list to a node in
-/// the matched file (vue.ts:138-152 / 157-171).
-fn resolve_alias(alias_path: &str, context: &dyn ResolutionContext) -> Option<String> {
-    const EXTS: [&str; 7] = [
-        "",
-        ".ts",
-        ".js",
-        ".vue",
-        "/index.ts",
-        "/index.js",
-        "/index.vue",
-    ];
-    for ext in EXTS {
-        let full_path = format!("{alias_path}{ext}");
-        if context.file_exists(&full_path) {
-            let nodes = context.get_nodes_in_file_shared(&full_path);
-            if !nodes.is_empty() {
-                return Some(nodes[0].id.clone());
-            }
-        }
-    }
-    None
+/// The alias prefixes a Vue app's imports name `src/` by, as Vue CLI and
+/// Nuxt set them up (upstream `VUE_ALIAS_PREFIXES`, #2633).
+const VUE_ALIAS_PREFIXES: [&str; 2] = ["@/", "~/"];
+
+/// The id of the file node of `file`, a path an import resolved to: none for
+/// a folder, an unindexed file or the importing file itself (upstream
+/// `moduleFileNode`).
+fn module_file_node(
+    file: Option<String>,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    let file = file.filter(|file| *file != reference.file_path)?;
+    context
+        .get_nodes_in_file_shared(&file)
+        .into_iter()
+        .find(|node| node.kind == NodeKind::File)
+        .map(|node| node.id.clone())
 }
 
 /// `isPascalCase` (vue.ts:270-272).
@@ -652,8 +669,17 @@ mod tests {
 
     // -- resolve: @/ and ~/ alias imports -----------------------------------
 
+    /// Rewritten for upstream #2633: a module an import names by path, found
+    /// by the import resolver, is the import resolver's to link, so the Vue
+    /// resolver no longer answers with a node of the file.
     #[test]
-    fn resolve_at_alias_import_resolves_to_node() {
+    fn resolve_at_alias_import_leaves_a_module_file_to_the_import_resolver() {
+        let file = mk_node(
+            "file:src/utils/x.ts",
+            NodeKind::File,
+            "x.ts",
+            "src/utils/x.ts",
+        );
         let target = mk_node(
             "var:src/utils/x.ts:x:1",
             NodeKind::Variable,
@@ -662,28 +688,34 @@ mod tests {
         );
         let ctx = Ctx::default()
             .file("src/utils/x.ts", "export const x=1;")
-            .node(target.clone());
+            .node(target)
+            .node(file);
         let reference = a_ref("@/utils/x", EdgeKind::Imports, "src/App.vue");
-        let r = VueResolver.resolve(&reference, &ctx).expect("resolves");
-        assert_eq!(r.target_node_id, target.id);
-        assert_eq!(r.confidence, 0.9);
+        assert!(VueResolver.resolve(&reference, &ctx).is_none());
     }
 
+    /// Rewritten for upstream #2633: what only a Vue bundler finds from a
+    /// plain script, a folder's `index.vue` through `~/`, is the Vue
+    /// resolver's, linked to the file.
     #[test]
-    fn resolve_tilde_alias_import_via_index_ext() {
-        // The `~/` alias resolves through the /index.ts extension candidate.
-        let target = mk_node(
-            "var:src/lib/index.ts:y:1",
-            NodeKind::Variable,
-            "y",
-            "src/lib/index.ts",
+    fn resolve_tilde_alias_import_of_a_folder_index_vue_from_a_script() {
+        let file = mk_node(
+            "file:src/lib/index.vue",
+            NodeKind::File,
+            "index.vue",
+            "src/lib/index.vue",
         );
         let ctx = Ctx::default()
-            .file("src/lib/index.ts", "export const y=1;")
-            .node(target.clone());
-        let reference = a_ref("~/lib", EdgeKind::Imports, "src/App.vue");
+            .file("src/lib/index.vue", "<template><p/></template>")
+            .node(file.clone());
+        let mut reference = a_ref("~/lib", EdgeKind::Imports, "src/router.js");
+        reference.language = Language::JavaScript;
         let r = VueResolver.resolve(&reference, &ctx).expect("resolves");
-        assert_eq!(r.target_node_id, target.id);
+        assert_eq!(r.target_node_id, file.id);
+        assert_eq!(r.confidence, 0.9);
+        // A component's own import of it is the import resolver's.
+        let reference = a_ref("~/lib", EdgeKind::Imports, "src/App.vue");
+        assert!(VueResolver.resolve(&reference, &ctx).is_none());
     }
 
     #[test]
@@ -852,22 +884,24 @@ mod tests {
         assert_eq!(VueResolver.name(), "vue");
     }
 
+    /// Rewritten for upstream #2633: a script's `~/` import of a component
+    /// named without `.vue` lands on the component's file, the one thing the
+    /// import resolver does not find from a script.
     #[test]
-    fn resolve_tilde_alias_when_at_prefix_absent() {
-        // A `~/` import (the `@/` strip_prefix returns None first, then the `~/`
-        // branch resolves) lands on the aliased node.
-        let target = mk_node(
-            "var:src/helpers/fmt.ts:fmt:1",
-            NodeKind::Variable,
-            "fmt",
-            "src/helpers/fmt.ts",
+    fn resolve_tilde_alias_of_a_component_named_without_vue_from_a_script() {
+        let file = mk_node(
+            "file:src/helpers/Fmt.vue",
+            NodeKind::File,
+            "Fmt.vue",
+            "src/helpers/Fmt.vue",
         );
         let ctx = Ctx::default()
-            .file("src/helpers/fmt.ts", "export const fmt=1;")
-            .node(target.clone());
-        let reference = a_ref("~/helpers/fmt", EdgeKind::Imports, "src/App.vue");
+            .file("src/helpers/Fmt.vue", "<template><p/></template>")
+            .node(file.clone());
+        let mut reference = a_ref("~/helpers/Fmt", EdgeKind::Imports, "src/main.ts");
+        reference.language = Language::TypeScript;
         let r = VueResolver.resolve(&reference, &ctx).expect("resolves");
-        assert_eq!(r.target_node_id, target.id);
+        assert_eq!(r.target_node_id, file.id);
         assert_eq!(r.confidence, 0.9);
     }
 
