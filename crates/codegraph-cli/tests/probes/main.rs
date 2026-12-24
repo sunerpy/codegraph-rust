@@ -19226,11 +19226,9 @@ mod import_bindings {
     ];
 
     /// What this port's fresh index links from the importers to the modules
-    /// (upstream's `LINKS`, in this port's graph: it does not link Astro's
-    /// `Shell` to the `BaseLayout` component, upstream's one other link).
-    /// Express's mount route references the router its default import names
-    /// (W7-19a).
-    const LINKS: [&str; 22] = [
+    /// (upstream's `LINKS`, in this port's graph). Express's mount route
+    /// references the router its default import names (W7-19a).
+    const LINKS: [&str; 24] = [
         // The test file's top-level `const page = <Component />` renders it
         // (W7-14e's `jsx-render`), recomputed with the import's link.
         "calls constant src/pages/groups_page.test.tsx -> function src/pages/groups_page.tsx::Component",
@@ -19247,12 +19245,14 @@ mod import_bindings {
         "imports file src/layouts/LayoutMain.vue -> file src/views/error/404.vue::404.vue",
         "imports file src/pages/groups_page.test.tsx -> file src/pages/groups_page.tsx::groups_page.tsx",
         "imports file src/pages/groups_page.test.tsx -> function src/pages/groups_page.tsx::Component",
+        "imports file src/pages/index.astro -> component src/layouts/BaseLayout.astro::BaseLayout",
         "imports file src/pages/index.astro -> file src/layouts/BaseLayout.astro::BaseLayout.astro",
         "imports file src/routes/routes.ts -> file src/routes/tag/tag.controller.ts::tag.controller.ts",
         "imports file src/use-ns.ts -> file src/ns.ts::ns.ts",
         "instantiates function src/draw.ts -> class src/widgets/Widget.ts::Widget",
         "references component src/App.svelte -> component src/lib/Hero.svelte::Hero",
         "references component src/layouts/LayoutMain.vue -> component src/views/error/404.vue::404",
+        "references component src/pages/index.astro -> component src/layouts/BaseLayout.astro::BaseLayout",
         "references constant src/pages/groups_page.test.tsx -> function src/pages/groups_page.tsx::Component",
         "references route backend/server.js -> constant backend/routes/uploadRoutes.js::router",
     ];
