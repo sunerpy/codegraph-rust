@@ -432,9 +432,7 @@ fn c_cpp_stdlib_headers() -> &'static BTreeSet<&'static str> {
 /// an npm package rather than a project path.
 ///
 /// Wider than [`crate::types::ESM_LANGUAGES`] on purpose: that set is about
-/// VISIBILITY (which needs an import-mapping channel), this one is about
-/// SPECIFIER SHAPE, which Astro shares even though it has no mapping channel
-/// yet (ArkTS has had one since W7-24a1).
+/// VISIBILITY, this one is about SPECIFIER SHAPE, which Astro shares.
 fn is_js_specifier_language(language: Language) -> bool {
     matches!(
         language,
@@ -491,12 +489,11 @@ fn is_external_import_with(
     }
 
     // The whole JS specifier family, not just the four bare-TS/JS languages
-    // (#1537/#1536). `extract_import_mappings` already routes Svelte and Vue
-    // through `extract_js_imports`, so an npm specifier in an SFC reached here and
-    // was answered "not external" — which let an out-of-repo supertype bind an
-    // in-repo class. Astro and ArkTS carry the same specifier grammar; Astro has
-    // no import-mapping channel yet, so for it only import PATH resolution
-    // changes, in the same correct direction.
+    // (#1537/#1536). `extract_import_mappings` routes Svelte, Vue and Astro
+    // through `extract_js_imports`, so an npm specifier in an SFC or a
+    // frontmatter reached here and was answered "not external" — which let
+    // an out-of-repo supertype bind an in-repo class. ArkTS carries the same
+    // specifier grammar.
     if is_js_specifier_language(language) {
         const NODE_BUILTINS: [&str; 12] = [
             "fs",
@@ -926,13 +923,18 @@ fn js_require_regex() -> &'static Regex {
 pub fn extract_import_mappings(content: &str, language: Language) -> Vec<ImportMapping> {
     match language {
         // ArkTS imports as TypeScript does (upstream #1186, `b635dd46` 983).
+        // A Svelte or Vue component imports in its `<script>` block, and an
+        // Astro component in its `---` frontmatter, with the same syntax; the
+        // import scan reads only `import … from '…'`, so the whole file is
+        // read (upstream `extractImportMappings`, #815 for Astro).
         Language::TypeScript
         | Language::JavaScript
         | Language::Tsx
         | Language::Jsx
         | Language::ArkTs
         | Language::Svelte
-        | Language::Vue => extract_js_imports(content),
+        | Language::Vue
+        | Language::Astro => extract_js_imports(content),
         Language::Python => extract_python_imports(content),
         Language::Go => extract_go_imports(content),
         Language::Java | Language::Kotlin => extract_java_imports(content),
