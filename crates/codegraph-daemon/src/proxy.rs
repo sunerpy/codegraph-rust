@@ -2213,6 +2213,49 @@ mod tests {
         assert_eq!(to_daemon.len(), 2, "{to_daemon:#?}");
     }
 
+    /// A pinned proxy answers only a call of a tool it knows, whose
+    /// arguments are an object, itself. A call of an unknown tool, one
+    /// without a name and one whose arguments are no object go to the
+    /// daemon, which answers them as it answers any session's, so the reply
+    /// does not depend on the session being proxied.
+    #[test]
+    fn a_pinned_proxy_forwards_a_call_that_names_no_known_tool() {
+        let anchor = std::env::temp_dir().join("cg-proxy-pin-none").join("proj");
+        let pin = codegraph_mcp::Pin::new(anchor.clone());
+        let outside = std::env::temp_dir().join("cg-proxy-pin-none").join("other");
+        let outside = outside.to_str().unwrap();
+        let call = |id: i64, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params});
+        let (to_host, to_daemon, _) = pump_pinned(
+            &[
+                initialize(1, "2025-06-18"),
+                call(
+                    2,
+                    json!({ "name": "codegraph_nope", "arguments": { "projectPath": outside } }),
+                ),
+                call(3, json!({ "arguments": { "projectPath": outside } })),
+                call(
+                    4,
+                    json!({ "name": "codegraph_search", "arguments": [{ "projectPath": outside }] }),
+                ),
+                search_call(5, outside, None),
+            ],
+            Some(ProxyPin {
+                pin: &pin,
+                anchor: &anchor,
+            }),
+        );
+        let forwarded: Vec<Value> = to_daemon.iter().map(|line| line["id"].clone()).collect();
+        assert_eq!(
+            forwarded,
+            vec![json!(1), json!(2), json!(3), json!(4)],
+            "the initialize, the unknown tool's call, the nameless call and the call with \
+             arguments that are no object"
+        );
+        assert_eq!(to_host.len(), 2, "{to_host:#?}");
+        assert_eq!(to_host[1]["id"], json!(5), "{to_host:#?}");
+        assert_eq!(to_host[1]["result"]["isError"], json!(true), "{to_host:#?}");
+    }
+
     fn meta(version: &str) -> Value {
         json!({
             "io.modelcontextprotocol/protocolVersion": version,
