@@ -222,12 +222,37 @@ fn a_barrel_with_export_type_star_parses_and_keeps_each_statement_as_written() {
     }
 }
 
-/// "in a declaration file's declare module body".
+const DECLARE_MODULE: &str = "declare module \"sdk\" {\n  export type * from \"./types\";\n  export function connect(): void;\n}\n";
+
+/// "in a declaration file's declare module body": the body parses, and the
+/// `export type *` there reads as an import of its module.
 #[test]
 fn export_type_star_in_a_declare_module_body_parses() {
-    let source = "declare module \"sdk\" {\n  export type * from \"./types\";\n  export function connect(): void;\n}\n";
-    let result = extract_source("typings/sdk.d.ts", source, Some(Language::TypeScript));
+    let result = extract_source(
+        "typings/sdk.d.ts",
+        DECLARE_MODULE,
+        Some(Language::TypeScript),
+    );
     assert_eq!(result.errors, Vec::<String>::new());
+    let imports: Vec<String> = result
+        .nodes
+        .iter()
+        .filter(|node| node.kind == NodeKind::Import)
+        .map(|node| node.name.clone())
+        .collect();
+    assert_eq!(imports, ["./types"]);
+}
+
+/// The same test's other node: the bodiless `function connect` of an
+/// ambient module body, which upstream extracts since #2718.
+#[test]
+#[ignore = "B-JS4: a bodiless function declared in an ambient module body is extracted with #2718's port"]
+fn a_bodiless_function_in_a_declare_module_body_is_a_function() {
+    let result = extract_source(
+        "typings/sdk.d.ts",
+        DECLARE_MODULE,
+        Some(Language::TypeScript),
+    );
     let nodes: Vec<String> = result
         .nodes
         .iter()

@@ -109,7 +109,7 @@ impl LanguageSpec for TypeScriptSpec {
     }
 
     fn pre_parse(&self, source: &str, file_path: &str) -> String {
-        blank_flow_syntax(source, file_path)
+        blank_export_type_star(&blank_flow_syntax(source, file_path))
     }
 
     fn resolve_body<'tree>(&self, node: Node<'tree>, body_field: &str) -> Option<Node<'tree>> {
@@ -210,6 +210,67 @@ impl LanguageSpec for TypeScriptSpec {
             handled_refs: false,
         })
     }
+}
+
+/// TypeScript 5.0's type-only re-export of a whole module, `export type *
+/// from './types'` and `export type * as ns from './types'`, with its `type`
+/// blanked to spaces, every offset kept, so it reads as the `export *` it is
+/// (upstream `blankExportTypeStar`, #2837). tree-sitter-typescript has no
+/// rule for it: `type` parsed as an error, and a barrel of re-exports was
+/// reported as producing no symbols. Only a statement start is blanked (a
+/// line's first word, or after `;`, `{`, `}` or the end of a block comment,
+/// then spaces or tabs), so a mention in a comment, a doc or a string keeps
+/// its text. The import resolver reads the statement as written from the
+/// file, and so does the import node the statement makes (its signature is
+/// sliced from the source as written).
+pub(crate) fn blank_export_type_star(source: &str) -> String {
+    if !source.contains("export") || !source.contains("type") {
+        return source.to_string();
+    }
+    let bytes = source.as_bytes();
+    let mut blanks: Vec<usize> = Vec::new();
+    for (at, _) in source.match_indices("export") {
+        // Where a statement starts: spaces or tabs back to a line start, a
+        // `;`, `{`, `}` or `*/`.
+        let lead = source[..at].trim_end_matches([' ', '\t']);
+        let starts =
+            lead.is_empty() || lead.ends_with(['\n', '\r', ';', '{', '}']) || lead.ends_with("*/");
+        if !starts {
+            continue;
+        }
+        // `export\s+type`, then `\s*\*\s*(from|as)\b` ahead.
+        let after = at + "export".len();
+        let ws = source[after..].len() - source[after..].trim_start().len();
+        if ws == 0 || !source[after + ws..].starts_with("type") {
+            continue;
+        }
+        let keyword = after + ws;
+        let rest = source[keyword + 4..].trim_start();
+        let Some(rest) = rest.strip_prefix('*') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let word = ["from", "as"]
+            .into_iter()
+            .find(|word| rest.starts_with(word))
+            .map(|word| &rest[word.len()..]);
+        if word.is_some_and(|after_word| {
+            !after_word
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }) {
+            blanks.push(keyword);
+        }
+    }
+    if blanks.is_empty() {
+        return source.to_string();
+    }
+    let mut out = bytes.to_vec();
+    for at in blanks {
+        out[at..at + 4].copy_from_slice(b"    ");
+    }
+    String::from_utf8(out).expect("four ASCII bytes replaced by four spaces")
 }
 
 /// Whether `node` is declared in a `declare module 'x' { … }` or `declare

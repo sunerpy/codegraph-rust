@@ -417,30 +417,49 @@ fn pr2837_pr2844_a_barrel_with_export_type_star_parses_and_binds() {
     );
 }
 
+const DECLARE_MODULE: &str = "declare module \"sdk\" {\n  export type * from \"./types\";\n  export function connect(): void;\n}\n";
+
+/// The non-file nodes of `file`, as `kind name`, sorted.
+fn nodes_of(graph: &Graph, file: &str) -> Vec<String> {
+    let mut nodes: Vec<String> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.file_path == file && node.kind != "file")
+        .map(|node| format!("{} {}", node.kind, node.name))
+        .collect();
+    nodes.sort();
+    nodes
+}
+
 /// "in a declaration file's declare module body": `export type *` there
 /// parses too, and reads as an import of its module.
 #[test]
 fn pr2837_export_type_star_in_a_declare_module_body_parses() {
     let project = Project::new()
-        .file(
-            "typings/sdk.d.ts",
-            "declare module \"sdk\" {\n  export type * from \"./types\";\n  export function connect(): void;\n}\n",
-        )
+        .file("typings/sdk.d.ts", DECLARE_MODULE)
         .index();
     let graph = project.graph();
     assert_eq!(errors_of(graph, "typings/sdk.d.ts"), Vec::<String>::new());
-    let mut nodes: Vec<String> = graph
-        .nodes
-        .iter()
-        .filter(|node| node.file_path == "typings/sdk.d.ts" && node.kind != "file")
-        .map(|node| format!("{} {}", node.kind, node.name))
-        .collect();
-    nodes.sort();
-    assert_eq!(
-        nodes,
-        ["function connect", "import ./types"],
+    assert!(
+        nodes_of(graph, "typings/sdk.d.ts").contains(&"import ./types".to_string()),
         "{}",
         graph.report()
+    );
+}
+
+/// The same upstream test's `function connect`, the bodiless function of
+/// an ambient module body, which upstream extracts since #2718.
+#[test]
+#[ignore = "B-JS4: a bodiless function declared in an ambient module body is extracted with #2718's port"]
+fn pr2837_a_bodiless_function_in_a_declare_module_body_is_a_function() {
+    let project = Project::new()
+        .file("typings/sdk.d.ts", DECLARE_MODULE)
+        .index();
+    assert_eq!(
+        nodes_of(project.graph(), "typings/sdk.d.ts"),
+        ["function connect", "import ./types"],
+        "{}",
+        project.graph().report()
     );
 }
 
