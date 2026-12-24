@@ -507,6 +507,20 @@ pub fn frame_options(frames: &[FrameSource]) -> Option<&'static str> {
     }
 }
 
+/// Whether a presented token is the viewer's, in time that does not depend on
+/// where the two first differ. Different lengths differ at once: the length
+/// of the token is no secret (64 hex digits).
+pub(crate) fn tokens_match(given: &[u8], token: &[u8]) -> bool {
+    if given.len() != token.len() {
+        return false;
+    }
+    let difference = given
+        .iter()
+        .zip(token)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    std::hint::black_box(difference) == 0
+}
+
 fn strip_prefix_ignore_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     if value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix) {
         Some(&value[prefix.len()..])
@@ -1121,6 +1135,17 @@ mod tests {
             frame_options(&parse(&["'self'", "https://portal.example"])),
             None
         );
+    }
+
+    #[test]
+    fn tokens_match_only_byte_for_byte() {
+        assert!(tokens_match(b"0123abcd", b"0123abcd"));
+        assert!(!tokens_match(b"0123abce", b"0123abcd"));
+        assert!(!tokens_match(b"1123abcd", b"0123abcd"));
+        assert!(!tokens_match(b"0123abc", b"0123abcd"));
+        assert!(!tokens_match(b"0123abcdd", b"0123abcd"));
+        assert!(!tokens_match(b"", b"0123abcd"));
+        assert!(!tokens_match(b"0123ABCD", b"0123abcd"));
     }
 
     #[test]

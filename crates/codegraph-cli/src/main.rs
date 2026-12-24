@@ -11326,8 +11326,10 @@ fn cmd_ui(
         project_root: project.clone(),
         port: requested_port,
         read_only,
+        network: codegraph_ui::NetworkPolicy::default(),
     };
-    let served = codegraph_ui::serve_until_shutdown(options, |url| {
+    let served = codegraph_ui::serve_until_shutdown(options, |urls, _port| {
+        let url = &urls[0];
         println!();
         println!("CodeGraph viewer");
         println!();
