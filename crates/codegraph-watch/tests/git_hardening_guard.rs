@@ -362,10 +362,138 @@ fn k() {
     // git-hardening-guard: a test's own repository.
     let _ = Command::new(\"git\");
 }
+struct S {
+    #[cfg(test)]
+    field: u8,
+}
+fn after_field() {
+    let _ = Command::new(\"git\");
+}
 ";
     let (found, seen) = unhardened_spawns(source, "x.rs");
-    assert_eq!(found, ["x.rs:7", "x.rs:12"]);
-    assert_eq!(seen, 3);
+    assert_eq!(found, ["x.rs:7", "x.rs:12", "x.rs:29"]);
+    assert_eq!(seen, 4);
+}
+
+/// A test-only field, struct-literal field, enum variant, parameter or match
+/// arm ends at its `,`, or before the `}` or `)` of the block it sits in when
+/// it is the last one: the skip never runs on into the shipped code after it.
+/// A test-only `fn` still ends at its body's `}` though commas come first.
+#[test]
+fn a_test_field_variant_parameter_or_arm_ends_where_it_does() {
+    let cases = [
+        (
+            "a struct-literal field",
+            "\
+fn build() -> S {
+    S {
+        a: 1,
+        #[cfg(test)]
+        gate: None,
+    }
+}
+fn after() {
+    let _ = Command::new(\"git\");
+}
+",
+            vec!["x.rs:9"],
+        ),
+        (
+            "a field on the attribute's line",
+            "\
+struct S {
+    #[cfg(test)] gate: Option<u8>,
+}
+fn after() {
+    let _ = Command::new(\"git\");
+}
+",
+            vec!["x.rs:5"],
+        ),
+        (
+            "an enum variant",
+            "\
+enum E {
+    A,
+    #[cfg(test)]
+    B(u8),
+}
+fn after() {
+    let _ = Command::new(\"git\");
+}
+",
+            vec!["x.rs:7"],
+        ),
+        (
+            "a last field with no comma",
+            "\
+fn build() -> S {
+    S {
+        a: 1,
+        #[cfg(test)]
+        gate: None
+    }
+}
+fn after() {
+    let _ = Command::new(\"git\");
+}
+",
+            vec!["x.rs:9"],
+        ),
+        (
+            "a last parameter with no comma",
+            "\
+fn f(
+    a: u8,
+    #[cfg(test)]
+    b: u8
+) {
+    let _ = Command::new(\"git\");
+}
+",
+            vec!["x.rs:6"],
+        ),
+        (
+            "a match arm",
+            "\
+fn f(x: u8) -> u8 {
+    match x {
+        #[cfg(test)]
+        1 => 2,
+        _ => {
+            let _ = Command::new(\"git\");
+            0
+        }
+    }
+}
+",
+            vec!["x.rs:6"],
+        ),
+        (
+            "a test fn with generics and a where clause",
+            "\
+#[cfg(test)]
+pub(crate) fn helper<A, B>(a: A, b: B)
+where
+    A: Clone,
+{
+    let _ = Command::new(\"git\");
+}
+fn after() {
+    let _ = Command::new(\"git\");
+}
+",
+            vec!["x.rs:9"],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (label, source, expected) in cases {
+        let (found, _) = unhardened_spawns(source, "x.rs");
+        if found != expected {
+            failures.push(format!("{label}: listed {found:?}, expected {expected:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
