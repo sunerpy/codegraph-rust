@@ -967,6 +967,154 @@ fn a_workspace_with_several_projects_answers_no_project_path() {
     assert_no_problems(&problems);
 }
 
+/// The consent sentence every not-indexed answer ends with (`roots.rs`).
+const ASK_BEFORE_INIT: &str = "If the project has no CodeGraph index yet, tell the user so, offer to run `codegraph init .` in the project directory, and do not run it without the user's consent.";
+
+/// What a session with no project at all says, which a session whose one
+/// project has no index yet must not say: it was started for that project.
+const NO_PROJECT_ADVICE: [&str; 3] = [
+    "start it in one project's folder",
+    "Start a server for that project",
+    "has no project to answer for",
+];
+
+/// Every problem with `text`, the answer to `what`, saying what only a
+/// session with no project says.
+fn no_project_advice(what: &str, text: &str) -> Vec<String> {
+    NO_PROJECT_ADVICE
+        .iter()
+        .filter(|advice| text.contains(*advice))
+        .map(|advice| format!("{what} says {advice:?}, as if the server had no project:\n{text}"))
+        .collect()
+}
+
+/// `--path` names a project folder, the root of a git checkout, with no index
+/// yet: the session answers for that folder alone. A call without
+/// `projectPath`, or naming the folder itself (as `.` and the empty path do
+/// too), gets the not-indexed answer and its consent sentence, and with
+/// automatic initialization on builds the index; a folder below it and
+/// another project, indexed or not, are refused alike, and nothing is built
+/// for them.
+#[test]
+fn an_unindexed_project_folder_answers_for_itself() {
+    let scratch = Scratch::new("unindexed");
+    let project = scratch.work().join("newproj");
+    write_source(&project, "newmark");
+    let git = project.join(".git");
+    fs::create_dir_all(git.join("objects")).unwrap();
+    fs::create_dir_all(git.join("refs")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    scratch.projects.borrow_mut().push(project.clone());
+    let other = scratch.indexed(&scratch.work().join("other"), "othermark");
+    let plain = plain_folder(&scratch.work().join("plain"));
+    let outside = [
+        text_of(&project.join("src")).to_string(),
+        text_of(&other).to_string(),
+        text_of(&plain).to_string(),
+        "../other".to_string(),
+    ];
+    let says = format!("answers only for {}", project.display());
+    let serve = |auto_init: bool| {
+        let mut command = scratch.command(&project);
+        command
+            .args(["serve", "--mcp", "--no-watch", "--path", text_of(&project)])
+            .env("CODEGRAPH_NO_DAEMON", "1");
+        if auto_init {
+            command
+                .env("CODEGRAPH_MCP_AUTO_INIT", "1")
+                .env("CODEGRAPH_MCP_AUTO_INIT_WAIT_MS", "30000");
+        }
+        command
+    };
+    let mut problems = Vec::new();
+
+    // Automatic initialization off: the not-indexed answers.
+    let mut session = Session::start(serve(false), scratch.log("unindexed"));
+    session.initialize(json!({}));
+    let bare = session.search("newmark", None);
+    let text = result_text(&bare);
+    if is_error(&bare) || !text.contains(ASK_BEFORE_INIT) || text.contains("Pass a `projectPath`") {
+        problems.push(format!(
+            "unindexed: a call without projectPath did not get the not-indexed answer with \
+             its consent sentence:\n{bare}"
+        ));
+    }
+    problems.extend(no_project_advice(
+        "unindexed: a call without projectPath",
+        &text,
+    ));
+    for raw in [text_of(&project), ".", ""] {
+        let result = session.search("newmark", Some(raw));
+        let text = result_text(&result);
+        if !is_error(&result)
+            || !text.starts_with("Error: No indexed project found for projectPath")
+            || !text.contains(ASK_BEFORE_INIT)
+        {
+            problems.push(format!(
+                "unindexed: projectPath {raw:?}, the --path folder, did not get the \
+                 not-indexed answer with its consent sentence:\n{result}"
+            ));
+        }
+        problems.extend(no_project_advice(
+            &format!("unindexed: projectPath {raw:?}"),
+            &text,
+        ));
+    }
+    let replies: Vec<(String, Value)> = outside
+        .iter()
+        .map(|raw| (raw.clone(), session.search("othermark", Some(raw))))
+        .collect();
+    problems.extend(refused_alike("unindexed", &replies, &says));
+    if let Some((raw, result)) = replies.first() {
+        problems.extend(no_project_advice(
+            &format!("unindexed: the refusal of {raw:?}"),
+            &result_text(result),
+        ));
+    }
+    session.close();
+    for folder in [&project, &plain] {
+        if folder.join(".codegraph").exists() {
+            problems.push(format!(
+                "unindexed: an index was made in {} with automatic initialization off",
+                folder.display()
+            ));
+        }
+    }
+
+    // Automatic initialization on: another folder is refused and builds
+    // nothing; the --path folder named as projectPath is built and answered.
+    let mut session = Session::start(serve(true), scratch.log("unindexed-auto"));
+    session.initialize(json!({}));
+    problems.extend(check_refusals(
+        "unindexed, automatic initialization on",
+        &mut session,
+        &outside,
+        &says,
+    ));
+    if plain.join(".codegraph").exists() {
+        problems.push(format!(
+            "unindexed: refusing {} built an index there",
+            plain.display()
+        ));
+    }
+    let built = session.search("newmark", Some(text_of(&project)));
+    if is_error(&built) || !result_text(&built).contains("newmark") {
+        problems.push(format!(
+            "unindexed: projectPath naming the --path folder did not build its index and \
+             answer from it with automatic initialization on:\n{built}\nstderr:\n{}",
+            session.stderr()
+        ));
+    }
+    if !project.join(".codegraph").is_dir() {
+        problems.push(format!(
+            "unindexed: no index was built in {}",
+            project.display()
+        ));
+    }
+    session.close();
+    assert_no_problems(&problems);
+}
+
 /// Positive control: the pinned project answers for itself however a call
 /// names it, and a server without `--path` still reaches another project.
 #[test]
