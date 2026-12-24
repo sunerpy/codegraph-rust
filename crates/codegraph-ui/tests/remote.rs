@@ -14,6 +14,8 @@ use codegraph_ui::{Auth, FrameSource, NetworkPolicy, UiOptions, UiServer};
 use support::{PORT, Project};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// Only the Linux-only cases list allowed hosts.
+#[cfg(target_os = "linux")]
 fn allowed(raws: &[&str]) -> Vec<codegraph_ui::AllowedHost> {
     raws.iter()
         .map(|raw| codegraph_ui::security::parse_allowed_host(raw).unwrap())
