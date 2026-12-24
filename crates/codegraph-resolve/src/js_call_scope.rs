@@ -882,6 +882,45 @@ pub(crate) fn closes_statement_head(file: &JsScopeFile, close: usize) -> bool {
     false
 }
 
+/// The first and last lines (1-based) of each `namespace <name> { … }`
+/// block `file_path` declares: a TypeScript namespace merged with the
+/// function or class of that name, whose members it declares (upstream
+/// #3345's `hasNamespace`).
+pub(crate) fn namespace_lines(
+    file_path: &str,
+    name: &str,
+    context: &dyn ResolutionContext,
+) -> Vec<(i64, i64)> {
+    let (Some(file), Some(facts)) = (
+        scope_file(file_path, context),
+        context.source_facts(file_path),
+    ) else {
+        return Vec::new();
+    };
+    let code = file.code();
+    let line =
+        |offset: usize| i64::try_from(facts.lines().line_of(offset)).map_or(i64::MAX, |l| l + 1);
+    let mut blocks = Vec::new();
+    for (at, keyword) in code.match_indices("namespace") {
+        if !is_whole_name_at(code, at, keyword) {
+            continue;
+        }
+        let rest = &code[at + keyword.len()..];
+        let spaced = rest.trim_start();
+        let name_at = code.len() - spaced.len();
+        if spaced.len() == rest.len() || !is_whole_name_at(code, name_at, name) {
+            continue;
+        }
+        let after = code[name_at + name.len()..].trim_start();
+        if !after.starts_with('{') {
+            continue;
+        }
+        let open = code.len() - after.len();
+        blocks.push((line(open), line(file.block_at(open + 1).end)));
+    }
+    blocks
+}
+
 /// The byte offset of a reference's column in its file.
 pub(crate) fn reference_offset(reference: &RefView, facts: &SourceFacts) -> Option<usize> {
     let index = usize::try_from(reference.line).ok()?.checked_sub(1)?;
@@ -890,28 +929,39 @@ pub(crate) fn reference_offset(reference: &RefView, facts: &SourceFacts) -> Opti
     (offset <= facts.source().len()).then_some(offset)
 }
 
-/// The scopes [`binding_around_reference`] reads: the function the
-/// reference is made from, when it is a function or method holding the
-/// reference's line.
-fn reading_scopes(reference: &RefView, context: &dyn ResolutionContext) -> Vec<Arc<Node>> {
-    context
-        .get_node_by_id_shared(&reference.from_node_id)
-        .filter(|function| {
-            matches!(function.kind, NodeKind::Function | NodeKind::Method)
-                && function.start_line <= reference.line
-                && reference.line <= function.end_line
-        })
+/// The functions and methods of the reference's file that hold it,
+/// innermost first (upstream #3345 `jsBindingAroundReference`'s scopes): by
+/// line, and on the reference's own line by column.
+fn functions_around(reference: &RefView, context: &dyn ResolutionContext) -> Vec<Arc<Node>> {
+    let mut scopes: Vec<Arc<Node>> = context
+        .get_nodes_in_file_shared(&reference.file_path)
         .into_iter()
-        .collect()
+        .filter(|node| {
+            matches!(node.kind, NodeKind::Function | NodeKind::Method)
+                && (node.start_line < reference.line
+                    || (node.start_line == reference.line && node.start_column <= reference.column))
+                && (node.end_line > reference.line
+                    || (node.end_line == reference.line && node.end_column >= reference.column))
+        })
+        .collect();
+    scopes.sort_by(|a, b| {
+        (a.end_line - a.start_line)
+            .cmp(&(b.end_line - b.start_line))
+            .then(b.start_line.cmp(&a.start_line))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    scopes
 }
 
 /// Whether a binding of `name` that shadows ([`Site::shadows`]) holds at the
-/// reference, written before it in the function it is made from (upstream
-/// #2732 `jsBindingEnclosesReference`): a parameter or a lone arrow
-/// parameter whose body is still open there, or a declaration whose block
-/// or `for` statement is. A function holding `target`, the declaration an
-/// import resolved to, binds that. A function more than 100,000 bytes long
-/// before the reference is not read again, and keeps the import.
+/// reference, written before it in the function the reference sits in or in
+/// one around that one, read innermost first (upstream #2732
+/// `jsBindingEnclosesReference`, #3345 `jsBindingAroundReference`): a
+/// parameter or a lone arrow parameter whose body is still open there, or a
+/// declaration whose block or `for` statement is. A function holding
+/// `target`, the declaration an import resolved to, ends the walk: what it
+/// binds is that. A function more than 100,000 bytes long before the
+/// reference is not read again, and keeps the import.
 pub(crate) fn binding_around_reference(
     name: &str,
     reference: &RefView,
@@ -934,7 +984,7 @@ pub(crate) fn binding_around_reference(
     {
         return false;
     }
-    for function in reading_scopes(reference, context) {
+    for function in functions_around(reference, context) {
         if target.is_some_and(|target| {
             target.file_path == reference.file_path
                 && function.start_line <= target.start_line

@@ -3005,8 +3005,15 @@ impl ReferenceResolver {
                     None,
                 );
             }
+            // A local of the name in scope is the value handed on, which
+            // `match_function_ref` finds (upstream #3345).
             if let Some(via_import) =
                 self.gate_language(resolve_via_import(reference, context), reference, context)
+                && !crate::name_matcher::is_import_shadowed_by_js_binding(
+                    &via_import,
+                    reference,
+                    context,
+                )
             {
                 if let Some(target) = context.get_node_by_id_shared(&via_import.target_node_id) {
                     if matches!(target.kind, NodeKind::Function | NodeKind::Method)
@@ -3174,17 +3181,29 @@ impl ReferenceResolver {
         // Strategy 2: import-based resolution (index.ts:704-708).
         // `self.get_ip()` is a method call on the instance even when the file
         // also imports a function named `get_ip`: the import never names it
-        // (upstream #2290).
-        let python_self_call = reference.language == Language::Python
-            && reference.reference_kind == EdgeKind::Calls
+        // (upstream #2290). Nor does TS/JS's `this.findAll()` name the file's
+        // `import { findAll }` (upstream #3345).
+        let self_call = reference.reference_kind == EdgeKind::Calls
+            && (reference.language == Language::Python
+                || crate::name_matcher::is_js_family(reference.language))
             && context
                 .get_import_mappings(&reference.file_path, reference.language)
                 .iter()
                 .any(|mapping| mapping.local_name == reference.reference_name)
-            && crate::python_values::is_python_self_call(reference, context);
-        if !python_self_call
+            && (crate::python_values::is_python_self_call(reference, context)
+                || crate::name_matcher::is_js_this_call(reference, context));
+        // A name the calling code binds where the reference is written (a
+        // parameter, a local, a nested function, in the calling function or
+        // one around it) is that binding, which the name match below finds,
+        // and so is the receiver of `stream.onAbort()` (upstream #3345).
+        if !self_call
             && let Some(import_result) =
                 self.gate_language(resolve_via_import(reference, context), reference, context)
+            && !crate::name_matcher::is_import_shadowed_by_js_binding(
+                &import_result,
+                reference,
+                context,
+            )
         {
             if import_result.confidence >= 0.9 {
                 return (Some(import_result), None);

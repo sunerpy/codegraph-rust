@@ -2957,8 +2957,10 @@ fn is_imported_module_receiver(
 }
 
 /// Is the root of a member call's receiver (`CameraManager` in
-/// `CameraManager.x`) one of the file's imports (upstream #2134
-/// `isImportBinding`)?
+/// `CameraManager.x`) one of the file's imports where the call is written
+/// (upstream #2134 `isImportBinding`)? A JS/TS parameter or local of that
+/// name in scope there is the receiver instead: hono's `stream(c, async
+/// (stream) => { stream.write(…) })` (upstream #3345).
 pub(crate) fn is_import_binding(
     receiver: &str,
     reference: &RefView,
@@ -2966,6 +2968,49 @@ pub(crate) fn is_import_binding(
 ) -> bool {
     let root = receiver.split('.').next().unwrap_or(receiver);
     import_binding_named(root, reference, context).is_some()
+        && !(is_js_family(reference.language)
+            && is_simple_js_identifier(root)
+            && is_locally_bound_js_name(root, &reference.file_path, context)
+            && crate::js_call_scope::binding_around_reference(root, reference, context, None))
+}
+
+/// Is a member call's receiver a plain name the file imports by name from a
+/// project module, bound to a FUNCTION there, where the call is written
+/// (upstream #3345 `isImportedFunctionReceiver`)? A member of a function
+/// object is no method of any class: `(stream as any).onAbort()` is no
+/// `StreamApi.onAbort`, whatever the one `onAbort` is. The import resolver
+/// links `fn.call(…)` and `fn.apply(…)`.
+fn is_imported_function_receiver(
+    receiver: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    if !is_simple_js_identifier(receiver) || !is_import_binding(receiver, reference, context) {
+        return false;
+    }
+    let Some(binding) = import_binding_named(receiver, reference, context) else {
+        return false;
+    };
+    if binding.is_namespace
+        || binding.is_default
+        || crate::import_resolver::is_out_of_repo_import(
+            &binding.source,
+            &reference.file_path,
+            reference.language,
+            context,
+        )
+    {
+        return false;
+    }
+    let bound = RefView {
+        reference_name: receiver.to_string(),
+        ..reference.clone()
+    };
+    crate::import_resolver::resolve_via_import(&bound, context).is_some_and(|result| {
+        context
+            .get_node_by_id_shared(&result.target_node_id)
+            .is_some_and(|target| target.kind == NodeKind::Function)
+    })
 }
 
 /// A method a Vue Options API component declares for itself:
@@ -9123,13 +9168,15 @@ pub fn match_method_call(
 
     // A receiver the file imports is past guessing. A namespace import is the
     // module object, whose members are its exports, never some class's method;
-    // a binding from a package outside the repository names nothing in it. The
-    // import resolver placed what it could, and a method picked by name alone
-    // is wrong (upstream #2120: zod's `z.string()` bound a test helper's
-    // `string` getter).
+    // a binding from a package outside the repository names nothing in it,
+    // and a function imported by name is a function object (upstream #3345).
+    // The import resolver placed what it could, and a method picked by name
+    // alone is wrong (upstream #2120: zod's `z.string()` bound a test
+    // helper's `string` getter).
     if reference.reference_kind == EdgeKind::Calls
         && is_js_family(reference.language)
-        && is_imported_module_receiver(&object_or_class, reference, context)
+        && (is_imported_module_receiver(&object_or_class, reference, context)
+            || is_imported_function_receiver(&object_or_class, reference, context))
     {
         return None;
     }
@@ -11073,12 +11120,16 @@ pub fn veto_js_local_shadow(
 }
 
 /// Whether an import-resolved `result` is the file's import of the
-/// reference's name while the calling JS/TS function binds that name itself
-/// in a scope that holds at the reference (upstream #2732
+/// reference's name while the calling code binds that name itself in a
+/// scope that holds at the reference (upstream #2732, #3345
 /// `isImportShadowedByJsBinding`): bitwarden's `pick(…, isAvailable: (f:
 /// string) => boolean)` calling `isAvailable(f)` means its parameter, not
-/// the file's `import { isAvailable } from './sdk'`. The import resolver
-/// answers before [`veto_js_local_shadow`]'s check, which reads the whole
+/// the file's `import { isAvailable } from './sdk'`, and so does a local or
+/// a nested function in a function around the call. A member call,
+/// `stream.onAbort()`, is answered through the import of its receiver,
+/// which is read where the call is written as a bare name is: a callback
+/// parameter named `stream` is the receiver. The import resolver answers
+/// before [`veto_js_local_shadow`]'s check, which reads the whole
 /// function's text: too coarse for an import, whose link is usually right.
 /// A parameter or a local is a value, which hides no interface or type
 /// alias (`let coords: Bounds`).
@@ -11087,18 +11138,30 @@ pub(crate) fn is_import_shadowed_by_js_binding(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> bool {
-    let name = reference.reference_name.as_str();
     if result.resolved_by != ResolvedBy::Import
         || !is_js_family(reference.language)
         || !is_js_local_ref_kind(reference.reference_kind)
-        || !is_simple_js_identifier(name)
     {
+        return false;
+    }
+    let mut segments = reference.reference_name.split('.');
+    let name = segments.next().unwrap_or_default();
+    if !is_simple_js_identifier(name) || !segments.all(is_simple_js_identifier) {
+        return false;
+    }
+    let member = name.len() < reference.reference_name.len();
+    if member && reference.reference_kind != EdgeKind::Calls {
         return false;
     }
     let Some(target) = context.get_node_by_id_shared(&result.target_node_id) else {
         return false;
     };
-    if target.name != name || matches!(target.kind, NodeKind::Interface | NodeKind::TypeAlias) {
+    if (!member && target.name != name)
+        || matches!(target.kind, NodeKind::Interface | NodeKind::TypeAlias)
+    {
+        return false;
+    }
+    if member && import_binding_named(name, reference, context).is_none() {
         return false;
     }
     // A JSX tag is [`crate::jsx_tags::gate_jsx_local_tag`]'s to judge.
@@ -11110,12 +11173,25 @@ pub(crate) fn is_import_shadowed_by_js_binding(
     if !is_locally_bound_js_name(name, &reference.file_path, context) {
         return false;
     }
-    if reference.reference_kind == EdgeKind::Calls
+    if !member
+        && reference.reference_kind == EdgeKind::Calls
         && bare_call_receiver(reference, context).is_some()
     {
         return false;
     }
     crate::js_call_scope::binding_around_reference(name, reference, context, Some(&target))
+}
+
+/// Whether a JS/TS call recorded by its bare name was written on the
+/// instance, `this.findAll(q)` or `super.findAll(q)` (upstream #3345
+/// `isJsThisCall`): the extractor drops the `this.`, so the file's `import
+/// { findAll }` would otherwise claim the method call.
+pub(crate) fn is_js_this_call(reference: &RefView, context: &dyn ResolutionContext) -> bool {
+    is_js_family(reference.language)
+        && matches!(
+            bare_call_receiver(reference, context),
+            Some(BareCallReceiver::OwnObject)
+        )
 }
 
 /// Whether `node` lies outside the function that binds the reference's name

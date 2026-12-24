@@ -2464,6 +2464,33 @@ pub fn resolve_via_import(
                             return Some(instance_member);
                         }
                     }
+                    // Nor is a member of a FUNCTION imported by name a call
+                    // of the function: `stream.onAbort()` after `import {
+                    // stream } from './streaming'` reads a property of the
+                    // function object (upstream #3345), which a namespace
+                    // merged with the function may declare. `fn.call(…)` and
+                    // `fn.apply(…)` run it, and `fn.bind(…)` hands it on.
+                    if !imp.is_namespace
+                        && !imp.is_default
+                        && target_node.kind == NodeKind::Function
+                        && is_esm_import_language(reference.language)
+                        && let Some(member) = reference
+                            .reference_name
+                            .strip_prefix(imp.local_name.as_str())
+                            .and_then(|rest| rest.strip_prefix('.'))
+                        && !matches!(member, "call" | "apply" | "bind")
+                    {
+                        if let Some(merged) = merged_namespace_member(&target_node, member, context)
+                        {
+                            return Some(ResolvedRef::new(
+                                reference.clone(),
+                                merged.id.clone(),
+                                0.9,
+                                ResolvedBy::Import,
+                            ));
+                        }
+                        continue;
+                    }
                     let member_access = !imp.is_namespace
                         && reference
                             .reference_name
@@ -2500,6 +2527,47 @@ pub fn resolve_via_import(
     }
 
     None
+}
+
+/// The member `member` of a namespace merged with `function`, declared in
+/// the function's file: `function f() {}` beside `namespace f { export
+/// function a() {} }` (upstream #3345's `typeMemberIn`), read from the
+/// namespace blocks of the file's text, since a namespace's members are
+/// indexed under their own names. A deeper path (`f.a.b`) names none.
+fn merged_namespace_member(
+    function: &Node,
+    member: &str,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    if member.contains('.') {
+        return None;
+    }
+    let blocks =
+        crate::js_call_scope::namespace_lines(&function.file_path, &function.name, context);
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut members: Vec<Arc<Node>> = context
+        .get_nodes_in_file_shared(&function.file_path)
+        .into_iter()
+        .filter(|node| {
+            node.name == member
+                && node.id != function.id
+                && !matches!(
+                    node.kind,
+                    NodeKind::File | NodeKind::Import | NodeKind::Export
+                )
+                && blocks
+                    .iter()
+                    .any(|(start, end)| *start < node.start_line && node.start_line <= *end)
+        })
+        .collect();
+    members.sort_by(|a, b| {
+        a.start_line
+            .cmp(&b.start_line)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    members.into_iter().next()
 }
 
 /// Resolve a whole-MODULE import to its file (`resolveModuleImportToFile`,
