@@ -2,7 +2,8 @@
 //! configures for git: in a repository whose `core.fsmonitor` names a hook
 //! that writes a marker file, `init`, `status` and `init --local-only` (which
 //! asks git whether it tracks the index folder's `.gitignore`) all leave the
-//! marker unwritten, while plain git writes it.
+//! marker unwritten, while plain git writes it. The same holds for a clean
+//! filter that a `.gitattributes` git still reads from its index marks.
 //!
 //! Every `codegraph` and `git` here runs with a private `HOME`, no system or
 //! global git configuration, and `codegraph` with registries of its own, no
@@ -12,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static NEXT_FIXTURE: AtomicU32 = AtomicU32::new(0);
 
@@ -252,4 +253,110 @@ fn init_status_and_local_only_never_run_a_repository_fsmonitor_hook() {
         "git said the default is untracked: {}",
         describe(&local_only)
     );
+}
+
+/// Move a file's modification time a day ahead, so its stat no longer matches
+/// git's index and `git status` compares its content, through its filter.
+fn touch_future(path: &Path) {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(SystemTime::now() + Duration::from_secs(86_400)))
+        .unwrap_or_else(|error| panic!("touch {}: {error}", path.display()));
+}
+
+/// A `.gitattributes` that is gone from the work tree but still in git's
+/// index applies all the same: `git status` reads the index copy and runs
+/// the clean filter it names. A project in a subfolder of the work tree
+/// cannot list one in a folder above it with a pathspec rooted at the
+/// project, so such a file there is asked about by its own path. In each
+/// case plain `git status` in the project runs the filter; `init` and
+/// `status` never do.
+#[test]
+fn init_and_status_never_run_a_clean_filter_an_index_only_attributes_file_marks() {
+    let test = "init_and_status_never_run_a_clean_filter_an_index_only_attributes_file_marks";
+    if !git_runs(test) {
+        return;
+    }
+    // (case, the `.gitattributes`, the project folder), relative to the work
+    // tree; the project holds `src/a.ts`.
+    let cases = [
+        (
+            "in the work-tree root above the project",
+            ".gitattributes",
+            "app",
+        ),
+        (
+            "in a folder above the project",
+            "app/.gitattributes",
+            "app/web",
+        ),
+        (
+            "in a folder of the project",
+            "app/src/.gitattributes",
+            "app",
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (case, attributes, folder) in cases {
+        let fixture = Fixture::new();
+        let project = fixture.project.join(folder);
+        let source = project.join("src").join("a.ts");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "export const a = 1;\n").unwrap();
+        let attributes = fixture.project.join(attributes);
+        fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+        fs::write(&attributes, "* filter=evil\n").unwrap();
+        // Byte- and case-exact on every runner (git sets `core.ignorecase`
+        // on Windows and macOS), so only the attributes are a risk.
+        for (key, value) in [
+            ("core.autocrlf", "false"),
+            ("core.ignorecase", "false"),
+            ("core.precomposeunicode", "false"),
+        ] {
+            fixture.git(&["config", key, value]);
+        }
+        fixture.git(&["add", "-A"]);
+        fixture.git(&["commit", "-q", "-m", "attributes"]);
+        fs::remove_file(&attributes).unwrap();
+        let clean = format!("echo hit >> '{}'; cat", shell_path(&fixture.marker));
+        fixture.git(&["config", "filter.evil.clean", &clean]);
+        touch_future(&source);
+
+        // Without optional locks, as CodeGraph runs it: a plain `git status`
+        // would refresh the index and leave nothing to compare.
+        let _ = fixture
+            .plain_git()
+            .current_dir(&project)
+            .args(["--no-optional-locks", "status", "--porcelain"])
+            .output();
+        if !fixture.hit() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "[{test}] CI must run this case: plain `git status` ran no clean filter ({case})"
+            );
+            eprintln!("[{test}] skipped ({case}): plain `git status` ran no clean filter");
+            continue;
+        }
+        fs::remove_file(&fixture.marker).unwrap();
+
+        let project_arg = project.to_str().expect("a UTF-8 temp path");
+        let init = fixture.codegraph(&["init", "-y", project_arg]);
+        assert_eq!(init.status.code(), Some(0), "{case}: {}", describe(&init));
+        if fixture.hit() {
+            failures.push(format!("{case}: init ran the clean filter"));
+            fs::remove_file(&fixture.marker).unwrap();
+        }
+        let status = fixture.codegraph(&["status", project_arg]);
+        assert_eq!(
+            status.status.code(),
+            Some(0),
+            "{case}: {}",
+            describe(&status)
+        );
+        if fixture.hit() {
+            failures.push(format!("{case}: status ran the clean filter"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
