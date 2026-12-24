@@ -52,13 +52,27 @@ fn command(args: &[&str], viewer: bool) -> Command {
 
 /// Run to completion: (exit code, stdout + stderr).
 fn run(args: &[&str], viewer: bool) -> (i32, String) {
-    let output = command(args, viewer).output().expect("run codegraph");
+    run_with(args, viewer, &[])
+}
+
+/// [`run`] with extra environment.
+fn run_with(args: &[&str], viewer: bool, env: &[(&str, &str)]) -> (i32, String) {
+    let mut command = command(args, viewer);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().expect("run codegraph");
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     (output.status.code().unwrap_or(-1), text)
 }
 
 fn indexed_project(label: &str) -> TestDir {
+    indexed_project_with(label, &[])
+}
+
+/// [`indexed_project`], indexed with extra environment.
+fn indexed_project_with(label: &str, env: &[(&str, &str)]) -> TestDir {
     let dir = TestDir::new(label);
     std::fs::create_dir_all(dir.path.join("src")).unwrap();
     std::fs::write(
@@ -66,7 +80,7 @@ fn indexed_project(label: &str) -> TestDir {
         "export function parseToken(t: string){ return t.trim(); }\n",
     )
     .unwrap();
-    let (code, output) = run(&["init", dir.path.to_str().unwrap()], false);
+    let (code, output) = run_with(&["init", dir.path.to_str().unwrap()], false, env);
     assert_eq!(code, 0, "init: {output}");
     dir
 }
@@ -75,6 +89,8 @@ fn indexed_project(label: &str) -> TestDir {
 struct Viewer {
     child: Child,
     port: u16,
+    /// The token the first printed URL carries, when it carries one.
+    token: Option<String>,
     lines: mpsc::Receiver<String>,
     output: String,
 }
@@ -105,6 +121,7 @@ impl Viewer {
         let mut viewer = Self {
             child,
             port: 0,
+            token: None,
             lines,
             output: String::new(),
         };
@@ -115,11 +132,9 @@ impl Viewer {
                 Ok(line) => {
                     viewer.output.push_str(&line);
                     viewer.output.push('\n');
-                    if let Some(at) = line.find("http://127.0.0.1:") {
-                        let rest = &line[at + "http://127.0.0.1:".len()..];
-                        let digits: String =
-                            rest.chars().take_while(char::is_ascii_digit).collect();
-                        viewer.port = digits.parse().unwrap();
+                    if let Some(port) = printed_port(&line) {
+                        viewer.port = port;
+                        viewer.token = printed_token(&line);
                         break;
                     }
                 }
@@ -157,6 +172,125 @@ impl Drop for Viewer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// The port of the first `http://` URL on a printed line, when it names one:
+/// `http://127.0.0.1:4747`, `http://[::1]:4747/?token=…` or
+/// `http://viewer.test:4747/`.
+fn printed_port(line: &str) -> Option<u16> {
+    let at = line.find("http://")?;
+    let rest = &line[at + "http://".len()..];
+    let authority = rest
+        .split(|c: char| c == '/' || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    let after_host = match authority.strip_prefix('[') {
+        Some(bracketed) => &bracketed[bracketed.find(']')? + 1..],
+        None => &authority[authority.find(':')?..],
+    };
+    after_host.strip_prefix(':')?.parse().ok()
+}
+
+/// The `?token=` a printed URL carries.
+fn printed_token(line: &str) -> Option<String> {
+    let at = line.find("?token=")?;
+    let token: String = line[at + "?token=".len()..]
+        .chars()
+        .take_while(char::is_ascii_hexdigit)
+        .collect();
+    (!token.is_empty()).then_some(token)
+}
+
+/// One HTTP/1.1 answer, as read off the socket.
+struct Answer {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+impl Answer {
+    /// The first header called `name`, compared without case.
+    fn header(&self, name: &str) -> Option<String> {
+        self.head.lines().skip(1).find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    }
+}
+
+/// One HTTP/1.1 request to the viewer on `port`. `Host` defaults to
+/// `127.0.0.1:<port>` unless `headers` names one.
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Answer {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut head = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+    {
+        head.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+    }
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    let body = body.unwrap_or("");
+    if !body.is_empty() {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .map(|(h, b)| (h.to_string(), b.to_string()))
+        .unwrap_or((response.clone(), String::new()));
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Answer { status, head, body }
+}
+
+/// Registry directories of a test's own, so nothing it starts can list or
+/// touch the user's servers.
+struct Isolated {
+    _dir: TestDir,
+    http: String,
+    mcp: String,
+}
+
+impl Isolated {
+    fn new(label: &str) -> Self {
+        let dir = TestDir::new(&format!("{label}-registry"));
+        Self {
+            http: dir.path.join("http").display().to_string(),
+            mcp: dir.path.join("mcp").display().to_string(),
+            _dir: dir,
+        }
+    }
+
+    /// The registry variables, then `extra`.
+    fn env<'a>(&'a self, extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+        let mut env = vec![
+            ("CODEGRAPH_HTTP_REGISTRY_DIR", self.http.as_str()),
+            ("CODEGRAPH_MCP_REGISTRY_DIR", self.mcp.as_str()),
+        ];
+        env.extend_from_slice(extra);
+        env
     }
 }
 
@@ -556,4 +690,440 @@ fn shuts_down_cleanly_on_sigterm() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(status.success(), "{status:?}");
+}
+
+/* ------------------------------------------------- serving other machines -- */
+
+/// The banner lines `codegraph ui` prints to stdout, with the port it took
+/// replaced, so two runs can be compared.
+fn banner(viewer: &Viewer) -> Vec<String> {
+    viewer
+        .output
+        .lines()
+        .filter(|line| line.starts_with("  ") || *line == "CodeGraph viewer")
+        .map(|line| line.replace(&viewer.port.to_string(), "<port>"))
+        .collect()
+}
+
+/// A wildcard address with no `--allowed-host` is refused before anything
+/// binds: every Host a client could send would be one nobody named.
+#[test]
+fn refuses_to_listen_on_every_interface_without_an_allowed_host() {
+    let isolated = Isolated::new("wildcard");
+    let project = indexed_project_with("wildcard", &isolated.env(&[]));
+    let root = project.path.to_str().unwrap();
+    for host in ["0.0.0.0", "::"] {
+        let (code, output) = run_with(
+            &["ui", "--no-open", "--port", "0", "--host", host, root],
+            true,
+            &isolated.env(&[]),
+        );
+        assert_eq!(code, 1, "--host {host}: {output}");
+        assert!(
+            output.contains(&format!(
+                "✗ --host {host} listens on every interface; name the host names clients use with \
+                 --allowed-host (for example --allowed-host viewer.example or --allowed-host \
+                 192.0.2.10:4747)."
+            )),
+            "--host {host}: {output}"
+        );
+        assert!(!output.contains("CodeGraph viewer"), "{output}");
+    }
+}
+
+/// Each new flag refuses what it cannot read with one plain sentence, and a
+/// frame source that could smuggle in another CSP directive is one of them.
+#[test]
+fn refuses_flags_it_cannot_read_with_a_plain_message() {
+    let isolated = Isolated::new("flags");
+    let project = indexed_project_with("flags", &isolated.env(&[]));
+    let root = project.path.to_str().unwrap();
+    let takes_frame =
+        "--frame-ancestors takes 'self', 'none', or an http(s) origin such as https://portal.example";
+    for (flags, expected) in [
+        (
+            &["--host", "example.com"][..],
+            "✗ --host must be an IP address such as 127.0.0.1, 0.0.0.0 or ::1, or localhost \
+             (got \"example.com\")."
+                .to_string(),
+        ),
+        (
+            &["--allowed-host", "http://viewer.test"],
+            "✗ --allowed-host takes a host name or IP address with an optional :port, without a \
+             scheme or path (got \"http://viewer.test\")."
+                .to_string(),
+        ),
+        (
+            &["--frame-ancestors", "*"],
+            format!("✗ {takes_frame} (got \"*\")."),
+        ),
+        (
+            &["--frame-ancestors", "https://portal.example; script-src *"],
+            format!("✗ {takes_frame} (got \"https://portal.example; script-src *\")."),
+        ),
+        (
+            &["--frame-ancestors", "'none'", "--frame-ancestors", "'self'"],
+            "✗ --frame-ancestors 'none' cannot be combined with other sources.".to_string(),
+        ),
+    ] {
+        let args = [&["ui", "--no-open", "--port", "0"][..], flags, &[root]].concat();
+        let (code, output) = run_with(&args, true, &isolated.env(&[]));
+        assert_eq!(code, 1, "{flags:?}: {output}");
+        assert!(output.contains(&expected), "{flags:?}: {output}");
+        assert!(!output.contains("panicked"), "{output}");
+        assert!(!output.contains("CodeGraph viewer"), "{output}");
+    }
+}
+
+/// `--auth none` is taken at its word on loopback too: no token, a warning
+/// on every start, and no writes.
+#[test]
+fn auth_none_on_loopback_warns_and_refuses_writes() {
+    let isolated = Isolated::new("auth-none");
+    let project = indexed_project_with("auth-none", &isolated.env(&[]));
+    let root = project.path.to_str().unwrap();
+    let mut viewer = Viewer::start(
+        &["--no-open", "--port", "0", "--auth", "none", root],
+        &isolated.env(&[]),
+    );
+    let canonical = Path::new(root).canonicalize().unwrap();
+    let warning = format!(
+        "warning: --auth none serves {} on 127.0.0.1:{} without a token, to anyone who can reach \
+         that address; the viewer is read-only.",
+        canonical.display(),
+        viewer.port
+    );
+    assert!(
+        viewer.read_until("Press Ctrl+C to stop", Duration::from_secs(10))
+            && viewer.read_until(&warning, Duration::from_secs(10)),
+        "{}",
+        viewer.output
+    );
+    assert!(viewer.token.is_none(), "{}", viewer.output);
+    assert!(
+        viewer
+            .output
+            .contains("  Access   this machine only — read-only, nothing leaves your computer"),
+        "{}",
+        viewer.output
+    );
+    assert_eq!(get(viewer.port, "/", None).0, 200);
+    let save = request(
+        viewer.port,
+        "POST",
+        "/api/trails",
+        &[
+            ("x-codegraph-ui", "1"),
+            ("content-type", "application/json"),
+        ],
+        Some(r#"{"name":"nope","hops":[{"dir":"start","id":"x"}]}"#),
+    );
+    assert_eq!(save.status, 403, "{}", save.body);
+    assert!(save.body.contains(r#""code":"refused""#), "{}", save.body);
+    assert!(save.body.contains("--auth none"), "{}", save.body);
+    viewer.stop();
+}
+
+/// An `--allowed-host` on loopback is a reverse proxy's shape: the viewer
+/// wants its token, though it listens on this machine only.
+#[test]
+fn an_allowed_host_on_loopback_needs_the_token() {
+    let isolated = Isolated::new("allowed-loopback");
+    let project = indexed_project_with("allowed-loopback", &isolated.env(&[]));
+    let root = project.path.to_str().unwrap();
+    let mut viewer = Viewer::start(
+        &[
+            "--no-open",
+            "--port",
+            "0",
+            "--allowed-host",
+            "viewer.test",
+            root,
+        ],
+        &isolated.env(&[]),
+    );
+    assert!(
+        viewer.read_until("Press Ctrl+C to stop", Duration::from_secs(10)),
+        "{}",
+        viewer.output
+    );
+    let port = viewer.port;
+    let token = viewer.token.clone().expect("the URL carries a token");
+    assert_eq!(token.len(), 64, "{token}");
+    for line in [
+        format!("  URL      http://127.0.0.1:{port}/?token={token}"),
+        format!("           http://viewer.test:{port}/?token={token}"),
+        "  Access   listens on this machine only; requests need its token".to_string(),
+    ] {
+        assert!(viewer.output.contains(&line), "{line} in {}", viewer.output);
+    }
+    let refused = request(port, "GET", "/", &[], None);
+    assert_eq!(refused.status, 401, "{}", refused.body);
+    assert_eq!(refused.header("www-authenticate").as_deref(), Some("Bearer"));
+    assert!(
+        refused.body.contains("this viewer needs its token"),
+        "{}",
+        refused.body
+    );
+    let exchanged = request(port, "GET", &format!("/?token={token}"), &[], None);
+    assert_eq!(exchanged.status, 303, "{}", exchanged.head);
+    assert_eq!(exchanged.header("location").as_deref(), Some("./"));
+    assert_eq!(
+        exchanged.header("set-cookie"),
+        Some(format!(
+            "codegraph-ui-{port}={token}; HttpOnly; SameSite=Lax"
+        ))
+    );
+    let cookie = format!("codegraph-ui-{port}={token}");
+    let page = request(port, "GET", "/", &[("cookie", &cookie)], None);
+    assert_eq!(page.status, 200, "{}", page.head);
+    assert!(page.body.contains(r#"<div id="app">"#));
+    let bearer = format!("Bearer {token}");
+    let stats = request(
+        port,
+        "GET",
+        "/api/stats",
+        &[("authorization", &bearer)],
+        None,
+    );
+    assert_eq!(stats.status, 200, "{}", stats.body);
+    viewer.stop();
+}
+
+/// A frame source other than `'none'` wants the token too; `'none'` alone is
+/// the default and changes nothing at all.
+#[test]
+fn a_frame_source_other_than_none_needs_the_token_and_none_alone_changes_nothing() {
+    let isolated = Isolated::new("frames");
+    let project = indexed_project_with("frames", &isolated.env(&[]));
+    let root = project.path.to_str().unwrap();
+
+    let mut framed = Viewer::start(
+        &[
+            "--no-open",
+            "--port",
+            "0",
+            "--frame-ancestors",
+            "'self'",
+            root,
+        ],
+        &isolated.env(&[]),
+    );
+    assert!(
+        framed.read_until("Press Ctrl+C to stop", Duration::from_secs(10)),
+        "{}",
+        framed.output
+    );
+    let token = framed.token.clone().expect("the URL carries a token");
+    assert_eq!(request(framed.port, "GET", "/", &[], None).status, 401);
+    let bearer = format!("Bearer {token}");
+    let page = request(framed.port, "GET", "/", &[("authorization", &bearer)], None);
+    assert_eq!(page.status, 200, "{}", page.head);
+    assert_eq!(page.header("x-frame-options").as_deref(), Some("SAMEORIGIN"));
+    assert!(
+        page.header("content-security-policy")
+            .unwrap()
+            .ends_with("frame-ancestors 'self'"),
+        "{}",
+        page.head
+    );
+    framed.stop();
+
+    let mut plain = Viewer::start(&["--no-open", "--port", "0", root], &isolated.env(&[]));
+    let mut none = Viewer::start(
+        &[
+            "--no-open",
+            "--port",
+            "0",
+            "--frame-ancestors",
+            "'none'",
+            root,
+        ],
+        &isolated.env(&[]),
+    );
+    for viewer in [&mut plain, &mut none] {
+        assert!(
+            viewer.read_until("Press Ctrl+C to stop", Duration::from_secs(10)),
+            "{}",
+            viewer.output
+        );
+    }
+    assert!(none.token.is_none(), "{}", none.output);
+    assert_eq!(banner(&none), banner(&plain));
+    let page = request(none.port, "GET", "/", &[], None);
+    assert_eq!(page.status, 200, "{}", page.head);
+    assert_eq!(page.header("x-frame-options").as_deref(), Some("DENY"));
+    plain.stop();
+    none.stop();
+}
+
+/// The browser's command line is readable by other users of this machine, so
+/// a token URL is opened only when `--open` asks for it.
+#[test]
+fn a_token_viewer_opens_the_browser_only_with_open() {
+    let isolated = Isolated::new("token-open");
+    let project = indexed_project_with("token-open", &isolated.env(&[]));
+    let root = project.path.to_str().unwrap();
+
+    let tools = TestDir::new("opener-token-a");
+    let (script, marker) = opener(&tools);
+    let mut quiet = Viewer::start(
+        &["--port", "0", "--allowed-host", "viewer.test", root],
+        &isolated.env(&[("CODEGRAPH_BROWSER", script.to_str().unwrap())]),
+    );
+    assert!(
+        quiet.read_until("Press Ctrl+C to stop", Duration::from_secs(10)),
+        "{}",
+        quiet.output
+    );
+    assert!(quiet.token.is_some(), "{}", quiet.output);
+    assert!(wait_for_file(&marker, Duration::from_millis(1500)).is_none());
+    assert!(
+        quiet.output.contains("Open that URL in a browser"),
+        "{}",
+        quiet.output
+    );
+    quiet.stop();
+
+    let tools = TestDir::new("opener-token-b");
+    let (script, marker) = opener(&tools);
+    let mut opened = Viewer::start(
+        &["--port", "0", "--open", "--allowed-host", "viewer.test", root],
+        &isolated.env(&[("CODEGRAPH_BROWSER", script.to_str().unwrap())]),
+    );
+    let url = wait_for_file(&marker, Duration::from_secs(10)).expect("the opener ran");
+    let token = opened.token.clone().expect("the URL carries a token");
+    assert!(
+        url.trim()
+            .contains(&format!("http://127.0.0.1:{}/?token={token}", opened.port)),
+        "{url}"
+    );
+    assert!(
+        opened.read_until("Opening your browser", Duration::from_secs(10)),
+        "{}",
+        opened.output
+    );
+    opened.stop();
+}
+
+/// Every interface, behind the token: the allowed host is answered, any
+/// other is not, and the URL printed is the allowed host's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wildcard_viewer_wants_the_token_on_its_allowed_host() {
+    let isolated = Isolated::new("wildcard-token");
+    let project = indexed_project_with("wildcard-token", &isolated.env(&[]));
+    let root = project.path.to_str().unwrap();
+    let mut viewer = Viewer::start(
+        &[
+            "--no-open",
+            "--port",
+            "0",
+            "--host",
+            "0.0.0.0",
+            "--allowed-host",
+            "viewer.test",
+            root,
+        ],
+        &isolated.env(&[]),
+    );
+    assert!(
+        viewer.read_until("Press Ctrl+C to stop", Duration::from_secs(10)),
+        "{}",
+        viewer.output
+    );
+    let port = viewer.port;
+    let token = viewer.token.clone().expect("the URL carries a token");
+    assert!(
+        viewer.output.contains(&format!(
+            "  URL      http://viewer.test:{port}/?token={token}"
+        )),
+        "{}",
+        viewer.output
+    );
+    assert!(!viewer.output.contains("0.0.0.0:"), "{}", viewer.output);
+    assert!(
+        viewer
+            .output
+            .contains("  Access   other machines can reach this viewer; requests need its token"),
+        "{}",
+        viewer.output
+    );
+    let host = format!("viewer.test:{port}");
+    let bearer = format!("Bearer {token}");
+    assert_eq!(
+        request(port, "GET", "/", &[("host", &host)], None).status,
+        401
+    );
+    assert_eq!(
+        request(
+            port,
+            "GET",
+            "/",
+            &[("host", &host), ("authorization", &bearer)],
+            None
+        )
+        .status,
+        200
+    );
+    let other = request(
+        port,
+        "GET",
+        "/",
+        &[("host", "other.test"), ("authorization", &bearer)],
+        None,
+    );
+    assert_eq!(other.status, 403, "{}", other.body);
+    assert!(!other.body.contains("viewer.test"), "{}", other.body);
+    viewer.stop();
+}
+
+/// `--auth none` on every interface: the warning names the address, and the
+/// viewer answers its allowed host without a token, read-only.
+#[cfg(target_os = "linux")]
+#[test]
+fn auth_none_on_every_interface_warns() {
+    let isolated = Isolated::new("wildcard-none");
+    let project = indexed_project_with("wildcard-none", &isolated.env(&[]));
+    let root = project.path.to_str().unwrap();
+    let mut viewer = Viewer::start(
+        &[
+            "--no-open",
+            "--port",
+            "0",
+            "--host",
+            "0.0.0.0",
+            "--allowed-host",
+            "viewer.test",
+            "--auth",
+            "none",
+            root,
+        ],
+        &isolated.env(&[]),
+    );
+    let port = viewer.port;
+    let canonical = Path::new(root).canonicalize().unwrap();
+    let warning = format!(
+        "warning: --auth none serves {} on 0.0.0.0:{port} without a token, to anyone who can \
+         reach that address; the viewer is read-only.",
+        canonical.display()
+    );
+    assert!(
+        viewer.read_until("Press Ctrl+C to stop", Duration::from_secs(10))
+            && viewer.read_until(&warning, Duration::from_secs(10)),
+        "{}",
+        viewer.output
+    );
+    for line in [
+        format!("  URL      http://viewer.test:{port}"),
+        "  Access   other machines can reach this viewer with no token — read-only".to_string(),
+    ] {
+        assert!(viewer.output.contains(&line), "{line} in {}", viewer.output);
+    }
+    let host = format!("viewer.test:{port}");
+    assert_eq!(
+        request(port, "GET", "/", &[("host", &host)], None).status,
+        200
+    );
+    viewer.stop();
 }
