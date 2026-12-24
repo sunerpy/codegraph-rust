@@ -342,25 +342,32 @@ enum Reading {
     Ascii,
 }
 
-/// The length of the name character ending at byte `end` of `text`, as
-/// `reading` reads one.
-fn name_char_before(text: &str, end: usize, reading: Reading) -> Option<usize> {
+/// Where the name that ends at byte `end` of `text` starts, as `reading`
+/// reads it, when one does: a run of word characters, or a run of ASCII
+/// name bytes past the digits it starts with right after a character
+/// outside ASCII, where the range-`for` type's `[A-Za-z_][0-9A-Za-z_:]*`,
+/// with no left boundary, starts it (`ab` of `xé1ab`, none of `xé12`).
+fn name_before(text: &str, end: usize, reading: Reading) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut start = end;
     match reading {
-        Reading::Words => word_char_before(text, end),
+        Reading::Words => {
+            while let Some(len) = word_char_before(text, start) {
+                start -= len;
+            }
+        }
         Reading::Ascii => {
-            let byte = *text.as_bytes().get(end.checked_sub(1)?)?;
-            is_ascii_name(byte).then_some(1)
+            while start > 0 && is_ascii_name(bytes[start - 1]) {
+                start -= 1;
+            }
+            if start > 0 && !bytes[start - 1].is_ascii() {
+                while start < end && bytes[start].is_ascii_digit() {
+                    start += 1;
+                }
+            }
         }
     }
-}
-
-/// Where the name that ends at byte `end` of `text` starts, as `reading`
-/// reads it.
-fn name_start_before(text: &str, mut end: usize, reading: Reading) -> usize {
-    while let Some(len) = name_char_before(text, end, reading) {
-        end -= len;
-    }
-    end
+    (start < end).then_some(start)
 }
 
 /// Each run of word characters of `text` ([`word_char_at`]), as `(start,
@@ -397,43 +404,100 @@ pub(crate) fn words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Every name the resolver may read in `text`: each of its words
-/// ([`words`]), and in a word holding a character outside ASCII, each run
-/// of ASCII name bytes not starting with a digit (`Gr` and `e` of `Größe`),
-/// which a reading by ASCII bytes takes for a name
-/// (`[A-Za-z_][A-Za-z0-9_]*`). In order of where they start, a word before
-/// the runs in it. On an ASCII text, just its words.
+/// ([`words`]); in a word holding a character outside ASCII, each run of
+/// ASCII name bytes (`Gr` and `e` of `Größe`), as a reading by ASCII bytes
+/// takes a name (`[A-Za-z_][A-Za-z0-9_]*`), past the digits a run starts
+/// with right after a character outside ASCII (`b` of `éaé1b`); and a word
+/// that starts outside ASCII, or with a digit right after a character
+/// outside ASCII, from its first ASCII letter or `_` on (`Größe` of
+/// `ÖGröße`, `cd` of `x·1cd`), as receiver inference's declarator pattern
+/// reads a type (`[A-Za-z_][\w:]*`, with no left boundary). In order of
+/// where they start, a longer before a shorter. A word starting with a
+/// digit at the text's start or after ASCII (a number, `0x1F`) is no name,
+/// nor is a run it starts with; on an ASCII text the names are its words.
 pub(crate) fn identifiers(text: &str) -> impl Iterator<Item = &str> {
     let bytes = text.as_bytes();
+    // Whether the byte right before `at` is one outside ASCII.
+    let after_outside = move |at: usize| at > 0 && !bytes[at - 1].is_ascii();
     let mut runs = word_runs(text);
+    // A word read from its first ASCII letter or `_`: `(start, end)`.
+    let mut suffix: Option<(usize, usize)> = None;
     // The ASCII runs left to read in a word outside ASCII: `(at, end)`.
     let mut inner: Option<(usize, usize)> = None;
     std::iter::from_fn(move || {
         loop {
+            if let Some((start, end)) = suffix.take() {
+                return Some(&text[start..end]);
+            }
             if let Some((at, end)) = &mut inner {
                 while *at < *end {
                     if !is_ascii_name(bytes[*at]) {
                         *at += 1;
                         continue;
                     }
-                    let start = *at;
+                    let mut start = *at;
                     while *at < *end && is_ascii_name(bytes[*at]) {
                         *at += 1;
                     }
-                    if !bytes[start].is_ascii_digit() {
+                    if bytes[start].is_ascii_digit() {
+                        if !after_outside(start) {
+                            continue;
+                        }
+                        while start < *at && bytes[start].is_ascii_digit() {
+                            start += 1;
+                        }
+                    }
+                    if start < *at {
                         return Some(&text[start..*at]);
                     }
                 }
                 inner = None;
             }
             let (start, end, ascii) = runs.next()?;
+            let first = bytes[start];
+            if !first.is_ascii() || (first.is_ascii_digit() && after_outside(start)) {
+                // An ASCII part of a word outside ASCII is one of its runs.
+                suffix = (start..end)
+                    .find(|&at| bytes[at] == b'_' || bytes[at].is_ascii_alphabetic())
+                    .filter(|&from| ascii || !text[from..end].is_ascii())
+                    .map(|from| (from, end));
+            }
             if !ascii {
                 inner = Some((start, end));
             }
-            if !bytes[start].is_ascii_digit() {
+            if !first.is_ascii_digit() {
                 return Some(&text[start..end]);
             }
         }
     })
+}
+
+/// Whether a name read at byte `at` of `bytes` may start there as the
+/// resolver reads one: no ASCII name byte right before it, or, for a name
+/// starting with an ASCII letter or `_`, digits back to a character outside
+/// ASCII, past which receiver inference's declarator pattern
+/// (`[A-Za-z_][\w:]*`) and the range-`for` type's ASCII one start a name
+/// with no left boundary (`Größe` of `é1Größe`, `cd` of `x·1cd`, as
+/// [`identifiers`] reads them).
+fn name_starts_at(bytes: &[u8], at: usize) -> bool {
+    let Some(before) = at.checked_sub(1) else {
+        return true;
+    };
+    if !is_ascii_name(bytes[before]) {
+        return true;
+    }
+    if !bytes
+        .get(at)
+        .is_some_and(|&byte| byte == b'_' || byte.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    let digits = bytes[..at]
+        .iter()
+        .rev()
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    digits > 0 && digits < at && !bytes[at - digits - 1].is_ascii()
 }
 
 fn mentions(text: &str, names: &HashSet<String>) -> bool {
@@ -3676,7 +3740,9 @@ fn matches_in<'t>(
     empty.chain(windowed)
 }
 
-/// Each whole-word occurrence of `name` in `text`, with its byte offset.
+/// Each whole-word occurrence of `name` in `text`, with its byte offset:
+/// no ASCII name byte right after it, and none before it but where the
+/// resolver starts a name past digits ([`name_starts_at`]).
 fn name_offsets<'t>(text: &'t str, name: &'t str) -> impl Iterator<Item = usize> + 't {
     let bytes = text.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
@@ -3686,7 +3752,7 @@ fn name_offsets<'t>(text: &'t str, name: &'t str) -> impl Iterator<Item = usize>
         .into_iter()
         .flatten()
         .filter(move |&at| {
-            (at == 0 || !is_name(bytes[at - 1]))
+            name_starts_at(bytes, at)
                 && bytes
                     .get(at + name.len())
                     .is_none_or(|&byte| !is_name(byte))
@@ -3906,7 +3972,8 @@ fn qualified_writing_by<'t>(
             if comment_ends(before) || (before > 0 && bytes[before - 1] == b'>') {
                 return None;
             }
-            let named = name_char_before(text, before, reading).is_some();
+            let name = name_before(text, before, reading);
+            let named = name.is_some();
             let spaced_left = before != cursor - 2;
             let stops = !named || spaced_left || cursor != right;
             adds.get_or_insert(stops);
@@ -3923,7 +3990,7 @@ fn qualified_writing_by<'t>(
                     break;
                 }
             }
-            let start = name_start_before(text, before, reading);
+            let start = name.unwrap_or(before);
             first = Some(&text[start..before]);
             if let Some(&adds_there) = reached.get(&start) {
                 step!(before - start);
@@ -4658,12 +4725,12 @@ fn alias_may_own(
 }
 
 /// Whether `text` writes `path` (`a::b`) with no name character on either
-/// side.
+/// side, but digits the resolver starts a name past ([`name_starts_at`]).
 fn writes_path(text: &str, path: &str) -> bool {
     let bytes = text.as_bytes();
     let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
     matches_of(text, path).any(|at| {
-        (at == 0 || !is_name(bytes[at - 1]))
+        name_starts_at(bytes, at)
             && bytes
                 .get(at + path.len())
                 .is_none_or(|&byte| !is_name(byte))
@@ -7789,9 +7856,9 @@ fn contiguous_path_by(line: &str, start: usize, end: usize, reading: Reading) ->
     let mut begin = start;
     while begin >= 3
         && &bytes[begin - 2..begin] == b"::"
-        && name_char_before(line, begin - 2, reading).is_some()
+        && let Some(start) = name_before(line, begin - 2, reading)
     {
-        begin = name_start_before(line, begin - 2, reading);
+        begin = start;
     }
     line[begin..end].to_string()
 }
@@ -7848,7 +7915,7 @@ fn written_path_by(
         }
         let mut before = back_space(line, at - 2);
         took += at - before;
-        if name_char_before(line, before, reading).is_some() {
+        if let Some(start) = name_before(line, before, reading) {
             tokens.push("::");
             spelled += 2;
             if before != at - 2 {
@@ -7859,7 +7926,7 @@ fn written_path_by(
                 paths.push(spell(&tokens));
             }
             let name_end = before;
-            before = name_start_before(line, before, reading);
+            before = start;
             took += name_end - before;
             if took > budget {
                 return (None, took);
@@ -10037,10 +10104,12 @@ pub(crate) mod tests {
                         at += 1;
                     }
                 }
+                // Whole: no name byte right after, none right before but
+                // where the resolver starts a name past digits.
                 let whole: Vec<usize> = matches
                     .into_iter()
                     .filter(|&at| {
-                        (at == 0 || !is_name(bytes[at - 1]))
+                        name_starts_at(bytes, at)
                             && bytes
                                 .get(at + needle.len())
                                 .is_none_or(|&byte| !is_name(byte))
@@ -10463,7 +10532,8 @@ pub(crate) mod tests {
                 if comment_ends(before) || (before > 0 && bytes[before - 1] == b'>') {
                     return None;
                 }
-                let named = name_char_before(text, before, reading).is_some();
+                let name = name_before(text, before, reading);
+                let named = name.is_some();
                 let spaced_left = before != cursor - 2;
                 if !named || spaced_left || cursor != right {
                     match first {
@@ -10478,7 +10548,7 @@ pub(crate) mod tests {
                         break;
                     }
                 }
-                let start = name_start_before(text, before, reading);
+                let start = name.unwrap_or(before);
                 first = Some(&text[start..before]);
                 right = start;
                 cursor = back(start);
@@ -10794,11 +10864,11 @@ pub(crate) mod tests {
                 break;
             }
             let before = back_space(line, at - 2);
-            if name_char_before(line, before, reading).is_some() {
+            if let Some(start) = name_before(line, before, reading) {
                 if before != at - 2 {
                     paths.push(spelled(at - 2));
                 }
-                begin = name_start_before(line, before, reading);
+                begin = start;
                 continue;
             }
             if before > 0 && bytes[before - 1] == b'>' {
