@@ -4,7 +4,9 @@
 //! asks git whether it tracks the index folder's `.gitignore`) all leave the
 //! marker unwritten, while plain git writes it. The same holds for a clean
 //! filter that a `.gitattributes` git still reads from its index marks, also
-//! when the caller's environment sets `GIT_LITERAL_PATHSPECS`.
+//! when the caller's environment sets `GIT_LITERAL_PATHSPECS`, and for one
+//! git would be asked about in another folder because a folder's name breaks
+//! the lines `git rev-parse` prints.
 //!
 //! Every `codegraph` and `git` here runs with a private `HOME`, no system or
 //! global git configuration, and `codegraph` with registries of its own, no
@@ -56,6 +58,11 @@ struct Fixture {
 impl Fixture {
     /// A git repository whose one commit holds a source file.
     fn new() -> Self {
+        Self::with_work_tree("project")
+    }
+
+    /// [`Fixture::new`] with its work tree in a folder named `name`.
+    fn with_work_tree(name: &str) -> Self {
         let base = std::env::temp_dir().join(format!(
             "cg-git-hardening-{}-{}-{}",
             std::process::id(),
@@ -65,7 +72,7 @@ impl Fixture {
                 .unwrap()
                 .as_nanos()
         ));
-        let project = base.join("project");
+        let project = base.join(name);
         fs::create_dir_all(project.join("src")).unwrap();
         fs::create_dir_all(base.join("home")).unwrap();
         fs::write(base.join("gitconfig"), "").unwrap();
@@ -377,6 +384,154 @@ fn index_only_attributes_cases(test: &str, env: &[(&str, &str)]) {
             fs::remove_file(&fixture.marker).unwrap();
         }
         let status = fixture.codegraph_with(&["status", project_arg], env);
+        assert_eq!(
+            status.status.code(),
+            Some(0),
+            "{case}: {}",
+            describe(&status)
+        );
+        if fixture.hit() {
+            failures.push(format!("{case}: status ran the clean filter"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// How a case's `.gitattributes` escapes the attributes queries.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum Hidden {
+    /// Committed, and still on disk.
+    OnDisk,
+    /// Committed, then removed from the work tree: git reads its index copy.
+    IndexOnly,
+    /// Never committed, and ignored by a `.gitignore` at the work-tree root.
+    Ignored,
+}
+
+/// `git rev-parse` prints the project's prefix and the work-tree root one
+/// per line, exactly as the folders are named. Line breaks in the name of a
+/// folder above the project split those lines; a work tree whose name ends
+/// in a carriage return loses it to a reader that takes `\r\n` as a line
+/// end. Either way the `.gitattributes` that marks the project's files is
+/// looked for in another folder. In each case plain `git status` in the
+/// project runs the clean filter; `init` and `status` never do.
+#[cfg(unix)]
+#[test]
+fn init_and_status_never_run_a_clean_filter_when_folder_names_break_the_lines_git_prints() {
+    let test =
+        "init_and_status_never_run_a_clean_filter_when_folder_names_break_the_lines_git_prints";
+    if !git_runs(test) {
+        return;
+    }
+    // (case, the work tree's folder name, the project folder in it, the
+    // `.gitattributes`, relative to the work tree, and how it hides).
+    let cases = [
+        (
+            "three line breaks above the project, on disk",
+            "project",
+            "a\nb\nc\nd/app",
+            "a\nb\nc\nd/.gitattributes",
+            Hidden::OnDisk,
+        ),
+        (
+            "three line breaks above the project, index only",
+            "project",
+            "a\nb\nc\nd/app",
+            "a\nb\nc\nd/.gitattributes",
+            Hidden::IndexOnly,
+        ),
+        (
+            "four line breaks above the project, on disk",
+            "project",
+            "a\nb\nc\nd\ne/app",
+            "a\nb\nc\nd\ne/.gitattributes",
+            Hidden::OnDisk,
+        ),
+        (
+            "four line breaks above the project, index only",
+            "project",
+            "a\nb\nc\nd\ne/app",
+            "a\nb\nc\nd\ne/.gitattributes",
+            Hidden::IndexOnly,
+        ),
+        (
+            "a work tree named with a closing carriage return",
+            "w\r",
+            "",
+            "src/.gitattributes",
+            Hidden::Ignored,
+        ),
+        (
+            "a project in a work tree named with a closing carriage return",
+            "w\r",
+            "app",
+            "app/src/.gitattributes",
+            Hidden::Ignored,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (case, work_tree, folder, attributes, hidden) in cases {
+        let fixture = Fixture::with_work_tree(work_tree);
+        let project = folder
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .fold(fixture.project.clone(), |path, segment| path.join(segment));
+        let source = project.join("src").join("a.ts");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "export const a = 1;\n").unwrap();
+        let attributes = fixture.project.join(attributes);
+        fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+        for (key, value) in [
+            ("core.autocrlf", "false"),
+            ("core.ignorecase", "false"),
+            ("core.precomposeunicode", "false"),
+        ] {
+            fixture.git(&["config", key, value]);
+        }
+        match hidden {
+            Hidden::OnDisk | Hidden::IndexOnly => {
+                fs::write(&attributes, "* filter=evil\n").unwrap();
+                fixture.git(&["add", "-A"]);
+                fixture.git(&["commit", "-q", "-m", "attributes"]);
+                if matches!(hidden, Hidden::IndexOnly) {
+                    fs::remove_file(&attributes).unwrap();
+                }
+            }
+            Hidden::Ignored => {
+                fs::write(fixture.project.join(".gitignore"), ".gitattributes\n").unwrap();
+                fixture.git(&["add", "-A"]);
+                fixture.git(&["commit", "-q", "-m", "ignore attributes"]);
+                fs::write(&attributes, "* filter=evil\n").unwrap();
+            }
+        }
+        let clean = format!("echo hit >> '{}'; cat", shell_path(&fixture.marker));
+        fixture.git(&["config", "filter.evil.clean", &clean]);
+        touch_future(&source);
+
+        let _ = fixture
+            .plain_git()
+            .current_dir(&project)
+            .args(["--no-optional-locks", "status", "--porcelain"])
+            .output();
+        if !fixture.hit() {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "[{test}] CI must run this case: plain `git status` ran no clean filter ({case})"
+            );
+            eprintln!("[{test}] skipped ({case}): plain `git status` ran no clean filter");
+            continue;
+        }
+        fs::remove_file(&fixture.marker).unwrap();
+
+        let project_arg = project.to_str().expect("a UTF-8 temp path");
+        let init = fixture.codegraph(&["init", "-y", project_arg]);
+        assert_eq!(init.status.code(), Some(0), "{case}: {}", describe(&init));
+        if fixture.hit() {
+            failures.push(format!("{case}: init ran the clean filter"));
+            fs::remove_file(&fixture.marker).unwrap();
+        }
+        let status = fixture.codegraph(&["status", project_arg]);
         assert_eq!(
             status.status.code(),
             Some(0),

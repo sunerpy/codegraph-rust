@@ -431,6 +431,25 @@ fn t5() {
     assert_eq!(seen, 6);
 }
 
+/// A `//` inside a string literal (a URL) starts no comment: a git started
+/// later on the same line is still listed. One named only in a comment
+/// starts nothing.
+#[test]
+fn a_string_holding_two_slashes_hides_no_git_start() {
+    let source = "\
+fn f() {
+    let _ = (\"https://example.invalid/r.git\", std::process::Command::new(\"git\"));
+}
+fn g() {
+    // Command::new(\"git\") in a comment starts nothing.
+    let _ = 1;
+}
+";
+    let (found, seen) = unhardened_spawns(source, "x.rs");
+    assert_eq!(found, ["x.rs:2"]);
+    assert_eq!(seen, 1);
+}
+
 /// A test-only field, struct-literal field, enum variant, parameter or match
 /// arm ends at its `,`, or before the `}` or `)` of the block it sits in when
 /// it is the last one: the skip never runs on into the shipped code after it.
