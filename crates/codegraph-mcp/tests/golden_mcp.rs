@@ -1708,8 +1708,9 @@ fn check_tool_reports_no_cycles_on_acyclic_mini_corpus() {
 }
 
 /// 2,400 files: 40 directories of 60, one exported function each. The
-/// default `codegraph_files` answer, the tree, runs past the 50,000-byte
-/// answer cap, and byte 50,000 falls inside a box-drawing `─`.
+/// default `codegraph_files` answer, the tree, runs past the 45,000-byte
+/// answer cap, and byte 44,976, where an answer is cut to leave room for the
+/// closing note, falls inside a box-drawing `─`.
 fn index_wide_tree_fixture() -> TestProject {
     let files: Vec<(String, String)> = (1..=40)
         .flat_map(|dir| {
@@ -1743,7 +1744,7 @@ fn default_files_request() -> Value {
 }
 
 /// The tree answer of [`index_wide_tree_fixture`], cut at the cap: no error,
-/// at most 50,000 bytes before the closing note, cut at a line break, so the
+/// at most 45,000 bytes with the closing note, cut at a line break, so the
 /// last line kept is a whole file line.
 fn assert_cut_tree_answer(result: &Value, server: &str) {
     const NOTE: &str = "\n\n... (output truncated)";
@@ -1760,8 +1761,9 @@ fn assert_cut_tree_answer(result: &Value, server: &str) {
         )
     });
     assert!(
-        kept.len() <= 50_000 && kept.len() > 40_000,
-        "{server}: {} bytes kept",
+        text.len() <= 45_000 && kept.len() > 36_000,
+        "{server}: {} bytes, {} kept",
+        text.len(),
         kept.len()
     );
     assert!(
@@ -1792,6 +1794,349 @@ fn files_tree_past_the_answer_cap_is_cut_on_a_character_boundary_over_rmcp() {
     let project = index_wide_tree_fixture();
     let resp = parity::run_rmcp_stdio(project.path(), default_files_request());
     assert_cut_tree_answer(&resp["result"], "rmcp");
+}
+
+/// What an MCP tool answer holds at most, its notices included, when
+/// `CODEGRAPH_MCP_MAX_OUTPUT_BYTES` is not set: less than the 47,964 bytes
+/// of a first text block that Codex CLI and Zuno pass on without cutting it in
+/// the middle.
+const ANSWER_CAP: usize = 45_000;
+
+/// What a cut answer ends with.
+const TRUNCATION_NOTE: &str = "\n\n... (output truncated)";
+
+/// What a staleness notice starts with.
+const STALENESS_NOTICE: &str =
+    "⚠️ Some files referenced below were edited since the last index sync";
+
+/// A `tools/call` of `name` with `arguments`, about the test's project.
+fn tool_request(name: &str, mut arguments: Value) -> Value {
+    arguments["projectPath"] = json!("/placeholder");
+    json!({
+        "jsonrpc": "2.0",
+        "id": 45,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": arguments }
+    })
+}
+
+/// The responses of the hand-rolled server and of the rmcp handler to
+/// `request`.
+fn both_responses(project: &Path, request: &Value) -> [(&'static str, Value); 2] {
+    [
+        ("hand-rolled server", roundtrip(project, request.clone())),
+        ("rmcp", parity::run_rmcp_stdio(project, request.clone())),
+    ]
+}
+
+/// The text of `response`, a tool answer that is not an error.
+fn answer_text(response: &Value, server: &str) -> String {
+    let result = &response["result"];
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "{server}: no answer text in {}",
+                glimpse(&response.to_string())
+            )
+        })
+        .to_string();
+    assert_ne!(
+        result["isError"],
+        json!(true),
+        "{server}: the answer is an error: {}",
+        glimpse(&text)
+    );
+    text
+}
+
+/// The first and last 200 characters of `text`, for a failure message.
+fn glimpse(text: &str) -> String {
+    let chars = text.chars().count();
+    if chars <= 400 {
+        return text.to_string();
+    }
+    let head = text.chars().take(200).collect::<String>();
+    let tail = text.chars().skip(chars - 200).collect::<String>();
+    format!("{head} [… {} bytes in all …] {tail}", text.len())
+}
+
+/// `count` source lines of 40 bytes, joined by line breaks with none after
+/// the last: a constant first, so the file has a symbol, then comments.
+fn forty_byte_lines(count: usize) -> String {
+    (1..=count)
+        .map(|n| {
+            let mut line = if n == 1 {
+                "export const first_value = 1; //".to_string()
+            } else {
+                format!("// line {n:05} of a long file ")
+            };
+            while line.len() < 40 {
+                line.push('.');
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One file of 800 exported functions with long names: a search for all of
+/// them, or their export, is far longer than the answer cap.
+fn index_many_functions_fixture() -> TestProject {
+    let source = (1..=800)
+        .map(|n| {
+            format!(
+                "export function handler_with_a_long_descriptive_name_{n:04}(first: number, second: string): number {{\n  return first + second.length;\n}}\n"
+            )
+        })
+        .collect::<String>();
+    index_fixture(&[("src/handlers.ts", source.as_str())])
+}
+
+#[test]
+fn a_long_search_answer_with_a_sync_notice_stays_under_the_answer_cap() {
+    let project = index_many_functions_fixture();
+    let _disabled = codegraph_watch::register_watch_health_for_tests(
+        project.path(),
+        codegraph_watch::WatchHealth::Disabled {
+            reason: "the test stopped the watcher".to_string(),
+        },
+    );
+    let request = tool_request(
+        "codegraph_search",
+        json!({ "query": "handler_with_a_long_descriptive_name", "limit": 800 }),
+    );
+    for (server, response) in both_responses(project.path(), &request) {
+        let text = answer_text(&response, server);
+        assert!(
+            text.starts_with("⚠️ CodeGraph auto-sync is DISABLED"),
+            "{server}: no sync notice: {}",
+            glimpse(&text)
+        );
+        assert!(
+            text.len() <= ANSWER_CAP,
+            "{server}: {} bytes: {}",
+            text.len(),
+            glimpse(&text)
+        );
+        assert!(
+            text.ends_with(TRUNCATION_NOTE),
+            "{server}: {}",
+            glimpse(&text)
+        );
+    }
+}
+
+#[test]
+fn a_drifted_symbol_answer_with_its_staleness_notice_stays_under_the_answer_cap() {
+    let body = (1..=1_500)
+        .map(|n| format!("  const value_{n:05} = {n}; // padding the body out"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source = format!("export function long_body(): number {{\n{body}\n  return 0;\n}}\n");
+    let project = index_fixture(&[("src/body.ts", source.as_str())]);
+    fs::write(
+        project.path().join("src/body.ts"),
+        format!("{source}// edited after the index was built\n"),
+    )
+    .unwrap();
+    let request = tool_request(
+        "codegraph_node",
+        json!({ "symbol": "long_body", "includeCode": true }),
+    );
+    for (server, response) in both_responses(project.path(), &request) {
+        let text = answer_text(&response, server);
+        assert!(
+            text.starts_with(STALENESS_NOTICE),
+            "{server}: no staleness notice: {}",
+            glimpse(&text)
+        );
+        assert!(
+            text.len() <= ANSWER_CAP,
+            "{server}: {} bytes: {}",
+            text.len(),
+            glimpse(&text)
+        );
+        assert!(
+            text.ends_with(TRUNCATION_NOTE),
+            "{server}: {}",
+            glimpse(&text)
+        );
+    }
+}
+
+/// The page hint of a file read that stops at line `end` of `total`.
+fn page_hint(start: usize, end: usize, total: usize) -> String {
+    format!(
+        "(lines {start}–{end} of {total} — pass `offset`/`limit` for another range, or `codegraph_node <symbol>` for one symbol in full)"
+    )
+}
+
+/// The last line number a file read `text` shows, checked to be the whole
+/// line of `source` it numbers.
+fn last_whole_line(text: &str, source: &str, server: &str) -> usize {
+    let (page, _) = text
+        .rsplit_once("\n\n")
+        .unwrap_or_else(|| panic!("{server}: no page hint: {}", glimpse(text)));
+    let last = page.lines().last().unwrap_or_default();
+    let (number, line) = last
+        .split_once('\t')
+        .unwrap_or_else(|| panic!("{server}: the last line is not numbered: {last:?}"));
+    let number = number.parse::<usize>().unwrap();
+    assert_eq!(
+        Some(line),
+        source.split('\n').nth(number - 1),
+        "{server}: line {number} is not whole"
+    );
+    number
+}
+
+#[test]
+fn a_file_read_past_the_answer_cap_stops_at_a_whole_line_with_its_page_hint() {
+    let source = forty_byte_lines(2_500);
+    let project = index_fixture(&[("src/long.ts", source.as_str())]);
+    let request = tool_request("codegraph_node", json!({ "file": "src/long.ts" }));
+    for (server, response) in both_responses(project.path(), &request) {
+        let text = answer_text(&response, server);
+        assert!(
+            text.len() <= ANSWER_CAP,
+            "{server}: {} bytes: {}",
+            text.len(),
+            glimpse(&text)
+        );
+        let end = last_whole_line(&text, &source, server);
+        assert!(end > 900 && end < 2_000, "{server}: stopped at line {end}");
+        assert!(
+            text.ends_with(&format!("\n\n{}", page_hint(1, end, 2_500))),
+            "{server}: {}",
+            glimpse(&text)
+        );
+    }
+}
+
+#[test]
+fn a_file_read_with_a_staleness_notice_keeps_its_page_hint_under_the_answer_cap() {
+    let source = forty_byte_lines(2_500);
+    let project = index_fixture(&[("src/long.ts", source.as_str())]);
+    // A line two bytes longer: the file's size no longer matches its record.
+    let edited = source.replacen("// line 00002 of", "// line 00002 (2) of", 1);
+    assert_ne!(edited, source);
+    fs::write(project.path().join("src/long.ts"), &edited).unwrap();
+    let request = tool_request("codegraph_node", json!({ "file": "src/long.ts" }));
+    for (server, response) in both_responses(project.path(), &request) {
+        let text = answer_text(&response, server);
+        assert!(
+            text.starts_with(STALENESS_NOTICE),
+            "{server}: no staleness notice: {}",
+            glimpse(&text)
+        );
+        assert!(
+            text.len() <= ANSWER_CAP,
+            "{server}: {} bytes: {}",
+            text.len(),
+            glimpse(&text)
+        );
+        let end = last_whole_line(&text, &edited, server);
+        assert!(
+            text.ends_with(&format!("\n\n{}", page_hint(1, end, 2_500))),
+            "{server}: the page hint is not last: {}",
+            glimpse(&text)
+        );
+    }
+}
+
+#[test]
+fn a_file_read_whose_first_line_is_past_the_answer_cap_says_so() {
+    let source = format!(
+        "export const big = \"{}\";\nexport const small = 1;\n",
+        "x".repeat(50_000)
+    );
+    let project = index_fixture(&[("src/big.ts", source.as_str())]);
+    let request = tool_request("codegraph_node", json!({ "file": "src/big.ts" }));
+    for (server, response) in both_responses(project.path(), &request) {
+        let text = answer_text(&response, server);
+        assert!(
+            text.len() <= ANSWER_CAP,
+            "{server}: {} bytes: {}",
+            text.len(),
+            glimpse(&text)
+        );
+        assert!(
+            text.ends_with(
+                "\n\n(line 1 alone is 50022 bytes, more than fits this server's 45000-byte answer limit — read src/big.ts directly, or ask codegraph_node for one symbol in it)"
+            ),
+            "{server}: {}",
+            glimpse(&text)
+        );
+        assert!(!text.contains("xxxxxxxx"), "{server}: part of line 1 shown");
+    }
+}
+
+#[test]
+fn an_export_past_the_answer_cap_stays_whole() {
+    let project = index_many_functions_fixture();
+    let request = tool_request("codegraph_export", json!({}));
+    for (server, response) in both_responses(project.path(), &request) {
+        let text = answer_text(&response, server);
+        assert!(text.len() > ANSWER_CAP, "{server}: {} bytes", text.len());
+        let graph: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("{server}: the export is not whole JSON: {e}"));
+        let nodes = graph["nodes"].as_array().map_or(0, Vec::len);
+        assert!(nodes > 800, "{server}: {nodes} nodes");
+    }
+}
+
+/// The response of `server` to `request`, sent as it is.
+fn roundtrip_on(mut server: McpServer, request: &Value) -> Value {
+    let input = format!("{}\n", serde_json::to_string(request).unwrap());
+    let mut output = Vec::new();
+    server
+        .run_until_adoption(Cursor::new(input.into_bytes()), &mut output)
+        .expect("server run");
+    let text = String::from_utf8(output).expect("utf8 output");
+    serde_json::from_str(text.lines().next().expect("one response line")).expect("response json")
+}
+
+#[test]
+fn an_answer_naming_a_long_project_path_stays_under_the_answer_cap() {
+    let project = setup_mini_project();
+    let long = std::env::temp_dir().join("p".repeat(60_000));
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 46,
+        "method": "tools/call",
+        "params": {
+            "name": "codegraph_search",
+            "arguments": { "query": "add", "projectPath": long.to_str().unwrap() }
+        }
+    });
+    let unpinned = roundtrip_on(McpServer::new(Some(project.path().to_path_buf())), &request);
+    let pinned = roundtrip_on(
+        McpServer::new(Some(project.path().to_path_buf()))
+            .pinned_by_path(Some(project.path().to_path_buf())),
+        &request,
+    );
+    for (server, response) in [("unpinned", unpinned), ("pinned", pinned)] {
+        let result = &response["result"];
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "{server}: {}",
+            glimpse(text)
+        );
+        assert!(
+            text.contains("pppppppp"),
+            "{server}: the path is not named: {}",
+            glimpse(text)
+        );
+        assert!(
+            text.len() <= ANSWER_CAP,
+            "{server}: {} bytes: {}",
+            text.len(),
+            glimpse(text)
+        );
+    }
 }
 
 /// Synthesize a `.ts` file with `count` exported functions, each `body_lines`
