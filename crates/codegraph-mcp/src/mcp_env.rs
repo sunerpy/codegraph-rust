@@ -4,7 +4,7 @@
 //! process, so every session it serves gets the value the daemon started
 //! with; a session proxied to it reads its own answer cap only for the
 //! refusals it gives itself ([`crate::tool_error_call_result`]), and never
-//! reads the node id mode.
+//! reads the node id mode or the viewer address.
 
 use std::ffi::OsStr;
 use std::sync::OnceLock;
@@ -59,6 +59,9 @@ pub(crate) fn output_cap() -> usize {
 /// node id ([`NodeIds`]).
 pub(crate) const NODE_IDS_ENV: &str = "CODEGRAPH_MCP_NODE_IDS";
 
+/// The variable that names the viewer an MCP answer's symbol lines link to.
+pub(crate) const VIEWER_BASE_ENV: &str = "CODEGRAPH_UI_BASE_URL";
+
 /// Which symbol lines of an MCP answer end with ` · id: <id>`, the node id
 /// `codegraph_node` takes as its `symbol` ([`NODE_IDS_ENV`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,8 +110,92 @@ pub(crate) fn node_ids() -> NodeIds {
     )
 }
 
+/// The viewer address `raw`, the variable's value, names, ending in `/`:
+/// unset is none. An `http://` or `https://` address with a host, an
+/// optional port and an optional path, and no user name, query or fragment,
+/// is that address, a `/` added when it has none at its end. Anything else,
+/// an empty value or one with a space or a control character included, is
+/// the warning a session prints before it links nothing.
+fn parse_viewer_base(raw: Option<&OsStr>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let warning = || {
+        format!(
+            "[CodeGraph MCP] {VIEWER_BASE_ENV}={raw:?} is not an http:// or https:// address with a host and no user name, query or fragment; answers link to no viewer."
+        )
+    };
+    let value = raw.to_str().ok_or_else(warning)?;
+    let rest = value
+        .strip_prefix("http://")
+        .or_else(|| value.strip_prefix("https://"))
+        .ok_or_else(warning)?;
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '\\'))
+    {
+        return Err(warning());
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if !is_host_and_port(authority) {
+        return Err(warning());
+    }
+    let mut base = value.to_string();
+    if !base.ends_with('/') {
+        base.push('/');
+    }
+    Ok(Some(base))
+}
+
+/// Whether `authority`, what an address holds between `//` and the next `/`,
+/// is a host and, after a `:`, a port of one to five digits: a name or an
+/// IPv4 address, or an IPv6 address in brackets. A user name (`@`) is none.
+fn is_host_and_port(authority: &str) -> bool {
+    let (host_ok, port) = match authority.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once(']') {
+            Some((address, after)) => (
+                !address.is_empty()
+                    && address
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.'),
+                after,
+            ),
+            None => return false,
+        },
+        None => {
+            let (host, after) = authority
+                .find(':')
+                .map_or((authority, ""), |at| authority.split_at(at));
+            (!host.is_empty() && !host.contains(['@', '[', ']']), after)
+        }
+    };
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            (1..=5).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+        });
+    host_ok && port_ok
+}
+
+/// The viewer address this process's MCP answers link their symbols to,
+/// ending in `/`: read from [`VIEWER_BASE_ENV`] the first time it is asked
+/// for. A value it cannot use is said once on stderr, and nothing links.
+pub(crate) fn viewer_base() -> Option<&'static str> {
+    static BASE: OnceLock<Option<String>> = OnceLock::new();
+    BASE.get_or_init(
+        || match parse_viewer_base(std::env::var_os(VIEWER_BASE_ENV).as_deref()) {
+            Ok(base) => base,
+            Err(warning) => {
+                eprintln!("{warning}");
+                None
+            }
+        },
+    )
+    .as_deref()
+}
+
 /// How this process's MCP answers fit their front end: [`output_cap`] bytes
-/// and [`node_ids`].
+/// and [`node_ids`]. No answer links to the viewer until the call is known
+/// to be about the session's default project ([`viewer_base`]).
 pub(crate) fn answer_options() -> AnswerOptions {
     AnswerOptions {
         node_ids: node_ids(),
@@ -161,6 +248,10 @@ mod tests {
         parse_node_ids(Some(OsStr::new(raw)))
     }
 
+    fn base(raw: &str) -> Result<Option<String>, String> {
+        parse_viewer_base(Some(OsStr::new(raw)))
+    }
+
     #[test]
     fn node_ids_mode_is_ambiguous_unless_the_variable_names_another() {
         assert_eq!(parse_node_ids(None), Ok(NodeIds::Ambiguous));
@@ -180,10 +271,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn node_ids_viewer_base_is_an_http_address_ending_in_a_slash() {
+        assert_eq!(parse_viewer_base(None), Ok(None));
+        for (raw, expected) in [
+            ("http://127.0.0.1:7777", "http://127.0.0.1:7777/"),
+            ("http://127.0.0.1:7777/", "http://127.0.0.1:7777/"),
+            ("https://viewer.example/cg", "https://viewer.example/cg/"),
+            ("https://viewer.example/a/b/", "https://viewer.example/a/b/"),
+            ("http://[::1]:7777/", "http://[::1]:7777/"),
+            ("http://localhost", "http://localhost/"),
+            (
+                "https://host.example:443/%7Euser",
+                "https://host.example:443/%7Euser/",
+            ),
+        ] {
+            assert_eq!(base(raw), Ok(Some(expected.to_string())), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn node_ids_viewer_base_it_cannot_use_is_a_warning_naming_the_value() {
+        for raw in [
+            "",
+            "x/",
+            "//x/",
+            "ftp://x/",
+            "HTTP://x/",
+            "http://",
+            "http:///cg",
+            "http://:7777/",
+            "http://x:/",
+            "http://x:123456/",
+            "http://x:77a/",
+            "http://user@x/",
+            "http://user:pw@x/",
+            "http://x/?a=1",
+            "http://x/#/s",
+            "http://x/a b",
+            " http://x/",
+            "http://x/\n",
+            "http://x\\y/",
+            "http://[::1/",
+            "http://[]/",
+            "http://[::1]x/",
+            "http://[x]/",
+        ] {
+            assert!(base(raw).is_err(), "{raw:?} was taken");
+        }
+        assert_eq!(
+            base("ftp://x/"),
+            Err("[CodeGraph MCP] CODEGRAPH_UI_BASE_URL=\"ftp://x/\" is not an http:// or https:// address with a host and no user name, query or fragment; answers link to no viewer.".to_string())
+        );
+    }
+
     #[cfg(unix)]
     #[test]
-    fn node_ids_a_value_that_is_not_utf8_is_a_warning() {
+    fn node_ids_values_that_are_not_utf8_are_warnings() {
         use std::os::unix::ffi::OsStrExt;
         assert!(parse_node_ids(Some(OsStr::from_bytes(b"al\xffl"))).is_err());
+        assert!(parse_viewer_base(Some(OsStr::from_bytes(b"http://x/\xff"))).is_err());
     }
 }

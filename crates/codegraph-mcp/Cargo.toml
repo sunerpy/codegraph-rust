@@ -24,6 +24,10 @@ codegraph-graph = { path = "../codegraph-graph" }
 codegraph-resolve = { path = "../codegraph-resolve" }
 codegraph-watch = { path = "../codegraph-watch" }
 regex = "1.10"
+# percent-encoding: a viewer link's `#/s/<id>` route, encoded as the viewer's
+# `encodePath` encodes it. The same 2.3 codegraph-ui depends on, so Cargo.lock
+# gains no package.
+percent-encoding = "2.3"
 # base64: the data: URI of the server's icon (`server_info.rs`). The same 0.23
 # rmcp already depends on, so Cargo.lock gains no package.
 base64 = "0.23"

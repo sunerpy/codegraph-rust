@@ -44,6 +44,7 @@ use codegraph_graph::synthesized_hop::describe_synthesized_hop;
 use codegraph_graph::testcode::TestCode;
 use codegraph_store::Store;
 use codegraph_store::queries::fts_terms;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::Value;
 
 use crate::context::{self, CodeBlock, ContextFormat, ContextOptions, TaskContext};
@@ -221,21 +222,25 @@ pub struct AnswerOptions {
     pub page_files_by_bytes: bool,
     /// Which symbol lines name their node id ([`SymbolMarks`]).
     pub node_ids: NodeIds,
+    /// The viewer address, ending in `/`, that the symbol lines of a search,
+    /// callers, callees or node answer link into, or `None`.
+    pub viewer_base: Option<&'static str>,
 }
 
 impl AnswerOptions {
     /// The CLI's answers: 50,000 bytes, then the closing note of a cut
-    /// answer; a file read is a page of 2,000 lines; no node id.
+    /// answer; a file read is a page of 2,000 lines; no node id, no link.
     pub const CLI: Self = Self {
         cap: CLI_ANSWER_BYTES,
         note_inside_cap: false,
         page_files_by_bytes: false,
         node_ids: NodeIds::Off,
+        viewer_base: None,
     };
 
     /// An MCP server's answers: `cap` bytes, notes and notices included,
-    /// file reads paged by bytes too, and the node id of a symbol whose name
-    /// is ambiguous.
+    /// file reads paged by bytes too, the node id of a symbol whose name is
+    /// ambiguous, and no link.
     #[must_use]
     pub const fn mcp(cap: usize) -> Self {
         Self {
@@ -243,9 +248,24 @@ impl AnswerOptions {
             note_inside_cap: true,
             page_files_by_bytes: true,
             node_ids: NodeIds::Ambiguous,
+            viewer_base: None,
         }
     }
 }
+
+/// `encodeURIComponent`'s unreserved set: what the viewer's `#/s/<id>`
+/// route keeps as it is in each `/`-separated part of an id
+/// (`ui/src/lib/navigation.ts` `encodePath`).
+const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
 
 /// Whether a node of `kind` leaves a name it carries out of the count of its
 /// symbols ([`CodeGraphEngine::named_more_than_once`]): a file node is named
@@ -261,11 +281,13 @@ fn names_no_symbol(kind: NodeKind) -> bool {
 
 /// What the symbol lines of one answer end with besides what they always
 /// said ([`CodeGraphEngine::symbol_marks`]): ` · id: <id>` on the line of a
-/// symbol [`AnswerOptions::node_ids`] says to name.
+/// symbol [`AnswerOptions::node_ids`] says to name, then, on a line that
+/// links, ` · view: <link>` into [`AnswerOptions::viewer_base`].
 struct SymbolMarks {
     ids: NodeIds,
     /// Under [`NodeIds::Ambiguous`], the names whose lines name their id.
     ambiguous: HashSet<String>,
+    viewer_base: Option<&'static str>,
 }
 
 impl SymbolMarks {
@@ -275,6 +297,7 @@ impl SymbolMarks {
         Self {
             ids: NodeIds::Off,
             ambiguous: HashSet::new(),
+            viewer_base: None,
         }
     }
 
@@ -288,11 +311,23 @@ impl SymbolMarks {
         named.then_some(node.id.as_str())
     }
 
-    /// ` · id: <id>` when `node`'s line names its id, else nothing.
+    /// ` · id: <id>` when `node`'s line names its id, else nothing: what a
+    /// symbol map's line ends with.
     fn id_tail(&self, node: &Node) -> String {
         self.id_of(node)
             .map(|id| format!(" · id: {id}"))
             .unwrap_or_default()
+    }
+
+    /// [`Self::id_tail`], then ` · view: <link>` when the answer links: what
+    /// a search, callers, callees or node line ends with.
+    fn linked_tail(&self, node: &Node) -> String {
+        let mut tail = self.id_tail(node);
+        if let Some(base) = self.viewer_base {
+            tail.push_str(" · view: ");
+            tail.push_str(&viewer_link(base, node));
+        }
+        tail
     }
 
     /// ` (id: <id>)` when `node`'s impact entry names its id, else nothing.
@@ -300,6 +335,24 @@ impl SymbolMarks {
         self.id_of(node)
             .map(|id| format!(" (id: {id})"))
             .unwrap_or_default()
+    }
+}
+
+/// The viewer's page for `node` under `base`: `#/s/<id>`, each
+/// `/`-separated part of the id encoded as `encodeURIComponent` encodes it,
+/// and `?hl=<line>` for a node with a line, as the viewer's `symbolHref`
+/// builds it (`ui/src/lib/navigation.ts`).
+fn viewer_link(base: &str, node: &Node) -> String {
+    let id = node
+        .id
+        .split('/')
+        .map(|part| utf8_percent_encode(part, URI_COMPONENT).to_string())
+        .collect::<Vec<_>>()
+        .join("/");
+    if node.start_line > 0 {
+        format!("{base}#/s/{id}?hl={}", node.start_line)
+    } else {
+        format!("{base}#/s/{id}")
     }
 }
 
@@ -497,6 +550,7 @@ impl CodeGraphEngine {
         Ok(SymbolMarks {
             ids: self.answer.node_ids,
             ambiguous,
+            viewer_base: self.answer.viewer_base,
         })
     }
 
@@ -1436,7 +1490,7 @@ impl CodeGraphEngine {
                 "## {} ({}){}",
                 node_name(node),
                 node.kind.as_str(),
-                marks.id_tail(node)
+                marks.linked_tail(node)
             ),
             String::new(),
             format!("**Location:** {}{}", escape_name(&node.file_path), location),
@@ -1466,7 +1520,7 @@ impl CodeGraphEngine {
                 "## {} ({}){}",
                 node_name(node),
                 node.kind.as_str(),
-                marks.id_tail(node)
+                marks.linked_tail(node)
             ),
             String::new(),
             format!(
@@ -1642,7 +1696,7 @@ impl CodeGraphEngine {
                 n.kind.as_str(),
                 escape_name(&n.file_path),
                 n.start_line,
-                marks.id_tail(n)
+                marks.linked_tail(n)
             )
         };
         // The listed lines, in index order, and the ones a full list leaves out.
@@ -7174,7 +7228,7 @@ fn format_search_results(nodes: &[Node], marks: &SymbolMarks) -> String {
             "### {} ({}){}",
             node_name(node),
             node.kind.as_str(),
-            marks.id_tail(node)
+            marks.linked_tail(node)
         ));
         lines.push(format!("{}{}", escape_name(&node.file_path), location));
         if let Some(sig) = &node.signature {
@@ -7225,7 +7279,7 @@ fn call_list_entry(row: &CallSiteRow, dir: CallDir, marks: &SymbolMarks) -> Stri
         node_name(node),
         node.kind.as_str(),
         escape_name(&node.file_path),
-        marks.id_tail(node),
+        marks.linked_tail(node),
     )
 }
 
@@ -7363,7 +7417,7 @@ fn format_node_details(
             "## {} ({}){}",
             node_name(node),
             node.kind.as_str(),
-            marks.id_tail(node)
+            marks.linked_tail(node)
         ),
         String::new(),
         format!("**Location:** {}{}", escape_name(&node.file_path), location),
@@ -13645,10 +13699,11 @@ mod tests {
     }
 
     /// The options of an MCP server whose answers name ids as `node_ids`
-    /// says.
-    fn mcp_answering(node_ids: NodeIds) -> AnswerOptions {
+    /// says and link into `viewer_base`.
+    fn mcp_answering(node_ids: NodeIds, viewer_base: Option<&'static str>) -> AnswerOptions {
         AnswerOptions {
             node_ids,
+            viewer_base,
             ..AnswerOptions::mcp(DEFAULT_MCP_ANSWER_BYTES)
         }
     }
@@ -13692,7 +13747,7 @@ mod tests {
         );
     }
 
-    /// Every answer of `engine` the ids change, in one string.
+    /// Every answer of `engine` the ids and links change, in one string.
     fn id_answers(engine: &CodeGraphEngine) -> String {
         [
             ("codegraph_search", serde_json::json!({ "query": "run" })),
@@ -13721,12 +13776,16 @@ mod tests {
 
     #[test]
     fn node_ids_render_the_same_bytes_on_a_second_run_and_a_fresh_index() {
-        let options = mcp_answering(NodeIds::Ambiguous);
+        let options = mcp_answering(NodeIds::Ambiguous, Some("http://127.0.0.1:7777/"));
         let mut first = test_engine();
         put_two_runs(&mut first);
         first.answering(options);
         let once = id_answers(&first);
         assert!(once.contains(" · id: Function:src/a.ts:run:1"), "{once}");
+        assert!(
+            once.contains(" · view: http://127.0.0.1:7777/#/s/Function%3Asrc/a.ts%3Arun%3A1?hl=1"),
+            "{once}"
+        );
         assert!(
             once.contains("run:1 (id: Function:src/b.ts:run:1)"),
             "{once}"
@@ -13746,9 +13805,10 @@ mod tests {
         engine.answering(AnswerOptions::CLI);
         let off = id_answers(&engine);
         assert!(!off.contains(" · id: ") && !off.contains("(id: "), "{off}");
+        assert!(!off.contains(" · view: "), "{off}");
         assert_eq!(engine.name_lookups.get(), 0);
 
-        engine.answering(mcp_answering(NodeIds::All));
+        engine.answering(mcp_answering(NodeIds::All, None));
         let text = text_of(&engine.execute(
             "codegraph_search",
             &serde_json::json!({ "query": "only_here" }),
@@ -13764,7 +13824,7 @@ mod tests {
     fn node_ids_one_symbol_shown_twice_is_not_ambiguous() {
         let mut engine = test_engine();
         put_two_runs(&mut engine);
-        engine.answering(mcp_answering(NodeIds::Ambiguous));
+        engine.answering(mcp_answering(NodeIds::Ambiguous, None));
         let main = node_lang(
             "main",
             "main",
@@ -13783,6 +13843,28 @@ mod tests {
         let marks = engine.symbol_marks([&main, &other]).unwrap();
         assert_eq!(marks.id_of(&main), Some(main.id.as_str()));
         assert_eq!(marks.id_of(&other), Some(other.id.as_str()));
+    }
+
+    #[test]
+    fn node_ids_link_each_part_of_an_id_as_the_viewer_encodes_it() {
+        let mut function = node("run", "src/a.ts", 12, 14, NodeKind::Function);
+        function.id = "function:0123abcd".to_string();
+        assert_eq!(
+            viewer_link("http://x/", &function),
+            "http://x/#/s/function%3A0123abcd?hl=12"
+        );
+        let mut file = node("é.ts", "src/dir with space/é.ts", 0, 0, NodeKind::File);
+        file.id = "file:src/dir with space/é.ts".to_string();
+        assert_eq!(
+            viewer_link("https://v.example/cg/", &file),
+            "https://v.example/cg/#/s/file%3Asrc/dir%20with%20space/%C3%A9.ts"
+        );
+        let mut reserved = node("x", "x.ts", 3, 3, NodeKind::Function);
+        reserved.id = "x:a-_.!~*'()#?&=+,;@$%".to_string();
+        assert_eq!(
+            viewer_link("http://x/", &reserved),
+            "http://x/#/s/x%3Aa-_.!~*'()%23%3F%26%3D%2B%2C%3B%40%24%25?hl=3"
+        );
     }
 
     #[test]
@@ -13834,7 +13916,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         put_edges(&mut engine, &edges);
-        let options = mcp_answering(NodeIds::Ambiguous);
+        let options = mcp_answering(NodeIds::Ambiguous, Some("http://x/"));
         engine.answering(options);
 
         let result = engine.execute(
@@ -13854,6 +13936,7 @@ mod tests {
             "{} bytes",
             text.len()
         );
+        assert!(!text.contains(" · view: "), "impact links nothing");
         let entries = text
             .lines()
             .filter(|line| {

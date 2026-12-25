@@ -1521,6 +1521,22 @@ pub(crate) fn pin_admits(anchor: &Path, resolved_root: &Path) -> bool {
     crate::auto_init::same_directory(anchor, resolved_root)
 }
 
+/// Whether a call answered from the index at `project_path` is about the
+/// session's default project, `default_project`, the one its viewer shows:
+/// it names no `projectPath`, or its `projectPath` resolved to that
+/// project's directory ([`crate::auto_init::same_directory`]). Only such an
+/// answer links to the viewer ([`crate::mcp_env::viewer_base`]); a session
+/// pinned by `--path` answers no other.
+pub(crate) fn about_default_project(
+    raw_project: Option<&str>,
+    project_path: &Path,
+    default_project: Option<&Path>,
+) -> bool {
+    raw_project.is_none()
+        || default_project
+            .is_some_and(|default| crate::auto_init::same_directory(project_path, default))
+}
+
 /// The text of a pinned session's refusal of `raw`: with a project, the
 /// project it answers for; with none yet, its `--path` folder, which has no
 /// index yet; with none, that folder and that it has no project. `raw` is

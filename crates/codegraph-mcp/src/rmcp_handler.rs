@@ -49,9 +49,9 @@ use crate::opencode::tools_for_client;
 use crate::project_services::ProjectServiceBroker;
 use crate::protocol::ToolResult;
 use crate::roots::{
-    Pin, PinScope, ServerRootDiscovery, WorkspaceRoots, db_exists_for, db_path_for,
-    default_refused_message, has_indexed_default, not_indexed_message_noting, pin_admits,
-    pin_anchor, pin_refusal, pin_refusal_message, refusal_message, reported_root_paths,
+    Pin, PinScope, ServerRootDiscovery, WorkspaceRoots, about_default_project, db_exists_for,
+    db_path_for, default_refused_message, has_indexed_default, not_indexed_message_noting,
+    pin_admits, pin_anchor, pin_refusal, pin_refusal_message, refusal_message, reported_root_paths,
     subproject_candidates_notice,
 };
 use crate::schemas;
@@ -1240,14 +1240,17 @@ pub fn request_declares_protocol_version(request: &Value) -> bool {
 impl CodeGraphHandler {
     /// The answer to a call of the known tool `tool_name` with `args`, which
     /// [`ServerHandler::call_tool`] then holds to the answer cap
-    /// ([`cap_answer`]); `options` is how the engine answers. An `Err` is the
-    /// JSON-RPC error of a tool task that failed without panicking.
+    /// ([`cap_answer`]); `options` is how the engine answers, and an answer
+    /// about the default project links into `viewer_base` too
+    /// ([`about_default_project`]). An `Err` is the JSON-RPC error of a tool
+    /// task that failed without panicking.
     async fn answer_tool_call(
         &self,
         tool_name: &str,
         args: Value,
         context: &RequestContext<RoleServer>,
         options: AnswerOptions,
+        viewer_base: Option<&'static str>,
     ) -> Result<ToolResult, ErrorData> {
         let tool_name = tool_name.to_owned();
         let raw_project = args.get("projectPath").and_then(Value::as_str);
@@ -1349,6 +1352,14 @@ impl CodeGraphHandler {
         ) {
             return Ok(refusal);
         }
+        // The viewer shows the default project, so only an answer about it
+        // links there.
+        let options = AnswerOptions {
+            viewer_base: viewer_base.filter(|_| {
+                about_default_project(raw_project, &project_path, resolved_against.as_deref())
+            }),
+            ..options
+        };
         // Handler half of the debug split (paired with the `debug_log_requests`
         // middleware): logs the resolved tool + projectPath — values already in
         // hand here, so no request-body buffering is needed. Emitted at debug
@@ -1615,11 +1626,13 @@ impl ServerHandler for CodeGraphHandler {
             .unwrap_or_else(|| json!({}));
 
         // Every answer leaves through here, held to this process's answer cap
-        // with whatever was put in front of it. The node id mode is read at
-        // every call, so a value it cannot use is reported at the first one.
+        // with whatever was put in front of it. The node id mode and the
+        // viewer address are read at every call, so a value either cannot
+        // use is reported at the first one.
         let options = crate::mcp_env::answer_options();
+        let viewer_base = crate::mcp_env::viewer_base();
         let result = self
-            .answer_tool_call(&tool_name, args, &context, options)
+            .answer_tool_call(&tool_name, args, &context, options, viewer_base)
             .await?;
         Ok(tool_result_to_call_result(&cap_answer(result, &tool_name, &options)).into())
     }
