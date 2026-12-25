@@ -1004,13 +1004,17 @@ fn tools_from_schema(tools_json: Value) -> Vec<Tool> {
         .collect()
 }
 
-/// The `tools/call` result of an `isError` answer with `text`, as a session
-/// serializes it in the `initialize` lifecycle: `Error: ` before `text`
-/// ([`ToolResult::error`]). The daemon proxy answers a call it refuses with
-/// it, so its answer is the one the daemon would give.
-pub fn tool_error_call_result(text: &str) -> Value {
-    serde_json::to_value(tool_result_to_call_result(&ToolResult::error(text)))
-        .unwrap_or(Value::Null)
+/// The `tools/call` result of an `isError` answer with `text` to a call of
+/// `tool_name`, as a session serializes it in the `initialize` lifecycle:
+/// `Error: ` before `text` ([`ToolResult::error`]), held to the answer cap of
+/// this process ([`crate::mcp_env::output_cap`]) as a session's own answers
+/// are ([`cap_answer`]). The daemon proxy answers a call it refuses with it,
+/// so its answer is the one the daemon would give, cut at the limit the
+/// proxy's own environment sets.
+pub fn tool_error_call_result(tool_name: &str, text: &str) -> Value {
+    let options = AnswerOptions::mcp(crate::mcp_env::output_cap());
+    let result = cap_answer(ToolResult::error(text), tool_name, &options);
+    serde_json::to_value(tool_result_to_call_result(&result)).unwrap_or(Value::Null)
 }
 
 /// Map an owned engine [`ToolResult`] to an rmcp [`CallToolResult`], preserving

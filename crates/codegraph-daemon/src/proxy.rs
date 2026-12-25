@@ -335,7 +335,9 @@ pub struct ProxyPin<'a> {
 /// project. The proxy checks too: a `tools/call` of the `initialize`
 /// lifecycle, of a tool the server has, whose `projectPath` the lexical check
 /// refuses ([`codegraph_mcp::pin_refusal`]) is answered here with the refusal
-/// the daemon would give, and never reaches the daemon, so a daemon that
+/// the daemon would give, held to the answer cap of this process
+/// ([`codegraph_mcp::tool_error_call_result`]), and never reaches the daemon,
+/// so a daemon that
 /// ignores the hello's `pinned` still never serves a folder outside the
 /// project. A call of an unknown tool or without a name, a call of the
 /// 2026-07-28 lifecycle and a batch are forwarded as they are: only the
@@ -1129,11 +1131,12 @@ where
                 }
             }
             Some("tools/call") if pin_refusal.is_some() => {
-                // Answer locally, as the daemon would; do NOT forward it.
-                if let (Some(id), Some(refusal)) = (id, &pin_refusal) {
+                // Answer locally, as the daemon would, held to this process's
+                // answer cap; do NOT forward it.
+                if let (Some(id), Some((tool, refusal))) = (id, &pin_refusal) {
                     write_host_line(
                         host_out,
-                        &reply(&id, codegraph_mcp::tool_error_call_result(refusal)),
+                        &reply(&id, codegraph_mcp::tool_error_call_result(tool, refusal)),
                     )?;
                 }
             }
@@ -1308,12 +1311,13 @@ where
 }
 
 /// The refusal a proxy pinned by `pin` gives `request`, a `tools/call` of the
-/// `initialize` lifecycle: only a call of a tool the server has
-/// ([`codegraph_mcp::schemas::is_known_tool`]) whose arguments are an object
-/// naming a `projectPath` the lexical check refuses. Every other call goes to
-/// the daemon, which answers it as it answers a session served in its own
-/// process: an unknown tool, or a call without a name, with a JSON-RPC error.
-fn pinned_call_refusal(pin: ProxyPin<'_>, request: &Value) -> Option<String> {
+/// `initialize` lifecycle, with the name of the tool called: only a call of a
+/// tool the server has ([`codegraph_mcp::schemas::is_known_tool`]) whose
+/// arguments are an object naming a `projectPath` the lexical check refuses.
+/// Every other call goes to the daemon, which answers it as it answers a
+/// session served in its own process: an unknown tool, or a call without a
+/// name, with a JSON-RPC error.
+fn pinned_call_refusal(pin: ProxyPin<'_>, request: &Value) -> Option<(String, String)> {
     let params = request.get("params")?;
     let name = params.get("name")?.as_str()?;
     if !codegraph_mcp::schemas::is_known_tool(name) {
@@ -1325,6 +1329,7 @@ fn pinned_call_refusal(pin: ProxyPin<'_>, request: &Value) -> Option<String> {
         .get("projectPath")?
         .as_str()?;
     codegraph_mcp::pin_refusal(pin.pin, codegraph_mcp::PinScope::Project(pin.anchor), raw)
+        .map(|refusal| (name.to_string(), refusal))
 }
 
 /// Build a JSON-RPC 2.0 success response line for `id` with `result`.
@@ -2179,6 +2184,7 @@ mod tests {
         );
         let refusal = |raw: &str| {
             codegraph_mcp::tool_error_call_result(
+                "codegraph_search",
                 &codegraph_mcp::pin_refusal(&pin, codegraph_mcp::PinScope::Project(&anchor), raw)
                     .unwrap(),
             )

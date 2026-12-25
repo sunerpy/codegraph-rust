@@ -2,7 +2,8 @@
 //! give, once per process: the rmcp handler and the hand-rolled server call
 //! these, the CLI's own commands never do. A daemon reads them in its own
 //! process, so every session it serves gets the value the daemon started
-//! with.
+//! with; a session proxied to it reads its own only for the refusals it
+//! gives itself ([`crate::tool_error_call_result`]).
 
 use std::ffi::OsStr;
 use std::sync::OnceLock;
