@@ -36,7 +36,7 @@ home:
 
   index:
     title: CodeGraph 能做什么
-    intro: 浏览器查看器目前是预览功能，需要手动开启；其余功能都属于常规命令。
+    intro: 以下功能都属于常规命令。
     groups:
       - name: 查询
         items:
@@ -84,7 +84,7 @@ home:
         items:
           - title: 浏览器查看器
             body: 符号、文件、调用路径、模块结构图、类型层级和未被到达的代码，支持浅色和深色主题。
-            status: preview
+            status: available
             link: /guide/viewer
       - name: 语言
         items:

@@ -126,6 +126,31 @@ fn completions_powershell_install_is_idempotent() {
     std::fs::remove_dir_all(&profile_dir).ok();
 }
 
+/// The viewer completes in bash (its alias `web` too), zsh and fish, each
+/// written in its shell's own form.
+#[test]
+fn completions_list_the_viewer() {
+    for (shell, words) in [
+        ("bash", &["codegraph__subcmd__ui)", "codegraph,web)"][..]),
+        ("zsh", &["(ui)"][..]),
+        ("fish", &["__fish_codegraph_using_subcommand ui"][..]),
+    ] {
+        let assert = Command::cargo_bin("codegraph")
+            .expect("locate codegraph binary")
+            .args(["completions", shell])
+            .assert()
+            .success();
+        let stdout = String::from_utf8(assert.get_output().stdout.clone())
+            .expect("completion script is valid utf-8");
+        for word in words {
+            assert!(
+                stdout.contains(word),
+                "{shell} completion script lacks {word:?}"
+            );
+        }
+    }
+}
+
 /// `codegraph context` (W9-01) and its flags complete in bash, zsh and fish,
 /// each written in its shell's own form.
 #[test]

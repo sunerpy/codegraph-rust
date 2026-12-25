@@ -791,10 +791,7 @@ fn the_viewer_refuses_a_sensitive_folder_below_an_indexed_home() {
     fixture.init_elsewhere(&fixture.home());
 
     let mut command = fixture.command(&fixture.plain());
-    command
-        .env("CODEGRAPH_UI", "1")
-        .args(["ui", "--no-open", "--port", "0"])
-        .arg(&tool);
+    command.args(["ui", "--no-open", "--port", "0"]).arg(&tool);
     let outcome = run_within(command, REPLY_WITHIN);
     let refused = outcome.as_ref().is_some_and(|output| {
         !output.status.success()

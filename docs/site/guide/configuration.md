@@ -61,6 +61,5 @@ Lua 设置在 `codegraph.json` 中的 JSON 写法，以及函数名和文件夹�
 | `CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS` | 最后一个使用者离开后，后台进程继续保留的时间。 |
 | `CODEGRAPH_MCP_TOOLS`              | Agent 工具列表中显示哪些 MCP 工具。            |
 | `CODEGRAPH_DIR`                    | 在项目中改用其他目录名代替 `.codegraph`。      |
-| `CODEGRAPH_UI=1`                   | 开启浏览器查看器（预览）。                     |
 
 完整列表、取值范围和默认值见 [CLI 参考](../../cli.md#environment-variable-reference)。

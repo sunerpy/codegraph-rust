@@ -488,6 +488,20 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-24 — The viewer shipped without upstream's gate, a KEEP-RUST divergence: `codegraph ui` runs without `CODEGRAPH_UI=1`
+
+The 2026-10-02 entry ported upstream's viewer gate with the viewer: `ui`,
+`web`, `help ui` and `ui --help` were refused before any startup work unless
+`CODEGRAPH_UI=1` was set, and the command was left out of `--help`. Upstream
+still gates its viewer. The port now ships it: the gate is removed, the
+command is listed in `--help` (the shell completions listed it already), and
+`CODEGRAPH_UI` is ignored, by the owner's decision OD-C162 (the `v0.59.0`
+plan). The 2026-10-02 entry stays as recorded.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `codegraph ui` / `web` viewer gate (`src/bin/viewer-gate.ts`) | **KEEP-RUST** divergence (OD-C162); was PORT in the 2026-10-02 entry | upstream `main` at `decc07ca` (read 2026-12-24) still has `src/bin/viewer-gate.ts`, last changed in `2c4d4eb9` (#2089): "Until it launches, both spellings are refused before any startup work unless `CODEGRAPH_UI=1` is set" | `viewer_gate.rs` and the check before argument parsing are removed; `cli_main` parses with `Cli::parse()` and the `ui` subcommand is no longer hidden (`crates/codegraph-cli/src/main.rs`) | public CLI contract: `ui`, `web`, `help ui` and `ui --help` run with `CODEGRAPH_UI` unset, `0` or `1` alike, and `--help` lists the command ([`ui.md`](../ui.md#differences-from-upstream)); no graph, schema or extraction-version change; MCP goldens unchanged | `the_viewer_runs_without_codegraph_ui_and_ignores_it` in `crates/codegraph-cli/tests/cli_ui.rs`; `completions_list_the_viewer` in `crates/codegraph-cli/tests/completions.rs` |
+
 ### 2026-12-25 — MCP answers name the node id of a same-named symbol and link to the viewer, a KEEP-RUST addition
 
 When two symbols shared a name, an MCP answer wrote both lines alike, and an

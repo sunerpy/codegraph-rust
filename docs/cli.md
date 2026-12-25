@@ -17,42 +17,42 @@
 
 ## Full Subcommand Table
 
-| Subcommand        | Purpose                                                                                                                       | Key flags                                                                                                                                  |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `install`         | Write the codegraph MCP server into each AI agent's config                                                                    | `-t/--target`, `-l/--location`, `--global`, `--local`, `-y/--yes`, `-i/--init`, `--no-permissions`, `--print-config <id>`, `--prompt-hook` |
-| `uninstall`       | Remove codegraph from agent configs (inverse of `install`)                                                                    | `-t/--target`, `-l/--location`, `--global`, `--local`, `-y/--yes`                                                                          |
-| `skill`           | Install / update / uninstall / check the embedded agent skill                                                                 | `<action>` (install, update, uninstall, status)                                                                                            |
-| `skill install`   | Write the embedded SKILL.md into each agent's skill directory                                                                 | `-t/--target`, `--global`, `--local`, `-y/--yes`                                                                                           |
-| `skill update`    | Refresh the installed skill and marker-managed agent instructions                                                             | `-t/--target`, `--global`, `--local`, `--force`, `--diff`, `--dry-run`                                                                     |
-| `skill uninstall` | Remove the skill from agent skill directories                                                                                 | `-t/--target`, `--global`, `--local`, `-y/--yes`                                                                                           |
-| `skill status`    | Report install state per agent (up to date / locally modified / outdated / not installed)                                     | `-t/--target`, `--global`, `--local`                                                                                                       |
-| `init`            | Initialize `.codegraph/` and run the first full index                                                                         | `[path]`, `-t/--target` (also write project-level MCP config; default `none`), `-y/--yes`, `--local-only`                                  |
-| `uninit`          | Delete the project's `.codegraph/` index                                                                                      | `[path]`, `-f/--force`                                                                                                                     |
-| `index`           | (Re-)index in full                                                                                                            | `[path]`, `-f/--force`, `-q/--quiet`, `-v/--verbose`                                                                                       |
-| `sync`            | Incremental sync: re-index only changed files, drop deleted ones, re-resolve                                                  | `[path]`, `-q/--quiet`                                                                                                                     |
-| `status`          | Print index stats (files/nodes/edges/DB size/journal, files with symbols per language)                                        | `[path]`, `-j/--json`, `--strict`                                                                                                          |
-| `search`          | FTS5 + multi-signal scored symbol search                                                                                      | `<search>`, `-p`, `-l/--limit`, `-k/--kind`, `-j/--json`, `--strict`                                                                       |
-| `files`           | List indexed files (tree/flat/grouped/package)                                                                                | `-p`, `--filter <DIR>`, `--language <LANG>`, `--pattern`, `--tests`, `--no-tests`, `--format`, `--max-depth`, `-j`                         |
-| `serve`           | Start the server; `--mcp` enters MCP stdio mode                                                                               | `-p`, `--mcp`, `--no-watch`, `--no-telemetry` (accepted, does nothing)                                                                     |
-| `unlock`          | Clear a daemon record no daemon owns (keeps one a daemon may own)                                                             | `[path]`                                                                                                                                   |
-| `callers`         | Who calls a symbol (along calls/references/imports)                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
-| `callees`         | What a symbol calls                                                                                                           | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
-| `impact`          | Blast radius of changing a symbol (incoming deps, transitive)                                                                 | `<symbol>`, `-p`, `-d/--depth`, `-j`, `--strict`, `--file <FILE>`                                                                          |
-| `implementations` | Types that implement or extend a trait, interface or class                                                                    | `<symbol>`, `-p`, `--file <FILE>`, `-d/--depth <1..6>`, `-j/--json`                                                                        |
-| `affected`        | Given changed files, the files and tests that depend on them, stopping at a process boundary                                  | `[files...]`, `-p`, `-d/--depth`, `--filter <GLOB>`, `--cross-tier`                                                                        |
-| `check`           | Detect circular dependencies over every edge kind (each as `a.ts -> b.ts -> a.ts`); `cycles` reads imports only               | `-p/--path`, `-j/--json`                                                                                                                   |
-| `cycles`          | List the groups of files that import each other in a circle; exits 1 when there are any                                       | `-p/--path`, `-j/--json`                                                                                                                   |
-| `audit`           | Read-only Godot resource audit: orphan resources, dangling references, impact                                                 | `-p`, `--orphans`, `--dangling`, `--impact <path>` (≥1 required), `--verify-plan`, `--include <PREFIX>`, `--exclude <PREFIX>`, `-j/--json` |
-| `export`          | Export the whole code graph as NetworkX node-link JSON                                                                        | `-p/--path`, `-o/--out <file>`, `--no-centrality`                                                                                          |
-| `explore`         | Explore an area with the same deterministic engine/output as `codegraph_explore`                                              | `<query>`, `-p`, `--max-files <1..20>`, `-j/--json`                                                                                        |
-| `node`            | Read a symbol name, exact node ID, or indexed file with the `codegraph_node` engine                                           | `<target>`, `-p`, `-f/--file`, `--symbols-only`, `-j/--json`, `--strict`                                                                   |
-| `context`         | Build task context: entry points, related symbols, code blocks and call paths, as Markdown or JSON                            | `<task...>`, `-p`, `-f/--format markdown\|json`, `-n/--max-nodes <N>`, `--no-code`                                                         |
-| `http`            | Inspect or stop detached HTTP MCP servers                                                                                     | `<action>` (`list`, `status`, `stop`)                                                                                                      |
-| `mcp`             | Inspect foreground stdio MCP processes                                                                                        | `list`, optional `--json`                                                                                                                  |
-| `ui`              | Open the browser viewer over the existing index (preview: refused unless `CODEGRAPH_UI=1`; see [the viewer reference](ui.md)) | `[path]`, `--port <N>`, `--host <IP>`, `--allowed-host`, `--frame-ancestors`, `--auth`, `--open`, `--no-open`, `--read-only`; alias `web`  |
-| `version`         | Print the codegraph version (same as `--version`)                                                                             | —                                                                                                                                          |
-| `self-update`     | Update the binary in place from the latest GitHub release                                                                     | `--check`, `--force`, `--tag <vX.Y.Z>`                                                                                                     |
-| `completions`     | Print or install shell completions                                                                                            | `<shell>` (bash, zsh, fish, powershell, elvish), `--install`                                                                               |
+| Subcommand        | Purpose                                                                                                         | Key flags                                                                                                                                  |
+| ----------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `install`         | Write the codegraph MCP server into each AI agent's config                                                      | `-t/--target`, `-l/--location`, `--global`, `--local`, `-y/--yes`, `-i/--init`, `--no-permissions`, `--print-config <id>`, `--prompt-hook` |
+| `uninstall`       | Remove codegraph from agent configs (inverse of `install`)                                                      | `-t/--target`, `-l/--location`, `--global`, `--local`, `-y/--yes`                                                                          |
+| `skill`           | Install / update / uninstall / check the embedded agent skill                                                   | `<action>` (install, update, uninstall, status)                                                                                            |
+| `skill install`   | Write the embedded SKILL.md into each agent's skill directory                                                   | `-t/--target`, `--global`, `--local`, `-y/--yes`                                                                                           |
+| `skill update`    | Refresh the installed skill and marker-managed agent instructions                                               | `-t/--target`, `--global`, `--local`, `--force`, `--diff`, `--dry-run`                                                                     |
+| `skill uninstall` | Remove the skill from agent skill directories                                                                   | `-t/--target`, `--global`, `--local`, `-y/--yes`                                                                                           |
+| `skill status`    | Report install state per agent (up to date / locally modified / outdated / not installed)                       | `-t/--target`, `--global`, `--local`                                                                                                       |
+| `init`            | Initialize `.codegraph/` and run the first full index                                                           | `[path]`, `-t/--target` (also write project-level MCP config; default `none`), `-y/--yes`, `--local-only`                                  |
+| `uninit`          | Delete the project's `.codegraph/` index                                                                        | `[path]`, `-f/--force`                                                                                                                     |
+| `index`           | (Re-)index in full                                                                                              | `[path]`, `-f/--force`, `-q/--quiet`, `-v/--verbose`                                                                                       |
+| `sync`            | Incremental sync: re-index only changed files, drop deleted ones, re-resolve                                    | `[path]`, `-q/--quiet`                                                                                                                     |
+| `status`          | Print index stats (files/nodes/edges/DB size/journal, files with symbols per language)                          | `[path]`, `-j/--json`, `--strict`                                                                                                          |
+| `search`          | FTS5 + multi-signal scored symbol search                                                                        | `<search>`, `-p`, `-l/--limit`, `-k/--kind`, `-j/--json`, `--strict`                                                                       |
+| `files`           | List indexed files (tree/flat/grouped/package)                                                                  | `-p`, `--filter <DIR>`, `--language <LANG>`, `--pattern`, `--tests`, `--no-tests`, `--format`, `--max-depth`, `-j`                         |
+| `serve`           | Start the server; `--mcp` enters MCP stdio mode                                                                 | `-p`, `--mcp`, `--no-watch`, `--no-telemetry` (accepted, does nothing)                                                                     |
+| `unlock`          | Clear a daemon record no daemon owns (keeps one a daemon may own)                                               | `[path]`                                                                                                                                   |
+| `callers`         | Who calls a symbol (along calls/references/imports)                                                             | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
+| `callees`         | What a symbol calls                                                                                             | `<symbol>`, `-p`, `-l`, `-j`, `--strict`, `--file <FILE>`                                                                                  |
+| `impact`          | Blast radius of changing a symbol (incoming deps, transitive)                                                   | `<symbol>`, `-p`, `-d/--depth`, `-j`, `--strict`, `--file <FILE>`                                                                          |
+| `implementations` | Types that implement or extend a trait, interface or class                                                      | `<symbol>`, `-p`, `--file <FILE>`, `-d/--depth <1..6>`, `-j/--json`                                                                        |
+| `affected`        | Given changed files, the files and tests that depend on them, stopping at a process boundary                    | `[files...]`, `-p`, `-d/--depth`, `--filter <GLOB>`, `--cross-tier`                                                                        |
+| `check`           | Detect circular dependencies over every edge kind (each as `a.ts -> b.ts -> a.ts`); `cycles` reads imports only | `-p/--path`, `-j/--json`                                                                                                                   |
+| `cycles`          | List the groups of files that import each other in a circle; exits 1 when there are any                         | `-p/--path`, `-j/--json`                                                                                                                   |
+| `audit`           | Read-only Godot resource audit: orphan resources, dangling references, impact                                   | `-p`, `--orphans`, `--dangling`, `--impact <path>` (≥1 required), `--verify-plan`, `--include <PREFIX>`, `--exclude <PREFIX>`, `-j/--json` |
+| `export`          | Export the whole code graph as NetworkX node-link JSON                                                          | `-p/--path`, `-o/--out <file>`, `--no-centrality`                                                                                          |
+| `explore`         | Explore an area with the same deterministic engine/output as `codegraph_explore`                                | `<query>`, `-p`, `--max-files <1..20>`, `-j/--json`                                                                                        |
+| `node`            | Read a symbol name, exact node ID, or indexed file with the `codegraph_node` engine                             | `<target>`, `-p`, `-f/--file`, `--symbols-only`, `-j/--json`, `--strict`                                                                   |
+| `context`         | Build task context: entry points, related symbols, code blocks and call paths, as Markdown or JSON              | `<task...>`, `-p`, `-f/--format markdown\|json`, `-n/--max-nodes <N>`, `--no-code`                                                         |
+| `http`            | Inspect or stop detached HTTP MCP servers                                                                       | `<action>` (`list`, `status`, `stop`)                                                                                                      |
+| `mcp`             | Inspect foreground stdio MCP processes                                                                          | `list`, optional `--json`                                                                                                                  |
+| `ui`              | Open the browser viewer over the existing index (see [the viewer reference](ui.md))                             | `[path]`, `--port <N>`, `--host <IP>`, `--allowed-host`, `--frame-ancestors`, `--auth`, `--open`, `--no-open`, `--read-only`; alias `web`  |
+| `version`         | Print the codegraph version (same as `--version`)                                                               | —                                                                                                                                          |
+| `self-update`     | Update the binary in place from the latest GitHub release                                                       | `--check`, `--force`, `--tag <vX.Y.Z>`                                                                                                     |
+| `completions`     | Print or install shell completions                                                                              | `<shell>` (bash, zsh, fish, powershell, elvish), `--install`                                                                               |
 
 `query` remains a visible backward-compatible alias for `search`; new scripts,
 documentation, and diagnostics should use `search`.
@@ -630,10 +630,10 @@ after the project is marked trusted, which a local install says. Because Zuno
 and Codex share that file, a local uninstall of either target removes the entry
 for both. Detection looks at the Zuno home for a global install and at the
 project's `.codex` folder for a local one, so `--target=auto --local` in a
-project set up for Codex CLI selects Zuno as well. The table is edited by the rules of **Codex `config.toml`** above. When
-a global `AGENTS.override.md` holds more than whitespace, Zuno reads it instead
-of `AGENTS.md`, and install says that the CodeGraph block in `AGENTS.md` is not
-read.
+project set up for Codex CLI selects Zuno as well. The table is edited by the
+rules of **Codex `config.toml`** above. When a global `AGENTS.override.md` holds
+more than whitespace, Zuno reads it instead of `AGENTS.md`, and install says
+that the CodeGraph block in `AGENTS.md` is not read.
 
 Older Zuno releases read `mcp.codegraph` from
 `$XDG_CONFIG_HOME/zuno/zuno.json[c]`, or `.zuno/zuno.json[c]` in a project,
@@ -2012,14 +2012,14 @@ elsewhere that a client has since pointed at this project. It is
 observability, not a fix: registries only see servers that register, so an absent
 holder is still not proof there is none.
 
-## `codegraph ui` — browser viewer (preview)
+## `codegraph ui` — browser viewer
 
-`CODEGRAPH_UI=1 codegraph ui [path]` serves a local, read-only reader of the
-project's existing index on `127.0.0.1` and opens it in the browser. It never
-indexes or syncs; the one thing it writes is a trail a reader saves, under the
-index root's `ui/trails/` (`--read-only` refuses that too). Without `--port` it
-takes 4747 or the next free of the 20 ports after it; an explicit `--port` never
-moves. `CODEGRAPH_BROWSER` picks the browser, `--no-open` prints the URL only.
+`codegraph ui [path]` serves a local, read-only reader of the project's
+existing index on `127.0.0.1` and opens it in the browser. It never indexes or
+syncs; the one thing it writes is a trail a reader saves, under the index root's
+`ui/trails/` (`--read-only` refuses that too). Without `--port` it takes 4747 or
+the next free of the 20 ports after it; an explicit `--port` never moves.
+`CODEGRAPH_BROWSER` picks the browser, `--no-open` prints the URL only.
 
 `--host <IP>` listens on another address (`0.0.0.0` or `::` for every
 interface, which needs an `--allowed-host`), `--allowed-host <HOST[:PORT]>`
@@ -2032,10 +2032,9 @@ the browser only with `--open`. `--auth token` asks for the token anywhere;
 warning on stderr. The rules, the token flow and the risks of plain HTTP are in
 [Serving to other machines](ui.md#serving-to-other-machines).
 
-Until the viewer leaves preview, `ui` and its alias `web` — also as `help ui` or
-`ui --help` — exit 1 unless `CODEGRAPH_UI=1` is set, and the command is hidden
-from `--help`. The boundary, the live channel, the API and the differences from
-upstream are documented in [the viewer reference](ui.md).
+`ui` and its alias `web` are listed in `--help`. Earlier releases needed
+`CODEGRAPH_UI=1`; it is now ignored. The boundary, the live channel, the API and
+the differences from upstream are documented in [the viewer reference](ui.md).
 
 ## `codegraph status` — files missing their symbols
 
@@ -2800,7 +2799,6 @@ Three escape hatches:
 | `CODEGRAPH_MCP_MAX_OUTPUT_BYTES`    | `45000`      | 4096–1048576                  | The most bytes of text one MCP tool answer holds, its notices included; `codegraph_export` is never cut. Read by the process that gives the answer, which reports a malformed, empty or out-of-range value on its stderr (`daemon.log` for a daemon) and uses the default. The CLI never reads it  |
 | `CODEGRAPH_MCP_NODE_IDS`            | `ambiguous`  | off, ambiguous, all           | Which symbol lines of an MCP answer end with their node id: `ambiguous`, when the answer or the index has more than one symbol of the name (files, imports and parameters aside); `off`; `all`. Read by the process that answers, which reports another value on stderr. The CLI never reads it    |
 | `CODEGRAPH_MCP_REGISTRY_DIR`        | —            | —                             | Override the stdio MCP registry directory read by `mcp list`                                                                                                                                                                                                                                       |
-| `CODEGRAPH_UI`                      | —            | `1` enables                   | Enable the browser viewer commands `ui` / `web` (preview); otherwise they are refused and hidden from `--help`                                                                                                                                                                                     |
 | `CODEGRAPH_BROWSER`                 | —            | —                             | The program `codegraph ui` opens its URL with; `none`, `0`, `false`, `off` or empty open nothing                                                                                                                                                                                                   |
 | `CODEGRAPH_UI_BASE_URL`             | —            | —                             | The `http(s)://` address of a `codegraph ui` viewer that MCP answers about the default project link their symbols to, as `<address>#/s/<id>`. Read by the process that answers, which reports an address it cannot use on its stderr and links nothing. The CLI never reads it                     |
 | `CODEGRAPH_DIR`                     | `.codegraph` | —                             | Select one non-empty project-local directory name; absolute paths, separators, `.`, `..`, and aliases are rejected. Unset on a WSL Windows drive (`/mnt/<drive>/`), the default is `.codegraph-wsl` unless `.codegraph/codegraph.db` already exists, so WSL never shares Windows CodeGraph's index |

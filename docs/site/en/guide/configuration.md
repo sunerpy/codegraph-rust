@@ -67,6 +67,5 @@ and a malformed file is ignored with an error in the log rather than stopping in
 | `CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS` | How long the background process stays after its last client leaves.        |
 | `CODEGRAPH_MCP_TOOLS`              | Which MCP tools an agent sees in its tool list.                            |
 | `CODEGRAPH_DIR`                    | Use another directory name inside the project instead of `.codegraph`.     |
-| `CODEGRAPH_UI=1`                   | Turn on the browser viewer (preview).                                      |
 
 The [CLI reference](../../../cli.md#environment-variable-reference) has the complete list with ranges and defaults.
