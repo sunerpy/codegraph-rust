@@ -1,6 +1,8 @@
 //! `codegraph node` prints what it always printed: a file read is one page of
-//! 2,000 lines, a symbol answer is cut at 50,000 bytes, and neither reads
-//! `CODEGRAPH_MCP_MAX_OUTPUT_BYTES`, which only the MCP servers read.
+//! 2,000 lines, a symbol answer is cut at 50,000 bytes, and a symbol line
+//! names neither a node id nor a viewer link. It reads none of
+//! `CODEGRAPH_MCP_MAX_OUTPUT_BYTES`, `CODEGRAPH_MCP_NODE_IDS` and
+//! `CODEGRAPH_UI_BASE_URL`, which only the MCP servers read.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,6 +41,8 @@ impl Scratch {
             .current_dir(&self.base)
             .env_remove("CODEGRAPH_DIR")
             .env_remove("CODEGRAPH_MCP_MAX_OUTPUT_BYTES")
+            .env_remove("CODEGRAPH_MCP_NODE_IDS")
+            .env_remove("CODEGRAPH_UI_BASE_URL")
             .env_remove("CODEGRAPH_DEBUG")
             .env_remove("RUST_LOG")
             .env("CODEGRAPH_NO_DAEMON", "1")
@@ -85,10 +89,20 @@ impl Scratch {
     /// `codegraph node <target> -p <project>`, with
     /// `CODEGRAPH_MCP_MAX_OUTPUT_BYTES` set to `cap` when given.
     fn node(&self, project: &Path, target: &str, cap: Option<&str>) -> Output {
+        match cap {
+            Some(cap) => {
+                self.node_with(project, target, &[("CODEGRAPH_MCP_MAX_OUTPUT_BYTES", cap)])
+            }
+            None => self.node_with(project, target, &[]),
+        }
+    }
+
+    /// `codegraph node <target> -p <project>` with each of `env` set.
+    fn node_with(&self, project: &Path, target: &str, env: &[(&str, &str)]) -> Output {
         let mut command = self.command();
         command.arg("node").arg(target).arg("-p").arg(project);
-        if let Some(cap) = cap {
-            command.env("CODEGRAPH_MCP_MAX_OUTPUT_BYTES", cap);
+        for (key, value) in env {
+            command.env(key, value);
         }
         let output = command.output().expect("run codegraph node");
         assert!(
@@ -173,5 +187,47 @@ fn a_symbol_answer_is_cut_at_fifty_thousand_bytes() {
         String::from_utf8(capped.stdout).unwrap(),
         stdout,
         "the MCP override changed the CLI's symbol answer"
+    );
+}
+
+#[test]
+fn a_same_named_symbol_answer_names_no_id_and_links_nothing() {
+    let scratch = Scratch::new("same-named");
+    let project = scratch.base.join("same-named");
+    fs::create_dir_all(project.join("src")).unwrap();
+    for (file, value) in [("a", 1), ("b", 2)] {
+        fs::write(
+            project.join(format!("src/{file}.ts")),
+            format!("export function run(): number {{\n  return {value};\n}}\n"),
+        )
+        .unwrap();
+    }
+    let output = scratch
+        .command()
+        .arg("init")
+        .arg(&project)
+        .output()
+        .expect("run codegraph init");
+    assert!(
+        output.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plain = String::from_utf8(scratch.node(&project, "run", None).stdout).unwrap();
+    assert!(plain.contains("definitions named \"run\""), "{plain}");
+    let with_both = scratch.node_with(
+        &project,
+        "run",
+        &[
+            ("CODEGRAPH_MCP_NODE_IDS", "all"),
+            ("CODEGRAPH_UI_BASE_URL", "http://x/"),
+        ],
+    );
+    let with_both = String::from_utf8(with_both.stdout).unwrap();
+    assert!(!with_both.contains(" · id: "), "{with_both}");
+    assert!(!with_both.contains(" · view: "), "{with_both}");
+    assert_eq!(
+        with_both, plain,
+        "the MCP variables changed the CLI's answer"
     );
 }

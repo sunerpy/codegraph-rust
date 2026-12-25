@@ -871,8 +871,10 @@ left out by language and folder, largest first (`- … +365 more: 365
 typescript in aaa_client/`), and the answer says how to get the others: pin
 one with `file` or `line`, or find a folder's with `codegraph_search` and
 `path:`. Generated files stay behind every hand-written definition. A name
-whose definitions fit every cap reads as it always did. Upstream caps the
-whole answer at 15,000 characters; Rust's MCP answers keep 45,000 bytes.
+whose definitions fit every cap reads as it always did, with each
+definition's node id after its title and its list line
+([below](#node-ids-and-viewer-links)). Upstream caps the whole answer at 15,000
+characters; Rust's MCP answers keep 45,000 bytes.
 
 File mode also accepts pasted editor/GitHub locations: `src/app.ts:42`,
 `src/app.ts:42-80`, `src/app.ts#L42`, and `src/app.ts#L42-L80` (the final `L` is
@@ -1059,6 +1061,74 @@ headings follow `grouped`: `## Files by Package (3 files, 2 packages)`, then
 the tree. Any value other than those and the four names, a value that is not
 a string included, is an `isError` result naming the formats it allows:
 `Error: Unknown format "bogus": use one of tree, flat, grouped, package.`
+
+### Node ids and viewer links
+
+When two symbols share a name, an answer names each one's node id, the value
+`codegraph_node` takes as `symbol` to answer for that one node. The id comes
+last on the line, after `· id:`:
+
+- `codegraph_search`: a result's title, `### run (function) · id: function:9f…`;
+- `codegraph_callers` and `codegraph_callees`: an entry,
+  `- main (function) - src/main.ts:3 · id: function:4c…`;
+- `codegraph_node`: a section's title, `## run (function) · id: function:9f…`,
+  each line of a multi-definition list, and in file mode each line of the
+  symbol map;
+- `codegraph_impact`: an entry, written `run:1 (id: function:9f…)`.
+
+A list's last line (`- … +N more: …`), a `**Location:**` line, the group
+headers of a callers, callees or impact answer about several definitions, the
+trail, a container's member list and every `codegraph_explore` answer name no
+id. An id that holds a stored path, as a file node's `file:<path>` does, is
+written escaped as text output writes a path. An id written with an escape
+does not read back as an exact id: `codegraph_node` then looks the text up as
+a name, as it does any value that is not a stored id, and answers not found
+unless a name matches it. Ask for such a node by its name or with `file`.
+
+`CODEGRAPH_MCP_NODE_IDS` says which lines name their id:
+
+- `ambiguous`, the default: a line whose name the same answer shows for another
+  symbol too, or whose name more than one symbol of the index carries. File,
+  import and parameter nodes do not count toward the index's number: a file
+  node is named by its file, whose path the line shows already; an import node
+  by what it imports, once per importing file; a parameter by a local name such
+  as `path`. A function and an import of the same name in one answer both name
+  their ids, while the function shown alone names none. An answer asks the
+  index about every name it does not already show for two symbols in one
+  batched read.
+- `off`: no line.
+- `all`: every line of the list above.
+
+Any other value, upper case included, is reported once on stderr and
+`ambiguous` applies.
+
+`CODEGRAPH_UI_BASE_URL` names a running viewer of the project
+([`codegraph ui`](ui.md#links-from-mcp-answers)). With it set, an answer about
+the session's default project ends each search result's title, callers and
+callees entry, node section title and multi-definition list line with
+` · view: <base>#/s/<id>?hl=<line>`, after the id when the line names one.
+Each part of the id between its `/` is encoded as `encodeURIComponent` encodes
+it, as the viewer's own links are, so `function:9f…` reads `function%3A9f…`; a
+node without a line gets no `?hl=`. An answer is about the default project
+when the call names no `projectPath`, or its `projectPath` resolved to the
+default project's directory; a server started with `--path` answers about no
+other project. Impact entries, symbol maps and explore answers carry no link.
+The address starts with `http://` or `https://`, names a host and may give a
+port and a path, and a `/` is added when it does not end with one. An address
+with a user name, a query, a fragment, a space or a control character, or any
+other value, is reported once on stderr and nothing links. A link carries no
+token.
+
+Both variables are read like `CODEGRAPH_MCP_MAX_OUTPUT_BYTES`
+([above](#tool-usage-notes)), by the process that gives the answer, the first
+time it answers a tool call: a session served in its own process reads its
+own environment; the shared daemon reads the environment of the session that
+started it, holds those values for every session it serves until it exits,
+and reports a bad one in `.codegraph/daemon.log`; a session proxied to a
+running daemon passes the daemon's answers on as they are. The CLI never reads
+them: `codegraph node`, `codegraph explore`, `codegraph search` and the other
+commands name no id and no link. Upstream's answers name neither
+([`KNOWN_DIFFS.md`](upstream-sync/KNOWN_DIFFS.md#node-ids)).
 
 ---
 

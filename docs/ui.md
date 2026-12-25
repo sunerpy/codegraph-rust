@@ -259,6 +259,32 @@ the way can read them and replay the token. Reach it through one of these:
   channel has no limit on subscribers: anyone who can reach the viewer can hold
   connections open.
 
+## Links from MCP answers
+
+An MCP server can link the symbols of its answers to a viewer of the same
+project. Set `CODEGRAPH_UI_BASE_URL` in the MCP server's environment to the
+address the viewer's printed URL starts with, without its `?token=…`:
+`http://127.0.0.1:4747/` on this machine, `https://viewer.example/` behind a
+proxy, with the proxy's sub-path when it has one. An answer about the server's
+default project then ends a search result's title, a callers or callees
+entry, a node section's title and a multi-definition list line with
+` · view: <address>#/s/<id>?hl=<line>`, which opens that symbol's page and
+highlights its line. Impact entries, symbol maps, explore answers and answers
+about another project link nothing
+([MCP reference](mcp.md#node-ids-and-viewer-links)).
+
+- The address is the MCP server's setting. The viewer does not read it, and
+  nothing checks that a viewer listens there or shows the same project. Without
+  `--port` the viewer may take another port than last time (4747 or the next
+  free one), so start it with `--port` to keep the address.
+- A link carries no token. A viewer that asks for one
+  ([Who needs the token](#who-needs-the-token)) answers a link with `401` until
+  the browser holds its cookie: open the URL the viewer printed in that browser
+  first. The cookie is `SameSite=Lax`, so the browser sends it with a link
+  followed from another site, an agent's chat page for one, which opens as a
+  top-level page. It lasts until the browser session ends; a restarted viewer
+  draws a new token, and its printed URL has to be opened again.
+
 ## Live updates
 
 `GET /api/events` is a server-sent event stream: `hello` (the index revision the

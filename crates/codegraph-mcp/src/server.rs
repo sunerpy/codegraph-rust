@@ -655,21 +655,27 @@ impl McpServer {
         let args = Value::Object(args);
 
         // Every answer leaves through here, held to this process's answer cap
-        // with whatever was put in front of it.
-        let options = AnswerOptions::mcp(crate::mcp_env::output_cap());
-        let (result, adopted) = self.answer_tool_call(&tool_name, &args, &options);
+        // with whatever was put in front of it. The node id mode and the
+        // viewer address are read at every call, so a value either cannot
+        // use is reported at the first one.
+        let options = crate::mcp_env::answer_options();
+        let viewer_base = crate::mcp_env::viewer_base();
+        let (result, adopted) = self.answer_tool_call(&tool_name, &args, &options, viewer_base);
         Self::reply_adopting(cap_answer(result, &tool_name, &options), adopted)
     }
 
     /// The answer to a call of the known tool `tool_name` with `args`, which
     /// [`Self::handle_tools_call`] then holds to the answer cap
     /// ([`cap_answer`]), and the project the call adopted when its answer
-    /// hands the session over. `options` is how the engine answers.
+    /// hands the session over. `options` is how the engine answers, and an
+    /// answer about the default project links into `viewer_base` too
+    /// ([`crate::roots::about_default_project`]).
     fn answer_tool_call(
         &mut self,
         tool_name: &str,
         args: &Value,
         options: &AnswerOptions,
+        viewer_base: Option<&'static str>,
     ) -> (ToolResult, Option<PathBuf>) {
         let raw_project = args.get("projectPath").and_then(Value::as_str);
         // A pinned server's project is its default one, so a call naming a
@@ -767,7 +773,19 @@ impl McpServer {
         let mut engine = engine;
         let mismatch = origin.worktree_mismatch(&engine, &project_path);
         engine.noting_worktree(mismatch);
-        engine.answering(*options);
+        // The viewer shows the default project, so only an answer about it
+        // links there.
+        let viewer_base = viewer_base.filter(|_| {
+            crate::roots::about_default_project(
+                raw_project,
+                &project_path,
+                self.default_project.as_deref(),
+            )
+        });
+        engine.answering(AnswerOptions {
+            viewer_base,
+            ..*options
+        });
 
         // A tool that panics answers this call with an error and the session
         // goes on, as on the rmcp paths. Each call opens its own engine, so

@@ -43,13 +43,16 @@ impl Scratch {
     }
 
     /// A `codegraph` command in `cwd` with this scratch's registries, no
-    /// daemon, no watcher and no answer cap override.
+    /// daemon, no watcher, no answer cap override and the default node ids
+    /// and viewer links.
     fn command(&self, cwd: &Path) -> Command {
         let mut command = Command::new(bin());
         command
             .current_dir(cwd)
             .env_remove("CODEGRAPH_DIR")
             .env_remove("CODEGRAPH_MCP_MAX_OUTPUT_BYTES")
+            .env_remove("CODEGRAPH_MCP_NODE_IDS")
+            .env_remove("CODEGRAPH_UI_BASE_URL")
             .env_remove("CODEGRAPH_MCP_AUTO_INIT")
             .env_remove("CODEGRAPH_DEBUG")
             .env_remove("RUST_LOG")

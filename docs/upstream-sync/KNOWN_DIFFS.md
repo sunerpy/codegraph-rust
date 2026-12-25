@@ -2365,3 +2365,24 @@ length; neither number can be set. The port's CLI commands keep their
 `codegraph-mcp/src/mcp_env.rs`, the one exit of both MCP front ends, and
 `tool_error_call_result`, which the daemon proxy answers its own `--path`
 refusals with ([`mcp.md`](../mcp.md#tool-usage-notes)).
+
+### Node ids
+
+An MCP answer ends a symbol's line with ` · id: <id>`, the node id
+`codegraph_node` takes as `symbol`, when the answer shows that name for
+another symbol too or the index holds more than one symbol of the name, file,
+import and parameter nodes aside; an impact entry reads `name:line (id: <id>)`.
+`CODEGRAPH_MCP_NODE_IDS=off` names no id, and `all` names every symbol's.
+With `CODEGRAPH_UI_BASE_URL` set, an answer about the session's default
+project also links each search, callers, callees and node line to the
+viewer's `#/s/<id>` page. Upstream's answers name neither:
+`formatSearchResults`, `formatNodeListEntry` and `formatImpact` in
+`src/mcp/tools.ts` @ `1e09f1e9` (`:9614-9628`, `:9648-9658`, `:9686-9715`)
+write a symbol's name, kind and location only. Explore answers, the CLI's
+commands and the tool schemas are unchanged, and so are the MCP goldens, as
+no name of the mini corpus is ambiguous. Where it lives: `SymbolMarks`,
+`symbol_marks` and `read_names_more_than_once` in `codegraph-mcp/src/engine.rs`,
+`names_of_several_nodes` in `codegraph-store/src/queries.rs`,
+`node_ids` and `viewer_base` in `codegraph-mcp/src/mcp_env.rs`,
+`about_default_project` in `codegraph-mcp/src/roots.rs`, and both MCP front
+ends ([`mcp.md`](../mcp.md#node-ids-and-viewer-links)).
