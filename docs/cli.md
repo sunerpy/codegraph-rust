@@ -630,10 +630,10 @@ after the project is marked trusted, which a local install says. Because Zuno
 and Codex share that file, a local uninstall of either target removes the entry
 for both. Detection looks at the Zuno home for a global install and at the
 project's `.codex` folder for a local one, so `--target=auto --local` in a
-project set up for Codex CLI selects Zuno as well. The table is edited by the rules of **Codex `config.toml`** above. When
-a global `AGENTS.override.md` holds more than whitespace, Zuno reads it instead
-of `AGENTS.md`, and install says that the CodeGraph block in `AGENTS.md` is not
-read.
+project set up for Codex CLI selects Zuno as well. The table is edited by the
+rules of **Codex `config.toml`** above. When a global `AGENTS.override.md` holds
+more than whitespace, Zuno reads it instead of `AGENTS.md`, and install says
+that the CodeGraph block in `AGENTS.md` is not read.
 
 Older Zuno releases read `mcp.codegraph` from
 `$XDG_CONFIG_HOME/zuno/zuno.json[c]`, or `.zuno/zuno.json[c]` in a project,
