@@ -2343,3 +2343,25 @@ pinned server. Where it lives: `Pin`, `pin_refusal` and `pin_admits` in
 `codegraph-mcp/src/roots.rs`, both MCP front ends, the daemon proxy and the
 client hello's `pinned` field
 ([`mcp.md`](../mcp.md#a-server-started-with---path)).
+
+### Answer cap
+
+Every MCP tool answer but `codegraph_export` holds at most 45,000 bytes of
+text, counted after the staleness, sync and worktree notices are put in front
+of it and with the closing note of a cut answer.
+`CODEGRAPH_MCP_MAX_OUTPUT_BYTES` sets another limit from 4096 to 1048576
+bytes, read once per process. Over MCP, file mode of `codegraph_node` stops at
+the last whole line that fits the limit less 2 KiB, as well as after 2,000
+lines, and answers a range whose first line does not fit by itself with that
+line's size instead of the line. Upstream cuts a handler's text at 15,000
+UTF-16 code units (`MAX_OUTPUT_LENGTH` and `truncateOutput` in
+`src/mcp/tools.ts` @ `1e09f1e9`, `:173` and `:9602-9609`) and puts its
+staleness notice in front afterwards (`withStalenessNotice`, `:3200`), so the
+notice is not counted; its file view stops at 38,000 code units
+(`CHAR_BUDGET`, `:8984`) and shows the first line of the range whatever its
+length; neither number can be set. The port's CLI commands keep their
+50,000-byte cut and 2,000-line page. Where it lives: `AnswerOptions`,
+`cap_answer` and `file_page_end` in `codegraph-mcp/src/engine.rs`,
+`codegraph-mcp/src/mcp_env.rs`, the one exit of both MCP front ends, and
+`tool_error_call_result`, which the daemon proxy answers its own `--path`
+refusals with ([`mcp.md`](../mcp.md#tool-usage-notes)).

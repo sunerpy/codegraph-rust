@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::engine::CodeGraphEngine;
+use crate::engine::{AnswerOptions, CodeGraphEngine, cap_answer};
 use crate::handover::AnsweredHandshake;
 use crate::instructions::{instructions_for_client, server_instructions};
 use crate::opencode::tools_for_client;
@@ -654,6 +654,23 @@ impl McpServer {
         }
         let args = Value::Object(args);
 
+        // Every answer leaves through here, held to this process's answer cap
+        // with whatever was put in front of it.
+        let options = AnswerOptions::mcp(crate::mcp_env::output_cap());
+        let (result, adopted) = self.answer_tool_call(&tool_name, &args, &options);
+        Self::reply_adopting(cap_answer(result, &tool_name, &options), adopted)
+    }
+
+    /// The answer to a call of the known tool `tool_name` with `args`, which
+    /// [`Self::handle_tools_call`] then holds to the answer cap
+    /// ([`cap_answer`]), and the project the call adopted when its answer
+    /// hands the session over. `options` is how the engine answers.
+    fn answer_tool_call(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+        options: &AnswerOptions,
+    ) -> (ToolResult, Option<PathBuf>) {
         let raw_project = args.get("projectPath").and_then(Value::as_str);
         // A pinned server's project is its default one, so a call naming a
         // `projectPath` looks for it as well.
@@ -663,13 +680,13 @@ impl McpServer {
         // A server pinned by `--path` refuses a `projectPath` outside its
         // project before anything is asked about the folder.
         if let Some(refusal) = self.pin_refusal_for(raw_project, None) {
-            return Self::reply_adopting(refusal, adopted);
+            return (refusal, adopted);
         }
         let resolved = self.resolve_project_arg(raw_project);
         tracing::debug!(
             "{}",
             format_tool_debug_line(
-                &tool_name,
+                tool_name,
                 raw_project,
                 resolved.resolved(),
                 self.cwd.as_deref(),
@@ -680,11 +697,9 @@ impl McpServer {
             crate::roots::ProjectArg::Resolved(p) => (p, None),
             crate::roots::ProjectArg::Walked { root, start } => (root, Some(start)),
             crate::roots::ProjectArg::InvalidConfig(detail) => {
-                return Dispatch::Reply(
-                    serde_json::to_value(ToolResult::error(crate::roots::invalid_config_message(
-                        &detail,
-                    )))
-                    .expect("ToolResult serializes"),
+                return (
+                    ToolResult::error(crate::roots::invalid_config_message(&detail)),
+                    None,
                 );
             }
             crate::roots::ProjectArg::NotIndexed => {
@@ -700,53 +715,42 @@ impl McpServer {
                 } else {
                     ToolResult::text(message)
                 };
-                return Dispatch::Reply(
-                    serde_json::to_value(result).expect("ToolResult serializes"),
-                );
+                return (result, None);
             }
             crate::roots::ProjectArg::Refused(refused) => {
-                return Dispatch::Reply(
-                    serde_json::to_value(ToolResult::error(refusal_message(&refused)))
-                        .expect("ToolResult serializes"),
-                );
+                return (ToolResult::error(refusal_message(&refused)), None);
             }
             crate::roots::ProjectArg::DefaultRefused(refused) => {
-                return Dispatch::Reply(
-                    serde_json::to_value(ToolResult::text(default_refused_message(
-                        &refused,
-                        self.pin.is_some(),
-                    )))
-                    .expect("ToolResult serializes"),
+                return (
+                    ToolResult::text(default_refused_message(&refused, self.pin.is_some())),
+                    None,
                 );
             }
         };
         // The index that would answer is checked too: a nested project with
         // an index of its own is another project.
         if let Some(refusal) = self.pin_refusal_for(raw_project, Some(&project_path)) {
-            return Self::reply_adopting(refusal, adopted);
+            return (refusal, adopted);
         }
         if raw_project.is_some()
             && let Some(project_services) = &self.project_services
             && let Err(error) = project_services.ensure(&project_path)
         {
-            return Dispatch::Reply(
-                serde_json::to_value(ToolResult::error(crate::roots::live_sync_failure_message(
+            return (
+                ToolResult::error(crate::roots::live_sync_failure_message(
                     &project_path,
                     &error,
-                )))
-                .expect("ToolResult serializes"),
+                )),
+                None,
             );
         }
 
         let engine = match self.engine_for(&project_path) {
             Ok(e) => e,
             Err(e) => {
-                return Dispatch::Reply(
-                    serde_json::to_value(ToolResult::error(crate::roots::open_failure_message(
-                        &project_path,
-                        &e,
-                    )))
-                    .expect("ToolResult serializes"),
+                return (
+                    ToolResult::error(crate::roots::open_failure_message(&project_path, &e)),
+                    None,
                 );
             }
         };
@@ -758,23 +762,20 @@ impl McpServer {
             boundaries: std::sync::Arc::clone(&self.boundaries),
         };
         if let Some(answer) = origin.answer_instead(&engine, &project_path) {
-            return Dispatch::Reply(serde_json::to_value(answer).expect("ToolResult serializes"));
+            return (answer, None);
         }
         let mut engine = engine;
         let mismatch = origin.worktree_mismatch(&engine, &project_path);
         engine.noting_worktree(mismatch);
+        engine.answering(*options);
 
         // A tool that panics answers this call with an error and the session
         // goes on, as on the rmcp paths. Each call opens its own engine, so
         // nothing the panic left half-updated serves a later call.
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            execute_tool(&engine, &tool_name, &args)
-        }))
-        .unwrap_or_else(|_| ToolResult::error("tool handler panicked"));
-        let reply = serde_json::to_value(result).expect("ToolResult serializes");
-        adopted.map_or(Dispatch::Reply(reply.clone()), |adopted| {
-            Dispatch::ReplyWithAdoption { reply, adopted }
-        })
+        let result =
+            std::panic::catch_unwind(AssertUnwindSafe(|| execute_tool(&engine, tool_name, args)))
+                .unwrap_or_else(|_| ToolResult::error("tool handler panicked"));
+        (result, adopted)
     }
 
     /// Resolve a caller's `projectPath` argument to an INDEXED project dir (one

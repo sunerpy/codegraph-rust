@@ -41,7 +41,7 @@ use crate::auto_init::{
     building_message, busy_message, did_not_run, failed_note, same_directory, shown, shown_text,
     stepped_aside_message,
 };
-use crate::engine::CodeGraphEngine;
+use crate::engine::{AnswerOptions, CodeGraphEngine, cap_answer};
 use crate::git_boundary::{BoundaryCache, CallOrigin};
 use crate::host_output::BrokenPipeAwareWriter;
 use crate::instructions::{instructions_for_client, server_instructions};
@@ -1004,13 +1004,17 @@ fn tools_from_schema(tools_json: Value) -> Vec<Tool> {
         .collect()
 }
 
-/// The `tools/call` result of an `isError` answer with `text`, as a session
-/// serializes it in the `initialize` lifecycle: `Error: ` before `text`
-/// ([`ToolResult::error`]). The daemon proxy answers a call it refuses with
-/// it, so its answer is the one the daemon would give.
-pub fn tool_error_call_result(text: &str) -> Value {
-    serde_json::to_value(tool_result_to_call_result(&ToolResult::error(text)))
-        .unwrap_or(Value::Null)
+/// The `tools/call` result of an `isError` answer with `text` to a call of
+/// `tool_name`, as a session serializes it in the `initialize` lifecycle:
+/// `Error: ` before `text` ([`ToolResult::error`]), held to the answer cap of
+/// this process ([`crate::mcp_env::output_cap`]) as a session's own answers
+/// are ([`cap_answer`]). The daemon proxy answers a call it refuses with it,
+/// so its answer is the one the daemon would give, cut at the limit the
+/// proxy's own environment sets.
+pub fn tool_error_call_result(tool_name: &str, text: &str) -> Value {
+    let options = AnswerOptions::mcp(crate::mcp_env::output_cap());
+    let result = cap_answer(ToolResult::error(text), tool_name, &options);
+    serde_json::to_value(tool_result_to_call_result(&result)).unwrap_or(Value::Null)
 }
 
 /// Map an owned engine [`ToolResult`] to an rmcp [`CallToolResult`], preserving
@@ -1036,7 +1040,14 @@ fn execute_owned(
     args: &Value,
     own_index: Option<&Path>,
 ) -> ToolResult {
-    execute_owned_from(project_path, tool_name, args, own_index, None)
+    execute_owned_from(
+        project_path,
+        tool_name,
+        args,
+        own_index,
+        None,
+        &AnswerOptions::mcp(crate::engine::DEFAULT_MCP_ANSWER_BYTES),
+    )
 }
 
 /// Open a request-scoped engine + execute + render inside a `spawn_blocking`
@@ -1046,13 +1057,14 @@ fn execute_owned(
 /// every other session. Once the index is open, a call from `origin` that
 /// walked up from a folder in a git repository of its own that the index
 /// leaves out gets the not-indexed error instead
-/// ([`CallOrigin::answer_instead`]).
+/// ([`CallOrigin::answer_instead`]). The engine answers as `options` says.
 fn execute_owned_from(
     project_path: &Path,
     tool_name: &str,
     args: &Value,
     own_index: Option<&Path>,
     origin: Option<&CallOrigin>,
+    options: &AnswerOptions,
 ) -> ToolResult {
     #[cfg(feature = "test-hooks")]
     if tool_name == PANIC_TOOL {
@@ -1072,6 +1084,7 @@ fn execute_owned_from(
             return ToolResult::error(crate::roots::open_failure_message(project_path, &e));
         }
     };
+    engine.answering(*options);
     if let Some(origin) = origin {
         if let Some(answer) = origin.answer_instead(&engine, project_path) {
             return answer;
@@ -1224,6 +1237,285 @@ pub fn request_declares_protocol_version(request: &Value) -> bool {
         .is_some_and(|meta| meta.protocol_version().is_some())
 }
 
+impl CodeGraphHandler {
+    /// The answer to a call of the known tool `tool_name` with `args`, which
+    /// [`ServerHandler::call_tool`] then holds to the answer cap
+    /// ([`cap_answer`]); `options` is how the engine answers. An `Err` is the
+    /// JSON-RPC error of a tool task that failed without panicking.
+    async fn answer_tool_call(
+        &self,
+        tool_name: &str,
+        args: Value,
+        context: &RequestContext<RoleServer>,
+        options: AnswerOptions,
+    ) -> Result<ToolResult, ErrorData> {
+        let tool_name = tool_name.to_owned();
+        let raw_project = args.get("projectPath").and_then(Value::as_str);
+        // A pinned session's project is its default one, so a call naming a
+        // `projectPath` looks for it as well.
+        if raw_project.is_none() || self.pinned() {
+            self.retry_default_project();
+        }
+        // The call is resolved, and checked by automatic initialization,
+        // against one snapshot of the default project. The roots exchange
+        // may adopt the client's indexed root between the two. Were the check
+        // to read the default project again, a call that found the launch
+        // folder unindexed would be checked as a call about that root, and
+        // told that automatic initialization runs only for the launch folder.
+        // Checked against the snapshot, it is a call about the launch folder:
+        // automatic initialization waits for the roots, finds the adoption,
+        // and the call is resolved again, to the adopted root.
+        let default_project = self.default_project_snapshot();
+        // A session pinned by `--path` refuses a `projectPath` outside its
+        // project before anything is asked about the folder: no index is
+        // probed or built, and no daemon started, for another project.
+        if let Some(refusal) = self.pin_refusal_for(raw_project, default_project.as_deref(), None) {
+            return Ok(refusal);
+        }
+        let mut resolved =
+            self.resolve_project_arg_against(raw_project, default_project.as_deref());
+        // The default project the call was resolved against last.
+        let mut resolved_against = default_project.clone();
+        #[cfg(test)]
+        self.hold_after_resolution().await;
+        // Only a call that found no index may build one, in a session the
+        // stdio front end handed a policy; its wait counts against the tool
+        // timeout below.
+        let mut auto_init_note = None;
+        let mut auto_init_spent = Duration::ZERO;
+        if matches!(resolved, crate::roots::ProjectArg::NotIndexed)
+            && let Some(session) = &self.auto_init
+        {
+            let asked = std::time::Instant::now();
+            match self
+                .auto_init_call(session, raw_project, default_project.as_deref(), context)
+                .await
+            {
+                AutoInitCall::Unchanged => {}
+                AutoInitCall::Note(note) => auto_init_note = Some(note),
+                AutoInitCall::Answer(answer) => {
+                    let result = answer_for(raw_project.is_some(), answer);
+                    return Ok(result);
+                }
+                AutoInitCall::Resolve(note) => {
+                    if raw_project.is_none() {
+                        self.retry_default_project();
+                    }
+                    resolved_against = self.default_project_snapshot();
+                    resolved =
+                        self.resolve_project_arg_against(raw_project, resolved_against.as_deref());
+                    auto_init_note = note;
+                }
+            }
+            auto_init_spent = asked.elapsed();
+        }
+        let (project_path, walked_from) = match resolved {
+            crate::roots::ProjectArg::Resolved(p) => (p, None),
+            crate::roots::ProjectArg::Walked { root, start } => (root, Some(start)),
+            crate::roots::ProjectArg::InvalidConfig(detail) => {
+                return Ok(ToolResult::error(crate::roots::invalid_config_message(
+                    &detail,
+                )));
+            }
+            crate::roots::ProjectArg::NotIndexed => {
+                let note = self.not_indexed_note(
+                    raw_project,
+                    resolved_against.as_deref(),
+                    auto_init_note.as_deref(),
+                );
+                let result = not_indexed_answer(
+                    raw_project,
+                    &self.discovery_snapshot(),
+                    note.as_deref(),
+                    self.pin.as_ref(),
+                );
+                return Ok(result);
+            }
+            crate::roots::ProjectArg::Refused(refused) => {
+                let result = ToolResult::error(refusal_message(&refused));
+                return Ok(result);
+            }
+            crate::roots::ProjectArg::DefaultRefused(refused) => {
+                let result = ToolResult::text(default_refused_message(&refused, self.pinned()));
+                return Ok(result);
+            }
+        };
+        // The index that would answer is checked too: a nested project with
+        // an index of its own is another project.
+        if let Some(refusal) = self.pin_refusal_for(
+            raw_project,
+            resolved_against.as_deref(),
+            Some(&project_path),
+        ) {
+            return Ok(refusal);
+        }
+        // Handler half of the debug split (paired with the `debug_log_requests`
+        // middleware): logs the resolved tool + projectPath — values already in
+        // hand here, so no request-body buffering is needed. Emitted at debug
+        // level; the EnvFilter/RUST_LOG (and CODEGRAPH_DEBUG back-compat) gates
+        // it. The result `isError` is logged after execution below.
+        tracing::debug!(
+            "{}",
+            crate::roots::format_tool_debug_line(
+                &tool_name,
+                raw_project,
+                Some(project_path.as_path()),
+                self.cwd.as_deref(),
+                self.default_project_snapshot().as_deref(),
+            )
+        );
+
+        // open+execute+render entirely inside ONE spawn_blocking
+        // closure returning an OWNED ToolResult; nothing borrows &self.
+        //
+        // Per-request timeout (Kiro 2h-hang fix): the JoinHandle is a Future, so
+        // `tokio::time::timeout` bounds how long the CLIENT waits for it. CAVEAT:
+        // an elapsed timeout does NOT kill the blocking OS thread — the closure
+        // keeps running on the blocking pool until it finishes and its result is
+        // dropped. That is intentional: we bound the client wait, not the CPU
+        // work; interrupting sync SQLite mid-read is unsafe. The client is
+        // unblocked fast with an isError result; the orphaned thread drains
+        // on its own. `tool_timeout() == None` (env `0`) opts out entirely.
+        let outcome_tool = tool_name.clone();
+        let explicit_project = raw_project.is_some();
+        let project_services = self.project_services.clone();
+        let auto_init = self.auto_init.clone();
+        let own_index = self.own_index.clone();
+        let origin = CallOrigin {
+            raw_project: raw_project.map(str::to_owned),
+            walked_from,
+            session_start: self.start_path.clone(),
+            boundaries: Arc::clone(&self.boundaries),
+        };
+        // What a not-indexed answer lists, for a call about an index a failed
+        // build of this session left.
+        let discovery = auto_init.as_ref().map(|_| self.discovery_snapshot());
+        let pin = self.pin.clone();
+        let join_future = tokio::task::spawn_blocking(move || {
+            if let Some(session) = &auto_init {
+                // The index this session's build is writing is not read until
+                // the build exits: the call says it is building.
+                if let Some((project, started)) = session.running()
+                    && same_directory(&project_path, &project)
+                {
+                    return answer_for(explicit_project, building_message(&project, started));
+                }
+                // Nor is a `building` index of the launch folder: opening it
+                // would wait for the lock another process holds, or refuse
+                // what a failed build of this session left without saying how
+                // that build ended.
+                match session.unfinished_index(&project_path) {
+                    Some(Unfinished::Busy(project)) => {
+                        return answer_for(explicit_project, busy_message(&project));
+                    }
+                    Some(Unfinished::Failed(note)) => {
+                        let raw_project = args.get("projectPath").and_then(Value::as_str);
+                        let discovery = discovery.unwrap_or_default();
+                        return not_indexed_answer(
+                            raw_project,
+                            &discovery,
+                            Some(&note),
+                            pin.as_ref(),
+                        );
+                    }
+                    None => {}
+                }
+                // The index this session built gets the live services an
+                // explicit path gets, for every call that reaches it; failing
+                // to start them only goes to stderr.
+                if let Some(project) = session.built()
+                    && same_directory(&project_path, &project)
+                {
+                    if let Some(project_services) = &project_services
+                        && let Err(error) = project_services.ensure(&project_path)
+                    {
+                        session.report_services_failure(&project, &error);
+                    }
+                    return execute_owned_from(
+                        &project_path,
+                        &tool_name,
+                        &args,
+                        own_index.as_deref(),
+                        Some(&origin),
+                        &options,
+                    );
+                }
+            }
+            // Default-project reads keep the established startup lifecycle. An
+            // explicit path is unambiguous and may lazily attach its EXISTING
+            // index to a shared watcher owner. Keep the catch-up in this blocking
+            // closure: first access waits for it, the tokio executor stays free,
+            // and the existing per-tool timeout bounds the client's wait.
+            if explicit_project
+                && let Some(project_services) = &project_services
+                && let Err(error) = project_services.ensure(&project_path)
+            {
+                return ToolResult::error(crate::roots::live_sync_failure_message(
+                    &project_path,
+                    &error,
+                ));
+            }
+            execute_owned_from(
+                &project_path,
+                &tool_name,
+                &args,
+                own_index.as_deref(),
+                Some(&origin),
+                &options,
+            )
+        });
+
+        let timed_out;
+        let join = match tool_timeout() {
+            Some(dur) => match tokio::time::timeout(
+                dur.saturating_sub(auto_init_spent)
+                    .max(Duration::from_secs(1)),
+                join_future,
+            )
+            .await
+            {
+                Ok(join_result) => {
+                    timed_out = false;
+                    join_result
+                }
+                Err(_elapsed) => {
+                    timed_out = true;
+                    Ok(ToolResult::error(format!(
+                        "tool call timed out after {}s (raise {TOOL_TIMEOUT_ENV} or narrow the query)",
+                        dur.as_secs()
+                    )))
+                }
+            },
+            None => {
+                timed_out = false;
+                join_future.await
+            }
+        };
+
+        // A panic inside the closure surfaces as a
+        // JoinError; map it to an isError result so the process survives.
+        let result = match join {
+            Ok(result) => result,
+            Err(join_err) if join_err.is_panic() => ToolResult::error("tool handler panicked"),
+            Err(join_err) => {
+                return Err(ErrorData::internal_error(
+                    format!("tool task failed: {join_err}"),
+                    None,
+                ));
+            }
+        };
+        // Handler-half outcome line: tool + isError, the per-call result the
+        // HTTP middleware envelope cannot see. EnvFilter/RUST_LOG gates it.
+        tracing::debug!(
+            tool = %outcome_tool,
+            is_error = result.is_error == Some(true),
+            timed_out,
+            "tool call complete"
+        );
+        Ok(result)
+    }
+}
+
 impl ServerHandler for CodeGraphHandler {
     fn get_info(&self) -> ServerConfig {
         // capabilities = exactly {"tools":{}} (enable_tools, NO list_changed);
@@ -1322,268 +1614,13 @@ impl ServerHandler for CodeGraphHandler {
             .map(Value::Object)
             .unwrap_or_else(|| json!({}));
 
-        let raw_project = args.get("projectPath").and_then(Value::as_str);
-        // A pinned session's project is its default one, so a call naming a
-        // `projectPath` looks for it as well.
-        if raw_project.is_none() || self.pinned() {
-            self.retry_default_project();
-        }
-        // The call is resolved, and checked by automatic initialization,
-        // against one snapshot of the default project. The roots exchange
-        // may adopt the client's indexed root between the two. Were the check
-        // to read the default project again, a call that found the launch
-        // folder unindexed would be checked as a call about that root, and
-        // told that automatic initialization runs only for the launch folder.
-        // Checked against the snapshot, it is a call about the launch folder:
-        // automatic initialization waits for the roots, finds the adoption,
-        // and the call is resolved again, to the adopted root.
-        let default_project = self.default_project_snapshot();
-        // A session pinned by `--path` refuses a `projectPath` outside its
-        // project before anything is asked about the folder: no index is
-        // probed or built, and no daemon started, for another project.
-        if let Some(refusal) = self.pin_refusal_for(raw_project, default_project.as_deref(), None) {
-            return Ok(tool_result_to_call_result(&refusal).into());
-        }
-        let mut resolved =
-            self.resolve_project_arg_against(raw_project, default_project.as_deref());
-        // The default project the call was resolved against last.
-        let mut resolved_against = default_project.clone();
-        #[cfg(test)]
-        self.hold_after_resolution().await;
-        // Only a call that found no index may build one, in a session the
-        // stdio front end handed a policy; its wait counts against the tool
-        // timeout below.
-        let mut auto_init_note = None;
-        let mut auto_init_spent = Duration::ZERO;
-        if matches!(resolved, crate::roots::ProjectArg::NotIndexed)
-            && let Some(session) = &self.auto_init
-        {
-            let asked = std::time::Instant::now();
-            match self
-                .auto_init_call(session, raw_project, default_project.as_deref(), &context)
-                .await
-            {
-                AutoInitCall::Unchanged => {}
-                AutoInitCall::Note(note) => auto_init_note = Some(note),
-                AutoInitCall::Answer(answer) => {
-                    let result = answer_for(raw_project.is_some(), answer);
-                    return Ok(tool_result_to_call_result(&result).into());
-                }
-                AutoInitCall::Resolve(note) => {
-                    if raw_project.is_none() {
-                        self.retry_default_project();
-                    }
-                    resolved_against = self.default_project_snapshot();
-                    resolved =
-                        self.resolve_project_arg_against(raw_project, resolved_against.as_deref());
-                    auto_init_note = note;
-                }
-            }
-            auto_init_spent = asked.elapsed();
-        }
-        let (project_path, walked_from) = match resolved {
-            crate::roots::ProjectArg::Resolved(p) => (p, None),
-            crate::roots::ProjectArg::Walked { root, start } => (root, Some(start)),
-            crate::roots::ProjectArg::InvalidConfig(detail) => {
-                return Ok(tool_result_to_call_result(&ToolResult::error(
-                    crate::roots::invalid_config_message(&detail),
-                ))
-                .into());
-            }
-            crate::roots::ProjectArg::NotIndexed => {
-                let note = self.not_indexed_note(
-                    raw_project,
-                    resolved_against.as_deref(),
-                    auto_init_note.as_deref(),
-                );
-                let result = not_indexed_answer(
-                    raw_project,
-                    &self.discovery_snapshot(),
-                    note.as_deref(),
-                    self.pin.as_ref(),
-                );
-                return Ok(tool_result_to_call_result(&result).into());
-            }
-            crate::roots::ProjectArg::Refused(refused) => {
-                let result = ToolResult::error(refusal_message(&refused));
-                return Ok(tool_result_to_call_result(&result).into());
-            }
-            crate::roots::ProjectArg::DefaultRefused(refused) => {
-                let result = ToolResult::text(default_refused_message(&refused, self.pinned()));
-                return Ok(tool_result_to_call_result(&result).into());
-            }
-        };
-        // The index that would answer is checked too: a nested project with
-        // an index of its own is another project.
-        if let Some(refusal) = self.pin_refusal_for(
-            raw_project,
-            resolved_against.as_deref(),
-            Some(&project_path),
-        ) {
-            return Ok(tool_result_to_call_result(&refusal).into());
-        }
-        // Handler half of the debug split (paired with the `debug_log_requests`
-        // middleware): logs the resolved tool + projectPath — values already in
-        // hand here, so no request-body buffering is needed. Emitted at debug
-        // level; the EnvFilter/RUST_LOG (and CODEGRAPH_DEBUG back-compat) gates
-        // it. The result `isError` is logged after execution below.
-        tracing::debug!(
-            "{}",
-            crate::roots::format_tool_debug_line(
-                &tool_name,
-                raw_project,
-                Some(project_path.as_path()),
-                self.cwd.as_deref(),
-                self.default_project_snapshot().as_deref(),
-            )
-        );
-
-        // open+execute+render entirely inside ONE spawn_blocking
-        // closure returning an OWNED ToolResult; nothing borrows &self.
-        //
-        // Per-request timeout (Kiro 2h-hang fix): the JoinHandle is a Future, so
-        // `tokio::time::timeout` bounds how long the CLIENT waits for it. CAVEAT:
-        // an elapsed timeout does NOT kill the blocking OS thread — the closure
-        // keeps running on the blocking pool until it finishes and its result is
-        // dropped. That is intentional: we bound the client wait, not the CPU
-        // work; interrupting sync SQLite mid-read is unsafe. The client is
-        // unblocked fast with an isError result; the orphaned thread drains
-        // on its own. `tool_timeout() == None` (env `0`) opts out entirely.
-        let outcome_tool = tool_name.clone();
-        let explicit_project = raw_project.is_some();
-        let project_services = self.project_services.clone();
-        let auto_init = self.auto_init.clone();
-        let own_index = self.own_index.clone();
-        let origin = CallOrigin {
-            raw_project: raw_project.map(str::to_owned),
-            walked_from,
-            session_start: self.start_path.clone(),
-            boundaries: Arc::clone(&self.boundaries),
-        };
-        // What a not-indexed answer lists, for a call about an index a failed
-        // build of this session left.
-        let discovery = auto_init.as_ref().map(|_| self.discovery_snapshot());
-        let pin = self.pin.clone();
-        let join_future = tokio::task::spawn_blocking(move || {
-            if let Some(session) = &auto_init {
-                // The index this session's build is writing is not read until
-                // the build exits: the call says it is building.
-                if let Some((project, started)) = session.running()
-                    && same_directory(&project_path, &project)
-                {
-                    return answer_for(explicit_project, building_message(&project, started));
-                }
-                // Nor is a `building` index of the launch folder: opening it
-                // would wait for the lock another process holds, or refuse
-                // what a failed build of this session left without saying how
-                // that build ended.
-                match session.unfinished_index(&project_path) {
-                    Some(Unfinished::Busy(project)) => {
-                        return answer_for(explicit_project, busy_message(&project));
-                    }
-                    Some(Unfinished::Failed(note)) => {
-                        let raw_project = args.get("projectPath").and_then(Value::as_str);
-                        let discovery = discovery.unwrap_or_default();
-                        return not_indexed_answer(
-                            raw_project,
-                            &discovery,
-                            Some(&note),
-                            pin.as_ref(),
-                        );
-                    }
-                    None => {}
-                }
-                // The index this session built gets the live services an
-                // explicit path gets, for every call that reaches it; failing
-                // to start them only goes to stderr.
-                if let Some(project) = session.built()
-                    && same_directory(&project_path, &project)
-                {
-                    if let Some(project_services) = &project_services
-                        && let Err(error) = project_services.ensure(&project_path)
-                    {
-                        session.report_services_failure(&project, &error);
-                    }
-                    return execute_owned_from(
-                        &project_path,
-                        &tool_name,
-                        &args,
-                        own_index.as_deref(),
-                        Some(&origin),
-                    );
-                }
-            }
-            // Default-project reads keep the established startup lifecycle. An
-            // explicit path is unambiguous and may lazily attach its EXISTING
-            // index to a shared watcher owner. Keep the catch-up in this blocking
-            // closure: first access waits for it, the tokio executor stays free,
-            // and the existing per-tool timeout bounds the client's wait.
-            if explicit_project
-                && let Some(project_services) = &project_services
-                && let Err(error) = project_services.ensure(&project_path)
-            {
-                return ToolResult::error(crate::roots::live_sync_failure_message(
-                    &project_path,
-                    &error,
-                ));
-            }
-            execute_owned_from(
-                &project_path,
-                &tool_name,
-                &args,
-                own_index.as_deref(),
-                Some(&origin),
-            )
-        });
-
-        let timed_out;
-        let join = match tool_timeout() {
-            Some(dur) => match tokio::time::timeout(
-                dur.saturating_sub(auto_init_spent)
-                    .max(Duration::from_secs(1)),
-                join_future,
-            )
-            .await
-            {
-                Ok(join_result) => {
-                    timed_out = false;
-                    join_result
-                }
-                Err(_elapsed) => {
-                    timed_out = true;
-                    Ok(ToolResult::error(format!(
-                        "tool call timed out after {}s (raise {TOOL_TIMEOUT_ENV} or narrow the query)",
-                        dur.as_secs()
-                    )))
-                }
-            },
-            None => {
-                timed_out = false;
-                join_future.await
-            }
-        };
-
-        // A panic inside the closure surfaces as a
-        // JoinError; map it to an isError result so the process survives.
-        let result = match join {
-            Ok(result) => result,
-            Err(join_err) if join_err.is_panic() => ToolResult::error("tool handler panicked"),
-            Err(join_err) => {
-                return Err(ErrorData::internal_error(
-                    format!("tool task failed: {join_err}"),
-                    None,
-                ));
-            }
-        };
-        // Handler-half outcome line: tool + isError, the per-call result the
-        // HTTP middleware envelope cannot see. EnvFilter/RUST_LOG gates it.
-        tracing::debug!(
-            tool = %outcome_tool,
-            is_error = result.is_error == Some(true),
-            timed_out,
-            "tool call complete"
-        );
-        Ok(tool_result_to_call_result(&result).into())
+        // Every answer leaves through here, held to this process's answer cap
+        // with whatever was put in front of it.
+        let options = AnswerOptions::mcp(crate::mcp_env::output_cap());
+        let result = self
+            .answer_tool_call(&tool_name, args, &context, options)
+            .await?;
+        Ok(tool_result_to_call_result(&cap_answer(result, &tool_name, &options)).into())
     }
 
     /// rmcp reads a request it has no typed form for, which includes a

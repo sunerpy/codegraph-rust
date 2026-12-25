@@ -1822,6 +1822,9 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
             .any(|t| matches!(engine.store_nodes_by_name(t), Ok(nodes) if !nodes.is_empty()));
 
     if keyworded || token_verified {
+        // The hook's explore answers as `codegraph explore` does, whatever an
+        // MCP server's answer cap is.
+        engine.answering(codegraph_mcp::AnswerOptions::CLI);
         let result = engine.execute("codegraph_explore", &json!({ "query": query }));
         if result.is_error == Some(true) {
             return Ok(());
@@ -7704,6 +7707,8 @@ fn cmd_explore(
     if let Some(max_files) = max_files {
         args["maxFiles"] = json!(max_files);
     }
+    // The CLI's own answers, never an MCP server's cap.
+    engine.answering(codegraph_mcp::AnswerOptions::CLI);
     let result = engine.execute("codegraph_explore", &args);
     print_engine_result("explore", &query, &result, json_output, false)
 }
@@ -7731,6 +7736,8 @@ fn cmd_node(
     } else {
         json!({ "symbol": target, "includeCode": true })
     };
+    // The CLI's own answers: a 2,000-line page, a 50,000-byte cut.
+    engine.answering(codegraph_mcp::AnswerOptions::CLI);
     let result = engine.execute("codegraph_node", &args);
     print_engine_result("node", &target, &result, json_output, strict)
 }

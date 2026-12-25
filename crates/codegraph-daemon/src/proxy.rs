@@ -335,7 +335,9 @@ pub struct ProxyPin<'a> {
 /// project. The proxy checks too: a `tools/call` of the `initialize`
 /// lifecycle, of a tool the server has, whose `projectPath` the lexical check
 /// refuses ([`codegraph_mcp::pin_refusal`]) is answered here with the refusal
-/// the daemon would give, and never reaches the daemon, so a daemon that
+/// the daemon would give, held to the answer cap of this process
+/// ([`codegraph_mcp::tool_error_call_result`]), and never reaches the daemon,
+/// so a daemon that
 /// ignores the hello's `pinned` still never serves a folder outside the
 /// project. A call of an unknown tool or without a name, a call of the
 /// 2026-07-28 lifecycle and a batch are forwarded as they are: only the
@@ -1129,11 +1131,12 @@ where
                 }
             }
             Some("tools/call") if pin_refusal.is_some() => {
-                // Answer locally, as the daemon would; do NOT forward it.
-                if let (Some(id), Some(refusal)) = (id, &pin_refusal) {
+                // Answer locally, as the daemon would, held to this process's
+                // answer cap; do NOT forward it.
+                if let (Some(id), Some((tool, refusal))) = (id, &pin_refusal) {
                     write_host_line(
                         host_out,
-                        &reply(&id, codegraph_mcp::tool_error_call_result(refusal)),
+                        &reply(&id, codegraph_mcp::tool_error_call_result(tool, refusal)),
                     )?;
                 }
             }
@@ -1308,12 +1311,13 @@ where
 }
 
 /// The refusal a proxy pinned by `pin` gives `request`, a `tools/call` of the
-/// `initialize` lifecycle: only a call of a tool the server has
-/// ([`codegraph_mcp::schemas::is_known_tool`]) whose arguments are an object
-/// naming a `projectPath` the lexical check refuses. Every other call goes to
-/// the daemon, which answers it as it answers a session served in its own
-/// process: an unknown tool, or a call without a name, with a JSON-RPC error.
-fn pinned_call_refusal(pin: ProxyPin<'_>, request: &Value) -> Option<String> {
+/// `initialize` lifecycle, with the name of the tool called: only a call of a
+/// tool the server has ([`codegraph_mcp::schemas::is_known_tool`]) whose
+/// arguments are an object naming a `projectPath` the lexical check refuses.
+/// Every other call goes to the daemon, which answers it as it answers a
+/// session served in its own process: an unknown tool, or a call without a
+/// name, with a JSON-RPC error.
+fn pinned_call_refusal(pin: ProxyPin<'_>, request: &Value) -> Option<(String, String)> {
     let params = request.get("params")?;
     let name = params.get("name")?.as_str()?;
     if !codegraph_mcp::schemas::is_known_tool(name) {
@@ -1325,6 +1329,7 @@ fn pinned_call_refusal(pin: ProxyPin<'_>, request: &Value) -> Option<String> {
         .get("projectPath")?
         .as_str()?;
     codegraph_mcp::pin_refusal(pin.pin, codegraph_mcp::PinScope::Project(pin.anchor), raw)
+        .map(|refusal| (name.to_string(), refusal))
 }
 
 /// Build a JSON-RPC 2.0 success response line for `id` with `result`.
@@ -2179,6 +2184,7 @@ mod tests {
         );
         let refusal = |raw: &str| {
             codegraph_mcp::tool_error_call_result(
+                "codegraph_search",
                 &codegraph_mcp::pin_refusal(&pin, codegraph_mcp::PinScope::Project(&anchor), raw)
                     .unwrap(),
             )
@@ -2216,6 +2222,66 @@ mod tests {
         assert!(
             ledger.wait_until_settled(Duration::from_millis(0)),
             "a refused call owes no reply"
+        );
+    }
+
+    /// The refusal a pinned proxy gives itself is held to the answer cap of
+    /// its own process, 45,000 bytes by default, as the answers of a session
+    /// served in that process are: the refusal names the project twice, so a
+    /// project path of 25,000 bytes takes it past the cap, and the answer is
+    /// cut there and ends with the closing note. A refused `codegraph_export`
+    /// is answered whole, as a session's refusal of one is.
+    #[test]
+    fn a_pinned_proxys_own_refusal_is_held_to_the_answer_cap() {
+        let mut anchor = std::env::temp_dir().join("cg-proxy-pin-none");
+        for n in 0..2_500 {
+            anchor.push(format!("dir_{n:05}"));
+        }
+        let pin = codegraph_mcp::Pin::new(anchor.clone());
+        let outside = std::env::temp_dir().join("cg-proxy-pin-none").join("other");
+        let outside = outside.to_str().unwrap();
+        let export = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "codegraph_export", "arguments": { "projectPath": outside } }});
+        let (to_host, to_daemon, _) = pump_pinned(
+            &[
+                initialize(1, "2025-06-18"),
+                search_call(2, outside, None),
+                export,
+            ],
+            Some(ProxyPin {
+                pin: &pin,
+                anchor: &anchor,
+            }),
+        );
+        assert_eq!(to_daemon.len(), 1, "only the initialize is forwarded");
+        let refusal = format!(
+            "Error: {}",
+            codegraph_mcp::pin_refusal(&pin, codegraph_mcp::PinScope::Project(&anchor), outside)
+                .unwrap()
+        );
+        assert!(refusal.len() > 50_000, "{} bytes", refusal.len());
+        let text = |id: i64| -> &str {
+            let answer = to_host
+                .iter()
+                .find(|line| line["id"] == json!(id))
+                .unwrap_or_else(|| panic!("no answer to {id}: {to_host:#?}"));
+            assert_eq!(answer["result"]["isError"], json!(true));
+            answer["result"]["content"][0]["text"].as_str().unwrap()
+        };
+        let searched = text(2);
+        assert!(
+            searched.len() <= 45_000,
+            "the refusal is {} bytes, past the 45,000-byte answer cap",
+            searched.len()
+        );
+        let kept = searched
+            .strip_suffix("\n\n... (output truncated)")
+            .unwrap_or_else(|| panic!("no closing note: {:?}", &searched[searched.len() - 80..]));
+        assert!(refusal.starts_with(kept) && kept.len() > 36_000);
+        assert_eq!(
+            text(3),
+            refusal,
+            "a refused codegraph_export is answered whole"
         );
     }
 

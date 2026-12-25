@@ -419,14 +419,60 @@ ambiguous and the answer lists both files.
 
 ## Tool Usage Notes
 
-The answers of `codegraph_search`, `codegraph_callers`, `codegraph_callees`,
-`codegraph_impact`, `codegraph_files`, `codegraph_check` and `codegraph_node`
-for a symbol keep at most 50,000 bytes of their text. When more than 40,000
-bytes come before the last line break inside that limit, a longer answer is
-cut at that line break; otherwise it is cut after the last whole character that
-fits. A cut answer ends with `... (output truncated)` after an empty line, and
-a staleness or sync notice can still be put in front of it, so its full text is
-slightly longer than 50,000 bytes.
+Every tool answer but `codegraph_export` holds at most 45,000 bytes of text by
+default, all of it counted: the staleness, sync and worktree notices put in
+front of it, a not-indexed or refused `projectPath` it names, and the closing
+note of a cut answer. When more than four fifths of the limit come before the
+last line break inside it, a longer answer is cut at that line break;
+otherwise it is cut after the last whole character that fits. A cut answer
+ends with `... (output truncated)` after an empty line. As read from the
+source of Zuno 0.162.1, Zuno keeps about 48,000 bytes of a tool answer with
+the models of its built-in catalog (47,964 of its first text block, after its
+own timing line) and cuts a longer one in the middle. Codex CLI shares that
+code, so the same figures follow for it, though they were not measured there.
+The default limit stays below them.
+
+`CODEGRAPH_MCP_MAX_OUTPUT_BYTES` sets another limit, a whole number of bytes
+from 4096 to 1048576
+([environment variables](cli.md#environment-variable-reference)); with any
+other value, an empty one included, 45,000 applies. The process that gives an
+answer reads the variable from its own environment the first time it needs
+it, and reports a value it cannot use a single time:
+
+- A session served in its own process, such as one run with
+  `CODEGRAPH_NO_DAEMON=1` or a cold-start session, uses its own value and
+  reports a bad one on its stderr.
+- The shared daemon has the environment of the session that started it. It
+  holds that value for every session it serves until it exits, and reports a
+  bad one in `.codegraph/daemon.log`.
+- A session proxied to a daemon that is already running passes the daemon's
+  answers on as they are. Its own value applies only to the refusals it gives
+  itself as a server started with `--path`
+  ([below](#a-server-started-with---path)), and it reports a bad one on its
+  stderr the first time it gives one.
+
+To give one session its own limit, run it with `CODEGRAPH_NO_DAEMON=1`, or give
+every client the same value.
+
+File mode of `codegraph_node` stops at the last whole line that fits the limit
+less 2 KiB, which stay free for the notices, as well as after 2,000 lines, and
+its page hint `(lines X–Y of N — pass offset/limit …)` comes last. When the
+first line of the requested range does not fit by itself, the answer is the
+file's header and a line saying how long that line is, with none of it shown.
+Notices longer than 2 KiB still push an answer past the limit, which then cuts
+it at a line break and ends it with `... (output truncated)`.
+
+`codegraph_export` is never cut, since it answers the whole graph: such a host
+cuts a large export in the middle, and what it passes on is no longer valid
+JSON. Read the graph with the CLI's
+[`codegraph export`](cli.md#codegraph-export--whole-graph-export--centrality)
+instead. For a model it does not know, Zuno 0.162.1 keeps only 12,000 bytes of
+every tool answer; raise that for one tool with `output_token_limit` under
+`[mcp_servers.codegraph.tools.<tool>]` in Zuno's configuration.
+
+The CLI is not affected: `codegraph node`, `codegraph explore` and the prompt
+hook keep 50,000 bytes of an answer before its closing note, read a file 2,000
+lines at a time, and never read `CODEGRAPH_MCP_MAX_OUTPUT_BYTES`.
 
 **`codegraph_search`** reads the query syntax of CLI `search`
 ([Search query syntax](cli.md#search-query-syntax)): its `kind:`, `lang:`,
@@ -812,9 +858,10 @@ says so after the path in its header
 **A name with several definitions.** `codegraph_node` on a name that more than
 one definition has (overloads, or same-named methods of different types)
 answers with all of them. With `includeCode`, it renders up to 16 full bodies
-within 40,000 bytes, in index order; then each language that has no body yet
+within four fifths of the answer limit, 36,000 bytes over MCP by default and
+40,000 in the CLI, in index order; then each language that has no body yet
 gets its first hand-written definition rendered too, while the whole answer
-stays within the 50,000-byte cap. `Returning N in full; M more listed below`
+stays within the limit. `Returning N in full; M more listed below`
 counts what it rendered. The rest are listed by location under **Other
 definitions**, at most 20 lines, and so is the answer without `includeCode`
 once a name has more than 20 definitions. A capped list's lines go first to
@@ -825,7 +872,7 @@ typescript in aaa_client/`), and the answer says how to get the others: pin
 one with `file` or `line`, or find a folder's with `codegraph_search` and
 `path:`. Generated files stay behind every hand-written definition. A name
 whose definitions fit every cap reads as it always did. Upstream caps the
-whole answer at 15,000 characters; Rust keeps its 50,000-byte cap.
+whole answer at 15,000 characters; Rust's MCP answers keep 45,000 bytes.
 
 File mode also accepts pasted editor/GitHub locations: `src/app.ts:42`,
 `src/app.ts:42-80`, `src/app.ts#L42`, and `src/app.ts#L42-L80` (the final `L` is
@@ -2119,7 +2166,9 @@ drifted file at them. Instead:
   **current** source when it fits under the 2000-line whole-file cap
   (`FILE_MODE_MAX_LINES`, the same ceiling normal file mode uses). Over the cap,
   the body is omitted with a notice; the location and signature are still shown,
-  flagged as possibly shifted.
+  flagged as possibly shifted. Like every answer, the result is then held to the
+  answer limit ([Tool Usage Notes](#tool-usage-notes)), which cuts a longer
+  one at a line break.
 - **`codegraph_explore`** flags a drifted file and disables the per-symbol
   skeleton view and cluster slicing for it. Whole-file rendering is correct by
   construction, so a small file still comes back in full; a large one is

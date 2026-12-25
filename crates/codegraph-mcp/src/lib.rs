@@ -26,6 +26,7 @@ pub(crate) mod git_boundary;
 pub(crate) mod handover;
 pub(crate) mod host_output;
 pub mod instructions;
+pub(crate) mod mcp_env;
 pub mod opencode;
 pub mod outside_root;
 pub mod project_services;
@@ -39,7 +40,7 @@ pub mod server;
 pub(crate) mod server_info;
 
 pub use auto_init::{AutoInit, AutoInitPolicy, AutoInitializer, BuildExit, BuildWaiter};
-pub use engine::CodeGraphEngine;
+pub use engine::{AnswerOptions, CodeGraphEngine};
 pub use explore_one_symbol::{
     EXPLORE_ONE_SYMBOL_ENV, ExploreSettings, set_process_explore_settings,
 };
