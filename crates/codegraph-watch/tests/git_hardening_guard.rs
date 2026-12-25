@@ -4,9 +4,10 @@
 //! A repository's own configuration can name programs for git to run (an
 //! fsmonitor hook, an upload-pack program for a lazy fetch, a pager);
 //! `git_command` turns them off, keeps git from prompting and from writing
-//! optional locks, and closes its stdin. A `Command::new(` whose line names
-//! `"git"` or `git_program` anywhere else bypasses that, so this test reads
-//! the source, as `console_window_guard.rs` does: each such line must lie in
+//! optional locks, and closes its stdin. A `Command::new(` in code (not in a
+//! comment or a string) whose line names `"git"` or `git_program` anywhere
+//! else bypasses that, so this test reads the source, as
+//! `console_window_guard.rs` does: each such line must lie in
 //! `git_command` in `codegraph-watch/src/git.rs`, or carry a
 //! `git-hardening-guard:` comment within the two lines above it saying why.
 //! Test code is skipped item by item: an item under `#[cfg(test)]` or
@@ -324,10 +325,13 @@ fn unhardened_spawns(source: &str, label: &str) -> (Vec<String>, usize) {
     let mut unhardened = Vec::new();
     let mut seen = 0;
     for (index, line) in lines.iter().enumerate() {
-        let text = line.split("//").next().unwrap_or_default();
-        if !(text.contains("Command::new(")
-            && (text.contains("\"git\"") || text.contains("git_program")))
-        {
+        // The start must be code, with comments and literals blanked; the
+        // names are read from the line as written, since `"git"` is itself a
+        // literal. Nothing is cut at a `//`, which may sit in a string.
+        let starts = code
+            .get(index)
+            .is_some_and(|code| code.contains("Command::new("));
+        if !(starts && (line.contains("\"git\"") || line.contains("git_program"))) {
             continue;
         }
         if skipped
