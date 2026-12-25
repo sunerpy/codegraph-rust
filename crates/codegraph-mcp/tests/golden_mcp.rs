@@ -1710,13 +1710,14 @@ fn check_tool_reports_no_cycles_on_acyclic_mini_corpus() {
 /// 2,400 files: 40 directories of 60, one exported function each. The
 /// default `codegraph_files` answer, the tree, runs past the 45,000-byte
 /// answer cap, and byte 44,976, where an answer is cut to leave room for the
-/// closing note, falls inside a box-drawing `─`.
+/// closing note, falls inside a box-drawing `├` (with `module_dir_` for the
+/// directories' names it fell between two characters).
 fn index_wide_tree_fixture() -> TestProject {
     let files: Vec<(String, String)> = (1..=40)
         .flat_map(|dir| {
             (1..=60).map(move |file| {
                 (
-                    format!("src/module_dir_{dir}/file_number_{file}.ts"),
+                    format!("src/mod_dir_{dir}/file_number_{file}.ts"),
                     format!(
                         "export function handler_{dir}_{file}(): number {{\n  return {file};\n}}\n"
                     ),

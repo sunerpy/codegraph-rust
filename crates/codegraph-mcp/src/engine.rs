@@ -79,11 +79,6 @@ const TRAIL_CALL_SITES: usize = 3;
 /// `HARD_CAP`, #1657).
 const AMBIGUOUS_NODE_MAX_BODIES: usize = 16;
 
-/// Bytes those bodies may take: 40,000 of the 50,000-byte output cap, the share
-/// upstream's `BODY_BUDGET` (12,000) takes of its 15,000, so the header and the
-/// list keep their room.
-const AMBIGUOUS_NODE_BODY_BYTES: usize = 40_000;
-
 /// Definitions a multi-definition `codegraph_node` answer lists by location at
 /// most (upstream `LIST_CAP`).
 const AMBIGUOUS_NODE_LIST_CAP: usize = 20;
@@ -92,8 +87,18 @@ const AMBIGUOUS_NODE_LIST_CAP: usize = 20;
 /// counts the rest as elsewhere (upstream `MAX_NAMED`).
 const OMITTED_DEFINITIONS_NAMED: usize = 6;
 
-/// The byte cap of every tool answer ([`truncate_output`]).
-const MAX_OUTPUT_BYTES: usize = 50_000;
+/// The byte cap of a CLI command's answer ([`AnswerOptions::CLI`]); the
+/// closing note of a cut answer comes after it.
+const CLI_ANSWER_BYTES: usize = 50_000;
+
+/// The byte cap of an MCP tool answer, its notes and notices included, when
+/// `CODEGRAPH_MCP_MAX_OUTPUT_BYTES` sets none: under the 47,964 bytes of a
+/// first text block that Codex CLI and Zuno pass on without cutting it in the
+/// middle.
+pub const DEFAULT_MCP_ANSWER_BYTES: usize = 45_000;
+
+/// What a cut answer ends with ([`truncate_to`]).
+const TRUNCATION_NOTE: &str = "\n\n... (output truncated)";
 
 /// `Read`-tool cap mirrored by file-mode `codegraph_node` (`tools.ts:489`).
 const FILE_MODE_MAX_LINES: usize = 2000;
@@ -193,6 +198,42 @@ const GLUE_NODE_CAP: usize = 60;
 /// names them.
 const FILES_FORMATS: [&str; 4] = ["tree", "flat", "grouped", "package"];
 
+/// How an engine's answers fit the front end that serves them, the CLI's
+/// commands or an MCP server ([`CodeGraphEngine::answering`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnswerOptions {
+    /// The most bytes of text an answer keeps.
+    pub cap: usize,
+    /// Whether a cut answer's closing note counts against [`Self::cap`], as
+    /// an MCP answer's does ([`cap_answer`]), or comes after it, as a CLI
+    /// answer's always did.
+    pub note_inside_cap: bool,
+    /// Whether a file read also stops at the last whole line that fits the
+    /// cap, besides its 2,000-line page.
+    pub page_files_by_bytes: bool,
+}
+
+impl AnswerOptions {
+    /// The CLI's answers: 50,000 bytes, then the closing note of a cut
+    /// answer; a file read is a page of 2,000 lines.
+    pub const CLI: Self = Self {
+        cap: CLI_ANSWER_BYTES,
+        note_inside_cap: false,
+        page_files_by_bytes: false,
+    };
+
+    /// An MCP server's answers: `cap` bytes, notes and notices included, and
+    /// file reads paged by bytes too.
+    #[must_use]
+    pub const fn mcp(cap: usize) -> Self {
+        Self {
+            cap,
+            note_inside_cap: true,
+            page_files_by_bytes: true,
+        }
+    }
+}
+
 /// Holds one request-scoped project store. Its retained shared lease remains
 /// live until the request has produced its final result.
 pub struct CodeGraphEngine {
@@ -238,6 +279,9 @@ pub struct CodeGraphEngine {
     /// The other git worktree this engine's index belongs to, from the point
     /// of view of the call it answers ([`Self::noting_worktree`]).
     worktree_mismatch: Option<codegraph_watch::WorktreeIndexMismatch>,
+    /// How this engine's answers fit their front end: the CLI's unless
+    /// [`Self::answering`] says otherwise.
+    answer: AnswerOptions,
 }
 
 /// `refusal`, the read gate's answer for the index at `paths`, with the
@@ -303,6 +347,7 @@ impl CodeGraphEngine {
             note_paths: RefCell::new(None),
             explore_settings: process_explore_settings(),
             worktree_mismatch: None,
+            answer: AnswerOptions::CLI,
         })
     }
 
@@ -314,6 +359,27 @@ impl CodeGraphEngine {
     /// nothing.
     pub fn noting_worktree(&mut self, mismatch: Option<codegraph_watch::WorktreeIndexMismatch>) {
         self.worktree_mismatch = mismatch;
+    }
+
+    /// Answer the next calls as `options` says: [`AnswerOptions::CLI`], as an
+    /// engine opens, or an MCP server's [`AnswerOptions::mcp`].
+    pub fn answering(&mut self, options: AnswerOptions) {
+        self.answer = options;
+    }
+
+    /// The bytes of its own text a cut answer keeps: the cap, or the cap less
+    /// the closing note when the note counts against it.
+    fn kept_bytes(&self) -> usize {
+        if self.answer.note_inside_cap {
+            self.answer.cap.saturating_sub(TRUNCATION_NOTE.len())
+        } else {
+            self.answer.cap
+        }
+    }
+
+    /// `text` cut to this engine's [`Self::kept_bytes`] ([`truncate_to`]).
+    fn truncated(&self, text: &str) -> String {
+        truncate_to(text, self.kept_bytes())
     }
 
     /// This engine with `settings` in place of the process's
@@ -686,13 +752,14 @@ impl CodeGraphEngine {
             }
             out.push_str(&format!("\n  {}", chain.join(" \u{2192} ")));
         }
-        Ok(ToolResult::text(truncate_output(&out)))
+        Ok(ToolResult::text(self.truncated(&out)))
     }
 
     /// `codegraph_export` — additive full-graph export (not in the upstream pin).
     /// Returns the whole code graph as NetworkX node-link JSON
     /// (`codegraph_graph::export::node_link_graph`). NOT size-capped: the caller
-    /// asked for the entire graph, so `truncate_output` must not apply.
+    /// asked for the entire graph, so neither [`Self::truncated`] nor
+    /// [`cap_answer`] applies.
     fn handle_export(&self, _args: &Value) -> anyhow::Result<ToolResult> {
         let graph = codegraph_graph::export::node_link_graph(&self.store)?;
         Ok(ToolResult::text(serde_json::to_string(&graph)?))
@@ -732,9 +799,9 @@ impl CodeGraphEngine {
         }
         let nodes: Vec<Node> = results.into_iter().map(|r| r.node).collect();
         self.mark_answer_files(&nodes);
-        Ok(ToolResult::text(truncate_output(&format_search_results(
-            &nodes,
-        ))))
+        Ok(ToolResult::text(
+            self.truncated(&format_search_results(&nodes)),
+        ))
     }
 
     // === codegraph_callers / callees =====================================
@@ -847,7 +914,7 @@ impl CodeGraphEngine {
                 filter_note,
                 godot.annotation(false)
             );
-            return Ok(ToolResult::text(truncate_output(&formatted)));
+            return Ok(ToolResult::text(self.truncated(&formatted)));
         }
 
         let mut lines = vec![format!(
@@ -892,7 +959,7 @@ impl CodeGraphEngine {
             filter_note,
             godot.annotation(!any)
         );
-        Ok(ToolResult::text(truncate_output(&formatted)))
+        Ok(ToolResult::text(self.truncated(&formatted)))
     }
 
     // === codegraph_impact ================================================
@@ -1000,7 +1067,7 @@ impl CodeGraphEngine {
                 filter_note,
                 godot.annotation(no_static_dependents)
             );
-            return Ok(ToolResult::text(truncate_output(&formatted)));
+            return Ok(ToolResult::text(self.truncated(&formatted)));
         }
 
         let mut sections = vec![format!(
@@ -1042,7 +1109,7 @@ impl CodeGraphEngine {
             filter_note,
             godot.annotation(!any_dependents)
         );
-        Ok(ToolResult::text(truncate_output(&formatted)))
+        Ok(ToolResult::text(self.truncated(&formatted)))
     }
 
     // === codegraph_node ==================================================
@@ -1120,17 +1187,17 @@ impl CodeGraphEngine {
             }
             if pinned.len() == 1 {
                 let rendered = self.render_node_section(&pinned[0], include_code)?;
-                return Ok(ToolResult::text(truncate_output(&rendered)));
+                return Ok(ToolResult::text(self.truncated(&rendered)));
             }
-            return Ok(ToolResult::text(truncate_output(
+            return Ok(ToolResult::text(self.truncated(
                 &self.render_ambiguous_node(symbol, &pinned, include_code)?,
             )));
         }
         if matches.len() == 1 {
             let rendered = self.render_node_section(&matches[0], include_code)?;
-            return Ok(ToolResult::text(truncate_output(&rendered)));
+            return Ok(ToolResult::text(self.truncated(&rendered)));
         }
-        Ok(ToolResult::text(truncate_output(
+        Ok(ToolResult::text(self.truncated(
             &self.render_ambiguous_node(symbol, &matches, include_code)?,
         )))
     }
@@ -1340,9 +1407,10 @@ impl CodeGraphEngine {
     /// v1.6.4, #1657): every definition of the name, up to the caps.
     ///
     /// With code, as many full bodies as fit [`AMBIGUOUS_NODE_MAX_BODIES`] and
-    /// [`AMBIGUOUS_NODE_BODY_BYTES`], in index order; then a language that has
-    /// no body yet gets its first hand-written definition rendered on top while
-    /// the whole answer stays under [`MAX_OUTPUT_BYTES`]; the rest are listed by
+    /// four fifths of the answer cap ([`AnswerOptions::cap`]), in index order;
+    /// then a language that has no body yet gets its first hand-written
+    /// definition rendered on top while the whole answer stays within the
+    /// bytes a cut answer keeps ([`Self::kept_bytes`]); the rest are listed by
     /// location, at most [`AMBIGUOUS_NODE_LIST_CAP`]. Without code, the list
     /// alone, under the same cap. A capped list's lines go first to each
     /// language and each top-level folder ([`definition_cap_order`]), keep
@@ -1437,6 +1505,10 @@ impl CodeGraphEngine {
             return Ok(out.join("\n"));
         }
 
+        // Four fifths of the cap, 40,000 of the CLI's 50,000: the share
+        // upstream's `BODY_BUDGET` (12,000) takes of its 15,000, so the
+        // header and the list keep their room.
+        let body_bytes = self.answer.cap * 4 / 5;
         let mut rendered: Vec<(usize, String)> = Vec::new();
         let mut not_rendered: Vec<usize> = Vec::new();
         let mut used = 0;
@@ -1447,7 +1519,7 @@ impl CodeGraphEngine {
             }
             let section = self.render_node_section(n, true)?;
             // Always the first; the rest while they fit the byte budget.
-            if rendered.is_empty() || used + section.len() <= AMBIGUOUS_NODE_BODY_BYTES {
+            if rendered.is_empty() || used + section.len() <= body_bytes {
                 used += section.len();
                 rendered.push((i, section));
             } else {
@@ -1504,7 +1576,7 @@ impl CodeGraphEngine {
                 .copied()
                 .filter(|&m| m != i)
                 .collect::<Vec<_>>();
-            if compose(&bodies, &rest).len() <= MAX_OUTPUT_BYTES {
+            if compose(&bodies, &rest).len() <= self.kept_bytes() {
                 rendered = bodies;
                 not_rendered = rest;
             }
@@ -4294,7 +4366,7 @@ impl CodeGraphEngine {
             }
             _ => format_files_tree(&files, include_metadata),
         };
-        Ok(ToolResult::text(truncate_output(&out)))
+        Ok(ToolResult::text(self.truncated(&out)))
     }
 
     // === Symbol resolution ==============================================
@@ -7240,24 +7312,46 @@ fn number_source_lines_at(slice: &[&str], first_line_number: usize) -> String {
         .join("\n")
 }
 
-/// `truncateOutput` (upstream `tools.ts:9153-9159` at v1.6.4). Rust keeps a
-/// 50,000-byte cap where upstream's `MAX_OUTPUT_LENGTH` is now 15,000
-/// (`tools.ts:163`; noted in the v1.6.4 audit, row 104). The cap counts bytes
-/// here and first rounds down to a character boundary, so no character is
-/// split; upstream slices UTF-16 code units, which can split a surrogate pair.
-fn truncate_output(text: &str) -> String {
-    const MAX: usize = MAX_OUTPUT_BYTES;
-    if text.len() <= MAX {
+/// `truncateOutput` (upstream `tools.ts:9153-9159` at v1.6.4): `text` with at
+/// most `kept` bytes of it kept, then [`TRUNCATION_NOTE`]. Rust keeps 50,000
+/// bytes of a CLI answer and holds an MCP answer to 45,000 with its note,
+/// where upstream's `MAX_OUTPUT_LENGTH` is now 15,000 (`tools.ts:163`; noted
+/// in the v1.6.4 audit, row 104). The cap counts bytes here and first rounds
+/// down to a character boundary, so no character is split; upstream slices
+/// UTF-16 code units, which can split a surrogate pair.
+fn truncate_to(text: &str, kept: usize) -> String {
+    if text.len() <= kept {
         return text.to_string();
     }
-    let truncated = &text[..text.floor_char_boundary(MAX)];
+    let truncated = &text[..text.floor_char_boundary(kept)];
     let last_newline = truncated.rfind('\n').unwrap_or(0);
-    let cut = if last_newline as f64 > MAX as f64 * 0.8 {
+    let cut = if last_newline as f64 > kept as f64 * 0.8 {
         last_newline
     } else {
         truncated.len()
     };
-    format!("{}\n\n... (output truncated)", &truncated[..cut])
+    format!("{}{TRUNCATION_NOTE}", &truncated[..cut])
+}
+
+/// `result`, the answer of the tool `tool_name`, held to `options`' cap with
+/// everything an engine and its front end put in it: the notices in front of
+/// an answer, a cut answer's closing note, and an answer a front end gives
+/// itself. A longer text is cut as [`truncate_to`] cuts it, leaving room for
+/// the note. An answer is one text block. A CLI answer
+/// ([`AnswerOptions::note_inside_cap`] false) and `codegraph_export`, which
+/// asked for the whole graph, are returned as they are.
+#[must_use]
+pub fn cap_answer(mut result: ToolResult, tool_name: &str, options: &AnswerOptions) -> ToolResult {
+    if !options.note_inside_cap || tool_name == "codegraph_export" {
+        return result;
+    }
+    let kept = options.cap.saturating_sub(TRUNCATION_NOTE.len());
+    for block in &mut result.content {
+        if block.text.len() > options.cap {
+            block.text = truncate_to(&block.text, kept);
+        }
+    }
+    result
 }
 
 /// Explore's summary line, `Found N symbols across M files.`, singular for
@@ -8876,6 +8970,7 @@ mod tests {
                 note_paths: RefCell::new(None),
                 explore_settings: process_explore_settings(),
                 worktree_mismatch: None,
+                answer: AnswerOptions::CLI,
             }),
             root: base,
         }
@@ -13331,11 +13426,11 @@ mod tests {
 
     #[test]
     fn ext_truncate_output_caps_long_text() {
-        assert_eq!(truncate_output("hello"), "hello");
+        assert_eq!(truncate_to("hello", CLI_ANSWER_BYTES), "hello");
         let mut long = "x".repeat(49_000);
         long.push('\n');
         long.push_str(&"y".repeat(5_000));
-        let out = truncate_output(&long);
+        let out = truncate_to(&long, CLI_ANSWER_BYTES);
         assert!(out.contains("output truncated"));
         assert!(out.len() < long.len());
     }
@@ -13346,7 +13441,7 @@ mod tests {
         // 60,001 bytes: byte 50,000 is the second byte of the 25,000th `é`.
         let text = format!("x{}", "é".repeat(30_000));
         assert!(!text.is_char_boundary(50_000));
-        let out = truncate_output(&text);
+        let out = truncate_to(&text, CLI_ANSWER_BYTES);
         let kept = out
             .strip_suffix(NOTE)
             .unwrap_or_else(|| panic!("no truncation note on a {}-byte answer", out.len()));
@@ -13361,7 +13456,7 @@ mod tests {
         text.push_str(&"é".repeat(10_000));
         assert!(!text.is_char_boundary(50_000));
         assert_eq!(
-            truncate_output(&text),
+            truncate_to(&text, CLI_ANSWER_BYTES),
             format!("{}{NOTE}", "é".repeat(24_000))
         );
     }
@@ -13373,15 +13468,15 @@ mod tests {
         long.push('\n');
         long.push_str(&"y".repeat(5_000));
         assert_eq!(
-            truncate_output(&long),
+            truncate_to(&long, CLI_ANSWER_BYTES),
             format!("{}{NOTE}", "x".repeat(49_000))
         );
         assert_eq!(
-            truncate_output(&"z".repeat(60_000)),
+            truncate_to(&"z".repeat(60_000), CLI_ANSWER_BYTES),
             format!("{}{NOTE}", "z".repeat(50_000))
         );
         let exact = "w".repeat(50_000);
-        assert_eq!(truncate_output(&exact), exact);
+        assert_eq!(truncate_to(&exact, CLI_ANSWER_BYTES), exact);
     }
 
     #[test]
