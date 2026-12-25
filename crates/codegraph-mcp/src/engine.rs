@@ -267,17 +267,12 @@ const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'(')
     .remove(b')');
 
-/// Whether a node of `kind` leaves a name it carries out of the count of its
-/// symbols ([`CodeGraphEngine::named_more_than_once`]): a file node is named
-/// by its file, whose line already shows the path; an import by what it
+/// The kinds whose nodes leave a name they carry out of the count of its
+/// symbols ([`CodeGraphEngine::read_names_more_than_once`]): a file node is
+/// named by its file, whose line already shows the path; an import by what it
 /// imports, once per importing file; a parameter by a local name such as
 /// `path`.
-fn names_no_symbol(kind: NodeKind) -> bool {
-    matches!(
-        kind,
-        NodeKind::File | NodeKind::Import | NodeKind::Parameter
-    )
-}
+const UNCOUNTED_KINDS: [NodeKind; 3] = [NodeKind::File, NodeKind::Import, NodeKind::Parameter];
 
 /// What the symbol lines of one answer end with besides what they always
 /// said ([`CodeGraphEngine::symbol_marks`]): ` · id: <id>` on the line of a
@@ -406,10 +401,11 @@ pub struct CodeGraphEngine {
     /// How this engine's answers fit their front end: the CLI's unless
     /// [`Self::answering`] says otherwise.
     answer: AnswerOptions,
-    /// Request-local memo of [`Self::named_more_than_once`], by name.
+    /// Request-local memo of [`Self::read_names_more_than_once`], by name.
     /// `execute` clears it before every tool call.
     names_more_than_once: RefCell<HashMap<String, bool>>,
-    /// How many times [`Self::named_more_than_once`] read the index.
+    /// How many batched reads [`Self::read_names_more_than_once`] made of the
+    /// index.
     #[cfg(test)]
     name_lookups: Cell<usize>,
 }
@@ -518,8 +514,9 @@ impl CodeGraphEngine {
     /// The marks of an answer whose symbol lines show `shown`
     /// ([`SymbolMarks`]). Under [`NodeIds::Ambiguous`] a name is ambiguous
     /// when two different symbols of `shown` carry it, or else when the
-    /// index holds more than one symbol of it ([`Self::named_more_than_once`]).
-    /// Any other mode reads nothing.
+    /// index holds more than one symbol of it, which one batched read asks
+    /// for every other name ([`Self::read_names_more_than_once`]). Any other
+    /// mode reads nothing.
     fn symbol_marks<'n>(
         &self,
         shown: impl IntoIterator<Item = &'n Node>,
@@ -543,8 +540,14 @@ impl CodeGraphEngine {
                     }
                 }
             }
-            for name in names {
-                if !ambiguous.contains(name) && self.named_more_than_once(name)? {
+            let unread = names
+                .into_iter()
+                .filter(|name| !ambiguous.contains(*name))
+                .collect::<Vec<_>>();
+            self.read_names_more_than_once(&unread)?;
+            let known = self.names_more_than_once.borrow();
+            for name in unread {
+                if known.get(name) == Some(&true) {
                     ambiguous.insert(name.to_string());
                 }
             }
@@ -556,26 +559,33 @@ impl CodeGraphEngine {
         })
     }
 
-    /// Whether the index holds more than one symbol named `name`, files,
-    /// imports and parameters aside ([`names_no_symbol`]). Read once per name
-    /// and call.
-    fn named_more_than_once(&self, name: &str) -> anyhow::Result<bool> {
-        if let Some(&known) = self.names_more_than_once.borrow().get(name) {
-            return Ok(known);
+    /// Note in the call's memo whether the index holds more than one symbol
+    /// of each of `names` it does not know yet, files, imports and
+    /// parameters aside ([`UNCOUNTED_KINDS`]): one batched read of all of
+    /// them ([`Store::names_of_several_nodes`]), none when the memo knows
+    /// every name.
+    fn read_names_more_than_once(&self, names: &[&str]) -> anyhow::Result<()> {
+        let unknown = {
+            let known = self.names_more_than_once.borrow();
+            names
+                .iter()
+                .copied()
+                .filter(|name| !known.contains_key(*name))
+                .collect::<Vec<_>>()
+        };
+        if unknown.is_empty() {
+            return Ok(());
         }
         #[cfg(test)]
         self.name_lookups.set(self.name_lookups.get() + 1);
-        let more = self
+        let several = self
             .store
-            .nodes_by_name(name)?
-            .iter()
-            .filter(|node| !names_no_symbol(node.kind))
-            .nth(1)
-            .is_some();
-        self.names_more_than_once
-            .borrow_mut()
-            .insert(name.to_string(), more);
-        Ok(more)
+            .names_of_several_nodes(&unknown, &UNCOUNTED_KINDS)?;
+        let mut known = self.names_more_than_once.borrow_mut();
+        for name in unknown {
+            known.insert(name.to_string(), several.contains(name));
+        }
+        Ok(())
     }
 
     /// This engine with `settings` in place of the process's
@@ -14025,6 +14035,30 @@ mod tests {
             1,
             "{names_read} names read in {} index reads",
             engine.name_lookups.get()
+        );
+        // The store ran that read as one statement per chunk of names: the
+        // same names asked again take as many statements, and its answer is
+        // the memo's.
+        let statements = engine.store.node_scan_counts().several_nodes_statements;
+        let known = engine.names_more_than_once.borrow().clone();
+        let names = known.keys().map(String::as_str).collect::<Vec<_>>();
+        let several = engine
+            .store
+            .names_of_several_nodes(&names, &UNCOUNTED_KINDS)
+            .unwrap();
+        assert_eq!(
+            engine.store.node_scan_counts().several_nodes_statements,
+            2 * statements
+        );
+        assert!(
+            statements > 1 && statements * 100 < names_read,
+            "{statements} statements for {names_read} names"
+        );
+        assert!(
+            known
+                .iter()
+                .all(|(name, &more)| more == several.contains(name.as_str())),
+            "the memo holds the store's answer"
         );
     }
 
