@@ -2362,5 +2362,6 @@ notice is not counted; its file view stops at 38,000 code units
 length; neither number can be set. The port's CLI commands keep their
 50,000-byte cut and 2,000-line page. Where it lives: `AnswerOptions`,
 `cap_answer` and `file_page_end` in `codegraph-mcp/src/engine.rs`,
-`codegraph-mcp/src/mcp_env.rs`, and the one exit of both MCP front ends
-([`mcp.md`](../mcp.md#tool-usage-notes)).
+`codegraph-mcp/src/mcp_env.rs`, the one exit of both MCP front ends, and
+`tool_error_call_result`, which the daemon proxy answers its own `--path`
+refusals with ([`mcp.md`](../mcp.md#tool-usage-notes)).

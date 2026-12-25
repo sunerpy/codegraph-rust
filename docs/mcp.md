@@ -425,20 +425,34 @@ front of it, a not-indexed or refused `projectPath` it names, and the closing
 note of a cut answer. When more than four fifths of the limit come before the
 last line break inside it, a longer answer is cut at that line break;
 otherwise it is cut after the last whole character that fits. A cut answer
-ends with `... (output truncated)` after an empty line. With the models of
-their built-in catalog, Codex CLI and Zuno keep about 48,000 bytes of a tool
-answer (47,964 of its first text block in Zuno, after its own timing line)
-and cut a longer one in the middle, so the limit stays below that.
+ends with `... (output truncated)` after an empty line. As read from the
+source of Zuno 0.162.1, Zuno keeps about 48,000 bytes of a tool answer with
+the models of its built-in catalog (47,964 of its first text block, after its
+own timing line) and cuts a longer one in the middle. Codex CLI shares that
+code, so the same figures follow for it, though they were not measured there.
+The default limit stays below them.
 
 `CODEGRAPH_MCP_MAX_OUTPUT_BYTES` sets another limit, a whole number of bytes
 from 4096 to 1048576
-([environment variables](cli.md#environment-variable-reference)); any other
-value, an empty one included, is reported once on stderr and 45,000 applies.
-A server reads it once, for its first tool call. The shared daemon reads its
-own environment, which is the one of the session that started it, so its value
-holds for every session it serves until it exits: to give one session its own
-limit, run it with `CODEGRAPH_NO_DAEMON=1`, or give every client the same
-value.
+([environment variables](cli.md#environment-variable-reference)); with any
+other value, an empty one included, 45,000 applies. The process that gives an
+answer reads the variable from its own environment the first time it needs
+it, and reports a value it cannot use a single time:
+
+- A session served in its own process, such as one run with
+  `CODEGRAPH_NO_DAEMON=1` or a cold-start session, uses its own value and
+  reports a bad one on its stderr.
+- The shared daemon has the environment of the session that started it. It
+  holds that value for every session it serves until it exits, and reports a
+  bad one in `.codegraph/daemon.log`.
+- A session proxied to a daemon that is already running passes the daemon's
+  answers on as they are. Its own value applies only to the refusals it gives
+  itself as a server started with `--path`
+  ([below](#a-server-started-with---path)), and it reports a bad one on its
+  stderr the first time it gives one.
+
+To give one session its own limit, run it with `CODEGRAPH_NO_DAEMON=1`, or give
+every client the same value.
 
 File mode of `codegraph_node` stops at the last whole line that fits the limit
 less 2 KiB, which stay free for the notices, as well as after 2,000 lines, and
@@ -452,8 +466,8 @@ it at a line break and ends it with `... (output truncated)`.
 cuts a large export in the middle, and what it passes on is no longer valid
 JSON. Read the graph with the CLI's
 [`codegraph export`](cli.md#codegraph-export--whole-graph-export--centrality)
-instead. For a model it does not know, Zuno keeps only 12,000 bytes of every
-tool answer; raise that for one tool with `output_token_limit` under
+instead. For a model it does not know, Zuno 0.162.1 keeps only 12,000 bytes of
+every tool answer; raise that for one tool with `output_token_limit` under
 `[mcp_servers.codegraph.tools.<tool>]` in Zuno's configuration.
 
 The CLI is not affected: `codegraph node`, `codegraph explore` and the prompt

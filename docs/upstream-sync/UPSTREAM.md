@@ -490,18 +490,19 @@ below remain immutable historical evidence.
 
 ### 2026-12-25 — MCP answers held to 45,000 bytes with their notices, a KEEP-RUST difference
 
-With the models of their built-in catalog, Codex CLI and Zuno keep about
-48,000 bytes of a tool answer and cut a longer one in the middle. The port's
-MCP answers kept 50,000 bytes before the notices put in front of them, and a
-file read had no byte limit. By the owner's decision OD-C153 every MCP tool
-answer but `codegraph_export` now holds at most 45,000 bytes, notices
-included, `CODEGRAPH_MCP_MAX_OUTPUT_BYTES` sets another limit, and file mode
-over MCP stops at a whole line. Nothing of upstream's is ported or changed
-here, and the CLI's answers are as before.
+As read from the source of Zuno 0.162.1, with the models of its built-in
+catalog Zuno keeps about 48,000 bytes of a tool answer and cuts a longer one in
+the middle; Codex CLI shares that code. The port's MCP answers kept 50,000
+bytes before the notices put in front of them, and a file read had no byte
+limit. By the owner's decision OD-C153 every MCP tool answer but
+`codegraph_export` now holds at most 45,000 bytes, notices included,
+`CODEGRAPH_MCP_MAX_OUTPUT_BYTES` sets another limit, and file mode over MCP
+stops at a whole line. Nothing of upstream's is ported or changed here, and the
+CLI's answers are as before.
 
 | Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
 | --- | --- | --- | --- | --- | --- |
-| `truncateOutput` and the file view's budget | **KEEP-RUST** difference (OD-C153) | `MAX_OUTPUT_LENGTH` (15,000 UTF-16 code units) and `truncateOutput` in `src/mcp/tools.ts` @ `1e09f1e9` `:173` and `:9602-9609`, applied before `withStalenessNotice` (`:3200`) puts the notice in front; the file view's `CHAR_BUDGET` (38,000, `:8984`) shows a range's first line whatever its length | `AnswerOptions`, `cap_answer`, `truncate_to` and `file_page_end` (`crates/codegraph-mcp/src/engine.rs`); `output_cap` (`crates/codegraph-mcp/src/mcp_env.rs`); `call_tool` and `answer_tool_call` (`rmcp_handler.rs`), `handle_tools_call` and `answer_tool_call` (`server.rs`); `AnswerOptions::CLI` in `cmd_node`, `cmd_explore` and the prompt hook (`crates/codegraph-cli/src/main.rs`) | an MCP answer past 45,000 bytes keeps about a tenth less than before, and a file read over MCP shows fewer lines a page; one new environment variable ([`mcp.md`](../mcp.md#tool-usage-notes), [`cli.md`](../cli.md#environment-variable-reference)); CLI output, tool schemas, MCP goldens, graph, schema and extraction version unchanged ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#answer-cap)) | the answer-cap cases of `crates/codegraph-mcp/tests/golden_mcp.rs`; `crates/codegraph-cli/tests/mcp_output_cap.rs`; `crates/codegraph-cli/tests/cli_engine_answers.rs`; the `mcp_env.rs` tests and the `cap_answer` cases of `engine.rs` |
+| `truncateOutput` and the file view's budget | **KEEP-RUST** difference (OD-C153) | `MAX_OUTPUT_LENGTH` (15,000 UTF-16 code units) and `truncateOutput` in `src/mcp/tools.ts` @ `1e09f1e9` `:173` and `:9602-9609`, applied before `withStalenessNotice` (`:3200`) puts the notice in front; the file view's `CHAR_BUDGET` (38,000, `:8984`) shows a range's first line whatever its length | `AnswerOptions`, `cap_answer`, `truncate_to` and `file_page_end` (`crates/codegraph-mcp/src/engine.rs`); `output_cap` (`crates/codegraph-mcp/src/mcp_env.rs`); `call_tool` and `answer_tool_call` (`rmcp_handler.rs`), `handle_tools_call` and `answer_tool_call` (`server.rs`); `tool_error_call_result` (`rmcp_handler.rs`), which the daemon proxy answers its own `--path` refusals with (`crates/codegraph-daemon/src/proxy.rs`); `AnswerOptions::CLI` in `cmd_node`, `cmd_explore` and the prompt hook (`crates/codegraph-cli/src/main.rs`) | an MCP answer past 45,000 bytes keeps about a tenth less than before, and a file read over MCP shows fewer lines a page; one new environment variable ([`mcp.md`](../mcp.md#tool-usage-notes), [`cli.md`](../cli.md#environment-variable-reference)); CLI output, tool schemas, MCP goldens, graph, schema and extraction version unchanged ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#answer-cap)) | the answer-cap cases of `crates/codegraph-mcp/tests/golden_mcp.rs`; `crates/codegraph-cli/tests/mcp_output_cap.rs`; `crates/codegraph-cli/tests/cli_engine_answers.rs`; the `mcp_env.rs` tests and the `cap_answer` cases of `engine.rs`; `a_pinned_proxys_own_refusal_is_held_to_the_answer_cap` in `crates/codegraph-daemon/src/proxy.rs` |
 
 ### 2026-12-24 — A `--path` server answers only for its project, a KEEP-RUST addition
 
