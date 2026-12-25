@@ -1080,7 +1080,10 @@ A list's last line (`- … +N more: …`), a `**Location:**` line, the group
 headers of a callers, callees or impact answer about several definitions, the
 trail, a container's member list and every `codegraph_explore` answer name no
 id. An id that holds a stored path, as a file node's `file:<path>` does, is
-written escaped as text output writes a path.
+written escaped as text output writes a path. An id written with an escape
+does not read back as an exact id: `codegraph_node` then looks the text up as
+a name, as it does any value that is not a stored id, and answers not found
+unless a name matches it. Ask for such a node by its name or with `file`.
 
 `CODEGRAPH_MCP_NODE_IDS` says which lines name their id:
 
@@ -1090,8 +1093,9 @@ written escaped as text output writes a path.
   node is named by its file, whose path the line shows already; an import node
   by what it imports, once per importing file; a parameter by a local name such
   as `path`. A function and an import of the same name in one answer both name
-  their ids, while the function shown alone names none. The index is read once
-  per name and call.
+  their ids, while the function shown alone names none. An answer asks the
+  index about every name it does not already show for two symbols in one
+  batched read.
 - `off`: no line.
 - `all`: every line of the list above.
 

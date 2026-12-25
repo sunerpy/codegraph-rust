@@ -2381,7 +2381,8 @@ viewer's `#/s/<id>` page. Upstream's answers name neither:
 write a symbol's name, kind and location only. Explore answers, the CLI's
 commands and the tool schemas are unchanged, and so are the MCP goldens, as
 no name of the mini corpus is ambiguous. Where it lives: `SymbolMarks`,
-`symbol_marks` and `named_more_than_once` in `codegraph-mcp/src/engine.rs`,
+`symbol_marks` and `read_names_more_than_once` in `codegraph-mcp/src/engine.rs`,
+`names_of_several_nodes` in `codegraph-store/src/queries.rs`,
 `node_ids` and `viewer_base` in `codegraph-mcp/src/mcp_env.rs`,
 `about_default_project` in `codegraph-mcp/src/roots.rs`, and both MCP front
 ends ([`mcp.md`](../mcp.md#node-ids-and-viewer-links)).
