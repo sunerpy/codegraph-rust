@@ -10,8 +10,8 @@
 //! is now served by the rmcp handler the direct server uses.
 //!
 //! Each case drives the same requests through a session at a temporary `$HOME`
-//! and a direct one (`CODEGRAPH_NO_DAEMON=1`) in an unindexed folder, and
-//! compares every reply but its `id`.
+//! and a direct one (`CODEGRAPH_NO_DAEMON=1`) in an unindexed folder, both
+//! started with `--path`, and compares every reply but its `id`.
 
 #![cfg(unix)]
 
@@ -194,12 +194,22 @@ fn both(workspace: &Workspace, label: &str, script: &[Value]) -> (Vec<Value>, Ve
         log.contains("home directory"),
         "the {label} session did not take the too-broad-root branch:\n{log}"
     );
-    let mut direct_command = workspace.command(&workspace.base.join("plain"));
+    // The direct session is started with `--path` too, as a server started
+    // with one never lists `projectPath` as required.
+    let plain = workspace.base.join("plain");
+    let mut direct_command = workspace.command(&plain);
     direct_command
         .env("CODEGRAPH_NO_DAEMON", "1")
         .env("CODEGRAPH_NO_WATCH", "1");
     let direct_log = workspace.base.join(format!("direct-{label}.log"));
-    let direct = replies(Session::start(direct_command, &[], &direct_log), script);
+    let direct = replies(
+        Session::start(
+            direct_command,
+            &["--path", plain.to_str().unwrap()],
+            &direct_log,
+        ),
+        script,
+    );
     (at_home, direct)
 }
 

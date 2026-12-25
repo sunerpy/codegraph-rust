@@ -98,6 +98,12 @@ build, formatting, workflow/shell lint, repository guardrails, and script
 fixtures. Coverage is informational; never delete or weaken tests to move a
 percentage.
 
+The tests expect the MCP servers' defaults. The Makefile keeps
+`CODEGRAPH_MCP_MAX_OUTPUT_BYTES`, `CODEGRAPH_MCP_NODE_IDS` and
+`CODEGRAPH_UI_BASE_URL` out of its recipes' environment, so a value you export
+for your own MCP sessions does not reach `make check`, `make pre-ci` or the
+pre-push hook. A bare `cargo test` still sees them.
+
 The script fixtures (`make script-tests`) must also pass on macOS with the
 system `/bin/bash` 3.2 and BSD tools, and CI's macOS job runs them there. The
 scripts they execute, including the workflow steps a harness runs, therefore

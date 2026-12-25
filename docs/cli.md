@@ -82,9 +82,23 @@ recorded paths, by the same rules: what changed between the recorded commit and
 whenever git might not see a change:
 
 - there is no record, the commit no longer exists, or the repository has no commit;
+- the work tree and prefix git reports are not the project's own folder, compared
+  by device and inode (volume serial number and file id on Windows), so a link to
+  the folder still counts as it: a folder whose name holds a line break splits
+  the paths `git rev-parse` prints one per line, and `core.worktree` can name
+  another folder. A full `index` or `sync` there neither runs `git status` nor
+  leaves a record;
 - the scope changed: config, root `.gitignore`, `.git/info/exclude`, extension
   overrides, index root, or binary version;
-- the index was built through symlinks, or the repository has submodules;
+- the index was built through symlinks, or the repository has submodules. A
+  full `index` or `sync` there records the submodules without running
+  `git status`, which would run `git status` in each submodule and with it the
+  submodule's own clean filters;
+- the repository is a partial clone (`extensions.partialClone`, or a
+  `remote.<name>.promisor` that is true): reading an object it lacks makes git
+  fetch it, running programs the repository names. Neither `status` nor a full
+  `index` or `sync` runs a git command that reads objects there, and the full
+  `index` or `sync` leaves no record;
 - an untracked nested repository or an `assume-unchanged` or `skip-worktree` entry
   is present;
 - the sparse checkout changed since the record: its patterns file (the one
@@ -109,11 +123,16 @@ whenever git might not see a change:
   full `index` or `sync` that meets such a warning records nothing, so the full
   inventory answers until one where git stays quiet;
 - git might call changed bytes or names clean: `core.autocrlf`, any gitattributes
-  source (`.gitattributes`, `info/attributes`, and the global and system attributes
-  files git resolves, including `core.attributesFile`), or a
+  source (`.gitattributes`, `info/attributes`, `attr.tree`, and the global and
+  system attributes files git resolves, including `core.attributesFile`), or a
   case-insensitive or Unicode-precomposing name match (`core.ignorecase`, the
-  macOS and Windows default; `core.precomposeunicode`). On those systems the full
-  inventory answers;
+  macOS and Windows default; `core.precomposeunicode`). A `.gitattributes` that
+  git's index holds, in the project or a folder above it, counts even once
+  deleted from disk: git then reads the index copy. One on disk counts
+  though git ignores it, when its folder or one below holds a tracked file, as
+  does any tracked path whose name is not UTF-8. On those systems the full
+  inventory answers, and a full `index` or `sync` neither runs `git status`,
+  which would run the clean filters those attributes may name, nor leaves a record;
 - a Shopify theme marker (`layout/theme.liquid`, `config/settings_schema.json`)
   is among the candidates, git may hide one (it ignores a marker, or a
   `config/` or `layout/` directory beside a `templates/` or `sections/` folder),
@@ -121,8 +140,8 @@ whenever git might not see a change:
   going makes the theme's unchanged JSON templates source or not;
 - git is missing, or has not exited with its output closed within 10 seconds. A
   process git leaves running that holds its output open, such as a background job
-  a `core.fsmonitor` hook or a `git` wrapper script starts, counts as git still
-  running. Only `git status` and the listing of ignored paths are read on stderr;
+  a `git` wrapper script starts, counts as git still running. Only `git status`
+  and the listing of ignored paths are read on stderr;
   every other git command's stderr goes to the null device, so a process holding
   it open delays nothing.
 
@@ -132,7 +151,19 @@ not list the file (see
 [Source files the index cannot read](#source-files-the-index-cannot-read)); the
 next `sync` still finds it.
 
-Git runs without optional locks, so `status` never rewrites `.git/index`.
+Git runs with `core.fsmonitor` off, without optional locks, without lazy fetches
+(git 2.45 and later), never prompts, and reads nothing from its standard input;
+`git diff` runs no external diff or textconv program. Git also starts without the
+pathspec and attribute-source variables the caller's environment may set
+(`GIT_LITERAL_PATHSPECS`, `GIT_GLOB_PATHSPECS`, `GIT_NOGLOB_PATHSPECS`,
+`GIT_ICASE_PATHSPECS`, `GIT_ATTR_SOURCE`), so the checks above see every
+attributes source git reads. No program the repository
+configures for git runs: these switches turn the fsmonitor hook and, from git
+2.45, the lazy fetch off, and the checks above keep git from reading objects in a
+partial clone and `git status`, which would run a clean filter, from running
+where one may apply. Where a full `index` or `sync` skips `git status` for that
+reason, it leaves no record, or one the fast path declines, and the full
+inventory answers. `status` never rewrites `.git/index`.
 
 ### Search query syntax
 
@@ -342,7 +373,8 @@ install).
 > index when the agent supplies `projectPath` per call, but it does not own a
 > project's live watcher. Run `codegraph init --target=kiro <project>` (or a
 > local Kiro install from that project) to write a project-level entry with an
-> absolute `--path` and enable live catch-up/watch. Kiro does not expand
+> absolute `--path` and enable live catch-up/watch; that entry answers only for
+> its project ([`mcp.md`](mcp.md#a-server-started-with---path)). Kiro does not expand
 > `${workspaceFolder}` in global `mcp.json`, so the installer never writes that
 > literal placeholder.
 
@@ -585,14 +617,31 @@ is found, and it is kept. The file keeps its line breaks and is written only
 when something changed. Uninstall also removes a `- codegraph` line from
 `platform_toolsets.cli`.
 
-**Zuno.** `--target=zuno` supports both locations. Global files are
-`$XDG_CONFIG_HOME/zuno/zuno.json[c]` and
-`$XDG_CONFIG_HOME/zuno/AGENTS.md` (normally under `~/.config/zuno/`);
-project files are `.zuno/zuno.json[c]` and the project-root `AGENTS.md`. The MCP
-entry uses Zuno's `mcp.<name>` wrapper with
-`"command": ["codegraph", "serve", "--mcp"]`. Install migrates the older
-`mcp.codegraph-mcp-server` key to `mcp.codegraph` while preserving JSONC
-comments and sibling entries.
+**Zuno.** `--target=zuno` supports both locations and writes the same
+`[mcp_servers.codegraph]` table as Codex CLI, with `command` and `args` only.
+Global files are `$ZUNO_HOME/config.toml` and `$ZUNO_HOME/AGENTS.md`, or
+`~/.zuno/config.toml` and `~/.zuno/AGENTS.md` when `ZUNO_HOME` is unset or
+blank. Zuno resolves a relative `ZUNO_HOME` against the folder Zuno starts in
+and requires that folder to exist; the installer resolves it against the
+install command's working directory and prints a note, so set `ZUNO_HOME` to an
+absolute path. Project files are `.codex/config.toml` and the project-root
+`AGENTS.md`: Zuno reads the same project layer as Codex and applies it only
+after the project is marked trusted, which a local install says. Because Zuno
+and Codex share that file, a local uninstall of either target removes the entry
+for both. Detection looks at the Zuno home for a global install and at the
+project's `.codex` folder for a local one, so `--target=auto --local` in a
+project set up for Codex CLI selects Zuno as well. The table is edited by the rules of **Codex `config.toml`** above. When
+a global `AGENTS.override.md` holds more than whitespace, Zuno reads it instead
+of `AGENTS.md`, and install says that the CodeGraph block in `AGENTS.md` is not
+read.
+
+Older Zuno releases read `mcp.codegraph` from
+`$XDG_CONFIG_HOME/zuno/zuno.json[c]`, or `.zuno/zuno.json[c]` in a project,
+where older installs wrote it (once as `mcp.codegraph-mcp-server`). Install
+leaves such a file as it is and notes an entry it still holds. Uninstall removes
+both keys from it, keeping JSONC comments and the other entries, and a global
+uninstall also removes the CodeGraph block from
+`$XDG_CONFIG_HOME/zuno/AGENTS.md`.
 
 **`--prompt-hook` (opt-in, Claude Code only).** Passing `--prompt-hook` writes an
 additional `UserPromptSubmit` hook into Claude Code's config. Before each prompt
@@ -800,7 +849,7 @@ opencode's file gets opencode's section. For example:
 
 ```bash
 codegraph skill update --target=zuno --global
-# refreshes ~/.config/zuno/AGENTS.md by default
+# refreshes ~/.zuno/AGENTS.md by default
 ```
 
 `--dry-run` previews this instructions action as well as the Skill change and
@@ -1884,10 +1933,13 @@ The table columns are `PID`, `STARTED`, `VERSION`, `LAUNCH PROJECT`.
 recognize a stale row. A server launched without `--path` (the Kiro / Qoder shape)
 shows `<none>`.
 
-`LAUNCH PROJECT` is the `--path` the server started with, i.e. its **default** —
-not a limit on what it can open. A client that passes an absolute `projectPath`
-reaches any indexed project, so every live server is a potential holder of any
-index. Nothing in the CLI filters on this field; it is there to tell rows apart.
+`LAUNCH PROJECT` is the `--path` the server started with. Such a server answers
+only for its project ([`mcp.md`](mcp.md#a-server-started-with---path)): the
+index `--path` resolves to, or, for a `--path` such as the home directory, the
+workspace root it adopts from its client. A server shown as `<none>`, or one of
+an older codegraph, reaches any indexed project a client's absolute
+`projectPath` names. Nothing in the CLI filters on this field; it is there to
+tell rows apart.
 
 Two other renderings:
 
@@ -1952,9 +2004,11 @@ exit code, and is silent when the registry holds nothing. The same guidance is
 appended when the delete does fail.
 
 The warning deliberately does **not** narrow to servers whose launch project
-contains the one being rebuilt. Since any server can be asked to open any indexed
-project, narrowing would hide the holder in exactly the case the check exists for —
-a server launched elsewhere that a client has since pointed at this project. It is
+contains the one being rebuilt. A server started without `--path`, or one of an
+older codegraph, can be asked to open any indexed project, and a launch at the
+home directory answers for the root its client reports, so narrowing would hide
+the holder in exactly the case the check exists for — a server launched
+elsewhere that a client has since pointed at this project. It is
 observability, not a fix: registries only see servers that register, so an absent
 holder is still not proof there is none.
 
@@ -2233,10 +2287,13 @@ scope are keyed to the child rather than the unindexed workspace container.
 
 Zero or multiple candidates remain unresolved. stderr reports the no-default
 state and lists sorted candidates when present; tool calls without
-`projectPath` return success-shaped guidance rather than guessing. An explicit
-`projectPath` always bypasses the ambiguity: a path inside an indexed project,
-a file included, is answered by that project
-([`mcp.md`](mcp.md#how-an-explicit-projectpath-resolves)). While no default exists, the
+`projectPath` return success-shaped guidance rather than guessing. On a server
+started without `--path`, an explicit `projectPath` always bypasses the
+ambiguity: a path inside an indexed project, a file included, is answered by
+that project ([`mcp.md`](mcp.md#how-an-explicit-projectpath-resolves)). A
+server started with `--path` answers only for its project, so with several
+indexed children below its `--path` it answers no `projectPath`
+([`mcp.md`](mcp.md#a-server-started-with---path)). While no default exists, the
 upward probe runs on each relevant request and the bounded child scan runs at
 most once every five seconds, allowing an index created after startup to be
 adopted.
@@ -2739,8 +2796,11 @@ Three escape hatches:
 | `CODEGRAPH_MCP_TOOL_TIMEOUT_SECS`   | `60`         | ≥0; `0` disables              | How long an MCP client waits for one tool call, in seconds; past it the call returns an `isError` result while its work finishes in the background. Empty or malformed values use the default                                                                                                      |
 | `CODEGRAPH_MCP_AUTO_INIT`           | —            | `1` enables                   | Let a stdio `serve --mcp` session build the index of the git repository root it started in when a tool call finds none ([automatic initialization](mcp.md#automatic-initialization-opt-in)); any other value leaves it off. The daemon is started without it, and `serve --http` never reads it    |
 | `CODEGRAPH_MCP_AUTO_INIT_WAIT_MS`   | `15000`      | 0–120000                      | How long the tool call that starts an automatic initialization waits for the build before it answers that the index is being built; always at least one second less than `CODEGRAPH_MCP_TOOL_TIMEOUT_SECS`. Empty, malformed, or negative values use the default                                   |
+| `CODEGRAPH_MCP_MAX_OUTPUT_BYTES`    | `45000`      | 4096–1048576                  | The most bytes of text one MCP tool answer holds, its notices included; `codegraph_export` is never cut. Read by the process that gives the answer, which reports a malformed, empty or out-of-range value on its stderr (`daemon.log` for a daemon) and uses the default. The CLI never reads it  |
+| `CODEGRAPH_MCP_NODE_IDS`            | `ambiguous`  | off, ambiguous, all           | Which symbol lines of an MCP answer end with their node id: `ambiguous`, when the answer or the index has more than one symbol of the name (files, imports and parameters aside); `off`; `all`. Read by the process that answers, which reports another value on stderr. The CLI never reads it    |
 | `CODEGRAPH_MCP_REGISTRY_DIR`        | —            | —                             | Override the stdio MCP registry directory read by `mcp list`                                                                                                                                                                                                                                       |
 | `CODEGRAPH_BROWSER`                 | —            | —                             | The program `codegraph ui` opens its URL with; `none`, `0`, `false`, `off` or empty open nothing                                                                                                                                                                                                   |
+| `CODEGRAPH_UI_BASE_URL`             | —            | —                             | The `http(s)://` address of a `codegraph ui` viewer that MCP answers about the default project link their symbols to, as `<address>#/s/<id>`. Read by the process that answers, which reports an address it cannot use on its stderr and links nothing. The CLI never reads it                     |
 | `CODEGRAPH_DIR`                     | `.codegraph` | —                             | Select one non-empty project-local directory name; absolute paths, separators, `.`, `..`, and aliases are rejected. Unset on a WSL Windows drive (`/mnt/<drive>/`), the default is `.codegraph-wsl` unless `.codegraph/codegraph.db` already exists, so WSL never shares Windows CodeGraph's index |
 
 Timeout/debounce values outside their clamp range are silently clamped to the

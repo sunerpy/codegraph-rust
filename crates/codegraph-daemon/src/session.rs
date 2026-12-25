@@ -45,6 +45,12 @@ pub struct DaemonClientHello {
     /// is still a hello. An older proxy does not send it.
     #[serde(default, deserialize_with = "start_path_or_none")]
     pub start_path: Option<PathBuf>,
+    /// The session was started with `--path`: the daemon answers a
+    /// `projectPath` only when it names this project
+    /// (`codegraph_mcp::pin_refusal`). An older proxy does not send it, and an
+    /// older daemon ignores it.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 fn start_path_or_none<'de, D>(deserializer: D) -> Result<Option<PathBuf>, D::Error>
@@ -480,6 +486,7 @@ pub(crate) async fn serve_session_async(
     if let Some(pid) = pid {
         registry.set_pid(session_id, pid);
     }
+    let pinned = hello.as_ref().is_some_and(|hello| hello.pinned);
     let start_path = hello.and_then(|hello| hello.start_path);
 
     // Re-chain: when the first line was a hello it is fully consumed (empty
@@ -497,6 +504,7 @@ pub(crate) async fn serve_session_async(
             project_root,
             project_services,
             start_path,
+            pinned,
         ) => {
             served?;
         }

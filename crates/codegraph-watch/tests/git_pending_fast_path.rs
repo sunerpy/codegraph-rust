@@ -36,28 +36,44 @@ const GIT_ENV: &[&str] = &[
 /// them being unset, run one at a time.
 static HOOKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// An empty `XDG_CONFIG_HOME`: no global git attributes or config leak in.
-fn isolated_config_home() -> PathBuf {
-    std::env::temp_dir().join(format!("cg_git_pending_xdg_{}", std::process::id()))
+/// What a test holds while it runs: [`HOOKS`], and an empty
+/// `XDG_CONFIG_HOME` of its own, so no global git attributes or config leak
+/// in. The folder is removed when the test ends, before the lock is released.
+struct Isolated {
+    home: PathBuf,
+    _hooks: std::sync::MutexGuard<'static, ()>,
 }
 
-fn hooks_guard() -> std::sync::MutexGuard<'static, ()> {
-    static ISOLATE: std::sync::Once = std::sync::Once::new();
-    let guard = HOOKS
+impl Drop for Isolated {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.home);
+    }
+}
+
+fn hooks_guard() -> Isolated {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let hooks = HOOKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ISOLATE.call_once(|| {
-        let home = isolated_config_home();
-        fs::create_dir_all(&home).unwrap();
-        // SAFETY: every test here holds `HOOKS`, so none runs alongside.
-        unsafe {
-            // A system attributes file (Git for Windows ships one) or a global
-            // one would make every case decline; the decline tests add their own.
-            std::env::set_var("GIT_ATTR_NOSYSTEM", "1");
-            std::env::set_var("XDG_CONFIG_HOME", &home);
-        }
-    });
-    guard
+    let home = std::env::temp_dir().join(format!(
+        "cg_git_pending_xdg_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    // Owned before anything can fail, so a failure still removes it.
+    let isolated = Isolated {
+        home,
+        _hooks: hooks,
+    };
+    fs::create_dir_all(&isolated.home).unwrap();
+    // SAFETY: every test here holds `HOOKS`, so none runs alongside.
+    unsafe {
+        // A system attributes file (Git for Windows ships one) or a global
+        // one would make every case decline; the decline tests add their own.
+        std::env::set_var("GIT_ATTR_NOSYSTEM", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &isolated.home);
+    }
+    isolated
 }
 
 fn codegraph_dir() -> Option<String> {
@@ -986,12 +1002,12 @@ fn gitattributes_and_case_insensitive_names_decline() {
 /// resolves it) converts content as much as a `.gitattributes` does.
 #[test]
 fn a_global_attributes_file_declines() {
-    let _hooks = hooks_guard();
+    let isolated = hooks_guard();
     let Some(repo) = indexed("global-attributes") else {
         return;
     };
     assert!(repo.assert_fast("no attributes anywhere").is_empty());
-    let attributes = isolated_config_home().join("git").join("attributes");
+    let attributes = isolated.home.join("git").join("attributes");
     fs::create_dir_all(attributes.parent().unwrap()).unwrap();
     fs::write(&attributes, "* text=auto\n").unwrap();
     let declined = repo.pending().1;
@@ -1004,11 +1020,11 @@ fn a_global_attributes_file_declines() {
 /// `true` in its system config).
 #[test]
 fn an_overridden_conversion_setting_keeps_the_fast_path() {
-    let _hooks = hooks_guard();
+    let isolated = hooks_guard();
     let Some(repo) = indexed("overridden") else {
         return;
     };
-    let global = isolated_config_home().join("gitconfig-autocrlf");
+    let global = isolated.home.join("gitconfig-autocrlf");
     fs::write(&global, "[core]\n\tautocrlf = true\n\tignorecase = true\n").unwrap();
     let previous = std::env::var_os("GIT_CONFIG_GLOBAL");
     // SAFETY: tests in this binary are serialized by `hooks_guard`.
@@ -1049,6 +1065,77 @@ fn an_ancestor_gitattributes_above_a_subdirectory_project_declines() {
         fs::remove_file(&attributes).unwrap();
     }
     assert!(repo.assert_fast("attributes removed again").is_empty());
+}
+
+/// A tracked folder whose name is not UTF-8 holds an ignored `.gitattributes`
+/// that marks a clean filter: git reads it for the folder's files, but a name
+/// read as UTF-8 with replacement characters points elsewhere. Neither a full
+/// build's capture nor the fast path runs `git status`, which would run the
+/// filter; the full inventory answers.
+#[cfg(unix)]
+#[test]
+fn an_ignored_attributes_file_in_a_folder_named_in_no_utf8_declines() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let _hooks = hooks_guard();
+    if !git_available() {
+        skip("git is not installed");
+        return;
+    }
+    let repo = Repo::new("no-utf8-folder");
+    let folder = repo.root.join(std::ffi::OsStr::from_bytes(b"d\xff"));
+    if let Err(error) = fs::create_dir(&folder) {
+        eprintln!("skipped: this file system takes no name that is not UTF-8 ({error})");
+        return;
+    }
+    fs::write(folder.join("x.ts"), "export const x = 1;\n").unwrap();
+    repo.write(".gitignore", "d*/.gitattributes\n");
+    repo.commit("init");
+    repo.sync();
+    fs::write(folder.join(".gitattributes"), "* filter=evil\n").unwrap();
+    let marker = repo.top.with_extension("marker");
+    let clean = format!("echo hit >> '{}'; cat", git_path(&marker));
+    repo.git(&["config", "filter.evil.clean", &clean]);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(folder.join("x.ts"))
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(86_400))
+        .unwrap();
+    let mut control = Command::new("git");
+    control.current_dir(&repo.top);
+    for var in GIT_ENV {
+        control.env_remove(var);
+    }
+    let _ = control
+        .args(["--no-optional-locks", "status", "--porcelain"])
+        .output();
+    let ran = marker.exists();
+    let _ = fs::remove_file(&marker);
+    if !ran {
+        skip("plain `git status` did not run the clean filter");
+        return;
+    }
+
+    let capture = codegraph_watch::GitIndexCapture::begin(
+        &repo.root,
+        &codegraph_extract::ExtractOptions::default(),
+    );
+    let captured_hit = marker.exists();
+    let (pending, source) = repo.pending();
+    let hit = marker.exists();
+    let _ = fs::remove_file(&marker);
+    assert!(
+        !captured_hit,
+        "the capture of a full build ran the clean filter"
+    );
+    assert!(!hit, "the fast path ran the clean filter");
+    assert!(
+        capture.is_none(),
+        "the folder's attributes may convert content"
+    );
+    assert_eq!(source, PendingSource::FullInventory, "declined");
+    assert_eq!(pending, repo.full());
 }
 
 /// W4-LIQ-01: a Shopify theme marker among git's candidates declines, since

@@ -1798,6 +1798,9 @@ fn cmd_prompt_hook(path: Option<PathBuf>, query: Option<String>) -> Result<()> {
             .any(|t| matches!(engine.store_nodes_by_name(t), Ok(nodes) if !nodes.is_empty()));
 
     if keyworded || token_verified {
+        // The hook's explore answers as `codegraph explore` does, whatever an
+        // MCP server's answer cap is.
+        engine.answering(codegraph_mcp::AnswerOptions::CLI);
         let result = engine.execute("codegraph_explore", &json!({ "query": query }));
         if result.is_error == Some(true) {
             return Ok(());
@@ -3971,6 +3974,10 @@ fn cmd_serve(
     }
     let explicit_path = path.is_some();
     let search_from = given_path(path.unwrap_or_else(|| PathBuf::from(".")))?;
+    // A server started with `--path` answers only for its project: the pin
+    // is that folder as given, made absolute.
+    let pinned = explicit_path.then(|| search_from.clone());
+    let pinned = pinned.as_deref();
     let resolution = codegraph_mcp::resolve_server_root(&search_from, true);
     let project_root = serve_default_root(&search_from, &resolution, resolve_project_path_optional);
     if resolution.via_subproject_scan {
@@ -4003,31 +4010,40 @@ fn cmd_serve(
             // any existing index, opening the DB per request, so it must be
             // visible to `codegraph mcp list` too — this is exactly the
             // IDE-launched `CWD=$HOME` case that command exists to surface.
-            let _registry = register_stdio_mcp_process(project.as_deref(), explicit_path);
-            return serve_direct_no_services(project, &project_root, no_watch, &search_from);
+            let _registry = register_stdio_mcp_process(project.as_deref(), pinned.is_some());
+            return serve_direct_no_services(
+                project,
+                &project_root,
+                no_watch,
+                &search_from,
+                pinned,
+            );
         }
         let has_codegraph = codegraph_dir(&project_root)
             .map(|d| d.is_dir())
             .unwrap_or(false);
         let mode = select_serve_mode(daemon_opt_out(), is_daemon_internal(), has_codegraph);
-        emit_serve_startup_debug(&project_root, explicit_path, has_codegraph, &mode);
+        emit_serve_startup_debug(&project_root, pinned.is_some(), has_codegraph, &mode);
         // Read once, for the handler the stdio front end builds below: the
         // daemon, the hand-rolled server above and `serve --http` never build
         // an index.
         let stdio_auto_init = || auto_init::for_stdio_session(&search_from);
         match mode {
             ServeMode::Direct => {
-                let _registry = register_stdio_mcp_process(project.as_deref(), explicit_path);
+                let _registry = register_stdio_mcp_process(project.as_deref(), pinned.is_some());
                 return serve_direct(
                     project,
                     &project_root,
                     no_watch,
-                    explicit_path,
+                    pinned,
                     stdio_auto_init(),
                     &search_from,
                 );
             }
             ServeMode::BeDaemon => {
+                // The daemon is started with `--path <root>` but is pinned by
+                // nothing: each of its sessions is pinned or not by its own
+                // client hello.
                 // The daemon loads THIS project's own watch config itself, from
                 // the resolved index root, so nothing is passed down here. The
                 // startup gate below validates state/owner/tombstone under a
@@ -4044,12 +4060,12 @@ fn cmd_serve(
                     .context("running as detached MCP daemon");
             }
             ServeMode::SpawnOrProxy => {
-                let _registry = register_stdio_mcp_process(project.as_deref(), explicit_path);
+                let _registry = register_stdio_mcp_process(project.as_deref(), pinned.is_some());
                 return serve_spawn_or_proxy(
                     project,
                     &project_root,
                     no_watch,
-                    explicit_path,
+                    pinned,
                     stdio_auto_init(),
                     &search_from,
                 );
@@ -4074,9 +4090,10 @@ fn cmd_serve(
 /// (`explicit_path`). A bare `serve --mcp` defaults `project` to its cwd, but cwd
 /// is merely where the process started: with nothing pinned it resolves a project
 /// per request, so recording cwd would claim a default it does not have. The field
-/// is purely informational either way — nothing filters on it, because a client
-/// can ask any server to open any indexed project — so an absent value is the
-/// honest one, and `codegraph mcp list` renders it as `<none>`.
+/// is purely informational either way — nothing filters on it: a server started
+/// with `--path` answers only for its project, but a bare one, or an older
+/// codegraph, can open any indexed project — so an absent value is the honest
+/// one, and `codegraph mcp list` renders it as `<none>`.
 ///
 /// A registry failure NEVER breaks `serve --mcp`: MCP availability outranks
 /// observability, so an unwritable state dir is warned about and serving
@@ -4145,13 +4162,15 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
     let addr = resolve_http_addr(http_addr)?;
     let addr_key = addr.to_string();
 
-    let (project, mode) = match path.map(given_path).transpose()? {
+    // With `--path`, the server answers a `projectPath` only when it names
+    // its project: the pin is the folder as given, made absolute.
+    let (project, mode, pinned) = match path.map(given_path).transpose()? {
         // A folder the root guard refuses is pinned as given: the server says
         // so once at startup and refuses it on every call. Nothing walks up
         // from it or asks the file system about it first, so an index above
         // it is not served and a network path is not touched.
         Some(start) if codegraph_core::root_guard::sensitive_refusal(&start).is_some() => {
-            (Some(start), HttpMode::Pinned)
+            (Some(start.clone()), HttpMode::Pinned, Some(start))
         }
         Some(start) => {
             let project = resolve_project_path_optional(&start);
@@ -4163,9 +4182,9 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
                     project.display(),
                 );
             }
-            (Some(project), HttpMode::Pinned)
+            (Some(project), HttpMode::Pinned, Some(start))
         }
-        None => (None, HttpMode::Global),
+        None => (None, HttpMode::Global, None),
     };
 
     // The detached child re-invokes this same command with the internal marker
@@ -4187,7 +4206,7 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
         .with_process_start();
         let _ = http_registry::write_entry(&info);
         let _guard = HttpRegistryGuard::new(addr_key);
-        return serve_http_impl(project, addr);
+        return serve_http_impl(project, addr, pinned);
     }
 
     // Parent path: self-heal the registry, then detect conflicts.
@@ -4258,7 +4277,7 @@ fn cmd_serve_http(path: Option<PathBuf>, http_addr: &str, detach: bool) -> Resul
             "serve --http (global): per-call projectPath, no pinned default"
         ),
     }
-    serve_http_impl(project, addr)
+    serve_http_impl(project, addr, pinned)
 }
 
 /// True when this process is the detached HTTP child (re-invoked by
@@ -4369,12 +4388,18 @@ fn resolve_http_addr(http_addr: &str) -> Result<std::net::SocketAddr> {
 }
 
 /// Indirection to `codegraph_mcp::serve_http` (streamable-HTTP via rmcp, the
-/// sole HTTP transport).
-fn serve_http_impl(default_project: Option<PathBuf>, addr: std::net::SocketAddr) -> Result<()> {
+/// sole HTTP transport). `pinned` is the `--path` the server was started
+/// with, which every session is pinned by.
+fn serve_http_impl(
+    default_project: Option<PathBuf>,
+    addr: std::net::SocketAddr,
+    pinned: Option<PathBuf>,
+) -> Result<()> {
     codegraph_mcp::serve_http_with_project_services(
         default_project,
         addr,
         explicit_project_services(false),
+        pinned,
     )
     .context("serving MCP over streamable-HTTP")
 }
@@ -4566,9 +4591,11 @@ fn cmd_mcp_list(json: bool) -> Result<()> {
 /// recognize a stale row, so clipping it would defeat the purpose.
 ///
 /// The column is LAUNCH PROJECT, not PROJECT, because that is all the entry knows:
-/// it is the `--path` the server was started with (`<none>` for a bare launch),
-/// and a client can ask any server to open a different indexed project at any
-/// time. Nothing in the CLI treats it as a scope.
+/// it is the `--path` the server was started with (`<none>` for a bare launch).
+/// A server started with `--path` answers only for its project, which a launch
+/// at a folder such as the home directory takes from its client's workspace;
+/// a bare server, or an older codegraph, can open any indexed project. Nothing
+/// in the CLI treats it as a scope.
 fn print_mcp_table(servers: &[codegraph_daemon::mcp_registry::McpServerInfo]) {
     if servers.is_empty() {
         println!("No stdio MCP servers registered.");
@@ -4593,9 +4620,10 @@ fn print_mcp_table(servers: &[codegraph_daemon::mcp_registry::McpServerInfo]) {
     }
     println!(
         "({} stdio MCP server(s) registered as running). LAUNCH PROJECT is the `--path` each \
-         server started with, not a limit on what it can open: any of them can be asked to open \
-         any indexed project. A pid can be reused, so confirm one is still codegraph with `{}` \
-         before stopping it with `{}` — closing the client that launched it is cleaner.",
+         server started with. A server started with one answers only for its project; one \
+         shown as `<none>`, or one older than this version, can open any indexed project. A pid \
+         can be reused, so confirm one is still codegraph with `{}` before stopping it with `{}` \
+         — closing the client that launched it is cleaner.",
         servers.len(),
         mcp_identity_check_command(),
         mcp_stop_command()
@@ -4635,12 +4663,12 @@ fn mcp_identity_check_command() -> &'static str {
 /// from a test (decision B of the rev55 plan: `RebuildFault` exposes no DB
 /// removal hook, and a black-box attempt fails EARLIER, at database open).
 ///
-/// `holders` is EVERY live registry entry, never a subset. A server's recorded
-/// project is only its launch-time DEFAULT, not a capability boundary:
-/// `crate::roots::resolve_project_arg` in `codegraph-mcp` probes an absolute
-/// per-call `projectPath` on its own merits and consults the launch default only
-/// when no path was passed, so any live server can be asked to open any indexed
-/// project's database. Narrowing by that field would therefore hide real holders —
+/// `holders` is EVERY live registry entry, never a subset. A server started with
+/// `--path` answers only for its project (`codegraph_mcp::pin_refusal`), but a
+/// bare server opens any indexed project a per-call `projectPath` names, and so
+/// does a server of an older codegraph whatever its launch project, and a launch
+/// at the home directory answers for the workspace root its client reports.
+/// Narrowing by the recorded project would therefore hide real holders —
 /// exactly the Windows rebuild failure this guidance exists to explain. Every row
 /// names its own launch project so a reader can still tell the rows apart.
 ///
@@ -4679,13 +4707,15 @@ fn index_holder_guidance(
         out.push_str(
             "Every registered codegraph stdio MCP server is listed below — any of them may be \
              holding this index database open. Each row names the project the server was LAUNCHED \
-             for, which is only its default: a client can ask any server to open a different \
-             indexed project, so its launch project does not limit which index it may hold.\n",
+             for. A server started with --path answers only for its project; one launched without \
+             it, or by a codegraph older than this one, can open any indexed project, so the list \
+             is not narrowed by launch project, which does not limit which index an older or \
+             unpinned server may hold.\n",
         );
         for info in holders {
             let launched_for = match info.project.as_deref() {
                 Some(project) => format!("launched for {project}"),
-                None => "launched without --path, so it has no default project".to_string(),
+                None => "launched without --path, so it can open any indexed project".to_string(),
             };
             out.push_str(&format!(
                 "  - pid {} (codegraph {}) — {launched_for}\n",
@@ -4713,10 +4743,10 @@ fn index_holder_guidance(
 ///
 /// There is deliberately no project-narrowed variant. An entry's `project` is the
 /// path its `serve --mcp` was LAUNCHED with, not the set of databases it can open:
-/// a client passing an absolute `projectPath` reaches any indexed project
-/// (`codegraph-mcp/src/roots.rs`, `resolve_project_arg`). Filtering by that field
-/// would drop genuine holders, which is precisely how a Windows rebuild came to
-/// fail with no holder named.
+/// a bare server, or an older codegraph, reaches any indexed project a client's
+/// absolute `projectPath` names (`codegraph-mcp/src/roots.rs`,
+/// `resolve_project_arg`). Filtering by that field would drop genuine holders,
+/// which is precisely how a Windows rebuild came to fail with no holder named.
 fn mcp_live_entries() -> (
     Vec<codegraph_daemon::mcp_registry::McpServerInfo>,
     Option<(String, String)>,
@@ -4736,12 +4766,14 @@ fn mcp_live_entries() -> (
 /// exactly.
 ///
 /// Reports EVERY live server rather than the ones whose recorded project contains
-/// `project`. That field is a launch-time default, not a boundary — see
-/// [`mcp_live_entries`] — so narrowing by it silently drops the holder in the very
-/// scenario this warning exists for: a server launched in one project that a
-/// client has since asked to open this one. Over-warning costs a few stderr lines
-/// before a destructive rebuild, and only when a server is actually registered;
-/// under-warning costs the user the Windows failure with nobody named.
+/// `project`. A server started with `--path` answers only for its project, but a
+/// bare server, a server of an older codegraph and a launch at the home directory
+/// may still open this index — see [`mcp_live_entries`] — so narrowing by the
+/// recorded project silently drops the holder in the very scenario this warning
+/// exists for: a server launched elsewhere that a client has since asked to open
+/// this one. Over-warning costs a few stderr lines before a destructive rebuild,
+/// and only when a server is actually registered; under-warning costs the user
+/// the Windows failure with nobody named.
 ///
 /// An unreadable registry stays SILENT here (a debug event only). It reports
 /// nothing about a holder, and a line on every single `index` run would be noise
@@ -4775,7 +4807,8 @@ fn warn_if_stdio_mcp_may_hold_index(project: &Path) {
 /// it" AFTER it, and the original error chain is neither wrapped nor swallowed.
 ///
 /// Reports EVERY live registered server, exactly like the PRE-WARNING path — a
-/// server's recorded project is only its launch default, so neither path may
+/// bare server, a server of an older codegraph and a launch at the home directory
+/// may open this index whatever project they recorded, so neither path may
 /// filter on it (see [`mcp_live_entries`]). Two independent reasons converge here:
 /// all this error hands us is a database path rather than the server instance
 /// that owns an open handle. An over-inclusive list is strictly better than
@@ -5119,11 +5152,11 @@ fn serve_direct(
     project: Option<PathBuf>,
     project_root: &Path,
     no_watch: bool,
-    explicit_path: bool,
+    pinned: Option<&Path>,
     auto_init: codegraph_mcp::AutoInit,
     start: &Path,
 ) -> Result<()> {
-    let run_services = should_run_serve_services(explicit_path, project_root);
+    let run_services = should_run_serve_services(pinned.is_some(), project_root);
     // The watcher and the catch-up run with the writer slot (see
     // `start_direct_writer`). Both are skipped for a root no background
     // service may run against ($HOME, the filesystem root, a folder above
@@ -5155,6 +5188,7 @@ fn serve_direct(
         explicit_project_services(no_watch),
         auto_init,
         start,
+        pinned,
     )
 }
 
@@ -5249,18 +5283,22 @@ fn start_direct_writer(
 /// Every stdio session that reaches here gets `auto_init`: with its policy (the
 /// host set `CODEGRAPH_MCP_AUTO_INIT=1`), a tool call that finds no index may
 /// build the index of the folder the session started in
-/// ([`codegraph_mcp::auto_init`]).
+/// ([`codegraph_mcp::auto_init`]). `pinned` is the `--path` the server was
+/// started with: the session answers a `projectPath` only when it names its
+/// project.
 fn serve_direct_stdio(
     project: Option<PathBuf>,
     project_services: Option<codegraph_mcp::ProjectServiceBroker>,
     auto_init: codegraph_mcp::AutoInit,
     start: &Path,
+    pinned: Option<&Path>,
 ) -> Result<()> {
     codegraph_mcp::serve_stdio_rmcp_with_auto_init(
         project,
         project_services,
         auto_init,
         Some(start.to_path_buf()),
+        pinned.map(Path::to_path_buf),
     )
     .context("running rmcp MCP stdio server")
 }
@@ -5278,11 +5316,15 @@ fn explicit_project_services(no_watch: bool) -> Option<codegraph_mcp::ProjectSer
 /// service may run against: $HOME or the filesystem root, where background
 /// services would index the whole home tree, a folder above $HOME, a WSL
 /// drive root, or a system or credential folder.
+///
+/// A session pinned by `--path` stays pinned: to that folder until it adopts
+/// the workspace root its client reports, then to that root.
 fn serve_direct_no_services(
     project: Option<PathBuf>,
     _project_root: &Path,
     no_watch: bool,
     start: &Path,
+    pinned: Option<&Path>,
 ) -> Result<()> {
     // Owned `Stdin`/`Stdout` (both `Send + 'static`) so the reader handed back
     // on adoption can move into the rmcp session's tokio runtime, which the
@@ -5291,7 +5333,8 @@ fn serve_direct_no_services(
     let stdout = io::stdout();
     let mut server =
         McpServer::new_with_project_services(project, explicit_project_services(no_watch))
-            .started_in(Some(start.to_path_buf()));
+            .started_in(Some(start.to_path_buf()))
+            .pinned_by_path(pinned.map(Path::to_path_buf));
     match server
         .run_until_adoption(reader, &stdout)
         .context("running MCP stdio server until workspace adoption")?
@@ -5306,7 +5349,8 @@ fn serve_direct_no_services(
             // session, reads the client's handshake first; its reply to that
             // `initialize` is dropped, since the client was answered already.
             let (reader, writer) = handshake.hand_over(reader, stdout);
-            serve_adopted_project(reader, writer, project_root, no_watch)
+            let pin = pinned.map(|_| project_root.clone());
+            serve_adopted_project(reader, writer, project_root, no_watch, pin)
         }
         // MCP 2026-07-28: the rmcp handler answers the session, still with no
         // daemon, watcher or catch-up for the refused root.
@@ -5316,11 +5360,14 @@ fn serve_direct_no_services(
     }
 }
 
+/// `pin` is the adopted root itself when the session was started with
+/// `--path`: it answers a `projectPath` only when it names that root.
 fn serve_adopted_project<R, W>(
     reader: R,
     writer: W,
     project_root: PathBuf,
     no_watch: bool,
+    pin: Option<PathBuf>,
 ) -> Result<()>
 where
     R: BufRead + Send + 'static + Unpin,
@@ -5332,6 +5379,7 @@ where
             writer,
             project_root,
             explicit_project_services(no_watch),
+            pin,
         )
         .context("running rmcp MCP stdio server for adopted project");
     };
@@ -5357,6 +5405,7 @@ where
                 writer,
                 project_root,
                 explicit_project_services(no_watch),
+                pin,
             )
             .context("running rmcp MCP stdio server for adopted project");
         }
@@ -5368,15 +5417,25 @@ where
                 writer,
                 project_root,
                 explicit_project_services(no_watch),
+                pin,
             )
             .context("running rmcp MCP stdio server for adopted project");
         }
     }
 
-    match codegraph_daemon::run_proxy(
+    // A pinned session tells the daemon its start, the adopted root, and
+    // the proxy checks its calls too; an unpinned one names no start, as
+    // before.
+    let pin = pin.map(codegraph_mcp::Pin::new);
+    match codegraph_daemon::run_proxy_from(
         &socket_path,
         &project_identity,
         Some(codegraph_daemon::current_ppid()),
+        pin.as_ref().map(|_| project_root.as_path()),
+        pin.as_ref().map(|pin| codegraph_daemon::ProxyPin {
+            pin,
+            anchor: &project_root,
+        }),
         reader,
         writer,
     ) {
@@ -5654,7 +5713,7 @@ fn serve_spawn_or_proxy(
     project: Option<PathBuf>,
     project_root: &Path,
     no_watch: bool,
-    explicit_path: bool,
+    pinned: Option<&Path>,
     auto_init: codegraph_mcp::AutoInit,
     start: &Path,
 ) -> Result<()> {
@@ -5672,7 +5731,7 @@ fn serve_spawn_or_proxy(
             let answered = owner
                 .as_ref()
                 .and_then(codegraph_daemon::DaemonOwner::live_socket);
-            match proxy_to_running_daemon(project_root, answered, start) {
+            match proxy_to_running_daemon(project_root, answered, start, pinned) {
                 WarmAttach::Proxied(result) => return result,
                 WarmAttach::VersionMismatch => match replace_older_daemon(project_root) {
                     DaemonReplacement::Drained => {
@@ -5680,7 +5739,7 @@ fn serve_spawn_or_proxy(
                             project,
                             project_root,
                             no_watch,
-                            explicit_path,
+                            pinned,
                             auto_init,
                             start,
                         );
@@ -5698,6 +5757,7 @@ fn serve_spawn_or_proxy(
                         no_watch,
                         auto_init,
                         start,
+                        pinned,
                     );
                 }
                 WarmAttach::Unavailable => {
@@ -5719,16 +5779,12 @@ fn serve_spawn_or_proxy(
                 explicit_project_services(no_watch),
                 auto_init,
                 start,
+                pinned,
             )
         }
-        ColdStartAction::SpawnDaemonAndServeDirect => serve_cold_start(
-            project,
-            project_root,
-            no_watch,
-            explicit_path,
-            auto_init,
-            start,
-        ),
+        ColdStartAction::SpawnDaemonAndServeDirect => {
+            serve_cold_start(project, project_root, no_watch, pinned, auto_init, start)
+        }
     }
 }
 
@@ -5744,6 +5800,7 @@ fn serve_unproven_rendezvous(
     no_watch: bool,
     auto_init: codegraph_mcp::AutoInit,
     start: &Path,
+    pinned: Option<&Path>,
 ) -> Result<()> {
     // stdout carries JSON-RPC only; MCP hosts log stderr.
     eprintln!("[CodeGraph MCP] {UNPROVEN_RENDEZVOUS_NOTICE}");
@@ -5759,6 +5816,7 @@ fn serve_unproven_rendezvous(
         explicit_project_services(no_watch),
         auto_init,
         start,
+        pinned,
     )
 }
 
@@ -5804,7 +5862,7 @@ fn serve_cold_start(
     project: Option<PathBuf>,
     project_root: &Path,
     no_watch: bool,
-    explicit_path: bool,
+    pinned: Option<&Path>,
     auto_init: codegraph_mcp::AutoInit,
     start: &Path,
 ) -> Result<()> {
@@ -5830,19 +5888,13 @@ fn serve_cold_start(
             explicit_project_services(no_watch),
             auto_init,
             start,
+            pinned,
         )
     } else {
         // If the child could not even be spawned, preserve the established
         // in-process fallback. It takes writer.pid itself, so two fallback
         // processes still cannot run competing watchers.
-        serve_direct(
-            project,
-            project_root,
-            no_watch,
-            explicit_path,
-            auto_init,
-            start,
-        )
+        serve_direct(project, project_root, no_watch, pinned, auto_init, start)
     }
 }
 
@@ -5853,22 +5905,16 @@ fn serve_after_replacement(
     project: Option<PathBuf>,
     project_root: &Path,
     no_watch: bool,
-    explicit_path: bool,
+    pinned: Option<&Path>,
     auto_init: codegraph_mcp::AutoInit,
     start: &Path,
 ) -> Result<()> {
     if !spawn_shared_daemon_best_effort(project_root, no_watch) {
-        return serve_direct(
-            project,
-            project_root,
-            no_watch,
-            explicit_path,
-            auto_init,
-            start,
-        );
+        return serve_direct(project, project_root, no_watch, pinned, auto_init, start);
     }
     poll_for_daemon_socket(project_root);
-    if let WarmAttach::Proxied(result) = proxy_to_running_daemon(project_root, None, start) {
+    if let WarmAttach::Proxied(result) = proxy_to_running_daemon(project_root, None, start, pinned)
+    {
         return result;
     }
     let _lease_keeper = codegraph_daemon::keep_session_attached(
@@ -5881,6 +5927,7 @@ fn serve_after_replacement(
         explicit_project_services(no_watch),
         auto_init,
         start,
+        pinned,
     )
 }
 
@@ -5910,10 +5957,15 @@ enum WarmAttach {
 /// can be out of date for a moment (the record gone, or naming the in-root
 /// candidate of a daemon bound on the temp-dir one) until the daemon
 /// publishes its record again.
+///
+/// `pinned` is the `--path` the session was started with: the hello says so,
+/// and the proxy answers itself a call whose `projectPath` is outside the
+/// project ([`codegraph_daemon::run_proxy_from`]).
 fn proxy_to_running_daemon(
     project_root: &Path,
     answered: Option<&Path>,
     start: &Path,
+    pinned: Option<&Path>,
 ) -> WarmAttach {
     let Some(socket_path) = answered
         .map(Path::to_path_buf)
@@ -5943,11 +5995,16 @@ fn proxy_to_running_daemon(
     };
     let host_ppid = Some(codegraph_daemon::current_ppid());
     let stdin = io::stdin();
+    let pin = pinned.map(|folder| codegraph_mcp::Pin::new(folder.to_path_buf()));
     match codegraph_daemon::run_proxy_from(
         &socket_path,
         &project_identity,
         host_ppid,
         Some(start),
+        pin.as_ref().map(|pin| codegraph_daemon::ProxyPin {
+            pin,
+            anchor: project_root,
+        }),
         BufReader::new(stdin.lock()),
         io::stdout(),
     ) {
@@ -7626,6 +7683,8 @@ fn cmd_explore(
     if let Some(max_files) = max_files {
         args["maxFiles"] = json!(max_files);
     }
+    // The CLI's own answers, never an MCP server's cap.
+    engine.answering(codegraph_mcp::AnswerOptions::CLI);
     let result = engine.execute("codegraph_explore", &args);
     print_engine_result("explore", &query, &result, json_output, false)
 }
@@ -7653,6 +7712,8 @@ fn cmd_node(
     } else {
         json!({ "symbol": target, "includeCode": true })
     };
+    // The CLI's own answers: a 2,000-line page, a 50,000-byte cut.
+    engine.answering(codegraph_mcp::AnswerOptions::CLI);
     let result = engine.execute("codegraph_node", &args);
     print_engine_result("node", &target, &result, json_output, strict)
 }

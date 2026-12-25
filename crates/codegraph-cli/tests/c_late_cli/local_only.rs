@@ -220,6 +220,7 @@ impl Fixture {
             .env_remove("RUST_LOG")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
+            .env_remove("ZUNO_HOME")
             .env_remove("APPDATA")
             // How far git looks for a repository; a case that sets one sets
             // it itself.

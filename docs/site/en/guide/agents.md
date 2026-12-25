@@ -72,6 +72,12 @@ Started without `-p`, the server looks for a project in this order:
 If none of these gives a project, every tool still works, but each call must name the project with `projectPath`. The
 server never guesses between several indexed projects. [MCP reference](../../../mcp.md#project-resolution)
 
+A server started with `-p` answers only for its project: a `projectPath` naming that project, or a folder or file in
+it, is answered, and one naming another project, a nested project with its own index included, gets an error. When
+the `-p` folder is not one project, for example because it holds several indexed projects, the server answers no
+`projectPath`. To query several projects from one server, start it without `-p`.
+[MCP reference](../../../mcp.md#a-server-started-with---path)
+
 ## What the agent can ask
 
 | Question                     | MCP tool                                        | Same thing on the command line    |

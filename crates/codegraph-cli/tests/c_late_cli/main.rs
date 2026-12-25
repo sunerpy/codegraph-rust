@@ -7,6 +7,7 @@ mod cycles;
 #[cfg(unix)]
 mod db_open_errors;
 mod deprioritize_rules;
+mod git_hardening;
 mod implementations;
 mod live_sync_stream;
 mod local_only;

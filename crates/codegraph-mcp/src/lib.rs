@@ -26,6 +26,7 @@ pub(crate) mod git_boundary;
 pub(crate) mod handover;
 pub(crate) mod host_output;
 pub mod instructions;
+pub(crate) mod mcp_env;
 pub mod opencode;
 pub mod outside_root;
 pub mod project_services;
@@ -39,12 +40,13 @@ pub mod server;
 pub(crate) mod server_info;
 
 pub use auto_init::{AutoInit, AutoInitPolicy, AutoInitializer, BuildExit, BuildWaiter};
-pub use engine::CodeGraphEngine;
+pub use engine::{AnswerOptions, CodeGraphEngine};
 pub use explore_one_symbol::{
     EXPLORE_ONE_SYMBOL_ENV, ExploreSettings, set_process_explore_settings,
 };
 pub use handover::{AnsweredHandshake, WithoutReplyTo};
 pub use host_output::output_reader_gone;
+pub use mcp_env::NodeIds;
 pub use project_services::{
     MAX_SESSION_PROJECT_SERVICES, ProjectService, ProjectServiceBroker, ProjectServiceHandle,
     ProjectServiceStarter,
@@ -52,7 +54,9 @@ pub use project_services::{
 pub use rmcp_handler::{
     negotiated_initialize_version, request_declares_protocol_version, serve_http,
     serve_http_with_project_services, serve_stdio_rmcp, serve_stdio_rmcp_with_auto_init,
-    serve_stdio_rmcp_with_project_services,
+    serve_stdio_rmcp_with_project_services, tool_error_call_result,
 };
-pub use roots::{ServerRootResolution, refusal_message, resolve_server_root};
+pub use roots::{
+    Pin, PinScope, ServerRootResolution, pin_refusal, refusal_message, resolve_server_root,
+};
 pub use server::{McpServer, RunUntilAdoption, initialize_result, initialize_result_for};

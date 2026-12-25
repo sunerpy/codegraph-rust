@@ -502,6 +502,128 @@ plan). The 2026-10-02 entry stays as recorded.
 | --- | --- | --- | --- | --- | --- |
 | `codegraph ui` / `web` viewer gate (`src/bin/viewer-gate.ts`) | **KEEP-RUST** divergence (OD-C162); was PORT in the 2026-10-02 entry | upstream `main` at `decc07ca` (read 2026-12-24) still has `src/bin/viewer-gate.ts`, last changed in `2c4d4eb9` (#2089): "Until it launches, both spellings are refused before any startup work unless `CODEGRAPH_UI=1` is set" | `viewer_gate.rs` and the check before argument parsing are removed; `cli_main` parses with `Cli::parse()` and the `ui` subcommand is no longer hidden (`crates/codegraph-cli/src/main.rs`) | public CLI contract: `ui`, `web`, `help ui` and `ui --help` run with `CODEGRAPH_UI` unset, `0` or `1` alike, and `--help` lists the command ([`ui.md`](../ui.md#differences-from-upstream)); no graph, schema or extraction-version change; MCP goldens unchanged | `the_viewer_runs_without_codegraph_ui_and_ignores_it` in `crates/codegraph-cli/tests/cli_ui.rs`; `completions_list_the_viewer` in `crates/codegraph-cli/tests/completions.rs` |
 
+### 2026-12-25 — MCP answers name the node id of a same-named symbol and link to the viewer, a KEEP-RUST addition
+
+When two symbols shared a name, an MCP answer wrote both lines alike, and an
+agent had no handle to pass to `codegraph_node` for one of them. By the
+owner's decision OD-C152 an answer now names the node id of such a symbol,
+`CODEGRAPH_MCP_NODE_IDS` turns the ids off or on every line, and with
+`CODEGRAPH_UI_BASE_URL` set an answer about the session's default project
+links its symbols to the viewer. Nothing of upstream's is ported or changed
+here, explore answers are as before, and the CLI's answers are as before.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| A symbol line's node id and viewer link | **KEEP-RUST** addition (OD-C152) | `formatSearchResults`, `formatNodeListEntry` and `formatImpact` in `src/mcp/tools.ts` @ `1e09f1e9` (`:9614-9628`, `:9648-9658`, `:9686-9715`) write a symbol's name, kind and location, never its id or a link | `SymbolMarks`, `symbol_marks`, `read_names_more_than_once`, `viewer_link` and `AnswerOptions` (`crates/codegraph-mcp/src/engine.rs`); `names_of_several_nodes` (`crates/codegraph-store/src/queries.rs`); `NodeIds`, `node_ids`, `viewer_base` and `answer_options` (`crates/codegraph-mcp/src/mcp_env.rs`); `about_default_project` (`crates/codegraph-mcp/src/roots.rs`); `call_tool` and `answer_tool_call` (`rmcp_handler.rs`), `handle_tools_call` and `answer_tool_call` (`server.rs`) | a search, callers, callees, node or impact line of a same-named symbol over MCP is longer by its id, and by a link when the variable is set; two new environment variables ([`mcp.md`](../mcp.md#node-ids-and-viewer-links), [`cli.md`](../cli.md#environment-variable-reference), [`ui.md`](../ui.md#links-from-mcp-answers)); codegraph-mcp depends on `percent-encoding` 2.3, already in `Cargo.lock`; CLI output, explore answers, tool schemas, MCP goldens, graph, schema and extraction version unchanged ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#node-ids)) | the node-id cases of `crates/codegraph-mcp/tests/golden_mcp.rs`, among them `a_multi_definition_node_answer_that_fits_every_cap_reads_as_before_with_ids`; `crates/codegraph-cli/tests/mcp_node_ids.rs`; `a_same_named_symbol_answer_names_no_id_and_links_nothing` in `crates/codegraph-cli/tests/cli_engine_answers.rs`; the `node_ids_` tests of `engine.rs` and `mcp_env.rs`; the `names_of_several_nodes_` tests of `crates/codegraph-store/src/queries.rs` |
+
+### 2026-12-25 — Git's work tree must be the project's folder before its state is used
+
+Not an upstream port: a Rust-only follow-up to the git hardening below. The
+pending-status fast path read the prefix and the work-tree root from `git
+rev-parse` with `str::lines`, and git prints paths exactly as the folders are
+named. A line break in the name of a folder above the project shifted the
+fields, and a work tree whose name ends in a carriage return lost it, so the
+attributes checks looked in other folders and a full `index` or `sync`, and
+`status`, ran `git status` with the clean filter an attributes file there
+marks. `Repo::read` (`crates/codegraph-watch/src/git_pending.rs`) now splits
+the output at `\n` alone and needs exactly the five fields asked for
+(`rev_parse_fields`), and the work tree and prefix git reports must be the
+project's folder by physical identity (`names_root`, with
+`codegraph_core::index_paths::physical_identity_of`), which also turns a
+`core.worktree` naming another folder away. Otherwise no record is made, the
+fast path declines and the full inventory answers
+([`cli.md`](../cli.md#full-subcommand-table)). There is no graph or schema
+change.
+
+Upstream @ `6b9839fe` has no git-status fast path of this shape to compare.
+
+The tests are `crates/codegraph-watch/tests/git_hardening.rs` (three and
+four line breaks in a folder above the project with the attributes file on
+disk or only in git's index, a work tree named with a closing carriage
+return holding an ignored attributes file with the project at its root and
+in a folder, a `core.worktree` elsewhere, and controls with plain names and
+a project reached through a link), the `rev_parse_fields` and `names_root`
+unit tests in `git_pending.rs`, and
+`init_and_status_never_run_a_clean_filter_when_folder_names_break_the_lines_git_prints`
+in `crates/codegraph-cli/tests/c_late_cli/git_hardening.rs`. The source guard
+`git_hardening_guard.rs` now looks for `Command::new(` in code with comments
+and strings blanked, so a URL before a git start on the same line no longer
+hides it, and for `"git"` and `git_program` outside comments, so a name in a
+trailing comment no longer makes another program's start count. It reads a
+raw C string (`cr"…"`) as the raw string it is.
+
+### 2026-12-25 — MCP answers held to 45,000 bytes with their notices, a KEEP-RUST difference
+
+As read from the source of Zuno 0.162.1, with the models of its built-in
+catalog Zuno keeps about 48,000 bytes of a tool answer and cuts a longer one in
+the middle; Codex CLI shares that code. The port's MCP answers kept 50,000
+bytes before the notices put in front of them, and a file read had no byte
+limit. By the owner's decision OD-C153 every MCP tool answer but
+`codegraph_export` now holds at most 45,000 bytes, notices included,
+`CODEGRAPH_MCP_MAX_OUTPUT_BYTES` sets another limit, and file mode over MCP
+stops at a whole line. Nothing of upstream's is ported or changed here, and the
+CLI's answers are as before.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `truncateOutput` and the file view's budget | **KEEP-RUST** difference (OD-C153) | `MAX_OUTPUT_LENGTH` (15,000 UTF-16 code units) and `truncateOutput` in `src/mcp/tools.ts` @ `1e09f1e9` `:173` and `:9602-9609`, applied before `withStalenessNotice` (`:3200`) puts the notice in front; the file view's `CHAR_BUDGET` (38,000, `:8984`) shows a range's first line whatever its length | `AnswerOptions`, `cap_answer`, `truncate_to` and `file_page_end` (`crates/codegraph-mcp/src/engine.rs`); `output_cap` (`crates/codegraph-mcp/src/mcp_env.rs`); `call_tool` and `answer_tool_call` (`rmcp_handler.rs`), `handle_tools_call` and `answer_tool_call` (`server.rs`); `tool_error_call_result` (`rmcp_handler.rs`), which the daemon proxy answers its own `--path` refusals with (`crates/codegraph-daemon/src/proxy.rs`); `AnswerOptions::CLI` in `cmd_node`, `cmd_explore` and the prompt hook (`crates/codegraph-cli/src/main.rs`) | an MCP answer past 45,000 bytes keeps about a tenth less than before, and a file read over MCP shows fewer lines a page; one new environment variable ([`mcp.md`](../mcp.md#tool-usage-notes), [`cli.md`](../cli.md#environment-variable-reference)); CLI output, tool schemas, MCP goldens, graph, schema and extraction version unchanged ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#answer-cap)) | the answer-cap cases of `crates/codegraph-mcp/tests/golden_mcp.rs`; `crates/codegraph-cli/tests/mcp_output_cap.rs`; `crates/codegraph-cli/tests/cli_engine_answers.rs`; the `mcp_env.rs` tests and the `cap_answer` cases of `engine.rs`; `a_pinned_proxys_own_refusal_is_held_to_the_answer_cap` in `crates/codegraph-daemon/src/proxy.rs` |
+
+### 2026-12-24 — A `--path` server answers only for its project, a KEEP-RUST addition
+
+Upstream opens any indexed project a `projectPath` names, whatever `--path`
+the server was started with. The port now refuses a `projectPath` naming
+another project on a server started with `--path`, by the owner's decision
+OD-C150. Nothing of upstream's is ported or changed here; servers started
+without `--path` behave as upstream's do.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| `--path` and an explicit `projectPath` | **KEEP-RUST** addition (OD-C150) | `getCodeGraph` in `src/mcp/tools.ts` @ `494b061c`: with a `projectPath` it refuses only a sensitive folder (`validateProjectPath`), then walks up to the nearest index and opens it, whatever the session's default project | `Pin`, `pin_refusal`, `pin_admits`, `pin_anchor` (`crates/codegraph-mcp/src/roots.rs`); `pinned_by_path` and the checks in `call_tool` (`rmcp_handler.rs`) and `handle_tools_call` (`server.rs`); the client hello's `pinned` field (`crates/codegraph-daemon/src/session.rs`) and the proxy's check (`run_proxy_from`, `crates/codegraph-daemon/src/proxy.rs`); the pin passed through `cmd_serve` and `cmd_serve_http` (`crates/codegraph-cli/src/main.rs`) | breaking for a `--path` server asked about another project: the call is an `isError` result naming the server's project ([`mcp.md`](../mcp.md#a-server-started-with---path)); a pinned server lists `projectPath` as optional; the daemon protocol version is unchanged (the hello field is optional); tool schemas, MCP goldens, graph, schema and extraction version unchanged ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#--path-pins-the-project)) | `crates/codegraph-cli/tests/rmcp_pinned_path.rs`; the `pin_tests` of `roots.rs`; the pinned-handler tests of `rmcp_handler.rs` and `server.rs`; the hello and proxy tests of `proxy.rs`; `serve_mcp_with_path_refuses_an_absolute_project_path_outside_its_project` in `rmcp_serve_direct.rs` |
+
+### 2026-12-24 — Git runs no program the indexed repository configures
+
+Not an upstream port: a Rust-only hardening of every git CodeGraph starts.
+A repository's own configuration can name programs for git to run: an
+fsmonitor hook, which every command that reads the index starts; a clean or
+process filter, which `git status` runs for each marked file whose stat
+changed, a submodule's included; and, in a partial clone, the upload-pack
+program of the fetch git starts for an object it lacks. CodeGraph runs git in
+the projects it indexes, a repository just unpacked from an archive among
+them. `codegraph_watch::git_command` is now the one way it starts git: `-c
+core.fsmonitor=` (empty, as git 2.34 runs the value `false` as a hook),
+`--no-optional-locks`, `GIT_NO_LAZY_FETCH=1` (git 2.45 and later),
+`GIT_TERMINAL_PROMPT=0`, a null stdin, and none of the caller's pathspec or
+attribute-source variables (`GIT_LITERAL_PATHSPECS` would hide every
+attributes file from the checks below, `GIT_ATTR_SOURCE` is `attr.tree` by
+another name); the fast path's diff adds `--no-ext-diff --no-textconv`. As no switch turns a filter off, and older git
+fetches regardless, a full `index` or `sync` runs no `git status` and leaves
+no record in a partial clone or wherever a gitattributes source may apply
+(`attr.tree`, an ignored `.gitattributes` beside a tracked file, and one that
+git's index holds though the work tree lacks it, in a folder above a subfolder
+project too, now count),
+records a repository with submodules without it, and the fast path declines
+in all three, reading no object in a partial clone
+([`cli.md`](../cli.md#full-subcommand-table)). There is no graph or schema change. It is on
+the branch and unreleased.
+
+Upstream @ `6b9839fe` starts git with no such switch at
+`src/sync/git-hooks.ts:56`, `:75` and `:106`, `src/sync/worktree.ts:34` and
+`:60`, `src/directory.ts:982`, `src/ui-server/api/trails.ts:469`, and
+`src/extraction/index.ts:586-617`, `:1479`, `:1844` and `:1874`.
+
+The tests are `crates/codegraph-watch/tests/git_hardening.rs` (an fsmonitor
+hook, clean filters from a committed, an ignored and an `attr.tree`
+attributes source, a submodule's clean filter, a partial clone with and
+without `GIT_NO_LAZY_FETCH`, a submodule added during a build, an ignored
+attributes file with nothing tracked beside it that keeps the fast path, and
+on Linux the switches of every git call),
+`an_ignored_attributes_file_in_a_folder_named_in_no_utf8_declines` in
+`git_pending_fast_path.rs`, the static guard `git_hardening_guard.rs`, and
+`crates/codegraph-cli/tests/c_late_cli/git_hardening.rs` for `init`, `status`
+and `init --local-only` with an fsmonitor hook, and `init` and `status` with a
+clean filter an index-only `.gitattributes` names, with and without
+`GIT_LITERAL_PATHSPECS=1` in the caller's environment.
+
 ### 2026-12-24 — The viewer served to other machines, a KEEP-RUST addition: `codegraph ui --host`, `--allowed-host`, `--frame-ancestors`, `--auth` and `--open`
 
 Upstream binds its viewer to `127.0.0.1` and nothing else, on purpose. The

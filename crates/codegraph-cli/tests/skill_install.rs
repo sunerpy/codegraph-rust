@@ -49,6 +49,7 @@ impl Fixture {
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.root.join("xdg"))
             .env("HERMES_HOME", self.root.join("hermes"))
+            .env_remove("ZUNO_HOME")
             .env_remove("APPDATA");
         cmd
     }
@@ -181,7 +182,7 @@ fn skill_install_codex_local_writes_into_project() {
 fn skill_update_zuno_refreshes_managed_agents_without_touching_user_text() {
     let fx = Fixture::new("zuno-update");
     let skill_md = fx.home.join(".agents/skills/codegraph/SKILL.md");
-    let agents = fx.root.join("xdg/zuno/AGENTS.md");
+    let agents = fx.home.join(".zuno/AGENTS.md");
 
     fx.run(&["skill", "install", "--target=zuno", "--global", "-y"]);
     assert!(

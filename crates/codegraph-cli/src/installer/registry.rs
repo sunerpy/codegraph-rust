@@ -190,6 +190,7 @@ mod tests {
             hermes_home: None,
             claude_config_dir: None,
             codex_home: None,
+            zuno_home: None,
         }
     }
 
