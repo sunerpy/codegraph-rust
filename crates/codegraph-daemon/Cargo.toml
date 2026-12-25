@@ -53,7 +53,7 @@ rustix = { workspace = true, features = ["event", "fs", "net", "param"] }
 # security descriptor (SDDL strings are UTF-16, hence widestring) and the
 # client's identification-level open of the pipe (CreateFileW).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
