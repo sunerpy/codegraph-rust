@@ -23,6 +23,9 @@
 //!   running programs the repository names;
 //! - git is missing, slow (10 s, until it exits and its output ends), loud
 //!   (64 MiB), or has no HEAD;
+//! - the work tree and prefix git reports are not the project's folder: a
+//!   line break in a folder's name splits the paths `git rev-parse` prints
+//!   one per line, and `core.worktree` can name another folder;
 //! - git writes anything on stderr while it walks the work tree (`git status`,
 //!   the listing of ignored paths): it says there what it could not read, such
 //!   as the files of a folder that lost its search bit, exits 0 and leaves them
@@ -73,6 +76,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use codegraph_core::IndexPaths;
+use codegraph_core::index_paths::physical_identity_of;
 use codegraph_core::node_id::hash_content;
 use codegraph_core::project_path::is_stored_form;
 use codegraph_core::source_file::{CONFIG_READ_LIMIT, read_regular_file_nofollow};
@@ -306,6 +310,11 @@ struct Repo {
 }
 
 impl Repo {
+    /// `None` when git fails, when its output is not exactly the fields
+    /// asked for ([`rev_parse_fields`]), or when the work tree and prefix it
+    /// reports are not `root` ([`names_root`]): every path below is then
+    /// read from somewhere else, and an attributes file that marks a clean
+    /// filter could go unseen.
     fn read(root: &Path) -> Option<Self> {
         let out = git(
             root,
@@ -320,20 +329,19 @@ impl Repo {
             ],
         )?;
         let text = String::from_utf8(out).ok()?;
-        let mut lines = text.lines();
-        let head = lines.next()?.trim().to_string();
-        let prefix = lines.next()?.to_string();
-        let toplevel = lines.next()?.to_string();
-        // Both printed relative to the working directory unless they lie
-        // elsewhere.
-        let common_dir = root.join(lines.next()?);
-        let sparse_checkout = root.join(lines.next()?);
-        (!head.is_empty()).then_some(Self {
-            head,
-            prefix,
-            toplevel,
-            common_dir,
-            sparse_checkout,
+        let [head, prefix, toplevel, common_dir, sparse_checkout] = rev_parse_fields(&text)?;
+        let head = head.trim();
+        if head.is_empty() || !names_root(root, toplevel, prefix) {
+            return None;
+        }
+        Some(Self {
+            head: head.to_string(),
+            prefix: prefix.to_string(),
+            toplevel: toplevel.to_string(),
+            // Both printed relative to the working directory unless they lie
+            // elsewhere.
+            common_dir: root.join(common_dir),
+            sparse_checkout: root.join(sparse_checkout),
         })
     }
 
@@ -343,6 +351,38 @@ impl Repo {
         path.strip_prefix(self.prefix.as_str())
             .filter(|rest| !rest.is_empty())
             .map(str::to_string)
+    }
+}
+
+/// The five lines of the `git rev-parse` output [`Repo::read`] asks for:
+/// HEAD, the prefix, the work-tree root, the common git directory and the
+/// sparse-checkout file. Git prints each path exactly as its folders are
+/// named, so a line break in a name adds a line and a carriage return at
+/// the end of one is part of it: the text is split at `\n` alone, and
+/// anything but five lines, each ended by `\n`, is `None`.
+fn rev_parse_fields(text: &str) -> Option<[&str; 5]> {
+    text.strip_suffix('\n')?
+        .split('\n')
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()
+}
+
+/// Whether the work-tree root `toplevel` with `prefix` below it, as
+/// `git rev-parse` reports them, is `root`, the folder git ran in. They are
+/// compared by physical identity ([`physical_identity_of`]: device and inode
+/// on Unix, volume serial number and file id on Windows), so a link, another
+/// spelling or git's forward slashes on Windows still name `root`, and a
+/// path that cannot be read names nothing. A work tree configured elsewhere
+/// (`core.worktree`) is another folder, whose status says nothing about the
+/// project.
+fn names_root(root: &Path, toplevel: &str, prefix: &str) -> bool {
+    match (
+        physical_identity_of(&Path::new(toplevel).join(prefix)),
+        physical_identity_of(root),
+    ) {
+        (Some(reported), Some(root)) => reported == root,
+        _ => false,
     }
 }
 
@@ -771,8 +811,9 @@ pub struct GitIndexCapture {
 }
 
 impl GitIndexCapture {
-    /// `None` outside a git work tree, without a HEAD, when git fails, or
-    /// when the sparse checkout cannot be read; such a build then leaves no
+    /// `None` outside a git work tree, without a HEAD, when git fails, when
+    /// the work tree git reports is not `root`'s ([`Repo::read`]), or when
+    /// the sparse checkout cannot be read; such a build then leaves no
     /// record and the fast path stays declined.
     pub fn begin(root: &Path, options: &ExtractOptions) -> Option<Self> {
         let scope = scope_fingerprint(root, options);
@@ -1358,6 +1399,78 @@ mod hardening_tests {
             ["", "ok"]
         );
         assert!(parse_index_flags(b"", true).unwrap().submodules);
+    }
+
+    #[test]
+    fn rev_parse_output_holds_exactly_the_fields_asked_for() {
+        assert_eq!(
+            rev_parse_fields("h\n\n/w\n.git\n.git/info/sparse-checkout\n"),
+            Some(["h", "", "/w", ".git", ".git/info/sparse-checkout"])
+        );
+        // A carriage return closing a folder's name is part of the path.
+        assert_eq!(
+            rev_parse_fields("h\napp/\n/w\r\n../.git\n../.git/s\n"),
+            Some(["h", "app/", "/w\r", "../.git", "../.git/s"])
+        );
+        for (case, text) in [
+            (
+                "a line break in a folder above the project",
+                "h\na\nb/app/\n/w\n../../.git\n../../.git/s\n",
+            ),
+            ("a field missing", "h\n\n/w\n.git\n"),
+            ("no closing line break", "h\n\n/w\n.git\n.git/s"),
+            ("an empty output", ""),
+        ] {
+            assert_eq!(rev_parse_fields(text), None, "{case}");
+        }
+    }
+
+    /// A folder made for one test, removed when it ends.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "cg_git_pending_unit_{tag}_{}_{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(path.join("app")).unwrap();
+            fs::create_dir_all(path.join("other")).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_reported_work_tree_and_prefix_must_be_the_folder_git_ran_in() {
+        let scratch = Scratch::new("names_root");
+        let top = scratch.0.to_str().expect("a UTF-8 temp path");
+        let app = scratch.0.join("app");
+        assert!(names_root(&app, top, "app/"));
+        assert!(names_root(&scratch.0, top, ""));
+        // Git on Windows prints forward slashes; elsewhere this is the same
+        // spelling.
+        assert!(names_root(&app, &top.replace('\\', "/"), "app/"));
+        // Another spelling of the same folder.
+        let around = scratch.0.join("other").join("..");
+        assert!(names_root(&app, around.to_str().unwrap(), "app/"));
+        assert!(!names_root(&app, top, ""), "the work-tree root");
+        assert!(!names_root(&app, top, "other/"), "a sibling folder");
+        assert!(
+            !names_root(&app, top, "gone/"),
+            "a folder that is not there"
+        );
+        let trimmed = top.trim_end_matches(|c| c != '/' && c != '\\');
+        assert!(!names_root(&app, trimmed, "app/"), "the folder above");
     }
 
     #[test]
