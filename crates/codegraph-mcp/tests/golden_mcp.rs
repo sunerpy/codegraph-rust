@@ -1715,14 +1715,16 @@ fn check_tool_reports_no_cycles_on_acyclic_mini_corpus() {
 }
 
 /// 2,400 files: 40 directories of 60, one exported function each. The
-/// default `codegraph_files` answer, the tree, runs past the 50,000-byte
-/// answer cap, and byte 50,000 falls inside a box-drawing `─`.
+/// default `codegraph_files` answer, the tree, runs past the 45,000-byte
+/// answer cap, and byte 44,976, where an answer is cut to leave room for the
+/// closing note, falls inside a box-drawing `├` (with `module_dir_` for the
+/// directories' names it fell between two characters).
 fn index_wide_tree_fixture() -> TestProject {
     let files: Vec<(String, String)> = (1..=40)
         .flat_map(|dir| {
             (1..=60).map(move |file| {
                 (
-                    format!("src/module_dir_{dir}/file_number_{file}.ts"),
+                    format!("src/mod_dir_{dir}/file_number_{file}.ts"),
                     format!(
                         "export function handler_{dir}_{file}(): number {{\n  return {file};\n}}\n"
                     ),
@@ -1750,7 +1752,7 @@ fn default_files_request() -> Value {
 }
 
 /// The tree answer of [`index_wide_tree_fixture`], cut at the cap: no error,
-/// at most 50,000 bytes before the closing note, cut at a line break, so the
+/// at most 45,000 bytes with the closing note, cut at a line break, so the
 /// last line kept is a whole file line.
 fn assert_cut_tree_answer(result: &Value, server: &str) {
     const NOTE: &str = "\n\n... (output truncated)";
@@ -1767,8 +1769,9 @@ fn assert_cut_tree_answer(result: &Value, server: &str) {
         )
     });
     assert!(
-        kept.len() <= 50_000 && kept.len() > 40_000,
-        "{server}: {} bytes kept",
+        text.len() <= 45_000 && kept.len() > 36_000,
+        "{server}: {} bytes, {} kept",
+        text.len(),
         kept.len()
     );
     assert!(
@@ -1799,6 +1802,349 @@ fn files_tree_past_the_answer_cap_is_cut_on_a_character_boundary_over_rmcp() {
     let project = index_wide_tree_fixture();
     let resp = parity::run_rmcp_stdio(project.path(), default_files_request());
     assert_cut_tree_answer(&resp["result"], "rmcp");
+}
+
+/// What an MCP tool answer holds at most, its notices included, when
+/// `CODEGRAPH_MCP_MAX_OUTPUT_BYTES` is not set: less than the 47,964 bytes
+/// of a first text block that Codex CLI and Zuno pass on without cutting it in
+/// the middle.
+const ANSWER_CAP: usize = 45_000;
+
+/// What a cut answer ends with.
+const TRUNCATION_NOTE: &str = "\n\n... (output truncated)";
+
+/// What a staleness notice starts with.
+const STALENESS_NOTICE: &str =
+    "⚠️ Some files referenced below were edited since the last index sync";
+
+/// A `tools/call` of `name` with `arguments`, about the test's project.
+fn tool_request(name: &str, mut arguments: Value) -> Value {
+    arguments["projectPath"] = json!("/placeholder");
+    json!({
+        "jsonrpc": "2.0",
+        "id": 45,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": arguments }
+    })
+}
+
+/// The responses of the hand-rolled server and of the rmcp handler to
+/// `request`.
+fn both_responses(project: &Path, request: &Value) -> [(&'static str, Value); 2] {
+    [
+        ("hand-rolled server", roundtrip(project, request.clone())),
+        ("rmcp", parity::run_rmcp_stdio(project, request.clone())),
+    ]
+}
+
+/// The text of `response`, a tool answer that is not an error.
+fn answer_text(response: &Value, server: &str) -> String {
+    let result = &response["result"];
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| {
+            panic!(
+                "{server}: no answer text in {}",
+                glimpse(&response.to_string())
+            )
+        })
+        .to_string();
+    assert_ne!(
+        result["isError"],
+        json!(true),
+        "{server}: the answer is an error: {}",
+        glimpse(&text)
+    );
+    text
+}
+
+/// The first and last 200 characters of `text`, for a failure message.
+fn glimpse(text: &str) -> String {
+    let chars = text.chars().count();
+    if chars <= 400 {
+        return text.to_string();
+    }
+    let head = text.chars().take(200).collect::<String>();
+    let tail = text.chars().skip(chars - 200).collect::<String>();
+    format!("{head} [… {} bytes in all …] {tail}", text.len())
+}
+
+/// `count` source lines of 40 bytes, joined by line breaks with none after
+/// the last: a constant first, so the file has a symbol, then comments.
+fn forty_byte_lines(count: usize) -> String {
+    (1..=count)
+        .map(|n| {
+            let mut line = if n == 1 {
+                "export const first_value = 1; //".to_string()
+            } else {
+                format!("// line {n:05} of a long file ")
+            };
+            while line.len() < 40 {
+                line.push('.');
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One file of 800 exported functions with long names: a search for all of
+/// them, or their export, is far longer than the answer cap.
+fn index_many_functions_fixture() -> TestProject {
+    let source = (1..=800)
+        .map(|n| {
+            format!(
+                "export function handler_with_a_long_descriptive_name_{n:04}(first: number, second: string): number {{\n  return first + second.length;\n}}\n"
+            )
+        })
+        .collect::<String>();
+    index_fixture(&[("src/handlers.ts", source.as_str())])
+}
+
+#[test]
+fn a_long_search_answer_with_a_sync_notice_stays_under_the_answer_cap() {
+    let project = index_many_functions_fixture();
+    let _disabled = codegraph_watch::register_watch_health_for_tests(
+        project.path(),
+        codegraph_watch::WatchHealth::Disabled {
+            reason: "the test stopped the watcher".to_string(),
+        },
+    );
+    let request = tool_request(
+        "codegraph_search",
+        json!({ "query": "handler_with_a_long_descriptive_name", "limit": 800 }),
+    );
+    for (server, response) in both_responses(project.path(), &request) {
+        let text = answer_text(&response, server);
+        assert!(
+            text.starts_with("⚠️ CodeGraph auto-sync is DISABLED"),
+            "{server}: no sync notice: {}",
+            glimpse(&text)
+        );
+        assert!(
+            text.len() <= ANSWER_CAP,
+            "{server}: {} bytes: {}",
+            text.len(),
+            glimpse(&text)
+        );
+        assert!(
+            text.ends_with(TRUNCATION_NOTE),
+            "{server}: {}",
+            glimpse(&text)
+        );
+    }
+}
+
+#[test]
+fn a_drifted_symbol_answer_with_its_staleness_notice_stays_under_the_answer_cap() {
+    let body = (1..=1_500)
+        .map(|n| format!("  const value_{n:05} = {n}; // padding the body out"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source = format!("export function long_body(): number {{\n{body}\n  return 0;\n}}\n");
+    let project = index_fixture(&[("src/body.ts", source.as_str())]);
+    fs::write(
+        project.path().join("src/body.ts"),
+        format!("{source}// edited after the index was built\n"),
+    )
+    .unwrap();
+    let request = tool_request(
+        "codegraph_node",
+        json!({ "symbol": "long_body", "includeCode": true }),
+    );
+    for (server, response) in both_responses(project.path(), &request) {
+        let text = answer_text(&response, server);
+        assert!(
+            text.starts_with(STALENESS_NOTICE),
+            "{server}: no staleness notice: {}",
+            glimpse(&text)
+        );
+        assert!(
+            text.len() <= ANSWER_CAP,
+            "{server}: {} bytes: {}",
+            text.len(),
+            glimpse(&text)
+        );
+        assert!(
+            text.ends_with(TRUNCATION_NOTE),
+            "{server}: {}",
+            glimpse(&text)
+        );
+    }
+}
+
+/// The page hint of a file read that stops at line `end` of `total`.
+fn page_hint(start: usize, end: usize, total: usize) -> String {
+    format!(
+        "(lines {start}–{end} of {total} — pass `offset`/`limit` for another range, or `codegraph_node <symbol>` for one symbol in full)"
+    )
+}
+
+/// The last line number a file read `text` shows, checked to be the whole
+/// line of `source` it numbers.
+fn last_whole_line(text: &str, source: &str, server: &str) -> usize {
+    let (page, _) = text
+        .rsplit_once("\n\n")
+        .unwrap_or_else(|| panic!("{server}: no page hint: {}", glimpse(text)));
+    let last = page.lines().last().unwrap_or_default();
+    let (number, line) = last
+        .split_once('\t')
+        .unwrap_or_else(|| panic!("{server}: the last line is not numbered: {last:?}"));
+    let number = number.parse::<usize>().unwrap();
+    assert_eq!(
+        Some(line),
+        source.split('\n').nth(number - 1),
+        "{server}: line {number} is not whole"
+    );
+    number
+}
+
+#[test]
+fn a_file_read_past_the_answer_cap_stops_at_a_whole_line_with_its_page_hint() {
+    let source = forty_byte_lines(2_500);
+    let project = index_fixture(&[("src/long.ts", source.as_str())]);
+    let request = tool_request("codegraph_node", json!({ "file": "src/long.ts" }));
+    for (server, response) in both_responses(project.path(), &request) {
+        let text = answer_text(&response, server);
+        assert!(
+            text.len() <= ANSWER_CAP,
+            "{server}: {} bytes: {}",
+            text.len(),
+            glimpse(&text)
+        );
+        let end = last_whole_line(&text, &source, server);
+        assert!(end > 900 && end < 2_000, "{server}: stopped at line {end}");
+        assert!(
+            text.ends_with(&format!("\n\n{}", page_hint(1, end, 2_500))),
+            "{server}: {}",
+            glimpse(&text)
+        );
+    }
+}
+
+#[test]
+fn a_file_read_with_a_staleness_notice_keeps_its_page_hint_under_the_answer_cap() {
+    let source = forty_byte_lines(2_500);
+    let project = index_fixture(&[("src/long.ts", source.as_str())]);
+    // A line two bytes longer: the file's size no longer matches its record.
+    let edited = source.replacen("// line 00002 of", "// line 00002 (2) of", 1);
+    assert_ne!(edited, source);
+    fs::write(project.path().join("src/long.ts"), &edited).unwrap();
+    let request = tool_request("codegraph_node", json!({ "file": "src/long.ts" }));
+    for (server, response) in both_responses(project.path(), &request) {
+        let text = answer_text(&response, server);
+        assert!(
+            text.starts_with(STALENESS_NOTICE),
+            "{server}: no staleness notice: {}",
+            glimpse(&text)
+        );
+        assert!(
+            text.len() <= ANSWER_CAP,
+            "{server}: {} bytes: {}",
+            text.len(),
+            glimpse(&text)
+        );
+        let end = last_whole_line(&text, &edited, server);
+        assert!(
+            text.ends_with(&format!("\n\n{}", page_hint(1, end, 2_500))),
+            "{server}: the page hint is not last: {}",
+            glimpse(&text)
+        );
+    }
+}
+
+#[test]
+fn a_file_read_whose_first_line_is_past_the_answer_cap_says_so() {
+    let source = format!(
+        "export const big = \"{}\";\nexport const small = 1;\n",
+        "x".repeat(50_000)
+    );
+    let project = index_fixture(&[("src/big.ts", source.as_str())]);
+    let request = tool_request("codegraph_node", json!({ "file": "src/big.ts" }));
+    for (server, response) in both_responses(project.path(), &request) {
+        let text = answer_text(&response, server);
+        assert!(
+            text.len() <= ANSWER_CAP,
+            "{server}: {} bytes: {}",
+            text.len(),
+            glimpse(&text)
+        );
+        assert!(
+            text.ends_with(
+                "\n\n(line 1 alone is 50022 bytes, more than fits this server's 45000-byte answer limit — read src/big.ts directly, or ask codegraph_node for one symbol in it)"
+            ),
+            "{server}: {}",
+            glimpse(&text)
+        );
+        assert!(!text.contains("xxxxxxxx"), "{server}: part of line 1 shown");
+    }
+}
+
+#[test]
+fn an_export_past_the_answer_cap_stays_whole() {
+    let project = index_many_functions_fixture();
+    let request = tool_request("codegraph_export", json!({}));
+    for (server, response) in both_responses(project.path(), &request) {
+        let text = answer_text(&response, server);
+        assert!(text.len() > ANSWER_CAP, "{server}: {} bytes", text.len());
+        let graph: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("{server}: the export is not whole JSON: {e}"));
+        let nodes = graph["nodes"].as_array().map_or(0, Vec::len);
+        assert!(nodes > 800, "{server}: {nodes} nodes");
+    }
+}
+
+/// The response of `server` to `request`, sent as it is.
+fn roundtrip_on(mut server: McpServer, request: &Value) -> Value {
+    let input = format!("{}\n", serde_json::to_string(request).unwrap());
+    let mut output = Vec::new();
+    server
+        .run_until_adoption(Cursor::new(input.into_bytes()), &mut output)
+        .expect("server run");
+    let text = String::from_utf8(output).expect("utf8 output");
+    serde_json::from_str(text.lines().next().expect("one response line")).expect("response json")
+}
+
+#[test]
+fn an_answer_naming_a_long_project_path_stays_under_the_answer_cap() {
+    let project = setup_mini_project();
+    let long = std::env::temp_dir().join("p".repeat(60_000));
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 46,
+        "method": "tools/call",
+        "params": {
+            "name": "codegraph_search",
+            "arguments": { "query": "add", "projectPath": long.to_str().unwrap() }
+        }
+    });
+    let unpinned = roundtrip_on(McpServer::new(Some(project.path().to_path_buf())), &request);
+    let pinned = roundtrip_on(
+        McpServer::new(Some(project.path().to_path_buf()))
+            .pinned_by_path(Some(project.path().to_path_buf())),
+        &request,
+    );
+    for (server, response) in [("unpinned", unpinned), ("pinned", pinned)] {
+        let result = &response["result"];
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "{server}: {}",
+            glimpse(text)
+        );
+        assert!(
+            text.contains("pppppppp"),
+            "{server}: the path is not named: {}",
+            glimpse(text)
+        );
+        assert!(
+            text.len() <= ANSWER_CAP,
+            "{server}: {} bytes: {}",
+            text.len(),
+            glimpse(text)
+        );
+    }
 }
 
 /// Synthesize a `.ts` file with `count` exported functions, each `body_lines`
@@ -2591,11 +2937,14 @@ fn node_text(project: &Path, mut arguments: Value) -> String {
         .to_string()
 }
 
-/// The `- \`num\` (<kind>) — <path:line>` list lines of a node answer.
+/// The `- \`num\` (<kind>) — <path:line>` list lines of a node answer, each
+/// without the ` · id: <id>` its line ends with, as every definition of a
+/// name defined more than once names its id.
 fn listed_definitions(text: &str) -> Vec<&str> {
     text.lines()
         .filter_map(|line| line.strip_prefix("- `num` ("))
         .filter_map(|rest| rest.split_once(") — ").map(|(_, at)| at))
+        .map(|at| at.split_once(" · id: ").map_or(at, |(at, _)| at))
         .collect()
 }
 
@@ -2677,9 +3026,10 @@ fn a_multi_definition_node_list_keeps_every_language_and_folder_in_twenty_lines(
 
 /// A set that fits every cap reads exactly as it did before the caps:
 /// every definition in index order, nothing listed (upstream's "fits every
-/// cap" case).
+/// cap" case). Each definition's title and line name its node id, as the
+/// name is defined more than once.
 #[test]
-fn a_multi_definition_node_answer_that_fits_every_cap_reads_as_before() {
+fn a_multi_definition_node_answer_that_fits_every_cap_reads_as_before_with_ids() {
     let project = index_fixture(&[
         (
             "a/x.ts",
@@ -2691,19 +3041,309 @@ fn a_multi_definition_node_answer_that_fits_every_cap_reads_as_before() {
             "export function num(v: number): number {\n  return v;\n}\n",
         ),
     ]);
+    let x = function_id("a/x.ts", "num", 1);
+    let y = function_id("b/y.py", "num", 1);
+    let z = function_id("c/z.ts", "num", 1);
     let with_code = node_text(
         project.path(),
         json!({ "symbol": "num", "includeCode": true }),
     );
     assert_eq!(
         with_code,
-        "**3 definitions named \"num\"**\nReturning 3 in full — pick the one you need (no Read required).\n\n## num (function)\n\n**Location:** a/x.ts:1\n**Signature:** `(v: number): string`\n\n```typescript\n1\texport function num(v: number): string {\n2\t  return String(v);\n3\t}\n```\n\n---\n\n## num (function)\n\n**Location:** b/y.py:1\n**Signature:** `(value)`\n\n```python\n1\tdef num(value):\n2\t    return str(value)\n```\n\n---\n\n## num (function)\n\n**Location:** c/z.ts:1\n**Signature:** `(v: number): number`\n\n```typescript\n1\texport function num(v: number): number {\n2\t  return v;\n3\t}\n```\n"
+        format!(
+            "**3 definitions named \"num\"**\nReturning 3 in full — pick the one you need (no Read required).\n\n## num (function) · id: {x}\n\n**Location:** a/x.ts:1\n**Signature:** `(v: number): string`\n\n```typescript\n1\texport function num(v: number): string {{\n2\t  return String(v);\n3\t}}\n```\n\n---\n\n## num (function) · id: {y}\n\n**Location:** b/y.py:1\n**Signature:** `(value)`\n\n```python\n1\tdef num(value):\n2\t    return str(value)\n```\n\n---\n\n## num (function) · id: {z}\n\n**Location:** c/z.ts:1\n**Signature:** `(v: number): number`\n\n```typescript\n1\texport function num(v: number): number {{\n2\t  return v;\n3\t}}\n```\n"
+        )
     );
     let list = node_text(project.path(), json!({ "symbol": "num" }));
     assert_eq!(
         list,
-        "**3 definitions named \"num\"**\n\nRe-query with `includeCode: true` to get every body in one call — no need to pick one first.\n\n- `num` (function) — a/x.ts:1\n- `num` (function) — b/y.py:1\n- `num` (function) — c/z.ts:1"
+        format!(
+            "**3 definitions named \"num\"**\n\nRe-query with `includeCode: true` to get every body in one call — no need to pick one first.\n\n- `num` (function) — a/x.ts:1 · id: {x}\n- `num` (function) — b/y.py:1 · id: {y}\n- `num` (function) — c/z.ts:1 · id: {z}"
+        )
     );
+}
+
+/// The node id of the `kind` symbol `name` declared at `line` of `file`, by
+/// the formula every index computes it with.
+fn node_id(file: &str, kind: codegraph_core::types::NodeKind, name: &str, line: u32) -> String {
+    codegraph_core::node_id::generate_node_id(file, kind, name, line)
+}
+
+/// [`node_id`] of a function.
+fn function_id(file: &str, name: &str, line: u32) -> String {
+    node_id(file, codegraph_core::types::NodeKind::Function, name, line)
+}
+
+/// The answer texts of the hand-rolled server and of the rmcp handler to a
+/// call of `tool` with `arguments`, neither an error.
+fn both_texts(project: &Path, tool: &str, arguments: Value) -> [(&'static str, String); 2] {
+    both_responses(project, &tool_request(tool, arguments))
+        .map(|(server, response)| (server, answer_text(&response, server)))
+}
+
+/// Two TypeScript files that each define a function `run`, and a third that
+/// defines `only_here`, the one symbol of its name.
+fn index_two_runs_fixture() -> TestProject {
+    index_fixture(&[
+        (
+            "src/a.ts",
+            "export function run(): number {\n  return 1;\n}\n",
+        ),
+        (
+            "src/b.ts",
+            "export function run(): number {\n  return 2;\n}\n",
+        ),
+        (
+            "src/only.ts",
+            "export function only_here(): number {\n  return 3;\n}\n",
+        ),
+    ])
+}
+
+#[test]
+fn a_search_answer_names_the_node_id_of_each_same_named_function() {
+    let project = index_two_runs_fixture();
+    let a = function_id("src/a.ts", "run", 1);
+    let b = function_id("src/b.ts", "run", 1);
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_search",
+        json!({ "query": "run" }),
+    ) {
+        for (id, file) in [(&a, "src/a.ts"), (&b, "src/b.ts")] {
+            assert!(
+                text.contains(&format!("### run (function) · id: {id}\n{file}:1\n")),
+                "{server}: no id for the `run` of {file}:\n{text}"
+            );
+        }
+    }
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_search",
+        json!({ "query": "only_here" }),
+    ) {
+        assert!(
+            text.contains("### only_here (function)\nsrc/only.ts:1\n"),
+            "{server}: a name defined once names no id:\n{text}"
+        );
+        assert!(!text.contains(" · id: "), "{server}:\n{text}");
+    }
+}
+
+#[test]
+fn the_one_line_of_a_name_defined_twice_names_its_id() {
+    let project = index_two_runs_fixture();
+    let b = function_id("src/b.ts", "run", 1);
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_search",
+        json!({ "query": "run", "limit": 1 }),
+    ) {
+        let heading = text
+            .lines()
+            .find(|line| line.starts_with("### run (function)"))
+            .unwrap_or_else(|| panic!("{server}: no `run` line:\n{text}"));
+        let (_, id) = heading
+            .split_once(" · id: ")
+            .unwrap_or_else(|| panic!("{server}: the only `run` line names no id:\n{text}"));
+        assert!(
+            [function_id("src/a.ts", "run", 1), b.clone()].contains(&id.to_string()),
+            "{server}: {heading}"
+        );
+    }
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_node",
+        json!({ "symbol": "run", "file": "src/b.ts" }),
+    ) {
+        assert!(
+            text.starts_with(&format!(
+                "## run (function) · id: {b}\n\n**Location:** src/b.ts:1\n"
+            )),
+            "{server}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn a_name_shown_twice_in_one_answer_names_both_ids_though_defined_once() {
+    // `import run` makes an import node named `run`; the function is the
+    // name's only definition.
+    let project = index_fixture(&[
+        ("src/a.py", "def run():\n    return 1\n"),
+        (
+            "src/b.py",
+            "import run\n\n\ndef main():\n    return run.run()\n",
+        ),
+    ]);
+    let function = function_id("src/a.py", "run", 1);
+    let import = node_id(
+        "src/b.py",
+        codegraph_core::types::NodeKind::Import,
+        "run",
+        1,
+    );
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_search",
+        json!({ "query": "run" }),
+    ) {
+        assert!(
+            text.contains(&format!(
+                "### run (function) · id: {function}\nsrc/a.py:1\n"
+            )),
+            "{server}:\n{text}"
+        );
+        assert!(
+            text.contains(&format!("### run (import) · id: {import}\nsrc/b.py:1\n")),
+            "{server}:\n{text}"
+        );
+        assert_eq!(text.matches(" · id: ").count(), 2, "{server}:\n{text}");
+    }
+}
+
+/// A parameter node `run` beside `src/a.py`'s function, the kind of node a
+/// framework resolver may add.
+fn add_parameter_named_run(project: &Path) {
+    let paths = codegraph_core::IndexPaths::resolve(project, None).unwrap();
+    let _lease = codegraph_store::IndexLease::acquire_exclusive_existing(
+        &paths,
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+        || false,
+    )
+    .expect("hold the index lease");
+    let mut store = codegraph_store::Store::open(&paths.current_db()).expect("open the database");
+    store
+        .upsert_nodes(&[codegraph_core::types::Node {
+            id: node_id(
+                "src/c.py",
+                codegraph_core::types::NodeKind::Parameter,
+                "run",
+                1,
+            ),
+            kind: codegraph_core::types::NodeKind::Parameter,
+            name: "run".to_string(),
+            qualified_name: "go::run".to_string(),
+            file_path: "src/c.py".to_string(),
+            language: codegraph_core::types::Language::Python,
+            start_line: 1,
+            end_line: 1,
+            start_column: 7,
+            end_column: 10,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        }])
+        .expect("add the parameter node");
+    store.restore_default_pragmas().expect("checkpoint");
+}
+
+#[test]
+fn import_and_parameter_nodes_of_a_name_leave_its_one_function_without_an_id() {
+    let with_import = index_fixture(&[
+        ("src/a.py", "def run():\n    return 1\n"),
+        ("src/b.py", "import run\n"),
+    ]);
+    let with_parameter = index_fixture(&[
+        ("src/a.py", "def run():\n    return 1\n"),
+        ("src/c.py", "def go(run):\n    return run\n"),
+    ]);
+    add_parameter_named_run(with_parameter.path());
+    for (label, project) in [
+        ("an import", &with_import),
+        ("a parameter", &with_parameter),
+    ] {
+        for (server, text) in both_texts(
+            project.path(),
+            "codegraph_search",
+            json!({ "query": "run", "kind": "function" }),
+        ) {
+            assert!(
+                text.contains("### run (function)\nsrc/a.py:1\n"),
+                "{label}, {server}:\n{text}"
+            );
+            assert!(!text.contains(" · id: "), "{label}, {server}:\n{text}");
+        }
+        for (server, text) in both_texts(
+            project.path(),
+            "codegraph_node",
+            json!({ "symbol": "run", "file": "src/a.py" }),
+        ) {
+            assert!(
+                text.starts_with("## run (function)\n\n**Location:** src/a.py:1\n"),
+                "{label}, {server}:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_symbol_map_and_an_impact_answer_name_the_ids_of_same_named_methods() {
+    let project = index_fixture(&[(
+        "src/two.ts",
+        "export class First {\n  run(): number {\n    return 1;\n  }\n}\n\nexport class Second {\n  run(): number {\n    return 2;\n  }\n}\n",
+    )]);
+    let method = |line| {
+        node_id(
+            "src/two.ts",
+            codegraph_core::types::NodeKind::Method,
+            "run",
+            line,
+        )
+    };
+    let (first, second) = (method(2), method(8));
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_node",
+        json!({ "file": "src/two.ts", "symbolsOnly": true }),
+    ) {
+        for (id, line) in [(&first, 2), (&second, 8)] {
+            assert!(
+                text.lines().any(|l| l.starts_with("- `run` (method)")
+                    && l.ends_with(&format!(" — :{line} · id: {id}"))),
+                "{server}: no id for the `run` at line {line}:\n{text}"
+            );
+        }
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("- `First` (class)") && l.ends_with(" — :1")),
+            "{server}: `First` names no id:\n{text}"
+        );
+    }
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_impact",
+        json!({ "symbol": "run" }),
+    ) {
+        for (id, line) in [(&first, 2), (&second, 8)] {
+            assert!(
+                text.contains(&format!("run:{line} (id: {id})")),
+                "{server}: no id for the `run` at line {line}:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_explore_answer_names_no_node_id() {
+    let project = index_two_runs_fixture();
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_explore",
+        json!({ "query": "run" }),
+    ) {
+        assert!(text.contains("run"), "{server}:\n{text}");
+        assert!(!text.contains(" · id: "), "{server}:\n{text}");
+        assert!(!text.contains("(id: "), "{server}:\n{text}");
+    }
 }
 
 /// The result of one `codegraph_files` call on `project`.

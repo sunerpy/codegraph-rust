@@ -33,7 +33,7 @@ CodeGraph 把源码树转换成本地知识图谱：符号成为节点，调用�
 - **源码感知：** search、callers/callees、impact、文件源码、多文件探索和任务上下文
   （`codegraph context`）共享同一索引。
 - **代理友好：** MCP 服务器暴露与 CLI 相同的图谱和逐字源码。
-- **可视化（预览）：** 本地浏览器查看器读取同一份索引：并排显示一个符号的调用方、
+- **可视化：** 本地浏览器查看器读取同一份索引：并排显示一个符号的调用方、
   源码和被调用方，以及调用路径、架构图、类型层级和没有代码到达的符号。
 - **本地优先：** 索引位于项目内；共享 daemon 和 HTTP transport 都是本地进程。
 - **广泛语言覆盖：** grammar、嵌入式/模板文件，以及按框架约定得出的关系（路由与
@@ -190,7 +190,8 @@ codegraph install --target=codex,claude,kiro --yes
 不带 `--path` 启动的服务器可通过每次调用显式传入的 `projectPath`、客户端 roots，
 或确定性的 workspace adoption 选择已有索引。首次显式访问已有索引时会先等待
 catch-up，并保留该项目的共享 daemon/watcher；多个子项目仍使用各自独立索引，多个
-MCP 会话则复用每个项目唯一的 writer。需要把某项目设为默认值时再固定 `--path`。
+MCP 会话则复用每个项目唯一的 writer。需要把某项目设为默认值时再固定 `--path`；
+带 `--path` 启动的服务器只为该项目回答，指向其他项目的 `projectPath` 会被拒绝。
 `CODEGRAPH_NO_DAEMON=1` 会显式关闭这种跨项目的懒加载 daemon 服务。
 
 默认可见 MCP surface 聚焦 explore、文件/符号读取、search 与 callers；其他已知
@@ -237,16 +238,16 @@ codegraph skill update --dry-run --diff
 
 ## 浏览器查看器
 
-`codegraph ui` 在浏览器中以只读方式打开项目的索引。它目前是预览功能，未设置
-`CODEGRAPH_UI=1` 时会被拒绝：
+`codegraph ui` 在浏览器中以只读方式打开项目的索引：
 
 ```bash
-CODEGRAPH_UI=1 codegraph ui              # 当前所在的已建立索引的项目
-CODEGRAPH_UI=1 codegraph ui --read-only  # 同时拒绝保存 Trail
+codegraph ui              # 当前所在的已建立索引的项目
+codegraph ui --read-only  # 同时拒绝保存 Trail
 ```
 
-它只监听 `127.0.0.1`，从不建立或修改索引，唯一写入的是你主动保存在
-`.codegraph/ui/trails/` 下的 Trail。它有深色和浅色两种主题，在你选择之前跟随系统设置。
+它默认只监听 `127.0.0.1`，从不建立或修改索引，唯一写入的是你主动保存在
+`.codegraph/ui/trails/` 下的 Trail。`--host` 可以在令牌保护下把它提供给其他机器，见
+[Serving to other machines](../ui.md#serving-to-other-machines)。它有深色和浅色两种主题，在你选择之前跟随系统设置。
 
 <table>
   <tr>
@@ -306,7 +307,7 @@ canonical agent 契约 [`AGENTS.md`](../../AGENTS.md)。
 - [`docs/architecture.md`](../architecture.md) — workspace 与运行时设计
 - [`docs/cli.md`](../cli.md) — 完整命令参考
 - [`docs/mcp.md`](../mcp.md) — MCP transport、工具与客户端
-- [`docs/ui.md`](../ui.md) — 本地浏览器查看器（预览，`CODEGRAPH_UI=1`）
+- [`docs/ui.md`](../ui.md) — 本地浏览器查看器
 - [`docs/languages.md`](../languages.md) — 语言覆盖与边界
 - [`docs/equivalence.md`](../equivalence.md) — 确定性 golden 契约
 - [`docs/upstream-sync/UPSTREAM.md`](../upstream-sync/UPSTREAM.md) — 上游台账

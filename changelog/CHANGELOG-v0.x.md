@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.59.0](https://github.com/sunerpy/codegraph-rust/compare/v0.58.0...v0.59.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* **mcp:** a server started with --path (stdio, through the shared daemon, or serve --http --path) answers an explicit projectPath only when it names the project that session answers for: the index root --path resolves to, the one indexed sub-project the --path folder holds, or the indexed workspace root the session adopted from its client, which may lie outside the --path folder; while the --path folder has no index yet and holds no indexed sub-project, that folder itself. A call naming another project, including a nested project with its own index, gets an isError result. A --path folder that holds several indexed projects answers a projectPath for none of them. Start a server without --path to reach several projects.
+
+### Features
+
+* **cli:** ship the browser viewer without CODEGRAPH_UI ([#473](https://github.com/sunerpy/codegraph-rust/issues/473)) ([e942c6a](https://github.com/sunerpy/codegraph-rust/commit/e942c6ab5824e54a513a18370ac108c19b98dd7f))
+* **mcp:** name node ids for same-named symbols and link answers to the viewer ([#478](https://github.com/sunerpy/codegraph-rust/issues/478)) ([c522465](https://github.com/sunerpy/codegraph-rust/commit/c52246590f29ed9cd192e4377e6e1a7fd4a1a32f))
+* **ui:** serve the viewer to other machines behind a token ([#470](https://github.com/sunerpy/codegraph-rust/issues/470)) ([cc69cc3](https://github.com/sunerpy/codegraph-rust/commit/cc69cc39fcb99a9e73cb87500e4695cd0e266a4b))
+
+
+### Bug Fixes
+
+* **cli:** write the zuno target to the config.toml zuno reads ([#474](https://github.com/sunerpy/codegraph-rust/issues/474)) ([2aceb68](https://github.com/sunerpy/codegraph-rust/commit/2aceb68a0f6893a67002ed97c7cc0bd4fb57941d))
+* **mcp:** keep every tool answer under 45,000 bytes, notices included ([#476](https://github.com/sunerpy/codegraph-rust/issues/476)) ([29936e6](https://github.com/sunerpy/codegraph-rust/commit/29936e66695b4c697e15f28ad00457f6b8fc2413))
+* **mcp:** refuse a projectPath that names another project on a --path server ([#475](https://github.com/sunerpy/codegraph-rust/issues/475)) ([411624e](https://github.com/sunerpy/codegraph-rust/commit/411624e227ee7bdaa831a8736a35b9c1b2620070))
+* **watch:** fall back to a full scan when git reports another work-tree path ([#477](https://github.com/sunerpy/codegraph-rust/issues/477)) ([9ce1181](https://github.com/sunerpy/codegraph-rust/commit/9ce11816687fa6b136d6ad38ddaa26b37f0be7b0))
+* **watch:** keep git from running programs a repository configures ([#471](https://github.com/sunerpy/codegraph-rust/issues/471)) ([055d757](https://github.com/sunerpy/codegraph-rust/commit/055d7573ef8983ca33632691beb318a5b8b8f6bf))
+
 ## [0.58.0](https://github.com/sunerpy/codegraph-rust/compare/v0.57.1...v0.58.0) (2026-12-19)
 
 

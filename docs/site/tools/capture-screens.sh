@@ -100,7 +100,7 @@ CODEGRAPH_NO_DAEMON=1 "$bin" init "$app"
 # Serve one corpus, its pid in the variable named $4 for cleanup, and wait until it answers.
 serve() {
   local root="$1" at="$2" log="$3"
-  CODEGRAPH_UI=1 "$bin" ui "$root" --no-open --port "$at" >"$log" 2>&1 &
+  "$bin" ui "$root" --no-open --port "$at" >"$log" 2>&1 &
   printf -v "$4" '%s' "$!"
   # shellcheck disable=SC2016 # $1 is expanded by the inner shell, which receives the port.
   if ! timeout 30 sh -c 'until curl -sf "http://127.0.0.1:$1/api/stats" >/dev/null; do sleep 1; done' _ "$at"; then

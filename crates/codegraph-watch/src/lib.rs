@@ -54,8 +54,9 @@ mod worktree;
 #[cfg(feature = "test-hooks")]
 pub use cpp_dependents::budget::test_hooks as cpp_lane_hooks;
 pub use git::{
-    DEFAULT_SYNC_HOOKS, GitHookName, GitHookResult, GitTracking, git_tracks, hide_console_window,
-    install_git_sync_hooks, is_git_repo, is_sync_hook_installed, remove_git_sync_hooks,
+    DEFAULT_SYNC_HOOKS, GitHookName, GitHookResult, GitTracking, git_command, git_tracks,
+    hide_console_window, install_git_sync_hooks, is_git_repo, is_sync_hook_installed,
+    remove_git_sync_hooks,
 };
 #[cfg(feature = "test-hooks")]
 pub use git_pending::test_hooks as git_pending_hooks;

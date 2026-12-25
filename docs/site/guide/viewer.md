@@ -1,19 +1,19 @@
-# 浏览器查看器 <StatusTag status="preview" />
+# 浏览器查看器 <StatusTag status="available" />
 
 本页说明如何打开 CodeGraph 的浏览器查看器，以及每个视图的用途。
 
-查看器读取项目已有的索引，在你本机的浏览器中展示：一个符号的调用方、源码和被调用方并排显示，一个文件的大纲，一个函数到另一个函数的调用路径，按模块划分的仓库结构图，类型的继承层级，没有任何代码到达的符号，应用的各个页面，以及从一个页面、一个接口或一个函数出发会发生什么。它目前是**预览**功能：默认关闭，需要手动开启，各视图今后仍可能调整。查看器界面只有英文。
+查看器读取项目已有的索引，在你本机的浏览器中展示：一个符号的调用方、源码和被调用方并排显示，一个文件的大纲，一个函数到另一个函数的调用路径，按模块划分的仓库结构图，类型的继承层级，没有任何代码到达的符号，应用的各个页面，以及从一个页面、一个接口或一个函数出发会发生什么。查看器界面只有英文。
 
 ## 打开查看器
 
 ```sh
-CODEGRAPH_UI=1 codegraph ui                # 当前所在的已建立索引的项目
-CODEGRAPH_UI=1 codegraph ui ~/code/my-app  # 另一个已建立索引的项目
-CODEGRAPH_UI=1 codegraph ui --no-open      # 只打印地址，不打开浏览器
-CODEGRAPH_UI=1 codegraph ui --read-only    # 同时拒绝保存 Trail
+codegraph ui                # 当前所在的已建立索引的项目
+codegraph ui ~/code/my-app  # 另一个已建立索引的项目
+codegraph ui --no-open      # 只打印地址，不打开浏览器
+codegraph ui --read-only    # 同时拒绝保存 Trail
 ```
 
-未设置 `CODEGRAPH_UI=1` 时，这个命令会被拒绝，也不会出现在 `--help` 中。查看器监听 `127.0.0.1`，使用 4747 端口或其后第一个空闲端口（`--port` 可以指定），按 `Ctrl+C` 停止。
+查看器默认监听 `127.0.0.1`（`--host` 可以改用其他地址），使用 4747 端口或其后第一个空闲端口（`--port` 可以指定），按 `Ctrl+C` 停止。要在令牌保护下把它提供给其他机器，请参阅 [Serving to other machines](../../ui.md#serving-to-other-machines)。
 
 它从不建立或修改索引：请先用 `codegraph init` 为项目建立索引。它唯一会写入的内容是你主动保存的 **Trail**（在代码中的一段浏览路径），保存在 `.codegraph/ui/trails/` 下。
 

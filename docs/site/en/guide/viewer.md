@@ -1,24 +1,24 @@
-# The browser viewer <StatusTag status="preview" />
+# The browser viewer <StatusTag status="available" />
 
 This page shows how to open CodeGraph's browser viewer and what each of its views is for.
 
 The viewer reads a project's existing index and shows it in a browser on your own computer: a symbol with its callers,
 source and callees side by side, a file's outline, the call path from one function to another, the repository as a
 map of modules, a type's hierarchy, the code nothing reaches, an app's screens and what happens from a screen, an
-endpoint or a function. It is a **preview**: it is switched off unless you turn it on, and the views may still
-change.
+endpoint or a function.
 
 ## Open it
 
 ```sh
-CODEGRAPH_UI=1 codegraph ui                # the indexed project you are in
-CODEGRAPH_UI=1 codegraph ui ~/code/my-app  # another indexed project
-CODEGRAPH_UI=1 codegraph ui --no-open      # print the address; do not open a browser
-CODEGRAPH_UI=1 codegraph ui --read-only    # also refuse to save trails
+codegraph ui                # the indexed project you are in
+codegraph ui ~/code/my-app  # another indexed project
+codegraph ui --no-open      # print the address; do not open a browser
+codegraph ui --read-only    # also refuse to save trails
 ```
 
-Without `CODEGRAPH_UI=1` the command is refused and left out of `--help`. The viewer listens on `127.0.0.1`, on port
-4747 or the next free one after it (`--port` picks one), and stops with `Ctrl+C`.
+The viewer listens on `127.0.0.1` unless `--host` names another address, on port 4747 or the next free one after it
+(`--port` picks one), and stops with `Ctrl+C`. To serve it to other machines behind a token, see
+[Serving to other machines](../../../ui.md#serving-to-other-machines).
 
 It never builds or changes the index: index the project first with `codegraph init`. The only thing it writes is a
 **trail** you choose to save, a walk through the code kept under `.codegraph/ui/trails/`.

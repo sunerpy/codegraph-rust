@@ -18,7 +18,7 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use codegraph_core::source_file::read_regular_file_nofollow;
@@ -781,14 +781,29 @@ pub fn build_list(ctx: &Ctx<'_>) -> ApiResult<Value> {
     }))
 }
 
+/// The refusal of a write on a read-only viewer, with a hint naming the flags
+/// that made it so: `--read-only`, `--auth none` (whose reason is its own
+/// unless `--read-only` was given too), or both.
 fn read_only_refusal(ctx: &Ctx<'_>) -> ApiError {
-    ApiError::refused(ctx.state.read_only_reason.clone().unwrap_or_else(|| {
+    let state = ctx.state;
+    let directory = trails_relative_dir(ctx);
+    let hint = if state.policy.auth != crate::Auth::ExplicitNone {
+        format!("Restart without --read-only to let the viewer write trails into {directory}.")
+    } else {
+        let flags = if state.read_only_reason.as_deref() == Some(crate::READ_ONLY_REASON) {
+            "--read-only and --auth none"
+        } else {
+            "--auth none"
+        };
+        format!(
+            "Restart without {flags} to let the viewer write trails into {directory}; wherever \
+             other machines can reach it, requests then need its token."
+        )
+    };
+    ApiError::refused(state.read_only_reason.clone().unwrap_or_else(|| {
         "This viewer is running read-only, so trails cannot be saved.".to_string()
     }))
-    .with_hint(format!(
-        "Restart without --read-only to let the viewer write trails into {}.",
-        trails_relative_dir(ctx)
-    ))
+    .with_hint(hint)
 }
 
 /// A POST body as JSON, with upstream's refusals for an empty or malformed one.
@@ -993,28 +1008,16 @@ fn trail_author(ctx: &Ctx<'_>) -> String {
         .clone()
 }
 
-/// The variables that point git at a repository other than the one `cwd` is
-/// in (a hook exports them); the project's own configuration should answer.
-const GIT_LOCATION_VARS: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_COMMON_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_PREFIX",
-];
-
+/// The project's own `user.name`: git is started as every git CodeGraph runs
+/// ([`codegraph_watch::git_command`]), with no variable pointing it at
+/// another repository (a hook exports them) and nothing the repository
+/// configures run.
 fn git_user_name(project_root: &Path) -> Option<String> {
-    let mut command = Command::new("git");
+    let mut command = codegraph_watch::git_command(project_root);
     command
         .args(["config", "user.name"])
-        .current_dir(project_root)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    for var in GIT_LOCATION_VARS {
-        command.env_remove(var);
-    }
-    codegraph_watch::hide_console_window(&mut command);
     let mut child = command.spawn().ok()?;
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {

@@ -365,21 +365,18 @@ fn search_response(
     read_json_line_with_id(stdout, id, deadline).expect("tools/call response")
 }
 
-/// A `--path`-pinned server WILL open a DIFFERENT project's index when a client
-/// passes an absolute `projectPath` — so the launch path is a DEFAULT, not an
-/// access boundary. `resolve_project_arg` (`codegraph-mcp/src/roots.rs`) pushes an
-/// absolute per-call path straight into its candidate list and probes it on its
-/// own merits; the launch default is consulted only when no path was passed.
+/// A `--path`-pinned server answers only for its project: when a client passes
+/// an absolute `projectPath` naming a DIFFERENT indexed project, the call is an
+/// `isError` refusal and the other index is never opened. The launch path is
+/// the boundary, not only a default (`codegraph_mcp::pin_refusal`).
 ///
-/// This is the premise the registry's `project` field must not be read as a
-/// capability boundary — which is why `index`'s pre-warning reports every live
-/// server instead of narrowing by that field. The existing
-/// `resolve_project_arg_absolute_indexed_resolves` unit test does NOT cover it: it
-/// builds the handler with `default_project = None`, so it never shows an absolute
-/// argument WINNING OVER a pinned default. This case drives the real binary
-/// end-to-end instead, and proves both directions at once.
+/// The registry's `project` field is still not read as a capability boundary:
+/// a server without `--path`, or an older codegraph, opens any project, which
+/// is why `index`'s pre-warning reports every live server instead of narrowing
+/// by that field. This case drives the real binary end-to-end and proves both
+/// directions: the pinned project answers, the other one is refused.
 #[test]
-fn serve_mcp_resolves_an_absolute_project_path_outside_its_launch_path() {
+fn serve_mcp_with_path_refuses_an_absolute_project_path_outside_its_project() {
     // GIVEN two indexed projects where only the second defines `betamarker`, and a
     // server pinned with `--path` to the first.
     let home = TestDir::new("cross-project");
@@ -397,6 +394,14 @@ fn serve_mcp_resolves_an_absolute_project_path_outside_its_launch_path() {
         .args(["serve", "--mcp", "--path", pinned.to_str().unwrap()])
         .env("CODEGRAPH_NO_DAEMON", "1")
         .env("CODEGRAPH_NO_WATCH", "1")
+        .env(
+            "CODEGRAPH_MCP_REGISTRY_DIR",
+            home.path().join("mcp-registry"),
+        )
+        .env(
+            "CODEGRAPH_HTTP_REGISTRY_DIR",
+            home.path().join("http-registry"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -423,18 +428,25 @@ fn serve_mcp_resolves_an_absolute_project_path_outside_its_launch_path() {
     );
 
     // WHEN an absolute `projectPath` names the OTHER project, THEN the server
-    // opens THAT index despite having been launched with `--path` elsewhere.
-    let cross_hit = search(
+    // refuses it instead of opening that index.
+    let raw = other.to_str().unwrap();
+    let cross = search_response(
         &mut stdin,
         &mut stdout,
         deadline,
         3,
-        json!({ "query": "betamarker", "projectPath": other.to_str().unwrap() }),
+        json!({ "query": "betamarker", "projectPath": raw }),
     );
+    let cross_text = cross["result"]["content"][0]["text"].as_str().unwrap_or("");
     assert!(
-        !cross_hit.contains("No results found") && cross_hit.contains("beta.ts"),
-        "a `--path`-pinned server must still resolve an absolute projectPath to another indexed \
-         project — the launch path is a default, not a boundary: {cross_hit}"
+        cross["result"]["isError"] == json!(true)
+            && cross_text.starts_with(&format!(
+                "Error: This server was started with --path and answers only for {}; projectPath {raw:?} names another project.",
+                pinned.display()
+            ))
+            && !cross_text.contains("beta.ts"),
+        "a `--path`-pinned server must refuse an absolute projectPath naming another indexed \
+         project — the launch path is the boundary: {cross}"
     );
 
     drop(stdin);

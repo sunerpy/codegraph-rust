@@ -1,11 +1,12 @@
 //! The HTTP side of `codegraph ui` — upstream `src/ui-server/index.ts`.
 //!
 //! One request, start to finish, in upstream's order: the cheap refusals
-//! (method, `Host`, `Origin`, the write check, the raw-path check) run before
-//! anything is looked up; `/api/` answers JSON for every outcome; everything else
-//! is the embedded bundle, with the app shell as the fallback for client routes.
+//! (method, `Host`, `Origin`, the token when the viewer has one, the write
+//! check, the raw-path check) run before anything is looked up; `/api/`
+//! answers JSON for every outcome; everything else is the embedded bundle,
+//! with the app shell as the fallback for client routes.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -30,8 +31,8 @@ pub const DEFAULT_UI_PORT: u16 = 4747;
 /// Ports tried, counting the first, when no port was asked for.
 pub const DEFAULT_PORT_ATTEMPTS: u16 = 20;
 
-/// The only address this server binds.
-pub const LOOPBACK_ADDRESS: Ipv4Addr = Ipv4Addr::LOCALHOST;
+/// The address this server binds unless `--host` names another.
+pub const LOOPBACK_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 /// What every handler can see.
 pub struct AppState {
@@ -53,6 +54,8 @@ pub struct AppState {
     /// Held by a trail save or delete from the listing to the answer, so this
     /// viewer writes trails one at a time (`api::trails`).
     pub trail_writes: std::sync::Mutex<()>,
+    /// Whom the viewer answers, and the frame headers it sends.
+    pub policy: Policy,
 }
 
 impl AppState {
@@ -61,16 +64,46 @@ impl AppState {
     }
 }
 
-/// Upstream's security headers, on every response. Never any `Access-Control-*`.
-const SECURITY_HEADERS: [(&str, &str); 4] = [
+/// What a [`crate::NetworkPolicy`] makes of every request: the names the
+/// `Host` and `Origin` checks answer, the frame headers built once, the
+/// token, when every request must carry one, and the [`crate::Auth`] it came
+/// from.
+#[derive(Debug, Clone)]
+pub struct Policy {
+    pub hosts: security::HostPolicy,
+    pub csp: HeaderValue,
+    pub frame_options: Option<HeaderValue>,
+    pub token: Option<String>,
+    pub auth: crate::Auth,
+}
+
+impl Policy {
+    pub fn new(network: &crate::NetworkPolicy, token: Option<String>) -> anyhow::Result<Self> {
+        let csp = security::content_security_policy(&network.frame_ancestors);
+        Ok(Self {
+            hosts: security::HostPolicy::new(network.host, network.allowed_hosts.clone()),
+            csp: HeaderValue::from_str(&csp)
+                .map_err(|_| anyhow::anyhow!("The frame sources do not make a header: {csp}"))?,
+            frame_options: security::frame_options(&network.frame_ancestors)
+                .map(HeaderValue::from_static),
+            token,
+            auth: network.auth,
+        })
+    }
+}
+
+impl Default for Policy {
+    /// Loopback only, framed by nobody, no token.
+    fn default() -> Self {
+        Self::new(&crate::NetworkPolicy::default(), None).expect("the default policy is valid")
+    }
+}
+
+/// Upstream's security headers, on every response, with the frame headers
+/// ([`Policy`]) beside them. Never any `Access-Control-*`.
+const SECURITY_HEADERS: [(&str, &str); 2] = [
     ("x-content-type-options", "nosniff"),
-    ("x-frame-options", "DENY"),
     ("referrer-policy", "no-referrer"),
-    (
-        "content-security-policy",
-        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
-         font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-    ),
 ];
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -86,6 +119,10 @@ async fn handle(State(state): State<Arc<AppState>>, req: Request) -> Response {
             HeaderValue::from_static(value),
         );
     }
+    if let Some(frame_options) = &state.policy.frame_options {
+        headers.insert(header::X_FRAME_OPTIONS, frame_options.clone());
+    }
+    headers.insert(header::CONTENT_SECURITY_POLICY, state.policy.csp.clone());
     response
 }
 
@@ -124,19 +161,27 @@ async fn pipeline(state: &Arc<AppState>, req: Request) -> Response {
     }
 
     let port = state.port();
+    let hosts = &state.policy.hosts;
     let host = header_str(req.headers(), "host");
-    if !security::is_allowed_host(host, port) {
-        return text(
-            StatusCode::FORBIDDEN,
-            &format!(
+    if !security::host_allowed(host, port, hosts) {
+        // The default keeps upstream's words; served further, the refusal
+        // does not list the names that are answered.
+        let message = if hosts.is_default() {
+            format!(
                 "Refused: codegraph ui only answers requests addressed to this machine \
                  (localhost, 127.0.0.1 or [::1] on port {port}).\nThis request said Host: {}",
                 for_echo(host)
-            ),
-            is_head,
-        );
+            )
+        } else {
+            format!(
+                "Refused: this viewer does not answer requests addressed to that host.\n\
+                 This request said Host: {}",
+                for_echo(host)
+            )
+        };
+        return text(StatusCode::FORBIDDEN, &message, is_head);
     }
-    if !security::is_allowed_origin(header_str(req.headers(), "origin"), port) {
+    if !security::origin_allowed(header_str(req.headers(), "origin"), port, hosts) {
         return text(
             StatusCode::FORBIDDEN,
             "Refused: cross-origin requests are not served.",
@@ -147,6 +192,14 @@ async fn pipeline(state: &Arc<AppState>, req: Request) -> Response {
     // Checked on the RAW path, before anything decodes or folds it.
     let raw_path = req.uri().path().to_string();
     let json_namespace = raw_path == "/api" || raw_path.starts_with("/api/");
+
+    // The token, on everything: the bundle, HEAD, `/api/*` and the live
+    // channel. Only `/` trades a `?token=` for the cookie.
+    if let Some(token) = state.policy.token.as_deref()
+        && let Some(refusal) = check_token(&req, &raw_path, json_namespace, token, port, is_head)
+    {
+        return refusal;
+    }
 
     if security::is_write_method(&method)
         && let Err(reason) = security::is_write_request(
@@ -212,6 +265,100 @@ async fn pipeline(state: &Arc<AppState>, req: Request) -> Response {
     }
 
     serve_static(&pathname, is_head)
+}
+
+/// The cookie a viewer on `port` keeps its token in. Cookies do not tell
+/// ports apart (RFC 6265), so the name does.
+fn cookie_name(port: u16) -> String {
+    format!("codegraph-ui-{port}")
+}
+
+/// What the token check answers for `req`, or `None` to go on. A `GET` or
+/// `HEAD` of `/` with `?token=` is the exchange: the right token is answered
+/// with the cookie and a redirect to `./`, which drops it from the address
+/// bar; a wrong one is refused. Anything else goes on with the cookie or an
+/// `Authorization: Bearer` header carrying the token, and is refused without
+/// one; a `?token=` anywhere else counts for nothing.
+fn check_token(
+    req: &Request,
+    raw_path: &str,
+    json_namespace: bool,
+    token: &str,
+    port: u16,
+    is_head: bool,
+) -> Option<Response> {
+    let cookie = cookie_name(port);
+    let exchange = matches!(*req.method(), Method::GET | Method::HEAD) && raw_path == "/";
+    if exchange
+        && let Some(given) = req.uri().query().and_then(|query| {
+            form_urlencoded::parse(query.as_bytes())
+                .find(|(name, _)| name == "token")
+                .map(|(_, value)| value.into_owned())
+        })
+    {
+        if !security::tokens_match(given.as_bytes(), token.as_bytes()) {
+            return Some(unauthorized(false, is_head));
+        }
+        let mut response = text(StatusCode::SEE_OTHER, "Token accepted.", is_head);
+        let headers = response.headers_mut();
+        headers.insert(header::LOCATION, HeaderValue::from_static("./"));
+        if let Ok(value) =
+            HeaderValue::from_str(&format!("{cookie}={token}; HttpOnly; SameSite=Lax"))
+        {
+            headers.insert(header::SET_COOKIE, value);
+        }
+        return Some(response);
+    }
+    if presents_token(req.headers(), &cookie, token) {
+        None
+    } else {
+        Some(unauthorized(json_namespace, is_head))
+    }
+}
+
+/// Whether a request carries the token, in the viewer's cookie or as
+/// `Authorization: Bearer <token>`.
+fn presents_token(headers: &HeaderMap, cookie: &str, token: &str) -> bool {
+    let in_cookie = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .any(|(name, value)| {
+            name.trim() == cookie
+                && security::tokens_match(value.trim().as_bytes(), token.as_bytes())
+        });
+    in_cookie
+        || headers
+            .get_all(header::AUTHORIZATION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .filter_map(|value| value.trim().split_once(' '))
+            .any(|(scheme, credential)| {
+                scheme.eq_ignore_ascii_case("bearer")
+                    && security::tokens_match(credential.trim().as_bytes(), token.as_bytes())
+            })
+}
+
+/// A request without the token: 401, as JSON under `/api`, saying where the
+/// token is.
+fn unauthorized(json_namespace: bool, is_head: bool) -> Response {
+    const MESSAGE: &str = "Refused: this viewer needs its token. Open the URL codegraph ui \
+                           printed, or send Authorization: Bearer <token>.";
+    let mut response = if json_namespace {
+        json(
+            StatusCode::UNAUTHORIZED,
+            &serde_json::json!({ "error": MESSAGE, "code": "unauthorized" }),
+            is_head,
+        )
+    } else {
+        text(StatusCode::UNAUTHORIZED, MESSAGE, is_head)
+    };
+    response
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
 }
 
 fn serve_static(pathname: &str, is_head: bool) -> Response {
@@ -309,9 +456,14 @@ fn is_length_limit(err: &axum::Error) -> bool {
 /// Bind the loopback listener: the asked-for port exactly, or — when none was
 /// asked for — the default and up to [`DEFAULT_PORT_ATTEMPTS`] after it.
 pub async fn bind(port: Option<u16>) -> anyhow::Result<tokio::net::TcpListener> {
+    bind_on(LOOPBACK_ADDRESS, port).await
+}
+
+/// [`bind`] on `host`.
+pub async fn bind_on(host: IpAddr, port: Option<u16>) -> anyhow::Result<tokio::net::TcpListener> {
     match port {
-        Some(port) => bind_ports(port, 1, false).await,
-        None => bind_ports(DEFAULT_UI_PORT, DEFAULT_PORT_ATTEMPTS, true).await,
+        Some(port) => bind_ports_on(host, port, 1, false).await,
+        None => bind_ports_on(host, DEFAULT_UI_PORT, DEFAULT_PORT_ATTEMPTS, true).await,
     }
 }
 
@@ -322,9 +474,24 @@ pub async fn bind_ports(
     attempts: u16,
     fallback: bool,
 ) -> anyhow::Result<tokio::net::TcpListener> {
-    bind_ports_with(first, attempts, fallback, BindPlatform::CURRENT, |port| {
-        tokio::net::TcpListener::bind(SocketAddr::from((LOOPBACK_ADDRESS, port)))
-    })
+    bind_ports_on(LOOPBACK_ADDRESS, first, attempts, fallback).await
+}
+
+/// [`bind_ports`] on `host`.
+pub async fn bind_ports_on(
+    host: IpAddr,
+    first: u16,
+    attempts: u16,
+    fallback: bool,
+) -> anyhow::Result<tokio::net::TcpListener> {
+    bind_ports_with(
+        host,
+        first,
+        attempts,
+        fallback,
+        BindPlatform::CURRENT,
+        |port| tokio::net::TcpListener::bind(SocketAddr::new(host, port)),
+    )
     .await
 }
 
@@ -333,6 +500,7 @@ pub async fn bind_ports(
 /// a permission rule every port is under, or a bad address, would only be
 /// buried by twenty more tries.
 async fn bind_ports_with<F, Fut>(
+    host: IpAddr,
     first: u16,
     attempts: u16,
     fallback: bool,
@@ -356,7 +524,7 @@ where
                     || offset + 1 == attempts
                 {
                     return Err(describe_bind_failure(
-                        &err, first, candidate, fallback, platform, refused,
+                        host, &err, first, candidate, fallback, platform, refused,
                     ));
                 }
             }
@@ -404,10 +572,12 @@ fn should_try_next_port(kind: std::io::ErrorKind, port: u16, platform: BindPlatf
     }
 }
 
-/// A bind failure of `port` as something a user can act on, and true where
-/// it is read. `refused` says whether a walk from `first` met a refused port
-/// rather than only ports in use; it only words a walk that ran out.
+/// A bind failure of `port` on `host` as something a user can act on, and
+/// true where it is read. `refused` says whether a walk from `first` met a
+/// refused port rather than only ports in use; it only words a walk that ran
+/// out.
 fn describe_bind_failure(
+    host: IpAddr,
     err: &std::io::Error,
     first: u16,
     port: u16,
@@ -444,7 +614,11 @@ fn describe_bind_failure(
         std::io::ErrorKind::PermissionDenied => anyhow::anyhow!(
             "Not allowed to listen on port {port}: the system refused permission. Pick another with --port, or omit --port to let codegraph ui find a free one."
         ),
-        _ => anyhow::anyhow!("Could not listen on 127.0.0.1:{port}: {err}"),
+        // On loopback, the default's words, whatever the error.
+        std::io::ErrorKind::AddrNotAvailable if !host.is_loopback() => anyhow::anyhow!(
+            "{host} is not an address of this machine ({err}). Pick one it has with --host, or every interface with --host 0.0.0.0 and an --allowed-host for each name clients use."
+        ),
+        _ => anyhow::anyhow!("Could not listen on {}: {err}", SocketAddr::new(host, port)),
     }
 }
 
@@ -488,10 +662,16 @@ mod tests {
                 (4747, ErrorKind::AddrInUse),
                 (4748, ErrorKind::PermissionDenied),
             ];
-            let listener =
-                bind_ports_with(4747, 20, true, platform, binder(failures, tried.clone()))
-                    .await
-                    .expect("the third port binds");
+            let listener = bind_ports_with(
+                LOOPBACK_ADDRESS,
+                4747,
+                20,
+                true,
+                platform,
+                binder(failures, tried.clone()),
+            )
+            .await
+            .expect("the third port binds");
             drop(listener);
             assert_eq!(*tried.lock().unwrap(), [4747, 4748, 4749], "{platform:?}");
         }
@@ -504,6 +684,7 @@ mod tests {
     async fn a_privileged_refusal_stops_the_walk_off_windows_only() {
         let tried = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let err = bind_ports_with(
+            LOOPBACK_ADDRESS,
             80,
             20,
             true,
@@ -517,6 +698,7 @@ mod tests {
 
         let tried = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         bind_ports_with(
+            LOOPBACK_ADDRESS,
             80,
             20,
             true,
@@ -537,6 +719,7 @@ mod tests {
         ] {
             let tried = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let err = bind_ports_with(
+                LOOPBACK_ADDRESS,
                 4747,
                 1,
                 false,
@@ -592,7 +775,16 @@ mod tests {
     fn a_walk_that_ran_out_says_whether_a_port_was_refused() {
         let in_use = Error::from(ErrorKind::AddrInUse);
         let message = |platform, refused| {
-            describe_bind_failure(&in_use, 4747, 4766, true, platform, refused).to_string()
+            describe_bind_failure(
+                LOOPBACK_ADDRESS,
+                &in_use,
+                4747,
+                4766,
+                true,
+                platform,
+                refused,
+            )
+            .to_string()
         };
         for platform in PLATFORMS {
             assert!(message(platform, false).starts_with("Ports 4747-4766 are all in use."));
@@ -605,9 +797,76 @@ mod tests {
         assert!(!message(BindPlatform::Posix, true).contains("netsh"));
         let refused = Error::from(ErrorKind::PermissionDenied);
         assert!(
-            describe_bind_failure(&refused, 4747, 4766, true, BindPlatform::Posix, true)
-                .to_string()
-                .contains("in use or not allowed")
+            describe_bind_failure(
+                LOOPBACK_ADDRESS,
+                &refused,
+                4747,
+                4766,
+                true,
+                BindPlatform::Posix,
+                true
+            )
+            .to_string()
+            .contains("in use or not allowed")
+        );
+    }
+
+    /// The address a bind failed on is the one asked for, and one this
+    /// machine does not have says so, with the system's error and what every
+    /// interface needs; on loopback the words do not move, whatever the error.
+    #[test]
+    fn a_bind_failure_names_the_address_it_was_on() {
+        let other = Error::other("boom");
+        let message = |host: &str, err: &Error| {
+            describe_bind_failure(
+                host.parse().unwrap(),
+                err,
+                4747,
+                4747,
+                false,
+                BindPlatform::Posix,
+                false,
+            )
+            .to_string()
+        };
+        assert_eq!(
+            message("127.0.0.1", &other),
+            "Could not listen on 127.0.0.1:4747: boom"
+        );
+        assert_eq!(
+            message("::1", &other),
+            "Could not listen on [::1]:4747: boom"
+        );
+        let missing = Error::from(ErrorKind::AddrNotAvailable);
+        assert_eq!(
+            message("192.0.2.10", &missing),
+            format!(
+                "192.0.2.10 is not an address of this machine ({missing}). Pick one it has with \
+                 --host, or every interface with --host 0.0.0.0 and an --allowed-host for each \
+                 name clients use."
+            )
+        );
+        assert_eq!(
+            message("127.0.0.1", &missing),
+            format!("Could not listen on 127.0.0.1:4747: {missing}")
+        );
+        assert_eq!(
+            message("::1", &missing),
+            format!("Could not listen on [::1]:4747: {missing}")
+        );
+        // The default walk stops at this error too, with the default's words.
+        assert_eq!(
+            describe_bind_failure(
+                LOOPBACK_ADDRESS,
+                &missing,
+                4747,
+                4747,
+                true,
+                BindPlatform::Posix,
+                false,
+            )
+            .to_string(),
+            format!("Could not listen on 127.0.0.1:4747: {missing}")
         );
     }
 
@@ -615,6 +874,7 @@ mod tests {
     fn a_pinned_port_in_use_or_privileged_keeps_its_message() {
         for platform in PLATFORMS {
             let err = describe_bind_failure(
+                LOOPBACK_ADDRESS,
                 &Error::from(ErrorKind::AddrInUse),
                 4747,
                 4747,
@@ -628,6 +888,7 @@ mod tests {
             );
         }
         let err = describe_bind_failure(
+            LOOPBACK_ADDRESS,
             &Error::from(ErrorKind::PermissionDenied),
             80,
             80,
@@ -637,6 +898,7 @@ mod tests {
         );
         assert!(err.to_string().contains("Ports below 1024"), "{err}");
         let err = describe_bind_failure(
+            LOOPBACK_ADDRESS,
             &Error::from(ErrorKind::PermissionDenied),
             80,
             80,

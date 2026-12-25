@@ -153,11 +153,11 @@ impl Fixture {
             .env_remove("CODEGRAPH_DIR")
             .env_remove("CODEGRAPH_DEBUG")
             .env_remove("CODEGRAPH_MCP_TOOLS")
-            .env_remove("CODEGRAPH_UI")
             .env_remove("APP_CONFIG")
             .env_remove("RUST_LOG")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
+            .env_remove("ZUNO_HOME")
             .env_remove("APPDATA")
             .stdin(input)
             .stdout(File::create(&stdout).unwrap())
@@ -437,11 +437,7 @@ fn servers_and_the_viewer_refuse_a_spelling_that_names_no_share() {
     let fixture = Fixture::new();
     let root = fixture.share_root();
     let root = root.as_str();
-    problems.extend(fixture.refused(
-        &["ui", root, "--no-open", "--port", "0"],
-        root,
-        &[("CODEGRAPH_UI", "1")],
-    ));
+    problems.extend(fixture.refused(&["ui", root, "--no-open", "--port", "0"], root, &[]));
     drop(fixture);
 
     assert_none_wrong(

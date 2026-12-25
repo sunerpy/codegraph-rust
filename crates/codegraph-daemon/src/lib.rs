@@ -66,8 +66,8 @@ pub use project_service::{
     retain_project_daemon, retain_project_daemon_passive,
 };
 pub use proxy::{
-    DaemonPeer, ProxyOutcome, ProxySessionFailed, classify_daemon_hello, client_hello_line,
-    proxy_session_failed, run_proxy, run_proxy_from, verify_daemon_hello,
+    DaemonPeer, ProxyOutcome, ProxyPin, ProxySessionFailed, classify_daemon_hello,
+    client_hello_line, proxy_session_failed, run_proxy, run_proxy_from, verify_daemon_hello,
 };
 pub use session::{SessionRegistry, read_daemon_hello, run_session_recv};
 pub use spawn::{

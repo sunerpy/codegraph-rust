@@ -37,7 +37,7 @@ LLM to rediscover structure through repeated text searches.
   representation.
 - **Agent-ready:** an MCP server exposes the same graph and verbatim source used by
   the CLI.
-- **Visual (preview):** a local browser viewer reads the same index: a symbol's
+- **Visual:** a local browser viewer reads the same index: a symbol's
   callers, source and callees side by side, call paths, an architecture map, type
   hierarchies and the code nothing reaches.
 - **Local-first:** the index lives under the project; the shared daemon and HTTP
@@ -214,7 +214,9 @@ explicit per-call `projectPath`, client roots, or deterministic workspace
 adoption. First explicit access to an existing index waits for catch-up and
 retains that project's shared daemon/watcher; multiple child projects remain
 separate and multiple MCP sessions share one writer per project. Pin `--path`
-when a project should be the default rather than supplied per call. Explicit
+when a project should be the default rather than supplied per call; a server
+started with `--path` answers only for that project and refuses a `projectPath`
+naming another one. Explicit
 direct mode (`CODEGRAPH_NO_DAEMON=1`) opts out of lazy cross-project daemon
 services, permits one direct writer, and rejects a second.
 
@@ -265,17 +267,18 @@ Full target and configuration matrices:
 
 ## Browser viewer
 
-`codegraph ui` opens a local, read-only reader of the index in your browser. It is a
-preview, refused unless `CODEGRAPH_UI=1` is set:
+`codegraph ui` opens a local, read-only reader of the index in your browser:
 
 ```bash
-CODEGRAPH_UI=1 codegraph ui              # the indexed project you are in
-CODEGRAPH_UI=1 codegraph ui --read-only  # also refuse saving trails
+codegraph ui              # the indexed project you are in
+codegraph ui --read-only  # also refuse saving trails
 ```
 
-It binds `127.0.0.1` only, never builds or changes the index, and writes nothing but
-the trails you choose to save under `.codegraph/ui/trails/`. It has a dark and a light
-theme and follows the system's until you pick one.
+It binds `127.0.0.1` by default, never builds or changes the index, and writes nothing
+but the trails you choose to save under `.codegraph/ui/trails/`. `--host` serves it to
+other machines behind a token; see
+[Serving to other machines](docs/ui.md#serving-to-other-machines). It has a dark and a
+light theme and follows the system's until you pick one.
 
 <table>
   <tr>
@@ -343,7 +346,7 @@ make check
 - [`docs/architecture.md`](docs/architecture.md) — workspace and runtime design
 - [`docs/cli.md`](docs/cli.md) — complete command reference
 - [`docs/mcp.md`](docs/mcp.md) — MCP transports, tools, and clients
-- [`docs/ui.md`](docs/ui.md) — local browser viewer (preview, `CODEGRAPH_UI=1`)
+- [`docs/ui.md`](docs/ui.md) — local browser viewer
 - [`docs/languages.md`](docs/languages.md) — language coverage and boundaries
 - [`docs/equivalence.md`](docs/equivalence.md) — deterministic golden contract
 - [`docs/upstream-sync/UPSTREAM.md`](docs/upstream-sync/UPSTREAM.md) — upstream ledger

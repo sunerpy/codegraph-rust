@@ -12,8 +12,8 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::Response;
-use codegraph_ui::UiOptions;
 use codegraph_ui::server::AppState;
+use codegraph_ui::{NetworkPolicy, UiOptions};
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -103,10 +103,16 @@ impl Reply {
 
 impl Viewer {
     pub fn open(root: &Path, read_only: bool) -> Self {
+        Self::open_with(root, read_only, NetworkPolicy::default())
+    }
+
+    /// [`Self::open`] under `network`, still asked as `127.0.0.1:PORT`.
+    pub fn open_with(root: &Path, read_only: bool, network: NetworkPolicy) -> Self {
         let options = UiOptions {
             project_root: root.to_path_buf(),
             port: Some(PORT),
             read_only,
+            network,
         };
         let state = codegraph_ui::app_state(&options, PORT).expect("viewer state");
         let router = codegraph_ui::server::router(state.clone());

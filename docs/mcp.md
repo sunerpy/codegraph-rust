@@ -129,7 +129,9 @@ Multiple indexed children are listed and never guessed. See
 [Project resolution](#project-resolution) for the full three-case breakdown.
 **Optional `-p <path>` / `--path <path>`:** pin the server to one fixed project
 regardless of cwd (e.g.
-`"args": ["serve", "--mcp", "-p", "/abs/path/to/project"]`).
+`"args": ["serve", "--mcp", "-p", "/abs/path/to/project"]`). A pinned server
+answers only for that project: a `projectPath` naming another one is refused
+([A server started with `--path`](#a-server-started-with---path)).
 
 Supported agents: Claude Code, Cursor, Codex CLI, opencode, Hermes Agent,
 Gemini CLI, Antigravity IDE, Kiro, Trae, Qoder, Zed, Zuno, VS Code
@@ -161,33 +163,34 @@ a project, one that leads out of the project is left unchanged with a note.
 
 ---
 
-## Zuno — `mcp` config
+## Zuno — `config.toml`
 
-Zuno uses an `mcp.<name>` wrapper and a string-array command:
+Zuno reads the same `[mcp_servers.codegraph]` table as Codex CLI:
 
-```jsonc
-{
-  "mcp": {
-    "codegraph": {
-      "type": "local",
-      "command": ["codegraph", "serve", "--mcp"],
-      "enabled": true,
-    },
-  },
-}
+```toml
+[mcp_servers.codegraph]
+command = "codegraph"
+args = ["serve", "--mcp"]
 ```
 
-Run `codegraph install --target=zuno --global` for
-`$XDG_CONFIG_HOME/zuno/zuno.json[c]` (normally
-`~/.config/zuno/zuno.json[c]`), or `--local` for
-`.zuno/zuno.json[c]`. Existing JSONC comments and sibling MCP entries are
-preserved. A pre-existing `mcp.codegraph-mcp-server` entry is migrated to the
-canonical `mcp.codegraph` key.
+Run `codegraph install --target=zuno --global` for `$ZUNO_HOME/config.toml`
+(`~/.zuno/config.toml` when `ZUNO_HOME` is unset), or `--local` for the
+project's `.codex/config.toml`, which Zuno shares with Codex and applies only to
+a trusted project. Set `ZUNO_HOME` to an absolute path: Zuno resolves a relative
+one against the folder Zuno starts in. Other tables, comments and line breaks
+are preserved, and
+[`codegraph install`](cli.md#codegraph-install--uninstall--wire-up-ai-agents)
+lists the entry shapes install leaves alone. An entry that an older install
+left in `$XDG_CONFIG_HOME/zuno/zuno.json[c]`, which current Zuno does not read,
+is left there by install with a note and removed by
+`codegraph uninstall --target=zuno`.
 
 The installer also manages only the fenced CodeGraph block in Zuno's
-`AGENTS.md`: global `$XDG_CONFIG_HOME/zuno/AGENTS.md`, or the project-root
-`AGENTS.md` for a local install. `codegraph skill update --target=zuno` refreshes
-that block together with the shared `.agents/skills/codegraph/SKILL.md`.
+`AGENTS.md`: global `$ZUNO_HOME/AGENTS.md` (`~/.zuno/AGENTS.md`), or the
+project-root `AGENTS.md` for a local install. Zuno reads a global
+`AGENTS.override.md` that holds more than whitespace instead, and install says
+so. `codegraph skill update --target=zuno` refreshes that block together with
+the shared `.agents/skills/codegraph/SKILL.md`.
 
 ---
 
@@ -267,7 +270,11 @@ pid and log path. The background server holds none of the command's standard
 streams, so whatever reads the command's output sees it end when the command
 exits. `codegraph http list` shows running servers and
 `codegraph http stop 127.0.0.1:8111` terminates one. With `--path`, the project
-must already be indexed — run `codegraph init /abs/path/to/project` first.
+must already be indexed — run `codegraph init /abs/path/to/project` first — and
+the server answers only for that project
+([A server started with `--path`](#a-server-started-with---path)); a server
+started without `--path` answers for any indexed project each call names in
+`projectPath`.
 
 Forward the port from your **local** machine:
 
@@ -385,7 +392,7 @@ describes the caller's environment: a tool never writes a source file or any
 path outside the project's index directory. The first call with an explicit
 `projectPath` may start that project's shared daemon and bring its
 **existing** derived index up to date (see the explicit-project lifecycle
-below); that is cache maintenance inside `.codegraph/`, never the creation of
+below; a server started with `--path` starts none for a project it refuses); that is cache maintenance inside `.codegraph/`, never the creation of
 an index or a change to user files, so the hint stays `true`.
 
 Tool results write the control characters of a stored file path or file name
@@ -412,14 +419,60 @@ ambiguous and the answer lists both files.
 
 ## Tool Usage Notes
 
-The answers of `codegraph_search`, `codegraph_callers`, `codegraph_callees`,
-`codegraph_impact`, `codegraph_files`, `codegraph_check` and `codegraph_node`
-for a symbol keep at most 50,000 bytes of their text. When more than 40,000
-bytes come before the last line break inside that limit, a longer answer is
-cut at that line break; otherwise it is cut after the last whole character that
-fits. A cut answer ends with `... (output truncated)` after an empty line, and
-a staleness or sync notice can still be put in front of it, so its full text is
-slightly longer than 50,000 bytes.
+Every tool answer but `codegraph_export` holds at most 45,000 bytes of text by
+default, all of it counted: the staleness, sync and worktree notices put in
+front of it, a not-indexed or refused `projectPath` it names, and the closing
+note of a cut answer. When more than four fifths of the limit come before the
+last line break inside it, a longer answer is cut at that line break;
+otherwise it is cut after the last whole character that fits. A cut answer
+ends with `... (output truncated)` after an empty line. As read from the
+source of Zuno 0.162.1, Zuno keeps about 48,000 bytes of a tool answer with
+the models of its built-in catalog (47,964 of its first text block, after its
+own timing line) and cuts a longer one in the middle. Codex CLI shares that
+code, so the same figures follow for it, though they were not measured there.
+The default limit stays below them.
+
+`CODEGRAPH_MCP_MAX_OUTPUT_BYTES` sets another limit, a whole number of bytes
+from 4096 to 1048576
+([environment variables](cli.md#environment-variable-reference)); with any
+other value, an empty one included, 45,000 applies. The process that gives an
+answer reads the variable from its own environment the first time it needs
+it, and reports a value it cannot use a single time:
+
+- A session served in its own process, such as one run with
+  `CODEGRAPH_NO_DAEMON=1` or a cold-start session, uses its own value and
+  reports a bad one on its stderr.
+- The shared daemon has the environment of the session that started it. It
+  holds that value for every session it serves until it exits, and reports a
+  bad one in `.codegraph/daemon.log`.
+- A session proxied to a daemon that is already running passes the daemon's
+  answers on as they are. Its own value applies only to the refusals it gives
+  itself as a server started with `--path`
+  ([below](#a-server-started-with---path)), and it reports a bad one on its
+  stderr the first time it gives one.
+
+To give one session its own limit, run it with `CODEGRAPH_NO_DAEMON=1`, or give
+every client the same value.
+
+File mode of `codegraph_node` stops at the last whole line that fits the limit
+less 2 KiB, which stay free for the notices, as well as after 2,000 lines, and
+its page hint `(lines X–Y of N — pass offset/limit …)` comes last. When the
+first line of the requested range does not fit by itself, the answer is the
+file's header and a line saying how long that line is, with none of it shown.
+Notices longer than 2 KiB still push an answer past the limit, which then cuts
+it at a line break and ends it with `... (output truncated)`.
+
+`codegraph_export` is never cut, since it answers the whole graph: such a host
+cuts a large export in the middle, and what it passes on is no longer valid
+JSON. Read the graph with the CLI's
+[`codegraph export`](cli.md#codegraph-export--whole-graph-export--centrality)
+instead. For a model it does not know, Zuno 0.162.1 keeps only 12,000 bytes of
+every tool answer; raise that for one tool with `output_token_limit` under
+`[mcp_servers.codegraph.tools.<tool>]` in Zuno's configuration.
+
+The CLI is not affected: `codegraph node`, `codegraph explore` and the prompt
+hook keep 50,000 bytes of an answer before its closing note, read a file 2,000
+lines at a time, and never read `CODEGRAPH_MCP_MAX_OUTPUT_BYTES`.
 
 **`codegraph_search`** reads the query syntax of CLI `search`
 ([Search query syntax](cli.md#search-query-syntax)): its `kind:`, `lang:`,
@@ -805,9 +858,10 @@ says so after the path in its header
 **A name with several definitions.** `codegraph_node` on a name that more than
 one definition has (overloads, or same-named methods of different types)
 answers with all of them. With `includeCode`, it renders up to 16 full bodies
-within 40,000 bytes, in index order; then each language that has no body yet
+within four fifths of the answer limit, 36,000 bytes over MCP by default and
+40,000 in the CLI, in index order; then each language that has no body yet
 gets its first hand-written definition rendered too, while the whole answer
-stays within the 50,000-byte cap. `Returning N in full; M more listed below`
+stays within the limit. `Returning N in full; M more listed below`
 counts what it rendered. The rest are listed by location under **Other
 definitions**, at most 20 lines, and so is the answer without `includeCode`
 once a name has more than 20 definitions. A capped list's lines go first to
@@ -817,8 +871,10 @@ left out by language and folder, largest first (`- … +365 more: 365
 typescript in aaa_client/`), and the answer says how to get the others: pin
 one with `file` or `line`, or find a folder's with `codegraph_search` and
 `path:`. Generated files stay behind every hand-written definition. A name
-whose definitions fit every cap reads as it always did. Upstream caps the
-whole answer at 15,000 characters; Rust keeps its 50,000-byte cap.
+whose definitions fit every cap reads as it always did, with each
+definition's node id after its title and its list line
+([below](#node-ids-and-viewer-links)). Upstream caps the whole answer at 15,000
+characters; Rust's MCP answers keep 45,000 bytes.
 
 File mode also accepts pasted editor/GitHub locations: `src/app.ts:42`,
 `src/app.ts:42-80`, `src/app.ts#L42`, and `src/app.ts#L42-L80` (the final `L` is
@@ -1005,6 +1061,74 @@ headings follow `grouped`: `## Files by Package (3 files, 2 packages)`, then
 the tree. Any value other than those and the four names, a value that is not
 a string included, is an `isError` result naming the formats it allows:
 `Error: Unknown format "bogus": use one of tree, flat, grouped, package.`
+
+### Node ids and viewer links
+
+When two symbols share a name, an answer names each one's node id, the value
+`codegraph_node` takes as `symbol` to answer for that one node. The id comes
+last on the line, after `· id:`:
+
+- `codegraph_search`: a result's title, `### run (function) · id: function:9f…`;
+- `codegraph_callers` and `codegraph_callees`: an entry,
+  `- main (function) - src/main.ts:3 · id: function:4c…`;
+- `codegraph_node`: a section's title, `## run (function) · id: function:9f…`,
+  each line of a multi-definition list, and in file mode each line of the
+  symbol map;
+- `codegraph_impact`: an entry, written `run:1 (id: function:9f…)`.
+
+A list's last line (`- … +N more: …`), a `**Location:**` line, the group
+headers of a callers, callees or impact answer about several definitions, the
+trail, a container's member list and every `codegraph_explore` answer name no
+id. An id that holds a stored path, as a file node's `file:<path>` does, is
+written escaped as text output writes a path. An id written with an escape
+does not read back as an exact id: `codegraph_node` then looks the text up as
+a name, as it does any value that is not a stored id, and answers not found
+unless a name matches it. Ask for such a node by its name or with `file`.
+
+`CODEGRAPH_MCP_NODE_IDS` says which lines name their id:
+
+- `ambiguous`, the default: a line whose name the same answer shows for another
+  symbol too, or whose name more than one symbol of the index carries. File,
+  import and parameter nodes do not count toward the index's number: a file
+  node is named by its file, whose path the line shows already; an import node
+  by what it imports, once per importing file; a parameter by a local name such
+  as `path`. A function and an import of the same name in one answer both name
+  their ids, while the function shown alone names none. An answer asks the
+  index about every name it does not already show for two symbols in one
+  batched read.
+- `off`: no line.
+- `all`: every line of the list above.
+
+Any other value, upper case included, is reported once on stderr and
+`ambiguous` applies.
+
+`CODEGRAPH_UI_BASE_URL` names a running viewer of the project
+([`codegraph ui`](ui.md#links-from-mcp-answers)). With it set, an answer about
+the session's default project ends each search result's title, callers and
+callees entry, node section title and multi-definition list line with
+` · view: <base>#/s/<id>?hl=<line>`, after the id when the line names one.
+Each part of the id between its `/` is encoded as `encodeURIComponent` encodes
+it, as the viewer's own links are, so `function:9f…` reads `function%3A9f…`; a
+node without a line gets no `?hl=`. An answer is about the default project
+when the call names no `projectPath`, or its `projectPath` resolved to the
+default project's directory; a server started with `--path` answers about no
+other project. Impact entries, symbol maps and explore answers carry no link.
+The address starts with `http://` or `https://`, names a host and may give a
+port and a path, and a `/` is added when it does not end with one. An address
+with a user name, a query, a fragment, a space or a control character, or any
+other value, is reported once on stderr and nothing links. A link carries no
+token.
+
+Both variables are read like `CODEGRAPH_MCP_MAX_OUTPUT_BYTES`
+([above](#tool-usage-notes)), by the process that gives the answer, the first
+time it answers a tool call: a session served in its own process reads its
+own environment; the shared daemon reads the environment of the session that
+started it, holds those values for every session it serves until it exits,
+and reports a bad one in `.codegraph/daemon.log`; a session proxied to a
+running daemon passes the daemon's answers on as they are. The CLI never reads
+them: `codegraph node`, `codegraph explore`, `codegraph search` and the other
+commands name no id and no link. Upstream's answers name neither
+([`KNOWN_DIFFS.md`](upstream-sync/KNOWN_DIFFS.md#node-ids)).
 
 ---
 
@@ -1205,7 +1329,10 @@ before it chooses direct or daemon mode, and the MCP server runs its own on the
 first `tools/list` or tool call rather than before answering `initialize`, so a
 large launch directory delays the handshake by at most the backstop.
 
-Multiple indexed children do not need duplicate MCP registrations. On the first
+Multiple indexed children do not need duplicate MCP registrations on a server
+started without `--path`; one started with it answers only for its project and
+refuses any other `projectPath` before anything below runs
+([A server started with `--path`](#a-server-started-with---path)). On the first
 tool call that supplies an explicit `projectPath`, CodeGraph starts or attaches
 that **existing** project's shared daemon, retains one connection for the MCP
 session, and waits for a whole-project catch-up before executing the tool. Later
@@ -1287,14 +1414,18 @@ whether a default project was resolved is which tool parameters are required:
 - **`projectPath` required** — no default project was resolved. Tools are still
   listed, but the schema marks `projectPath` required on every tool so the
   agent knows to supply it per call. You can also pin a single project with
-  `-p`/`--path` instead.
+  `-p`/`--path` instead. A server started with `--path` never marks it
+  required, since it answers no `projectPath` outside its project.
 
 The stdio server resolves a default project from these sources:
 
-1. **`--path` flag** — explicit pin; always wins. On Windows a `--path` that
-   starts with two separators and names no share, such as `\\server\`, is
-   refused as a network path ([Sensitive folders](#sensitive-folders)), and
-   `serve` exits with that error instead of starting.
+1. **`--path` flag** — explicit pin; always wins, and the server answers only
+   for the project it resolves to
+   ([A server started with `--path`](#a-server-started-with---path)). On
+   Windows a `--path` that starts with two separators and names no share, such
+   as `\\server\`, is refused as a network path
+   ([Sensitive folders](#sensitive-folders)), and `serve` exits with that error
+   instead of starting.
 2. **find-up from cwd** — ascends from the working directory to the nearest
    `.codegraph/` index root. A cwd at or inside an indexed project resolves it
    here, and `projectPath` is optional.
@@ -1336,12 +1467,16 @@ them by passing an explicit `projectPath`; for single-project setups, pinning
 
 With no default, a tool call that omits `projectPath` returns normal
 success-shaped text explaining the remedies. If the child scan found several
-indexes, that text and stderr list the sorted candidates. A caller-supplied
-absolute `projectPath` is authoritative and bypasses the ambiguity: any path
-inside an indexed project, a file included, is answered by that project
+indexes, that text and stderr list the sorted candidates. On a server started
+without `--path`, a caller-supplied absolute `projectPath` is authoritative and
+bypasses the ambiguity: any path inside an indexed project, a file included, is
+answered by that project
 ([How an explicit `projectPath` resolves](#how-an-explicit-projectpath-resolves)),
 and an explicit path that resolves to no index remains an `isError` tool
-result. The cheap upward
+result. A `--path` folder that holds several indexed projects is no single
+project, so its server answers no `projectPath`, and its no-default text and
+stderr say so instead of asking for one
+([A server started with `--path`](#a-server-started-with---path)). The cheap upward
 probe runs again on relevant requests, while the downward scan is throttled to
 once per five seconds so a project initialized after server startup can be
 adopted without walking the workspace on every call.
@@ -1420,6 +1555,102 @@ To disable the daemon entirely and run the MCP server in the foreground, set
 clients should leave daemon mode enabled and proxy to the shared process. For the
 full set of env-var knobs — timeouts, sweep intervals, watch settings — see
 [`docs/cli.md`](cli.md).
+
+### A server started with `--path`
+
+A server started with `-p`/`--path` answers only for one project: a call whose
+`projectPath` names that project is answered, and any other is an `isError`
+result. This holds for a stdio session served in its own process, a session
+proxied to the project's shared daemon, the session a launch at a folder such as
+the home directory hands over once it adopts a workspace root, and every session
+of `serve --http --path`. A server started without `--path`, over stdio or
+streamable HTTP, still answers for any indexed project a call names. Upstream
+has no such limit
+([`KNOWN_DIFFS.md`](upstream-sync/KNOWN_DIFFS.md#--path-pins-the-project)).
+
+The project is the session's default project, when a call without `projectPath`
+is served from it: the index root `--path` resolves to, the one indexed
+sub-project a workspace `--path` holds, or the indexed workspace root the
+session adopts from its client ([Project resolution](#project-resolution),
+item 4). A session adopts that root for a `--path` such as the home directory,
+and for a `--path` with no index at or above it that is also the folder the
+server process runs in. The session is then pinned to the adopted root, even
+when that root is outside the `--path` folder, and the `--path` folder itself
+is then another folder.
+
+A `projectPath` is answered when, made absolute and with `.` and `..` folded,
+it is the project, a folder or a file inside it, its folder name alone, or `.`.
+A relative path is read against the `--path` folder when that folder is in the
+project, and against the project otherwise; the resolution below reads it the
+same way. This check runs before anything asks about the folder the path names,
+so an indexed and an unindexed folder outside the project get the same text,
+and for such a folder no index is opened or built and no daemon is started. It
+compares the path given as spelled with the project as spelled and by its real
+path, and with the `--path` folder by its real path when that is in the
+project's. So on macOS a `projectPath` spelled `/private/tmp/x/...` is in a
+project pinned as `/tmp/x`, but one spelled `/tmp/x/...` is another folder for a
+project pinned as `/private/tmp/x`, as is any spelling through a link for a
+project pinned by its real path. On Windows it ignores ASCII case and the verbatim
+prefix of a real path; any other case difference, and an 8.3 short name, count
+as another folder. A path that passes is checked again once it resolves: an
+index root other than the project, such as a nested project with an index of
+its own, is another project.
+
+The refusal names the project and quotes the `projectPath` as given, escaped,
+at most its first 200 characters, with `…` after the quotes when it is cut:
+
+`Error: This server was started with --path and answers only for <project>; projectPath "<path>" names another project. Omit projectPath to query <project>, or start another server for that project.`
+
+A `--path` folder with no usable index at or above it, below which the search
+for indexed sub-projects finds none, and which CodeGraph may index, is the
+session's project before it has an index. A `projectPath` naming that folder itself, as spelled or by its real
+path, with `.` and the empty path naming it too, gets what a call without
+`projectPath` gets: the not-indexed answer with its consent sentence, as an
+`isError` result like any explicit `projectPath` that resolves to no index, or,
+with [automatic initialization](#automatic-initialization-opt-in) on, the
+build.
+Once the folder is indexed, the session answers for it as for any project. A
+folder below it, its name alone and any other folder are refused, before
+anything is asked about them:
+
+`Error: This server was started with --path and answers only for <folder>, which has no CodeGraph index yet; projectPath "<path>" names another folder. Omit projectPath to query <folder>.`
+
+Its not-indexed answers, with or without `projectPath`, say
+`This server was started with --path and answers only for <folder>, which has no CodeGraph index yet.`
+and then the consent sentence, and ask for no `projectPath`.
+
+A session with no project answers no `projectPath`, except one naming the
+`--path` folder itself where CodeGraph may index it. That is a `--path` folder
+that has no usable index at or above it and below which the search finds
+several indexed projects, a folder CodeGraph never builds an index in (the
+home directory, the filesystem root, a folder above the home directory, or a
+[sensitive folder](#sensitive-folders)), or a launch at the home directory
+that adopted no root. A `projectPath` naming the folder with several indexed
+projects below it gets the not-indexed answer that lists them, as an `isError`
+result; any other is refused:
+
+`Error: This server was started with --path <folder> and has no project to answer for; projectPath "<path>" is not served. Start a server for that project instead.`
+
+Its answers to a call without `projectPath` and its stderr notices do not ask
+for one either: where an unpinned server would tell the agent to pass
+`projectPath`, they say
+`This server was started with --path, so it answers no projectPath either; start it in one project's folder, or without --path to pick a project per call.`
+A pinned server's `tools/list` never marks `projectPath` required. The tool
+schemas stay upstream's byte for byte, so the `projectPath` description, `Use
+this to query other codebases`, does not hold for a pinned server.
+
+A session proxied to the shared daemon says it is pinned in its client hello
+(`"pinned": true`), and the daemon checks its calls as above. The proxy also
+runs the lexical check on each `tools/call` of the `initialize` lifecycle that
+names a tool the server has, with its arguments an object, and answers a
+refused one itself, with the result the daemon would give, without forwarding
+it; a call of an unknown tool or without a name goes to the daemon, which
+answers it with a JSON-RPC error as it would for any session. A daemon of an earlier build of the same version, which only a
+development build can meet since a proxy attaches only to a daemon of its own
+version, ignores the hello field: through it the proxy still refuses a single
+outside path, but a nested project with its own index, a call of the 2026-07-28
+lifecycle and a JSON-RPC batch are refused only by a daemon that reads the
+field.
 
 ### How an explicit `projectPath` resolves
 
@@ -1637,7 +1868,10 @@ Every place that would serve a folder checks it first:
   `The client's workspace root is not adopted as the default project.`
   `tools/list` marks `projectPath` required, and a call without it gets
   success-shaped text that starts with `No default project:` and names the
-  refusal. A session that refused its own folder still adopts an ordinary
+  refusal. On a server started with `--path`, which then has no project and
+  answers no `projectPath`, the notice ends `No default project.` and both end
+  with the sentence that says so, and `tools/list` leaves `projectPath`
+  optional ([A server started with `--path`](#a-server-started-with---path)). A session that refused its own folder still adopts an ordinary
   indexed root the client reports, even when the folder came from `--path`.
   The exception is a Windows `--path` that starts with two separators and names
   no share, such as `\\server\`: `serve` exits with the network-path refusal
@@ -1645,7 +1879,9 @@ Every place that would serve a folder checks it first:
 - **Sessions pinned to one project** (the daemon's sessions and
   `serve --http --path`): the project is checked on every call, and the HTTP
   server also says it once at startup. A refused `--path` is pinned as given,
-  so the server does not walk up from it to an index above it. A Windows
+  so the server does not walk up from it to an index above it, and it has no
+  project to answer a `projectPath` for
+  ([A server started with `--path`](#a-server-started-with---path)). A Windows
   `--path` that starts with two separators and names no share is not pinned:
   `serve --http` exits with the network-path refusal before it listens.
 - **Background services:** no daemon, watcher or catch-up runs for a sensitive
@@ -1706,6 +1942,14 @@ these hold:
   resolution describes, so `link/..` is refused, and nothing is built, when the
   folder above where `link` leads is a sensitive folder. A call about any other
   folder starts no build: not a parent, not a child, not another `projectPath`.
+  A server started with `--path` refuses a `projectPath` outside the folder it
+  answers for before this check
+  ([A server started with `--path`](#a-server-started-with---path)). While
+  that folder has no index yet, it admits only a `projectPath` naming the
+  launch folder itself, as spelled or by its real path, read against the
+  launch folder (`.`, the empty path, `<launch>/x/..`), so such a call, or one
+  without `projectPath`, may start the build; another spelling of the launch
+  folder, such as a link to it, is refused there.
 - **The client's roots allow it.** When the session asks the client for its
   roots with `roots/list` (source 4 above), a call about the launch folder
   first waits for the answer, at most 3 seconds in the whole session and no
@@ -1996,7 +2240,9 @@ drifted file at them. Instead:
   **current** source when it fits under the 2000-line whole-file cap
   (`FILE_MODE_MAX_LINES`, the same ceiling normal file mode uses). Over the cap,
   the body is omitted with a notice; the location and signature are still shown,
-  flagged as possibly shifted.
+  flagged as possibly shifted. Like every answer, the result is then held to the
+  answer limit ([Tool Usage Notes](#tool-usage-notes)), which cuts a longer
+  one at a line break.
 - **`codegraph_explore`** flags a drifted file and disables the per-symbol
   skeleton view and cluster slicing for it. Whole-file rendering is correct by
   construction, so a small file still comes back in full; a large one is

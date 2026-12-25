@@ -3367,3 +3367,70 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
     untracked;
   - colby calls a lone `*` without a final newline your own rules; the port
     says it already ignores itself.
+
+## Rust-only MCP behavior: project pin, output cap, node ids
+
+MCP behavior this port has and upstream does not, by the owner's decision. The
+tool schemas stay upstream's byte for byte (`golden_mcp.rs` compares each
+`inputSchema`), so the differences are in what a call answers.
+
+### `--path` pins the project
+
+A server started with `--path`, over stdio, through the shared daemon or as
+`serve --http --path`, answers a `projectPath` only when it names the project
+that server answers for; any other, a nested project with an index of its own
+included, gets an `isError` result whose text depends only on that project and
+the path as given. A `--path` folder that is no single project answers no
+`projectPath`, and such a server never lists `projectPath` as required.
+Upstream's `projectPath` handling (`getCodeGraph` in `src/mcp/tools.ts` @
+`494b061c`) refuses only sensitive folders: a `--path` server there opens any
+indexed project a call names, as this port's servers started without `--path`
+still do. The tool descriptions keep
+upstream's `Use this to query other codebases`, which does not hold for a
+pinned server. Where it lives: `Pin`, `pin_refusal` and `pin_admits` in
+`codegraph-mcp/src/roots.rs`, both MCP front ends, the daemon proxy and the
+client hello's `pinned` field
+([`mcp.md`](../mcp.md#a-server-started-with---path)).
+
+### Answer cap
+
+Every MCP tool answer but `codegraph_export` holds at most 45,000 bytes of
+text, counted after the staleness, sync and worktree notices are put in front
+of it and with the closing note of a cut answer.
+`CODEGRAPH_MCP_MAX_OUTPUT_BYTES` sets another limit from 4096 to 1048576
+bytes, read once per process. Over MCP, file mode of `codegraph_node` stops at
+the last whole line that fits the limit less 2 KiB, as well as after 2,000
+lines, and answers a range whose first line does not fit by itself with that
+line's size instead of the line. Upstream cuts a handler's text at 15,000
+UTF-16 code units (`MAX_OUTPUT_LENGTH` and `truncateOutput` in
+`src/mcp/tools.ts` @ `1e09f1e9`, `:173` and `:9602-9609`) and puts its
+staleness notice in front afterwards (`withStalenessNotice`, `:3200`), so the
+notice is not counted; its file view stops at 38,000 code units
+(`CHAR_BUDGET`, `:8984`) and shows the first line of the range whatever its
+length; neither number can be set. The port's CLI commands keep their
+50,000-byte cut and 2,000-line page. Where it lives: `AnswerOptions`,
+`cap_answer` and `file_page_end` in `codegraph-mcp/src/engine.rs`,
+`codegraph-mcp/src/mcp_env.rs`, the one exit of both MCP front ends, and
+`tool_error_call_result`, which the daemon proxy answers its own `--path`
+refusals with ([`mcp.md`](../mcp.md#tool-usage-notes)).
+
+### Node ids
+
+An MCP answer ends a symbol's line with ` · id: <id>`, the node id
+`codegraph_node` takes as `symbol`, when the answer shows that name for
+another symbol too or the index holds more than one symbol of the name, file,
+import and parameter nodes aside; an impact entry reads `name:line (id: <id>)`.
+`CODEGRAPH_MCP_NODE_IDS=off` names no id, and `all` names every symbol's.
+With `CODEGRAPH_UI_BASE_URL` set, an answer about the session's default
+project also links each search, callers, callees and node line to the
+viewer's `#/s/<id>` page. Upstream's answers name neither:
+`formatSearchResults`, `formatNodeListEntry` and `formatImpact` in
+`src/mcp/tools.ts` @ `1e09f1e9` (`:9614-9628`, `:9648-9658`, `:9686-9715`)
+write a symbol's name, kind and location only. Explore answers, the CLI's
+commands and the tool schemas are unchanged, and so are the MCP goldens, as
+no name of the mini corpus is ambiguous. Where it lives: `SymbolMarks`,
+`symbol_marks` and `read_names_more_than_once` in `codegraph-mcp/src/engine.rs`,
+`names_of_several_nodes` in `codegraph-store/src/queries.rs`,
+`node_ids` and `viewer_base` in `codegraph-mcp/src/mcp_env.rs`,
+`about_default_project` in `codegraph-mcp/src/roots.rs`, and both MCP front
+ends ([`mcp.md`](../mcp.md#node-ids-and-viewer-links)).

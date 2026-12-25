@@ -19,7 +19,7 @@ site publishes the references below unchanged.
   daemon/watch lifecycle, configuration, and diagnostics
 - [MCP reference](mcp.md) — tool schemas, visible/known tools, project resolution,
   stdio and streamable HTTP, protocol behavior, and client configuration
-- [Browser viewer](ui.md) — the local read-only viewer (preview): usage, boundary,
+- [Browser viewer](ui.md) — the local read-only viewer: usage, boundary,
   live channel, API, and differences from upstream
 - [Supported languages](languages.md) — user-facing language coverage, extensions,
   extraction tiers, and static-analysis boundaries
