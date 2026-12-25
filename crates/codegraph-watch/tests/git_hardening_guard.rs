@@ -98,7 +98,8 @@ fn masked(source: &str, keep_literals: bool) -> String {
                 }
             }
         } else if c == 'r' && matches!(next, Some('"' | '#')) && starts_a_literal(&chars, i) {
-            // A raw string `r"…"` or `r#"…"#` (and `br…`, whose `b` is code).
+            // A raw string `r"…"` or `r#"…"#` (and `br…` or `cr…`, whose
+            // prefix is code).
             let mut hashes = 0;
             let mut j = i + 1;
             while chars.get(j) == Some(&'#') {
@@ -169,8 +170,9 @@ fn masked(source: &str, keep_literals: bool) -> String {
     out
 }
 
-/// Whether the `r` at `index` starts a raw string literal (`r"…"`, `br"…"`)
-/// rather than ending an identifier.
+/// Whether the `r` at `index` starts a raw string literal (`r"…"`, a raw
+/// byte string `br"…"` or a raw C string `cr"…"`) rather than ending an
+/// identifier.
 fn starts_a_literal(chars: &[char], index: usize) -> bool {
     let word = |at: Option<usize>| {
         at.and_then(|at| chars.get(at))
@@ -178,7 +180,7 @@ fn starts_a_literal(chars: &[char], index: usize) -> bool {
     };
     let before = index.checked_sub(1);
     !word(before)
-        || (before.is_some_and(|at| chars[at] == 'b')
+        || (before.is_some_and(|at| matches!(chars[at], 'b' | 'c'))
             && !word(before.and_then(|at| at.checked_sub(1))))
 }
 
