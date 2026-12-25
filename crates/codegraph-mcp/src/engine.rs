@@ -14012,13 +14012,19 @@ mod tests {
             solo_named > 0 && solo_unnamed > 0 && dup_named > 0,
             "shown: {solo_named} solo named, {solo_unnamed} solo unnamed, {dup_named} dup named"
         );
-        // Every name the walk shows once was read once: the index read for
-        // each is in the memo, once.
-        let lookups = engine.name_lookups.get();
-        assert_eq!(lookups, engine.names_more_than_once.borrow().len());
+        // The names the walk shows for one symbol each, more than one chunk
+        // of SQLite parameters, are all in the memo, and the answer read
+        // them from the index in one batched read, not one read per name.
+        let names_read = engine.names_more_than_once.borrow().len();
         assert!(
-            lookups > 0 && lookups <= 1 + 1_500 + 3_000,
-            "{lookups} lookups"
+            names_read > 500 && names_read <= 1 + 1_500 + 3_000,
+            "{names_read} names read"
+        );
+        assert_eq!(
+            engine.name_lookups.get(),
+            1,
+            "{names_read} names read in {} index reads",
+            engine.name_lookups.get()
         );
     }
 
