@@ -494,6 +494,31 @@ fn h() {
     assert_eq!(seen, 1);
 }
 
+/// A raw string ends at its first closing quote whatever its prefix, byte
+/// (`br`) or C string (`cr`), and a backslash in it escapes nothing; a C
+/// string `c"…"` escapes as a plain one does. A git started on the next line
+/// is still listed.
+#[test]
+fn a_prefixed_string_ending_in_a_backslash_hides_no_git_start() {
+    let cases = [
+        ("a raw byte string", "br\"\\\""),
+        ("a raw C string", "cr\"\\\""),
+        ("a raw C string with hashes", "cr#\"\\\"#"),
+        ("a C string", "c\"\\\\\""),
+    ];
+    let mut failures = Vec::new();
+    for (label, literal) in cases {
+        let source = format!(
+            "fn f() {{\n    let _ = {literal};\n    let _ = std::process::Command::new(\"git\");\n}}\n"
+        );
+        let (found, seen) = unhardened_spawns(&source, "x.rs");
+        if found != ["x.rs:3"] || seen != 1 {
+            failures.push(format!("{label}: listed {found:?} of {seen}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// A test-only field, struct-literal field, enum variant, parameter or match
 /// arm ends at its `,`, or before the `}` or `)` of the block it sits in when
 /// it is the last one: the skip never runs on into the shipped code after it.
