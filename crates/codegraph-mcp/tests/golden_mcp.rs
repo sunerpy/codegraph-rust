@@ -2930,11 +2930,14 @@ fn node_text(project: &Path, mut arguments: Value) -> String {
         .to_string()
 }
 
-/// The `- \`num\` (<kind>) — <path:line>` list lines of a node answer.
+/// The `- \`num\` (<kind>) — <path:line>` list lines of a node answer, each
+/// without the ` · id: <id>` its line ends with, as every definition of a
+/// name defined more than once names its id.
 fn listed_definitions(text: &str) -> Vec<&str> {
     text.lines()
         .filter_map(|line| line.strip_prefix("- `num` ("))
         .filter_map(|rest| rest.split_once(") — ").map(|(_, at)| at))
+        .map(|at| at.split_once(" · id: ").map_or(at, |(at, _)| at))
         .collect()
 }
 
@@ -3016,9 +3019,10 @@ fn a_multi_definition_node_list_keeps_every_language_and_folder_in_twenty_lines(
 
 /// A set that fits every cap reads exactly as it did before the caps:
 /// every definition in index order, nothing listed (upstream's "fits every
-/// cap" case).
+/// cap" case). Each definition's title and line name its node id, as the
+/// name is defined more than once.
 #[test]
-fn a_multi_definition_node_answer_that_fits_every_cap_reads_as_before() {
+fn a_multi_definition_node_answer_that_fits_every_cap_reads_as_before_with_ids() {
     let project = index_fixture(&[
         (
             "a/x.ts",
@@ -3030,19 +3034,309 @@ fn a_multi_definition_node_answer_that_fits_every_cap_reads_as_before() {
             "export function num(v: number): number {\n  return v;\n}\n",
         ),
     ]);
+    let x = function_id("a/x.ts", "num", 1);
+    let y = function_id("b/y.py", "num", 1);
+    let z = function_id("c/z.ts", "num", 1);
     let with_code = node_text(
         project.path(),
         json!({ "symbol": "num", "includeCode": true }),
     );
     assert_eq!(
         with_code,
-        "**3 definitions named \"num\"**\nReturning 3 in full — pick the one you need (no Read required).\n\n## num (function)\n\n**Location:** a/x.ts:1\n**Signature:** `(v: number): string`\n\n```typescript\n1\texport function num(v: number): string {\n2\t  return String(v);\n3\t}\n```\n\n---\n\n## num (function)\n\n**Location:** b/y.py:1\n**Signature:** `(value)`\n\n```python\n1\tdef num(value):\n2\t    return str(value)\n```\n\n---\n\n## num (function)\n\n**Location:** c/z.ts:1\n**Signature:** `(v: number): number`\n\n```typescript\n1\texport function num(v: number): number {\n2\t  return v;\n3\t}\n```\n"
+        format!(
+            "**3 definitions named \"num\"**\nReturning 3 in full — pick the one you need (no Read required).\n\n## num (function) · id: {x}\n\n**Location:** a/x.ts:1\n**Signature:** `(v: number): string`\n\n```typescript\n1\texport function num(v: number): string {{\n2\t  return String(v);\n3\t}}\n```\n\n---\n\n## num (function) · id: {y}\n\n**Location:** b/y.py:1\n**Signature:** `(value)`\n\n```python\n1\tdef num(value):\n2\t    return str(value)\n```\n\n---\n\n## num (function) · id: {z}\n\n**Location:** c/z.ts:1\n**Signature:** `(v: number): number`\n\n```typescript\n1\texport function num(v: number): number {{\n2\t  return v;\n3\t}}\n```\n"
+        )
     );
     let list = node_text(project.path(), json!({ "symbol": "num" }));
     assert_eq!(
         list,
-        "**3 definitions named \"num\"**\n\nRe-query with `includeCode: true` to get every body in one call — no need to pick one first.\n\n- `num` (function) — a/x.ts:1\n- `num` (function) — b/y.py:1\n- `num` (function) — c/z.ts:1"
+        format!(
+            "**3 definitions named \"num\"**\n\nRe-query with `includeCode: true` to get every body in one call — no need to pick one first.\n\n- `num` (function) — a/x.ts:1 · id: {x}\n- `num` (function) — b/y.py:1 · id: {y}\n- `num` (function) — c/z.ts:1 · id: {z}"
+        )
     );
+}
+
+/// The node id of the `kind` symbol `name` declared at `line` of `file`, by
+/// the formula every index computes it with.
+fn node_id(file: &str, kind: codegraph_core::types::NodeKind, name: &str, line: u32) -> String {
+    codegraph_core::node_id::generate_node_id(file, kind, name, line)
+}
+
+/// [`node_id`] of a function.
+fn function_id(file: &str, name: &str, line: u32) -> String {
+    node_id(file, codegraph_core::types::NodeKind::Function, name, line)
+}
+
+/// The answer texts of the hand-rolled server and of the rmcp handler to a
+/// call of `tool` with `arguments`, neither an error.
+fn both_texts(project: &Path, tool: &str, arguments: Value) -> [(&'static str, String); 2] {
+    both_responses(project, &tool_request(tool, arguments))
+        .map(|(server, response)| (server, answer_text(&response, server)))
+}
+
+/// Two TypeScript files that each define a function `run`, and a third that
+/// defines `only_here`, the one symbol of its name.
+fn index_two_runs_fixture() -> TestProject {
+    index_fixture(&[
+        (
+            "src/a.ts",
+            "export function run(): number {\n  return 1;\n}\n",
+        ),
+        (
+            "src/b.ts",
+            "export function run(): number {\n  return 2;\n}\n",
+        ),
+        (
+            "src/only.ts",
+            "export function only_here(): number {\n  return 3;\n}\n",
+        ),
+    ])
+}
+
+#[test]
+fn a_search_answer_names_the_node_id_of_each_same_named_function() {
+    let project = index_two_runs_fixture();
+    let a = function_id("src/a.ts", "run", 1);
+    let b = function_id("src/b.ts", "run", 1);
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_search",
+        json!({ "query": "run" }),
+    ) {
+        for (id, file) in [(&a, "src/a.ts"), (&b, "src/b.ts")] {
+            assert!(
+                text.contains(&format!("### run (function) · id: {id}\n{file}:1\n")),
+                "{server}: no id for the `run` of {file}:\n{text}"
+            );
+        }
+    }
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_search",
+        json!({ "query": "only_here" }),
+    ) {
+        assert!(
+            text.contains("### only_here (function)\nsrc/only.ts:1\n"),
+            "{server}: a name defined once names no id:\n{text}"
+        );
+        assert!(!text.contains(" · id: "), "{server}:\n{text}");
+    }
+}
+
+#[test]
+fn the_one_line_of_a_name_defined_twice_names_its_id() {
+    let project = index_two_runs_fixture();
+    let b = function_id("src/b.ts", "run", 1);
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_search",
+        json!({ "query": "run", "limit": 1 }),
+    ) {
+        let heading = text
+            .lines()
+            .find(|line| line.starts_with("### run (function)"))
+            .unwrap_or_else(|| panic!("{server}: no `run` line:\n{text}"));
+        let (_, id) = heading
+            .split_once(" · id: ")
+            .unwrap_or_else(|| panic!("{server}: the only `run` line names no id:\n{text}"));
+        assert!(
+            [function_id("src/a.ts", "run", 1), b.clone()].contains(&id.to_string()),
+            "{server}: {heading}"
+        );
+    }
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_node",
+        json!({ "symbol": "run", "file": "src/b.ts" }),
+    ) {
+        assert!(
+            text.starts_with(&format!(
+                "## run (function) · id: {b}\n\n**Location:** src/b.ts:1\n"
+            )),
+            "{server}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn a_name_shown_twice_in_one_answer_names_both_ids_though_defined_once() {
+    // `import run` makes an import node named `run`; the function is the
+    // name's only definition.
+    let project = index_fixture(&[
+        ("src/a.py", "def run():\n    return 1\n"),
+        (
+            "src/b.py",
+            "import run\n\n\ndef main():\n    return run.run()\n",
+        ),
+    ]);
+    let function = function_id("src/a.py", "run", 1);
+    let import = node_id(
+        "src/b.py",
+        codegraph_core::types::NodeKind::Import,
+        "run",
+        1,
+    );
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_search",
+        json!({ "query": "run" }),
+    ) {
+        assert!(
+            text.contains(&format!(
+                "### run (function) · id: {function}\nsrc/a.py:1\n"
+            )),
+            "{server}:\n{text}"
+        );
+        assert!(
+            text.contains(&format!("### run (import) · id: {import}\nsrc/b.py:1\n")),
+            "{server}:\n{text}"
+        );
+        assert_eq!(text.matches(" · id: ").count(), 2, "{server}:\n{text}");
+    }
+}
+
+/// A parameter node `run` beside `src/a.py`'s function, the kind of node a
+/// framework resolver may add.
+fn add_parameter_named_run(project: &Path) {
+    let paths = codegraph_core::IndexPaths::resolve(project, None).unwrap();
+    let _lease = codegraph_store::IndexLease::acquire_exclusive_existing(
+        &paths,
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+        || false,
+    )
+    .expect("hold the index lease");
+    let mut store = codegraph_store::Store::open(&paths.current_db()).expect("open the database");
+    store
+        .upsert_nodes(&[codegraph_core::types::Node {
+            id: node_id(
+                "src/c.py",
+                codegraph_core::types::NodeKind::Parameter,
+                "run",
+                1,
+            ),
+            kind: codegraph_core::types::NodeKind::Parameter,
+            name: "run".to_string(),
+            qualified_name: "go::run".to_string(),
+            file_path: "src/c.py".to_string(),
+            language: codegraph_core::types::Language::Python,
+            start_line: 1,
+            end_line: 1,
+            start_column: 7,
+            end_column: 10,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        }])
+        .expect("add the parameter node");
+    store.restore_default_pragmas().expect("checkpoint");
+}
+
+#[test]
+fn import_and_parameter_nodes_of_a_name_leave_its_one_function_without_an_id() {
+    let with_import = index_fixture(&[
+        ("src/a.py", "def run():\n    return 1\n"),
+        ("src/b.py", "import run\n"),
+    ]);
+    let with_parameter = index_fixture(&[
+        ("src/a.py", "def run():\n    return 1\n"),
+        ("src/c.py", "def go(run):\n    return run\n"),
+    ]);
+    add_parameter_named_run(with_parameter.path());
+    for (label, project) in [
+        ("an import", &with_import),
+        ("a parameter", &with_parameter),
+    ] {
+        for (server, text) in both_texts(
+            project.path(),
+            "codegraph_search",
+            json!({ "query": "run", "kind": "function" }),
+        ) {
+            assert!(
+                text.contains("### run (function)\nsrc/a.py:1\n"),
+                "{label}, {server}:\n{text}"
+            );
+            assert!(!text.contains(" · id: "), "{label}, {server}:\n{text}");
+        }
+        for (server, text) in both_texts(
+            project.path(),
+            "codegraph_node",
+            json!({ "symbol": "run", "file": "src/a.py" }),
+        ) {
+            assert!(
+                text.starts_with("## run (function)\n\n**Location:** src/a.py:1\n"),
+                "{label}, {server}:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_symbol_map_and_an_impact_answer_name_the_ids_of_same_named_methods() {
+    let project = index_fixture(&[(
+        "src/two.ts",
+        "export class First {\n  run(): number {\n    return 1;\n  }\n}\n\nexport class Second {\n  run(): number {\n    return 2;\n  }\n}\n",
+    )]);
+    let method = |line| {
+        node_id(
+            "src/two.ts",
+            codegraph_core::types::NodeKind::Method,
+            "run",
+            line,
+        )
+    };
+    let (first, second) = (method(2), method(8));
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_node",
+        json!({ "file": "src/two.ts", "symbolsOnly": true }),
+    ) {
+        for (id, line) in [(&first, 2), (&second, 8)] {
+            assert!(
+                text.lines().any(|l| l.starts_with("- `run` (method)")
+                    && l.ends_with(&format!(" — :{line} · id: {id}"))),
+                "{server}: no id for the `run` at line {line}:\n{text}"
+            );
+        }
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("- `First` (class)") && l.ends_with(" — :1")),
+            "{server}: `First` names no id:\n{text}"
+        );
+    }
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_impact",
+        json!({ "symbol": "run" }),
+    ) {
+        for (id, line) in [(&first, 2), (&second, 8)] {
+            assert!(
+                text.contains(&format!("run:{line} (id: {id})")),
+                "{server}: no id for the `run` at line {line}:\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_explore_answer_names_no_node_id() {
+    let project = index_two_runs_fixture();
+    for (server, text) in both_texts(
+        project.path(),
+        "codegraph_explore",
+        json!({ "query": "run" }),
+    ) {
+        assert!(text.contains("run"), "{server}:\n{text}");
+        assert!(!text.contains(" · id: "), "{server}:\n{text}");
+        assert!(!text.contains("(id: "), "{server}:\n{text}");
+    }
 }
 
 /// The result of one `codegraph_files` call on `project`.
