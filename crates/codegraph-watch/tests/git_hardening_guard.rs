@@ -5,8 +5,8 @@
 //! fsmonitor hook, an upload-pack program for a lazy fetch, a pager);
 //! `git_command` turns them off, keeps git from prompting and from writing
 //! optional locks, and closes its stdin. A `Command::new(` in code (not in a
-//! comment or a string) whose line names `"git"` or `git_program` anywhere
-//! else bypasses that, so this test reads the source, as
+//! comment or a string) whose line names `"git"` or `git_program` outside a
+//! comment bypasses that, so this test reads the source, as
 //! `console_window_guard.rs` does: each such line must lie in
 //! `git_command` in `codegraph-watch/src/git.rs`, or carry a
 //! `git-hardening-guard:` comment within the two lines above it saying why.
@@ -53,9 +53,22 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// literals blanked to spaces, line breaks kept, so braces, brackets and
 /// semicolons count only where they are code.
 fn code_only(source: &str) -> String {
+    masked(source, false)
+}
+
+/// `source` with only its comments blanked to spaces, line breaks kept: the
+/// code and its literals, where a `"git"` is.
+fn without_comments(source: &str) -> String {
+    masked(source, true)
+}
+
+/// `source` with comments blanked, and string and character literals too
+/// unless `keep_literals`.
+fn masked(source: &str, keep_literals: bool) -> String {
     let chars = source.chars().collect::<Vec<_>>();
     let mut out = String::with_capacity(source.len());
     let blank = |c: char| if c == '\n' { '\n' } else { ' ' };
+    let literal = |c: char| if keep_literals { c } else { blank(c) };
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -97,35 +110,35 @@ fn code_only(source: &str) -> String {
                 i += 1;
                 continue;
             }
-            for _ in i..=j {
-                out.push(' ');
+            for &c in &chars[i..=j] {
+                out.push(literal(c));
             }
             i = j + 1;
             while i < chars.len() {
                 if chars[i] == '"' && (1..=hashes).all(|k| chars.get(i + k) == Some(&'#')) {
-                    for _ in 0..=hashes {
-                        out.push(' ');
+                    for &c in &chars[i..=i + hashes] {
+                        out.push(literal(c));
                     }
                     i += hashes + 1;
                     break;
                 }
-                out.push(blank(chars[i]));
+                out.push(literal(chars[i]));
                 i += 1;
             }
         } else if c == '"' {
-            out.push(' ');
+            out.push(literal(c));
             i += 1;
             while i < chars.len() && chars[i] != '"' {
                 if chars[i] == '\\' {
-                    out.push(' ');
+                    out.push(literal('\\'));
                     i += 1;
                 }
                 if i < chars.len() {
-                    out.push(blank(chars[i]));
+                    out.push(literal(chars[i]));
                     i += 1;
                 }
             }
-            out.push(' ');
+            out.push(literal('"'));
             i += 1;
         } else if c == '\'' {
             // A character literal (`'x'`, `'\n'`, `'\u{1f}'`), not a lifetime.
@@ -138,8 +151,8 @@ fn code_only(source: &str) -> String {
             };
             match end {
                 Some(end) => {
-                    for _ in i..=end {
-                        out.push(' ');
+                    for &c in &chars[i..=end] {
+                        out.push(literal(c));
                     }
                     i = end + 1;
                 }
@@ -317,6 +330,8 @@ fn builder_lines(code: &[&str]) -> Option<(usize, usize)> {
 fn unhardened_spawns(source: &str, label: &str) -> (Vec<String>, usize) {
     let masked = code_only(source);
     let code = masked.lines().collect::<Vec<_>>();
+    let uncommented = without_comments(source);
+    let named = uncommented.lines().collect::<Vec<_>>();
     let lines = source.lines().collect::<Vec<_>>();
     let skipped = test_items(&code);
     let builder = (label.replace('\\', "/") == BUILDER_FILE)
@@ -324,14 +339,18 @@ fn unhardened_spawns(source: &str, label: &str) -> (Vec<String>, usize) {
         .flatten();
     let mut unhardened = Vec::new();
     let mut seen = 0;
-    for (index, line) in lines.iter().enumerate() {
+    for index in 0..lines.len() {
         // The start must be code, with comments and literals blanked; the
-        // names are read from the line as written, since `"git"` is itself a
-        // literal. Nothing is cut at a `//`, which may sit in a string.
+        // names must be code or a literal, with only comments blanked, since
+        // `"git"` is itself a literal. Nothing is cut at a `//`, which may sit
+        // in a string.
         let starts = code
             .get(index)
             .is_some_and(|code| code.contains("Command::new("));
-        if !(starts && (line.contains("\"git\"") || line.contains("git_program"))) {
+        let names = named
+            .get(index)
+            .is_some_and(|line| line.contains("\"git\"") || line.contains("git_program"));
+        if !(starts && names) {
             continue;
         }
         if skipped
