@@ -312,10 +312,11 @@ impl SymbolMarks {
     }
 
     /// ` · id: <id>` when `node`'s line names its id, else nothing: what a
-    /// symbol map's line ends with.
+    /// symbol map's line ends with. A file node's id holds its stored path,
+    /// so the id is escaped as text output escapes a path ([`escape_name`]).
     fn id_tail(&self, node: &Node) -> String {
         self.id_of(node)
-            .map(|id| format!(" · id: {id}"))
+            .map(|id| format!(" · id: {}", escape_name(id)))
             .unwrap_or_default()
     }
 
@@ -330,10 +331,11 @@ impl SymbolMarks {
         tail
     }
 
-    /// ` (id: <id>)` when `node`'s impact entry names its id, else nothing.
+    /// ` (id: <id>)` when `node`'s impact entry names its id, else nothing,
+    /// the id escaped as [`Self::id_tail`] escapes it.
     fn impact_tail(&self, node: &Node) -> String {
         self.id_of(node)
-            .map(|id| format!(" (id: {id})"))
+            .map(|id| format!(" (id: {})", escape_name(id)))
             .unwrap_or_default()
     }
 }
@@ -13864,6 +13866,25 @@ mod tests {
         assert_eq!(
             viewer_link("http://x/", &reserved),
             "http://x/#/s/x%3Aa-_.!~*'()%23%3F%26%3D%2B%2C%3B%40%24%25?hl=3"
+        );
+    }
+
+    #[test]
+    fn node_ids_write_an_id_holding_a_stored_path_escaped() {
+        let mut file = node("Button.vue", "src/x\ny/Button.vue", 0, 0, NodeKind::File);
+        file.id = "file:src/x\ny/Button.vue".to_string();
+        let marks = SymbolMarks {
+            ids: NodeIds::All,
+            ambiguous: HashSet::new(),
+            viewer_base: Some("http://x/"),
+        };
+        assert_eq!(
+            marks.linked_tail(&file),
+            " · id: file:src/x\\u{000A}y/Button.vue · view: http://x/#/s/file%3Asrc/x%0Ay/Button.vue"
+        );
+        assert_eq!(
+            marks.impact_tail(&file),
+            " (id: file:src/x\\u{000A}y/Button.vue)"
         );
     }
 
