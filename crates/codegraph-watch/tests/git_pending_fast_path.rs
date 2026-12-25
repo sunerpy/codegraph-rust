@@ -36,28 +36,44 @@ const GIT_ENV: &[&str] = &[
 /// them being unset, run one at a time.
 static HOOKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// An empty `XDG_CONFIG_HOME`: no global git attributes or config leak in.
-fn isolated_config_home() -> PathBuf {
-    std::env::temp_dir().join(format!("cg_git_pending_xdg_{}", std::process::id()))
+/// What a test holds while it runs: [`HOOKS`], and an empty
+/// `XDG_CONFIG_HOME` of its own, so no global git attributes or config leak
+/// in. The folder is removed when the test ends, before the lock is released.
+struct Isolated {
+    home: PathBuf,
+    _hooks: std::sync::MutexGuard<'static, ()>,
 }
 
-fn hooks_guard() -> std::sync::MutexGuard<'static, ()> {
-    static ISOLATE: std::sync::Once = std::sync::Once::new();
-    let guard = HOOKS
+impl Drop for Isolated {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.home);
+    }
+}
+
+fn hooks_guard() -> Isolated {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let hooks = HOOKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ISOLATE.call_once(|| {
-        let home = isolated_config_home();
-        fs::create_dir_all(&home).unwrap();
-        // SAFETY: every test here holds `HOOKS`, so none runs alongside.
-        unsafe {
-            // A system attributes file (Git for Windows ships one) or a global
-            // one would make every case decline; the decline tests add their own.
-            std::env::set_var("GIT_ATTR_NOSYSTEM", "1");
-            std::env::set_var("XDG_CONFIG_HOME", &home);
-        }
-    });
-    guard
+    let home = std::env::temp_dir().join(format!(
+        "cg_git_pending_xdg_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    // Owned before anything can fail, so a failure still removes it.
+    let isolated = Isolated {
+        home,
+        _hooks: hooks,
+    };
+    fs::create_dir_all(&isolated.home).unwrap();
+    // SAFETY: every test here holds `HOOKS`, so none runs alongside.
+    unsafe {
+        // A system attributes file (Git for Windows ships one) or a global
+        // one would make every case decline; the decline tests add their own.
+        std::env::set_var("GIT_ATTR_NOSYSTEM", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &isolated.home);
+    }
+    isolated
 }
 
 fn codegraph_dir() -> Option<String> {
@@ -986,12 +1002,12 @@ fn gitattributes_and_case_insensitive_names_decline() {
 /// resolves it) converts content as much as a `.gitattributes` does.
 #[test]
 fn a_global_attributes_file_declines() {
-    let _hooks = hooks_guard();
+    let isolated = hooks_guard();
     let Some(repo) = indexed("global-attributes") else {
         return;
     };
     assert!(repo.assert_fast("no attributes anywhere").is_empty());
-    let attributes = isolated_config_home().join("git").join("attributes");
+    let attributes = isolated.home.join("git").join("attributes");
     fs::create_dir_all(attributes.parent().unwrap()).unwrap();
     fs::write(&attributes, "* text=auto\n").unwrap();
     let declined = repo.pending().1;
@@ -1004,11 +1020,11 @@ fn a_global_attributes_file_declines() {
 /// `true` in its system config).
 #[test]
 fn an_overridden_conversion_setting_keeps_the_fast_path() {
-    let _hooks = hooks_guard();
+    let isolated = hooks_guard();
     let Some(repo) = indexed("overridden") else {
         return;
     };
-    let global = isolated_config_home().join("gitconfig-autocrlf");
+    let global = isolated.home.join("gitconfig-autocrlf");
     fs::write(&global, "[core]\n\tautocrlf = true\n\tignorecase = true\n").unwrap();
     let previous = std::env::var_os("GIT_CONFIG_GLOBAL");
     // SAFETY: tests in this binary are serialized by `hooks_guard`.
