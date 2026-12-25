@@ -403,7 +403,9 @@ pub(crate) struct NodeScans {
     counts: RefCell<NodeScanCounts>,
 }
 
-/// How often a Store ran each scan `NodeScans` keeps (test builds only).
+/// How often a Store ran each scan `NodeScans` keeps, and each statement of
+/// [`Store::names_of_several_nodes`], whose answers it does not keep (test
+/// builds only).
 #[cfg(any(test, feature = "test-hooks"))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeScanCounts {
@@ -412,6 +414,8 @@ pub struct NodeScanCounts {
     pub infix: BTreeMap<(String, i64), usize>,
     /// [`Store::distinct_non_file_node_names`] reads.
     pub distinct_names: usize,
+    /// [`Store::names_of_several_nodes`] statements, one per chunk of names.
+    pub several_nodes_statements: usize,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -427,6 +431,10 @@ impl NodeScans {
 
     fn count_distinct_names(&self) {
         self.counts.borrow_mut().distinct_names += 1;
+    }
+
+    fn count_several_nodes_statement(&self) {
+        self.counts.borrow_mut().several_nodes_statements += 1;
     }
 }
 
@@ -447,6 +455,24 @@ const METHODS_BY_FIRST_KEYWORD_SQL: &str = "SELECT n.* FROM json_each(?1) AS k \
      UNION ALL SELECT n.* FROM json_each(?1) AS k \
      CROSS JOIN nodes AS n ON n.name >= k.value || ':' AND n.name < k.value || ';' \
      WHERE +n.kind = 'method' AND +n.language = ?2";
+
+/// [`Store::names_of_several_nodes`]'s statement for `names` names, then
+/// `uncounted` kinds: each name's rows of `idx_nodes_name`, whose kind it
+/// tests unindexed (`+`), so the planner never walks the kind index instead,
+/// then the names more than one row is left of.
+fn names_of_several_nodes_sql(names: usize, uncounted: usize) -> String {
+    let slots = |count: usize| {
+        std::iter::repeat_n("?", count)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "SELECT name FROM nodes WHERE name IN ({}) AND +kind NOT IN ({}) \
+         GROUP BY name HAVING count(*) > 1",
+        slots(names),
+        slots(uncounted)
+    )
+}
 
 /// One reference of a [`LaneReferences`] family.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -981,6 +1007,37 @@ impl Store {
     /// Ports `getNodesByName` from `upstream db/queries.ts:730-739`.
     pub fn nodes_by_name(&self, name: &str) -> rusqlite::Result<Vec<Node>> {
         query_nodes(&self.conn, "SELECT * FROM nodes WHERE name = ?", [name])
+    }
+
+    /// The names among `names` that more than one node carries, the nodes
+    /// of an `uncounted` kind aside. A name compares as in
+    /// [`Self::nodes_by_name`], byte for byte. One statement per chunk of
+    /// names under SQLite's parameter limit, which seeks each name in
+    /// `idx_nodes_name` and reads only the rows' kinds
+    /// ([`names_of_several_nodes_sql`]); no answer is kept.
+    pub fn names_of_several_nodes(
+        &self,
+        names: &[&str],
+        uncounted: &[NodeKind],
+    ) -> rusqlite::Result<HashSet<String>> {
+        let mut out = HashSet::new();
+        let mut unique = names.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let kinds: Vec<&str> = uncounted.iter().map(|kind| kind.as_str()).collect();
+        for chunk in unique.chunks(SQLITE_PARAM_CHUNK_SIZE - kinds.len()) {
+            #[cfg(any(test, feature = "test-hooks"))]
+            self.node_scans.count_several_nodes_statement();
+            let mut params: Vec<&dyn ToSql> = chunk.iter().map(|name| name as &dyn ToSql).collect();
+            params.extend(kinds.iter().map(|kind| kind as &dyn ToSql));
+            let mut stmt = self
+                .conn
+                .prepare(&names_of_several_nodes_sql(chunk.len(), kinds.len()))?;
+            for name in stmt.query_map(params.as_slice(), |row| row.get::<_, String>(0))? {
+                out.insert(name?);
+            }
+        }
+        Ok(out)
     }
 
     /// Ports `getNodesByLowerName` from `upstream db/queries.ts:754-765`.
@@ -1557,8 +1614,8 @@ impl Store {
         Ok(names)
     }
 
-    /// How often this Store ran each scan `NodeScans` keeps (test builds
-    /// only).
+    /// How often this Store ran each scan `NodeScans` keeps, and each
+    /// statement of [`Self::names_of_several_nodes`] (test builds only).
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn node_scan_counts(&self) -> NodeScanCounts {
         self.node_scans.counts.borrow().clone()
@@ -9968,6 +10025,120 @@ mod tests {
                 "{sql}: {steps:?}"
             );
         }
+    }
+
+    /// The names of several nodes: a name two counted nodes carry, of any
+    /// kinds; not a name one counted node carries beside uncounted ones,
+    /// nor another case of it, nor a name no node carries; uncounted nodes
+    /// count when no kind is left out. Each chunk of names under the
+    /// parameter limit is one statement, and no names is none.
+    #[test]
+    fn names_of_several_nodes_count_each_name_in_one_statement_per_chunk() {
+        let mut store = store("several-nodes");
+        let of = |id: &str, name: &str, kind: NodeKind| Node {
+            kind,
+            ..node(id, name, "src/a.rs")
+        };
+        let mut nodes = vec![
+            of("function:run-a", "run", NodeKind::Function),
+            of("method:run-b", "run", NodeKind::Method),
+            of("function:main", "main", NodeKind::Function),
+            of("import:main", "main", NodeKind::Import),
+            of("parameter:main", "main", NodeKind::Parameter),
+            of("file:main", "main", NodeKind::File),
+            of("function:Main", "Main", NodeKind::Function),
+            of("import:only-a", "only_imported", NodeKind::Import),
+            of("import:only-b", "only_imported", NodeKind::Import),
+        ];
+        // 1,200 more names, every other one carried twice.
+        for i in 0..1_200 {
+            nodes.push(of(
+                &format!("function:n{i}"),
+                &format!("n{i}"),
+                NodeKind::Function,
+            ));
+            if i % 2 == 0 {
+                nodes.push(of(
+                    &format!("function:m{i}"),
+                    &format!("n{i}"),
+                    NodeKind::Function,
+                ));
+            }
+        }
+        store.upsert_nodes(&nodes).unwrap();
+        let uncounted = [NodeKind::File, NodeKind::Import, NodeKind::Parameter];
+        let several = |names: &[&str], uncounted: &[NodeKind]| {
+            let mut names = store
+                .names_of_several_nodes(names, uncounted)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            names
+        };
+        let statements = || store.node_scan_counts().several_nodes_statements;
+
+        let asked = ["run", "main", "Main", "only_imported", "absent", "run"];
+        assert_eq!(several(&asked, &uncounted), ["run"]);
+        assert_eq!(statements(), 1);
+        assert_eq!(
+            several(&asked, &[]),
+            ["main", "only_imported", "run"],
+            "with no kind left out, every node counts"
+        );
+        assert_eq!(statements(), 2);
+        assert!(several(&[], &uncounted).is_empty());
+        assert_eq!(statements(), 2, "no names, no statement");
+
+        let names = (0..1_200).map(|i| format!("n{i}")).collect::<Vec<_>>();
+        let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut twice = (0..1_200)
+            .step_by(2)
+            .map(|i| format!("n{i}"))
+            .collect::<Vec<_>>();
+        twice.sort_unstable();
+        assert_eq!(several(&names, &uncounted), twice);
+        assert_eq!(
+            statements(),
+            2 + 1_200_usize.div_ceil(SQLITE_PARAM_CHUNK_SIZE - uncounted.len()),
+            "one statement per chunk"
+        );
+    }
+
+    /// The names-of-several-nodes statement seeks `idx_nodes_name` for each
+    /// name and tests the kind on its rows. Left to itself the planner, which
+    /// has no row statistics, may walk the kind index instead, every node of
+    /// a counted kind for each chunk.
+    #[test]
+    fn names_of_several_nodes_seek_the_name_index() {
+        let store = store("several-nodes-plan");
+        let sql = names_of_several_nodes_sql(2, 3);
+        let mut stmt = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let steps = stmt
+            .query_map(
+                params!["run", "main", "file", "import", "parameter"],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        let on_nodes: Vec<&str> = steps
+            .iter()
+            .map(String::as_str)
+            .filter(|step| step.starts_with("SEARCH nodes") || step.starts_with("SCAN nodes"))
+            .collect();
+        assert_eq!(
+            on_nodes,
+            ["SEARCH nodes USING INDEX idx_nodes_name (name=?)"],
+            "{steps:?}"
+        );
+        assert!(
+            !steps.iter().any(|step| step.contains("idx_nodes_kind")),
+            "{steps:?}"
+        );
     }
 
     /// W7-24 cost (OD-B73): the span rows of the nodes of some kinds in some
