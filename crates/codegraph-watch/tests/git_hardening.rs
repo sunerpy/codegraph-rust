@@ -45,35 +45,51 @@ const GIT_ENV: &[&str] = &[
 /// them, or that depend on them being unset, run one at a time.
 static HOOKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// An empty `XDG_CONFIG_HOME` and global config file: no global git
-/// attributes or configuration leak in.
-fn isolated_config_home() -> PathBuf {
-    std::env::temp_dir().join(format!("cg_git_hardening_xdg_{}", std::process::id()))
+/// What a test holds while it runs: [`HOOKS`], and an empty
+/// `XDG_CONFIG_HOME` and global config file of its own, so no global git
+/// attributes or configuration leak in. The folder is removed when the test
+/// ends, before the lock is released.
+struct Isolated {
+    home: PathBuf,
+    _hooks: std::sync::MutexGuard<'static, ()>,
 }
 
-fn hooks_guard() -> std::sync::MutexGuard<'static, ()> {
-    static ISOLATE: std::sync::Once = std::sync::Once::new();
-    let guard = HOOKS
+impl Drop for Isolated {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.home);
+    }
+}
+
+fn hooks_guard() -> Isolated {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let hooks = HOOKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ISOLATE.call_once(|| {
-        let home = isolated_config_home();
-        fs::create_dir_all(&home).unwrap();
-        let global = home.join("gitconfig");
-        fs::write(&global, "").unwrap();
-        // SAFETY: every test here holds `HOOKS`, so none runs alongside.
-        unsafe {
-            // A system attributes file (Git for Windows ships one) or a global
-            // one would make every case decline before git runs at all.
-            std::env::set_var("GIT_ATTR_NOSYSTEM", "1");
-            std::env::set_var("XDG_CONFIG_HOME", &home);
-            // No configuration from the machine: only the repository's own
-            // names a program, for the test's git and CodeGraph's alike.
-            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
-            std::env::set_var("GIT_CONFIG_GLOBAL", &global);
-        }
-    });
-    guard
+    let home = std::env::temp_dir().join(format!(
+        "cg_git_hardening_xdg_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    // Owned before anything can fail, so a failure still removes it.
+    let isolated = Isolated {
+        home,
+        _hooks: hooks,
+    };
+    fs::create_dir_all(&isolated.home).unwrap();
+    let global = isolated.home.join("gitconfig");
+    fs::write(&global, "").unwrap();
+    // SAFETY: every test here holds `HOOKS`, so none runs alongside.
+    unsafe {
+        // A system attributes file (Git for Windows ships one) or a global
+        // one would make every case decline before git runs at all.
+        std::env::set_var("GIT_ATTR_NOSYSTEM", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &isolated.home);
+        // No configuration from the machine: only the repository's own
+        // names a program, for the test's git and CodeGraph's alike.
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+    }
+    isolated
 }
 
 /// Skip a case this git cannot run, saying why on stderr. CI runs a current
