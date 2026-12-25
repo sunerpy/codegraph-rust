@@ -82,6 +82,12 @@ recorded paths, by the same rules: what changed between the recorded commit and
 whenever git might not see a change:
 
 - there is no record, the commit no longer exists, or the repository has no commit;
+- the work tree and prefix git reports are not the project's own folder, compared
+  by device and inode (volume serial number and file id on Windows), so a link to
+  the folder still counts as it: a folder whose name holds a line break splits
+  the paths `git rev-parse` prints one per line, and `core.worktree` can name
+  another folder. A full `index` or `sync` there neither runs `git status` nor
+  leaves a record;
 - the scope changed: config, root `.gitignore`, `.git/info/exclude`, extension
   overrides, index root, or binary version;
 - the index was built through symlinks, or the repository has submodules. A
