@@ -108,6 +108,18 @@
   `45a29b46` (#459), `4eb8c2a5` (#463) and `80f6b505` (#464), and the
   Rust-side changes #453 and #456. The extraction version stays 24 and the
   schema 10. See the 2026-12-21 release entry below.
+- **Shipped in codegraph-rs `v0.59.0`, 2026-12-25:** the 2026-12-24 and
+  2026-12-25 entries below the 2026-12-25 release entry, none of them an
+  upstream port: the viewer served to other machines behind a token (#470),
+  git starting no program the indexed repository configures (#471) and the
+  full scan when git reports a work tree other than the project's folder
+  (#477), a server started with `--path` refusing a `projectPath` that names
+  another project (#475, a breaking change), every MCP answer held to 45,000
+  bytes with its notices (#476), node ids for same-named symbols and links to
+  the viewer (#478), and the viewer shipped without `CODEGRAPH_UI` (#473). It
+  also ships #474, the `zuno` install target writing the `config.toml` Zuno
+  reads, which has no entry here. The extraction version stays 24 and the
+  schema 10. See the 2026-12-25 release entry below.
 - **Project containment (hard invariant 5 of [`AGENTS.md`](../../AGENTS.md)):**
   since `v0.57.0` (#393), the JavaScript control-input digests probe no
   path their readers refuse, the walks that name the path-alias config folders
@@ -301,6 +313,41 @@
     packages from a mirror registry and `npm ci` reports four vulnerabilities
     for it (two moderate, two high), both supply-chain questions for the
     owner; and the known flaky tests, which pass when run alone (OD-C124);
+  - in the `v0.59.0` changes, findings of their pull-request reviews
+    (OD-C163). A session started with `--path` on a folder with no index,
+    when the automatic initialization a call waits for sees the client's
+    roots and adopts one of them, answers
+    that call with the unindexed-folder wording above the note that it adopted
+    the root and builds no index. The call is still refused and no other
+    project is opened; later calls get the usual refusal; and no test covers
+    the case, which needs a roots exchange during the build wait (Q2-R2-1).
+    The hand-rolled server, which serves a session started in a folder where
+    no index may be built, such as the home folder, links only the default
+    project's symbols to the viewer, as a probe shows, but no test covers that
+    check, so removing it fails no test (Q6-R1-1). `CODEGRAPH_UI_BASE_URL` is
+    refused with a control character, as
+    [`mcp.md`](../mcp.md#node-ids-and-viewer-links) says, but accepted with a
+    Unicode format character such as U+202E (right-to-left override) or
+    U+200B (zero-width space); the operator who starts the server sets the
+    value, not a client (Q6-R1-2). And `impact` of a name with several
+    definitions keeps every definition's walk in memory until it writes the
+    answer; only a constructed input makes that large, a real repository's
+    peak memory differs by less than 1 MiB, and OD-C140 leaves a finding shown
+    only on constructed input for the next round (Q6-R1-3);
+  - in the tests, also by OD-C163: the `skill_install` tests' fixture leaves
+    `CLAUDE_CONFIG_DIR` and `CODEX_HOME` as the caller set them, so a
+    developer who exports either has the tests write into that real
+    configuration, as before `v0.59.0` (Q7-R2-1); the macOS installer test
+    `cursor_local_injects_path_arg` of the macOS item above still fails there,
+    on the base as on the head of both platform runs the 2026-12-25 release
+    entry records; and two load flakes that pass when run alone:
+    `rmcp_pinned_path::a_session_proxied_to_the_shared_daemon_answers_only_for_its_project`,
+    whose second session can find the shared daemon's pid record before its
+    socket and then falls back to direct mode, so the test needs to wait for
+    the socket, and `c_late_cli`'s
+    `live_sync_stream::a_log_written_at_the_root_does_not_postpone_the_sync_of_an_edit`,
+    where under heavy load a sync was logged after the edit but the index
+    still held the old `src/app.ts` when the session ended;
   - Django's ORM dispatch (`_iterable_class`), which waits for a sync lane that
     reads it (KNOWN_DIFFS.md, W7-19b).
 - **Upstream repository:** <https://github.com/colbymchenry/codegraph>.
@@ -344,11 +391,16 @@
   fix, not an upstream port, and changes no graph or JSON output. See the dated
   entries below, including the `v0.53.3` release record.
 - **UI family, phase 1 (browser viewer):** started after the owner selected the
-  Penpot direction D design on 2026-10-02. The viewer — the `codegraph-ui`
-  server over upstream `v1.6.1`'s `ui/` frontend, behind `CODEGRAPH_UI=1` as
-  upstream gates it — is ported, restyled to direction D with a light theme,
-  and shipped in `v0.53.0`; see the 2026-10-02 and 2026-10-03 viewer entries
-  below. The
+  Penpot direction D design on 2026-10-02. The viewer, the `codegraph-ui`
+  server over upstream `v1.6.1`'s `ui/` frontend, is ported, restyled to
+  direction D with a light theme, and shipped in `v0.53.0` behind
+  `CODEGRAPH_UI=1`, as upstream gates it; see the 2026-10-02 and 2026-10-03
+  viewer entries below. codegraph-rs `v0.59.0` ships the viewer without that
+  gate (#473), a KEEP-RUST divergence (OD-C162): `codegraph ui` runs and
+  `--help` lists it whatever `CODEGRAPH_UI` holds. Upstream still gates its
+  viewer: `src/bin/viewer-gate.ts` on its `main` at `e0a0db7b` (read
+  2026-12-25) refuses the command unless `CODEGRAPH_UI=1` is set, unchanged
+  since `2c4d4eb9` (#2089); see the 2026-12-24 viewer-gate entry below. The
   graph-semantic families F1–F12 that shipped beside it (framework navigation
   edges and routers, the synthesis layer and its schema, cross-tier channels,
   server route naming, the explore Flow, the React Native bridge) were deferred
@@ -487,6 +539,84 @@ below remain immutable historical evidence.
 > that records colby parity — do not infer it from `Cargo.toml`.
 
 ## Sync log
+
+### 2026-12-25 — `v0.59.0` RELEASED: the 2026-12-24 and 2026-12-25 changes shipped
+
+Release-please PR [#472](https://github.com/sunerpy/codegraph-rust/pull/472)
+merged as `34be5a30aa13b83013288be596ba1e9b98c25ec7` at 2026-12-25T12:51:43Z
+UTC, and tag `v0.59.0` was cut at that exact commit.
+
+- The merge has the tree of the PR's head `1d33a9ba`, `5268ae55…`.
+- Release-please built its release commit `1d33a9ba` on `e942c6ab` (#473),
+  the last change before the release, and it changes only the five release
+  files (`Cargo.toml`, `Cargo.lock`, `.release-please-manifest.json`,
+  `.github/scaffold.json` and the changelog). The head's CI run
+  [`51758250783`](https://github.com/sunerpy/codegraph-rust/actions/runs/51758250783)
+  waited for the owner to approve it, as a run for a bot's push does, and its
+  second attempt passed the required `CI Success`; its Coverage job, which is
+  informational, failed when the runner ran out of disk space. The PR was
+  approved for the code owner (OD-C165) and squash-merged at its head after
+  the Codex goal gate over the eight changes passed in its second round.
+- Since `v0.58.0` the range holds the features #470, #473 and #478, the fixes
+  #471, #474, #476 and #477, the breaking fix #475 and the release record
+  #467, each merged as one squash commit. #475 is the changelog's breaking
+  change: a server started with `--path` answers a `projectPath` only when it
+  names that session's project, and a call naming another project gets an
+  `isError` result ([`mcp.md`](../mcp.md#a-server-started-with---path)).
+- What the entries between this one and the 2026-12-21 entries below record
+  as on the branch and unreleased shipped here. None is an upstream port. The
+  extraction version stays 24 and the schema 10, and nothing under
+  `reference/` changed since `v0.58.0`.
+
+Release workflow run
+[`51787930632`](https://github.com/sunerpy/codegraph-rust/actions/runs/51787930632)
+passed all twelve jobs on its first attempt.
+
+- The push of the release commit triggered it. Its CI gate passed over main CI
+  run
+  [`51787930718`](https://github.com/sunerpy/codegraph-rust/actions/runs/51787930718),
+  whose required `CI Success` passed; its Coverage job, which is
+  informational, failed when the runner ran out of disk space.
+- The release was published at 2026-12-25T13:28:08Z UTC.
+- The official `codegraph-0.59.0-x86_64-unknown-linux-musl.tar.gz` digest is
+  `d2e227902f37fe8ac712e32553b71f679efd35b7b53ef17672f524b2ecfab57a`. Its
+  `codegraph` binary hashes to
+  `366a462b98907679acb1490129526d56574aec1d8c5e551bef084c51c25381e1`, and the
+  release's `SHA256SUMS` to
+  `b0ed6d2159819f3d718af5762782c25bdb9866f211b77abc18fe48d5588c095e`.
+
+Checks of the downloaded release:
+
+- **Artifacts.** The release is not a draft or a prerelease, and its assets
+  are the six archives and `SHA256SUMS`. `SHA256SUMS` and `gh attestation
+  verify` passed for all six archives; each archive has one attestation, SLSA
+  provenance v1 signed by `release.yml` on `main`, which names attempt 1 of
+  run `51787930632` and the tag commit. The binary reports `codegraph 0.59.0`,
+  and its `.comment` section names rustc 1.98.0.
+- **The viewer without its gate (#473).** With `CODEGRAPH_UI` unset, the
+  binary's `ui --help` exits 0 and its `--help` lists `ui`.
+- **Not run.** No black-box script like the `v0.58.0` one checked the
+  downloaded binary's upgrade path or each change. The changes' own tests ran
+  in CI and in the two platform runs below.
+
+CI's macOS job runs only the symlink, event-loss, daemon and script-fixture
+tests, so two platform runs on GitHub's runners compared a head with
+`7d5423ef` (main before the first of these changes):
+
+- `perf/qf-pin-mac-1`, run
+  [`51708186587`](https://github.com/sunerpy/codegraph-rust/actions/runs/51708186587),
+  on main at `2aceb68a` (#470, #471, #475 and #474), on `macos-15`: no new
+  failure. The one failure, the installer test `cursor_local_injects_path_arg`,
+  fails on the base too.
+- `perf/qf-final-1`, run
+  [`51763122975`](https://github.com/sunerpy/codegraph-rust/actions/runs/51763122975),
+  on `e942c6ab` with the tests of all eight changes, on `macos-15` and
+  `windows-2025`: no new failure. On Windows neither side failed a test. On
+  macOS both sides failed `cursor_local_injects_path_arg`, and the base alone
+  failed the known watcher flake
+  `a_file_arriving_under_a_slashed_ignore_dirs_entry_syncs_live`, in the base
+  watch job that got a macOS runner only in attempt 7.
+- Both branches were deleted after their runs.
 
 ### 2026-12-24 — The viewer shipped without upstream's gate, a KEEP-RUST divergence: `codegraph ui` runs without `CODEGRAPH_UI=1`
 
