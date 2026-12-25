@@ -1,6 +1,11 @@
 SHELL := /bin/sh
 .DEFAULT_GOAL := help
 
+# The MCP servers read these, and the tests expect their defaults: a value
+# exported for one's own MCP sessions stays out of every recipe, so make check,
+# make pre-ci and the pre-push hook run as without it (CONTRIBUTING.md).
+unexport CODEGRAPH_MCP_MAX_OUTPUT_BYTES CODEGRAPH_MCP_NODE_IDS CODEGRAPH_UI_BASE_URL
+
 PROJECT_NAME := codegraph-rs
 BINARY_NAME := codegraph
 CLI_CRATE := codegraph-rs
