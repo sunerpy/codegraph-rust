@@ -97,6 +97,11 @@ const CLI_ANSWER_BYTES: usize = 50_000;
 /// middle.
 pub const DEFAULT_MCP_ANSWER_BYTES: usize = 45_000;
 
+/// Bytes a file read paged by bytes leaves of its answer cap for the notices
+/// put in front of an answer once it is rendered (staleness, sync and
+/// worktree), so they do not push its page hint past the cap.
+const FILE_PAGE_BANNER_ROOM: usize = 2_048;
+
 /// What a cut answer ends with ([`truncate_to`]).
 const TRUNCATION_NOTE: &str = "\n\n... (output truncated)";
 
@@ -209,7 +214,7 @@ pub struct AnswerOptions {
     /// answer's always did.
     pub note_inside_cap: bool,
     /// Whether a file read also stops at the last whole line that fits the
-    /// cap, besides its 2,000-line page.
+    /// cap, less [`FILE_PAGE_BANNER_ROOM`], besides its 2,000-line page.
     pub page_files_by_bytes: bool,
 }
 
@@ -1722,7 +1727,26 @@ impl CodeGraphEngine {
             .unwrap_or(FILE_MODE_MAX_LINES)
             .min(FILE_MODE_MAX_LINES);
         let start_idx = offset - 1;
-        let end_idx = (start_idx + cap).min(total);
+        let line_end = (start_idx + cap).min(total);
+        let header = format!(
+            "**{shown}**{test_label} — {total} lines, {} symbol{} · {dep_summary}",
+            nodes.len(),
+            plural(nodes.len())
+        );
+        // Over MCP the page also stops at the last whole line that fits the
+        // answer cap; a first line that does not fit alone is named instead.
+        let end_idx = if self.answer.page_files_by_bytes {
+            self.file_page_end(&header, &file_lines, start_idx, line_end)
+        } else {
+            line_end
+        };
+        if end_idx == start_idx && line_end > start_idx {
+            return Ok(ToolResult::text(format!(
+                "{header}\n\n(line {offset} alone is {} bytes, more than fits this server's {}-byte answer limit — read {shown} directly, or ask codegraph_node for one symbol in it)",
+                file_lines[start_idx].len(),
+                self.answer.cap
+            )));
+        }
         let slice = &file_lines[start_idx..end_idx];
         let numbered = number_source_lines_at(slice, offset);
         let complete = start_idx == 0 && end_idx == total;
@@ -1730,20 +1754,47 @@ impl CodeGraphEngine {
             self.mark_source_cited(&file_path);
         }
 
-        let header = format!(
-            "**{shown}**{test_label} — {total} lines, {} symbol{} · {dep_summary}",
-            nodes.len(),
-            plural(nodes.len())
-        );
         let mut out = vec![header, String::new(), numbered];
         if !complete {
             out.push(String::new());
-            out.push(format!(
-                "(lines {offset}–{} of {total} — pass `offset`/`limit` for another range, or `codegraph_node <symbol>` for one symbol in full)",
-                end_idx
-            ));
+            out.push(file_page_hint(offset, end_idx, total));
         }
         Ok(ToolResult::text(out.join("\n")))
+    }
+
+    /// Where, exclusive, a file read from line `start_idx` (0-based) of
+    /// `lines` stops when it pages by bytes: the most whole lines, up to
+    /// `line_end`, that fit the answer cap less [`FILE_PAGE_BANNER_ROOM`]
+    /// with `header` above them and the page hint below. `start_idx` when not
+    /// even the first fits.
+    fn file_page_end(
+        &self,
+        header: &str,
+        lines: &[&str],
+        start_idx: usize,
+        line_end: usize,
+    ) -> usize {
+        let budget = self.answer.cap.saturating_sub(FILE_PAGE_BANNER_ROOM);
+        // `header`, an empty line, then the numbered lines, as rendered.
+        let mut used = header.len() + 2;
+        let mut end = start_idx;
+        while end < line_end {
+            let number = end + 1;
+            let line = usize::from(end > start_idx) + decimal_digits(number) + 1 + lines[end].len();
+            let next = end + 1;
+            // An empty line and the hint follow, unless the page is the file.
+            let hint = if start_idx == 0 && next == lines.len() {
+                0
+            } else {
+                2 + file_page_hint(start_idx + 1, next, lines.len()).len()
+            };
+            if used + line + hint > budget {
+                break;
+            }
+            used += line;
+            end = next;
+        }
+        end
     }
 
     // === codegraph_explore ===============================================
@@ -7352,6 +7403,21 @@ pub fn cap_answer(mut result: ToolResult, tool_name: &str, options: &AnswerOptio
         }
     }
     result
+}
+
+/// The page hint of a file read that shows lines `first` to `last` of
+/// `total` (1-based, inclusive).
+fn file_page_hint(first: usize, last: usize, total: usize) -> String {
+    format!(
+        "(lines {first}–{last} of {total} — pass `offset`/`limit` for another range, or `codegraph_node <symbol>` for one symbol in full)"
+    )
+}
+
+/// The digits of `number` written in decimal, `1` for zero.
+fn decimal_digits(number: usize) -> usize {
+    number
+        .checked_ilog10()
+        .map_or(1, |digits| digits as usize + 1)
 }
 
 /// Explore's summary line, `Found N symbols across M files.`, singular for
@@ -13477,6 +13543,58 @@ mod tests {
         );
         let exact = "w".repeat(50_000);
         assert_eq!(truncate_to(&exact, CLI_ANSWER_BYTES), exact);
+    }
+
+    #[test]
+    fn cap_answer_holds_an_mcp_answer_to_the_cap_with_its_note() {
+        let options = AnswerOptions::mcp(DEFAULT_MCP_ANSWER_BYTES);
+        let exact = "w".repeat(45_000);
+        let kept = cap_answer(
+            ToolResult::text(exact.clone()),
+            "codegraph_search",
+            &options,
+        );
+        assert_eq!(kept.content[0].text, exact);
+        let mut long = "x".repeat(44_000);
+        long.push('\n');
+        long.push_str(&"y".repeat(2_000));
+        let cut = cap_answer(ToolResult::error(long), "codegraph_node", &options);
+        // An error's text counts too, and the cut is at its line break.
+        assert_eq!(
+            cut.content[0].text,
+            format!("Error: {}{TRUNCATION_NOTE}", "x".repeat(44_000))
+        );
+        assert!(cut.content[0].text.len() <= 45_000);
+        assert_eq!(cut.is_error, Some(true));
+    }
+
+    #[test]
+    fn cap_answer_leaves_a_cli_answer_and_an_export_whole() {
+        let long = "z".repeat(60_000);
+        let cli = cap_answer(
+            ToolResult::text(long.clone()),
+            "codegraph_search",
+            &AnswerOptions::CLI,
+        );
+        assert_eq!(cli.content[0].text, long);
+        let export = cap_answer(
+            ToolResult::text(long.clone()),
+            "codegraph_export",
+            &AnswerOptions::mcp(DEFAULT_MCP_ANSWER_BYTES),
+        );
+        assert_eq!(export.content[0].text, long);
+    }
+
+    #[test]
+    fn a_file_page_hint_counts_its_digits() {
+        assert_eq!(decimal_digits(0), 1);
+        assert_eq!(decimal_digits(9), 1);
+        assert_eq!(decimal_digits(10), 2);
+        assert_eq!(decimal_digits(2_500), 4);
+        assert_eq!(
+            file_page_hint(1, 958, 2_500),
+            "(lines 1–958 of 2500 — pass `offset`/`limit` for another range, or `codegraph_node <symbol>` for one symbol in full)"
+        );
     }
 
     #[test]
