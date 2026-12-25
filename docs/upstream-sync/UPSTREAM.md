@@ -520,7 +520,9 @@ unit tests in `git_pending.rs`, and
 in `crates/codegraph-cli/tests/c_late_cli/git_hardening.rs`. The source guard
 `git_hardening_guard.rs` now looks for `Command::new(` in code with comments
 and strings blanked, so a URL before a git start on the same line no longer
-hides it.
+hides it, and for `"git"` and `git_program` outside comments, so a name in a
+trailing comment no longer makes another program's start count. It reads a
+raw C string (`cr"…"`) as the raw string it is.
 
 ### 2026-12-25 — MCP answers held to 45,000 bytes with their notices, a KEEP-RUST difference
 
