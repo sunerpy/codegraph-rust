@@ -2219,6 +2219,66 @@ mod tests {
         );
     }
 
+    /// The refusal a pinned proxy gives itself is held to the answer cap of
+    /// its own process, 45,000 bytes by default, as the answers of a session
+    /// served in that process are: the refusal names the project twice, so a
+    /// project path of 25,000 bytes takes it past the cap, and the answer is
+    /// cut there and ends with the closing note. A refused `codegraph_export`
+    /// is answered whole, as a session's refusal of one is.
+    #[test]
+    fn a_pinned_proxys_own_refusal_is_held_to_the_answer_cap() {
+        let mut anchor = std::env::temp_dir().join("cg-proxy-pin-none");
+        for n in 0..2_500 {
+            anchor.push(format!("dir_{n:05}"));
+        }
+        let pin = codegraph_mcp::Pin::new(anchor.clone());
+        let outside = std::env::temp_dir().join("cg-proxy-pin-none").join("other");
+        let outside = outside.to_str().unwrap();
+        let export = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "codegraph_export", "arguments": { "projectPath": outside } }});
+        let (to_host, to_daemon, _) = pump_pinned(
+            &[
+                initialize(1, "2025-06-18"),
+                search_call(2, outside, None),
+                export,
+            ],
+            Some(ProxyPin {
+                pin: &pin,
+                anchor: &anchor,
+            }),
+        );
+        assert_eq!(to_daemon.len(), 1, "only the initialize is forwarded");
+        let refusal = format!(
+            "Error: {}",
+            codegraph_mcp::pin_refusal(&pin, codegraph_mcp::PinScope::Project(&anchor), outside)
+                .unwrap()
+        );
+        assert!(refusal.len() > 50_000, "{} bytes", refusal.len());
+        let text = |id: i64| -> &str {
+            let answer = to_host
+                .iter()
+                .find(|line| line["id"] == json!(id))
+                .unwrap_or_else(|| panic!("no answer to {id}: {to_host:#?}"));
+            assert_eq!(answer["result"]["isError"], json!(true));
+            answer["result"]["content"][0]["text"].as_str().unwrap()
+        };
+        let searched = text(2);
+        assert!(
+            searched.len() <= 45_000,
+            "the refusal is {} bytes, past the 45,000-byte answer cap",
+            searched.len()
+        );
+        let kept = searched
+            .strip_suffix("\n\n... (output truncated)")
+            .unwrap_or_else(|| panic!("no closing note: {:?}", &searched[searched.len() - 80..]));
+        assert!(refusal.starts_with(kept) && kept.len() > 36_000);
+        assert_eq!(
+            text(3),
+            refusal,
+            "a refused codegraph_export is answered whole"
+        );
+    }
+
     /// Without a pin the same calls all go to the daemon.
     #[test]
     fn an_unpinned_proxy_forwards_every_call() {
