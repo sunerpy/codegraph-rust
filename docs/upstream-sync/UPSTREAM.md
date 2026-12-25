@@ -488,6 +488,20 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-25 — MCP answers name the node id of a same-named symbol and link to the viewer, a KEEP-RUST addition
+
+When two symbols shared a name, an MCP answer wrote both lines alike, and an
+agent had no handle to pass to `codegraph_node` for one of them. By the
+owner's decision OD-C152 an answer now names the node id of such a symbol,
+`CODEGRAPH_MCP_NODE_IDS` turns the ids off or on every line, and with
+`CODEGRAPH_UI_BASE_URL` set an answer about the session's default project
+links its symbols to the viewer. Nothing of upstream's is ported or changed
+here, explore answers are as before, and the CLI's answers are as before.
+
+| Family | Decision | Source proof | Rust target | Graph / schema / API impact | Acceptance tests |
+| --- | --- | --- | --- | --- | --- |
+| A symbol line's node id and viewer link | **KEEP-RUST** addition (OD-C152) | `formatSearchResults`, `formatNodeListEntry` and `formatImpact` in `src/mcp/tools.ts` @ `1e09f1e9` (`:9614-9628`, `:9648-9658`, `:9686-9715`) write a symbol's name, kind and location, never its id or a link | `SymbolMarks`, `symbol_marks`, `named_more_than_once`, `viewer_link` and `AnswerOptions` (`crates/codegraph-mcp/src/engine.rs`); `NodeIds`, `node_ids`, `viewer_base` and `answer_options` (`crates/codegraph-mcp/src/mcp_env.rs`); `about_default_project` (`crates/codegraph-mcp/src/roots.rs`); `call_tool` and `answer_tool_call` (`rmcp_handler.rs`), `handle_tools_call` and `answer_tool_call` (`server.rs`) | a search, callers, callees, node or impact line of a same-named symbol over MCP is longer by its id, and by a link when the variable is set; two new environment variables ([`mcp.md`](../mcp.md#node-ids-and-viewer-links), [`cli.md`](../cli.md#environment-variable-reference), [`ui.md`](../ui.md#links-from-mcp-answers)); codegraph-mcp depends on `percent-encoding` 2.3, already in `Cargo.lock`; CLI output, explore answers, tool schemas, MCP goldens, graph, schema and extraction version unchanged ([`KNOWN_DIFFS.md`](KNOWN_DIFFS.md#node-ids)) | the node-id cases of `crates/codegraph-mcp/tests/golden_mcp.rs`, among them `a_multi_definition_node_answer_that_fits_every_cap_reads_as_before_with_ids`; `crates/codegraph-cli/tests/mcp_node_ids.rs`; `a_same_named_symbol_answer_names_no_id_and_links_nothing` in `crates/codegraph-cli/tests/cli_engine_answers.rs`; the `node_ids_` tests of `engine.rs` and `mcp_env.rs` |
+
 ### 2026-12-25 — Git's work tree must be the project's folder before its state is used
 
 Not an upstream port: a Rust-only follow-up to the git hardening below. The
