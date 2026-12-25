@@ -4,9 +4,10 @@
 //! A repository's own configuration can name programs for git to run (an
 //! fsmonitor hook, an upload-pack program for a lazy fetch, a pager);
 //! `git_command` turns them off, keeps git from prompting and from writing
-//! optional locks, and closes its stdin. A `Command::new(` whose line names
-//! `"git"` or `git_program` anywhere else bypasses that, so this test reads
-//! the source, as `console_window_guard.rs` does: each such line must lie in
+//! optional locks, and closes its stdin. A `Command::new(` in code (not in a
+//! comment or a string) whose line names `"git"` or `git_program` outside a
+//! comment bypasses that, so this test reads the source, as
+//! `console_window_guard.rs` does: each such line must lie in
 //! `git_command` in `codegraph-watch/src/git.rs`, or carry a
 //! `git-hardening-guard:` comment within the two lines above it saying why.
 //! Test code is skipped item by item: an item under `#[cfg(test)]` or
@@ -52,9 +53,22 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
 /// literals blanked to spaces, line breaks kept, so braces, brackets and
 /// semicolons count only where they are code.
 fn code_only(source: &str) -> String {
+    masked(source, false)
+}
+
+/// `source` with only its comments blanked to spaces, line breaks kept: the
+/// code and its literals, where a `"git"` is.
+fn without_comments(source: &str) -> String {
+    masked(source, true)
+}
+
+/// `source` with comments blanked, and string and character literals too
+/// unless `keep_literals`.
+fn masked(source: &str, keep_literals: bool) -> String {
     let chars = source.chars().collect::<Vec<_>>();
     let mut out = String::with_capacity(source.len());
     let blank = |c: char| if c == '\n' { '\n' } else { ' ' };
+    let literal = |c: char| if keep_literals { c } else { blank(c) };
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
@@ -84,7 +98,8 @@ fn code_only(source: &str) -> String {
                 }
             }
         } else if c == 'r' && matches!(next, Some('"' | '#')) && starts_a_literal(&chars, i) {
-            // A raw string `r"…"` or `r#"…"#` (and `br…`, whose `b` is code).
+            // A raw string `r"…"` or `r#"…"#` (and `br…` or `cr…`, whose
+            // prefix is code).
             let mut hashes = 0;
             let mut j = i + 1;
             while chars.get(j) == Some(&'#') {
@@ -96,35 +111,35 @@ fn code_only(source: &str) -> String {
                 i += 1;
                 continue;
             }
-            for _ in i..=j {
-                out.push(' ');
+            for &c in &chars[i..=j] {
+                out.push(literal(c));
             }
             i = j + 1;
             while i < chars.len() {
                 if chars[i] == '"' && (1..=hashes).all(|k| chars.get(i + k) == Some(&'#')) {
-                    for _ in 0..=hashes {
-                        out.push(' ');
+                    for &c in &chars[i..=i + hashes] {
+                        out.push(literal(c));
                     }
                     i += hashes + 1;
                     break;
                 }
-                out.push(blank(chars[i]));
+                out.push(literal(chars[i]));
                 i += 1;
             }
         } else if c == '"' {
-            out.push(' ');
+            out.push(literal(c));
             i += 1;
             while i < chars.len() && chars[i] != '"' {
                 if chars[i] == '\\' {
-                    out.push(' ');
+                    out.push(literal('\\'));
                     i += 1;
                 }
                 if i < chars.len() {
-                    out.push(blank(chars[i]));
+                    out.push(literal(chars[i]));
                     i += 1;
                 }
             }
-            out.push(' ');
+            out.push(literal('"'));
             i += 1;
         } else if c == '\'' {
             // A character literal (`'x'`, `'\n'`, `'\u{1f}'`), not a lifetime.
@@ -137,8 +152,8 @@ fn code_only(source: &str) -> String {
             };
             match end {
                 Some(end) => {
-                    for _ in i..=end {
-                        out.push(' ');
+                    for &c in &chars[i..=end] {
+                        out.push(literal(c));
                     }
                     i = end + 1;
                 }
@@ -155,8 +170,9 @@ fn code_only(source: &str) -> String {
     out
 }
 
-/// Whether the `r` at `index` starts a raw string literal (`r"…"`, `br"…"`)
-/// rather than ending an identifier.
+/// Whether the `r` at `index` starts a raw string literal (`r"…"`, a raw
+/// byte string `br"…"` or a raw C string `cr"…"`) rather than ending an
+/// identifier.
 fn starts_a_literal(chars: &[char], index: usize) -> bool {
     let word = |at: Option<usize>| {
         at.and_then(|at| chars.get(at))
@@ -164,7 +180,7 @@ fn starts_a_literal(chars: &[char], index: usize) -> bool {
     };
     let before = index.checked_sub(1);
     !word(before)
-        || (before.is_some_and(|at| chars[at] == 'b')
+        || (before.is_some_and(|at| matches!(chars[at], 'b' | 'c'))
             && !word(before.and_then(|at| at.checked_sub(1))))
 }
 
@@ -316,6 +332,8 @@ fn builder_lines(code: &[&str]) -> Option<(usize, usize)> {
 fn unhardened_spawns(source: &str, label: &str) -> (Vec<String>, usize) {
     let masked = code_only(source);
     let code = masked.lines().collect::<Vec<_>>();
+    let uncommented = without_comments(source);
+    let named = uncommented.lines().collect::<Vec<_>>();
     let lines = source.lines().collect::<Vec<_>>();
     let skipped = test_items(&code);
     let builder = (label.replace('\\', "/") == BUILDER_FILE)
@@ -323,11 +341,18 @@ fn unhardened_spawns(source: &str, label: &str) -> (Vec<String>, usize) {
         .flatten();
     let mut unhardened = Vec::new();
     let mut seen = 0;
-    for (index, line) in lines.iter().enumerate() {
-        let text = line.split("//").next().unwrap_or_default();
-        if !(text.contains("Command::new(")
-            && (text.contains("\"git\"") || text.contains("git_program")))
-        {
+    for index in 0..lines.len() {
+        // The start must be code, with comments and literals blanked; the
+        // names must be code or a literal, with only comments blanked, since
+        // `"git"` is itself a literal. Nothing is cut at a `//`, which may sit
+        // in a string.
+        let starts = code
+            .get(index)
+            .is_some_and(|code| code.contains("Command::new("));
+        let names = named
+            .get(index)
+            .is_some_and(|line| line.contains("\"git\"") || line.contains("git_program"));
+        if !(starts && names) {
             continue;
         }
         if skipped
@@ -429,6 +454,71 @@ fn t5() {
         ["x.rs:7", "x.rs:12", "x.rs:19", "x.rs:29", "x.rs:33"]
     );
     assert_eq!(seen, 6);
+}
+
+/// A `//` inside a string literal (a URL) starts no comment: a git started
+/// later on the same line is still listed. One named only in a comment
+/// starts nothing.
+#[test]
+fn a_string_holding_two_slashes_hides_no_git_start() {
+    let source = "\
+fn f() {
+    let _ = (\"https://example.invalid/r.git\", std::process::Command::new(\"git\"));
+}
+fn g() {
+    // Command::new(\"git\") in a comment starts nothing.
+    let _ = 1;
+}
+";
+    let (found, seen) = unhardened_spawns(source, "x.rs");
+    assert_eq!(found, ["x.rs:2"]);
+    assert_eq!(seen, 1);
+}
+
+/// A line that starts another program and names `git_program` or `"git"`
+/// only in its trailing comment starts no git. A name after a string holding
+/// `//` is still code.
+#[test]
+fn a_name_only_in_a_trailing_comment_starts_no_git() {
+    let source = "\
+fn f() {
+    let _ = std::process::Command::new(\"sh\"); // unlike git_program, sh is fine
+}
+fn g() {
+    let _ = std::process::Command::new(\"cargo\"); // not \"git\"
+}
+fn h() {
+    let _ = (\"https://example.invalid/a\", std::process::Command::new(git_program()));
+}
+";
+    let (found, seen) = unhardened_spawns(source, "x.rs");
+    assert_eq!(found, ["x.rs:8"]);
+    assert_eq!(seen, 1);
+}
+
+/// A raw string ends at its first closing quote whatever its prefix, byte
+/// (`br`) or C string (`cr`), and a backslash in it escapes nothing; a C
+/// string `c"…"` escapes as a plain one does. A git started on the next line
+/// is still listed.
+#[test]
+fn a_prefixed_string_ending_in_a_backslash_hides_no_git_start() {
+    let cases = [
+        ("a raw byte string", "br\"\\\""),
+        ("a raw C string", "cr\"\\\""),
+        ("a raw C string with hashes", "cr#\"\\\"#"),
+        ("a C string", "c\"\\\\\""),
+    ];
+    let mut failures = Vec::new();
+    for (label, literal) in cases {
+        let source = format!(
+            "fn f() {{\n    let _ = {literal};\n    let _ = std::process::Command::new(\"git\");\n}}\n"
+        );
+        let (found, seen) = unhardened_spawns(&source, "x.rs");
+        if found != ["x.rs:3"] || seen != 1 {
+            failures.push(format!("{label}: listed {found:?} of {seen}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A test-only field, struct-literal field, enum variant, parameter or match

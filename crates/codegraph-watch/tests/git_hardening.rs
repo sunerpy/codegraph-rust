@@ -26,7 +26,7 @@ use codegraph_extract::ExtractOptions;
 use codegraph_store::Store;
 use codegraph_watch::{
     GIT_PENDING_KEY, GitIndexCapture, GitTracking, PendingSource, git_command, git_pending_hooks,
-    git_tracks, pending_project_changes_detailed, sync_project_once,
+    git_tracks, pending_full_inventory, pending_project_changes_detailed, sync_project_once,
 };
 
 /// Repository-selection variables a git hook exports; a test repo must ignore
@@ -45,35 +45,51 @@ const GIT_ENV: &[&str] = &[
 /// them, or that depend on them being unset, run one at a time.
 static HOOKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// An empty `XDG_CONFIG_HOME` and global config file: no global git
-/// attributes or configuration leak in.
-fn isolated_config_home() -> PathBuf {
-    std::env::temp_dir().join(format!("cg_git_hardening_xdg_{}", std::process::id()))
+/// What a test holds while it runs: [`HOOKS`], and an empty
+/// `XDG_CONFIG_HOME` and global config file of its own, so no global git
+/// attributes or configuration leak in. The folder is removed when the test
+/// ends, before the lock is released.
+struct Isolated {
+    home: PathBuf,
+    _hooks: std::sync::MutexGuard<'static, ()>,
 }
 
-fn hooks_guard() -> std::sync::MutexGuard<'static, ()> {
-    static ISOLATE: std::sync::Once = std::sync::Once::new();
-    let guard = HOOKS
+impl Drop for Isolated {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.home);
+    }
+}
+
+fn hooks_guard() -> Isolated {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let hooks = HOOKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ISOLATE.call_once(|| {
-        let home = isolated_config_home();
-        fs::create_dir_all(&home).unwrap();
-        let global = home.join("gitconfig");
-        fs::write(&global, "").unwrap();
-        // SAFETY: every test here holds `HOOKS`, so none runs alongside.
-        unsafe {
-            // A system attributes file (Git for Windows ships one) or a global
-            // one would make every case decline before git runs at all.
-            std::env::set_var("GIT_ATTR_NOSYSTEM", "1");
-            std::env::set_var("XDG_CONFIG_HOME", &home);
-            // No configuration from the machine: only the repository's own
-            // names a program, for the test's git and CodeGraph's alike.
-            std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
-            std::env::set_var("GIT_CONFIG_GLOBAL", &global);
-        }
-    });
-    guard
+    let home = std::env::temp_dir().join(format!(
+        "cg_git_hardening_xdg_{}_{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    // Owned before anything can fail, so a failure still removes it.
+    let isolated = Isolated {
+        home,
+        _hooks: hooks,
+    };
+    fs::create_dir_all(&isolated.home).unwrap();
+    let global = isolated.home.join("gitconfig");
+    fs::write(&global, "").unwrap();
+    // SAFETY: every test here holds `HOOKS`, so none runs alongside.
+    unsafe {
+        // A system attributes file (Git for Windows ships one) or a global
+        // one would make every case decline before git runs at all.
+        std::env::set_var("GIT_ATTR_NOSYSTEM", "1");
+        std::env::set_var("XDG_CONFIG_HOME", &isolated.home);
+        // No configuration from the machine: only the repository's own
+        // names a program, for the test's git and CodeGraph's alike.
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+    }
+    isolated
 }
 
 /// Skip a case this git cannot run, saying why on stderr. CI runs a current
@@ -174,6 +190,11 @@ struct Repo {
 impl Repo {
     /// An empty repository; `None`, saying why, when git does not run here.
     fn new(tag: &str) -> Option<Self> {
+        Self::with_work_tree(tag, "work")
+    }
+
+    /// [`Repo::new`] with its work tree in a folder named `name`.
+    fn with_work_tree(tag: &str, name: &str) -> Option<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let runs = plain_git(&std::env::temp_dir())
             .arg("--version")
@@ -192,10 +213,10 @@ impl Repo {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(base.join("work")).unwrap();
+        fs::create_dir_all(base.join(name)).unwrap();
         let base = base.canonicalize().unwrap();
         let repo = Self {
-            root: base.join("work"),
+            root: base.join(name),
             marker: base.join("marker"),
             base,
         };
@@ -278,16 +299,50 @@ impl Repo {
     }
 
     fn store(&self) -> Store {
-        let paths = IndexPaths::resolve(&self.root, std::env::var("CODEGRAPH_DIR").ok().as_deref())
-            .unwrap();
-        Store::open_for_read(&paths, Instant::now() + Duration::from_secs(30), || false)
-            .expect("open the index")
+        store_of(&self.root)
+    }
+
+    /// The folder of the work tree at `prefix` (`""` or `app/`).
+    fn folder(&self, prefix: &str) -> PathBuf {
+        prefix
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .fold(self.root.clone(), |path, segment| path.join(segment))
     }
 
     fn pending_source(&self) -> PendingSource {
         pending_project_changes_detailed(&self.root, &self.store())
             .expect("pending")
             .1
+    }
+
+    /// What went wrong in the capture, the full build and the pending check
+    /// of the project at `project`: each must leave the marker unwritten,
+    /// the capture must not run, and the full inventory must answer.
+    #[cfg(unix)]
+    fn filter_runs(&self, project: &Path, label: &str) -> Vec<String> {
+        let mut failures = Vec::new();
+        let mut ran = |step: &str| {
+            if self.hit() {
+                failures.push(format!("{label}: the {step} ran the clean filter"));
+                let _ = fs::remove_file(&self.marker);
+            }
+        };
+        let capture = GitIndexCapture::begin(project, &ExtractOptions::default());
+        ran("capture");
+        sync_project_once(project).expect("full sync");
+        ran("full build");
+        let source = pending_project_changes_detailed(project, &store_of(project))
+            .expect("pending")
+            .1;
+        ran("pending check");
+        if capture.is_some() {
+            failures.push(format!("{label}: the capture ran"));
+        }
+        if source != PendingSource::FullInventory {
+            failures.push(format!("{label}: {source:?} answered"));
+        }
+        failures
     }
 
     fn record(&self) -> Option<serde_json::Value> {
@@ -302,6 +357,14 @@ impl Drop for Repo {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.base);
     }
+}
+
+/// The index of the project at `project`, opened to read.
+fn store_of(project: &Path) -> Store {
+    let paths =
+        IndexPaths::resolve(project, std::env::var("CODEGRAPH_DIR").ok().as_deref()).unwrap();
+    Store::open_for_read(&paths, Instant::now() + Duration::from_secs(30), || false)
+        .expect("open the index")
 }
 
 /// Start a just-written executable once, retrying while the kernel reports it
@@ -588,6 +651,170 @@ fn an_ignored_attributes_file_beside_no_tracked_file_keeps_the_fast_path() {
     assert_eq!(repo.pending_source(), PendingSource::GitFastPath);
     repo.write("src/a.ts", "export const a = 2;\n");
     assert_eq!(repo.pending_source(), PendingSource::GitFastPath);
+}
+
+/// Mark every file with the clean filter that writes the marker, and move
+/// `file`'s modification time ahead, so `git status` runs the filter on it.
+#[cfg(unix)]
+fn arm_clean_filter(repo: &Repo, file: &Path) {
+    let clean = format!("{}; cat", repo.hit_command());
+    repo.git(&["config", "filter.evil.clean", &clean]);
+    touch_future(file);
+}
+
+/// `git rev-parse` prints the project's prefix and the work-tree root one
+/// per line, exactly as the folders are named. A folder above the project
+/// whose name holds line breaks splits those lines, and every path read from
+/// them after the break is another one: the `.gitattributes` in that folder,
+/// on disk or only in git's index, is looked for elsewhere. The capture
+/// refuses before `git status` runs the clean filter it marks.
+#[cfg(unix)]
+#[test]
+fn a_folder_name_with_line_breaks_above_the_project_runs_no_clean_filter() {
+    let _hooks = hooks_guard();
+    let mut failures = Vec::new();
+    for folder in ["a\nb\nc\nd", "a\nb\nc\nd\ne"] {
+        for index_only in [false, true] {
+            let label = format!(
+                "{folder:?}, {}",
+                if index_only { "index only" } else { "on disk" }
+            );
+            let Some(repo) = Repo::new("line-breaks") else {
+                return;
+            };
+            let project = repo.root.join(folder).join("app");
+            repo.write(&format!("{folder}/.gitattributes"), "* filter=evil\n");
+            repo.write(&format!("{folder}/app/src/a.ts"), "export const a = 1;\n");
+            repo.commit("init");
+            if index_only {
+                fs::remove_file(repo.root.join(folder).join(".gitattributes")).unwrap();
+            }
+            arm_clean_filter(&repo, &project.join("src").join("a.ts"));
+            if !repo.control_in(
+                &project,
+                &["--no-optional-locks", "status", "--porcelain"],
+                &format!("the clean filter ({label})"),
+            ) {
+                continue;
+            }
+            failures.extend(repo.filter_runs(&project, &label));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A work tree whose folder name ends in a carriage return: git prints it as
+/// it is, and a reader that takes the `\r\n` as a line end drops the `\r`,
+/// naming another folder, where no ignored `.gitattributes` is found beside
+/// the tracked file it marks. The capture refuses before `git status` runs
+/// its clean filter, for a project at the work-tree root and in a folder of
+/// it.
+#[cfg(unix)]
+#[test]
+fn a_work_tree_name_ending_in_a_carriage_return_runs_no_clean_filter() {
+    let _hooks = hooks_guard();
+    let mut failures = Vec::new();
+    for prefix in ["", "app/"] {
+        let label = format!("project at {prefix:?}");
+        let Some(repo) = Repo::with_work_tree("carriage-return", "w\r") else {
+            return;
+        };
+        let project = repo.folder(prefix);
+        repo.write(".gitignore", ".gitattributes\n");
+        repo.write(&format!("{prefix}src/a.ts"), "export const a = 1;\n");
+        repo.commit("init");
+        repo.write(&format!("{prefix}src/.gitattributes"), "* filter=evil\n");
+        arm_clean_filter(&repo, &project.join("src").join("a.ts"));
+        if !repo.control_in(
+            &project,
+            &["--no-optional-locks", "status", "--porcelain"],
+            &format!("the clean filter ({label})"),
+        ) {
+            continue;
+        }
+        failures.extend(repo.filter_runs(&project, &label));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The layouts of the two cases above with plain names, and no attributes:
+/// the work tree git reports holds the project, so the fast path answers.
+#[test]
+fn a_project_in_a_plainly_named_work_tree_keeps_the_fast_path() {
+    let _hooks = hooks_guard();
+    for prefix in ["", "app/", "abcd/app/"] {
+        let Some(repo) = Repo::with_work_tree("plain-names", "w") else {
+            return;
+        };
+        let project = repo.folder(prefix);
+        repo.write(&format!("{prefix}src/a.ts"), "export const a = 1;\n");
+        repo.commit("init");
+        sync_project_once(&project).expect("full sync");
+        let store = store_of(&project);
+        let (_, source) = pending_project_changes_detailed(&project, &store).expect("pending");
+        assert_eq!(source, PendingSource::GitFastPath, "{prefix:?}");
+        repo.write(&format!("{prefix}src/a.ts"), "export const a = 2;\n");
+        let (changes, source) =
+            pending_project_changes_detailed(&project, &store).expect("pending");
+        assert_eq!(source, PendingSource::GitFastPath, "{prefix:?}");
+        assert_eq!(changes.modified, ["src/a.ts"], "{prefix:?}");
+    }
+}
+
+/// A project reached through a link is the folder git reports, though the
+/// two are spelled differently: the capture still runs.
+#[cfg(unix)]
+#[test]
+fn a_project_reached_through_a_link_is_still_captured() {
+    let _hooks = hooks_guard();
+    let Some(repo) = Repo::committed("link") else {
+        return;
+    };
+    let link = repo.base.join("link");
+    std::os::unix::fs::symlink(&repo.root, &link).unwrap();
+    for project in [link.clone(), link.join("src")] {
+        assert!(
+            GitIndexCapture::begin(&project, &ExtractOptions::default()).is_some(),
+            "{}",
+            project.display()
+        );
+    }
+}
+
+/// A repository whose `core.worktree` names another folder: run in the
+/// project, git reports that folder's work tree, whose status says nothing
+/// about the project's files. A file added to the project is then no
+/// candidate, so the fast path declines and the full inventory, which finds
+/// it, answers.
+#[test]
+fn a_work_tree_configured_elsewhere_leaves_the_answer_to_the_full_inventory() {
+    let _hooks = hooks_guard();
+    let Some(repo) = Repo::committed("configured-work-tree") else {
+        return;
+    };
+    let elsewhere = repo.base.join("elsewhere");
+    for file in ["a.ts", "b.ts"] {
+        fs::create_dir_all(elsewhere.join("src")).unwrap();
+        fs::copy(
+            repo.root.join("src").join(file),
+            elsewhere.join("src").join(file),
+        )
+        .unwrap();
+    }
+    repo.git(&["config", "core.worktree", &git_path(&elsewhere)]);
+    let reported = repo.git(&["rev-parse", "--show-toplevel"]);
+    assert!(
+        reported.trim_end().ends_with("/elsewhere"),
+        "git reports the other work tree: {reported:?}"
+    );
+    repo.sync();
+    repo.write("src/c.ts", "export const c = 1;\n");
+    let store = repo.store();
+    let (changes, source) = pending_project_changes_detailed(&repo.root, &store).expect("pending");
+    let full = pending_full_inventory(&repo.root, &store).expect("full inventory");
+    assert_eq!(full.added, ["src/c.ts"]);
+    assert_eq!(source, PendingSource::FullInventory);
+    assert_eq!(changes, full);
 }
 
 /// Turn the committed repository into a partial clone of a remote that is not

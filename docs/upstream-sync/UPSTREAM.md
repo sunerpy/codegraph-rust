@@ -488,6 +488,42 @@ below remain immutable historical evidence.
 
 ## Sync log
 
+### 2026-12-25 — Git's work tree must be the project's folder before its state is used
+
+Not an upstream port: a Rust-only follow-up to the git hardening below. The
+pending-status fast path read the prefix and the work-tree root from `git
+rev-parse` with `str::lines`, and git prints paths exactly as the folders are
+named. A line break in the name of a folder above the project shifted the
+fields, and a work tree whose name ends in a carriage return lost it, so the
+attributes checks looked in other folders and a full `index` or `sync`, and
+`status`, ran `git status` with the clean filter an attributes file there
+marks. `Repo::read` (`crates/codegraph-watch/src/git_pending.rs`) now splits
+the output at `\n` alone and needs exactly the five fields asked for
+(`rev_parse_fields`), and the work tree and prefix git reports must be the
+project's folder by physical identity (`names_root`, with
+`codegraph_core::index_paths::physical_identity_of`), which also turns a
+`core.worktree` naming another folder away. Otherwise no record is made, the
+fast path declines and the full inventory answers
+([`cli.md`](../cli.md#full-subcommand-table)). There is no graph or schema
+change.
+
+Upstream @ `6b9839fe` has no git-status fast path of this shape to compare.
+
+The tests are `crates/codegraph-watch/tests/git_hardening.rs` (three and
+four line breaks in a folder above the project with the attributes file on
+disk or only in git's index, a work tree named with a closing carriage
+return holding an ignored attributes file with the project at its root and
+in a folder, a `core.worktree` elsewhere, and controls with plain names and
+a project reached through a link), the `rev_parse_fields` and `names_root`
+unit tests in `git_pending.rs`, and
+`init_and_status_never_run_a_clean_filter_when_folder_names_break_the_lines_git_prints`
+in `crates/codegraph-cli/tests/c_late_cli/git_hardening.rs`. The source guard
+`git_hardening_guard.rs` now looks for `Command::new(` in code with comments
+and strings blanked, so a URL before a git start on the same line no longer
+hides it, and for `"git"` and `git_program` outside comments, so a name in a
+trailing comment no longer makes another program's start count. It reads a
+raw C string (`cr"…"`) as the raw string it is.
+
 ### 2026-12-25 — MCP answers held to 45,000 bytes with their notices, a KEEP-RUST difference
 
 As read from the source of Zuno 0.162.1, with the models of its built-in
