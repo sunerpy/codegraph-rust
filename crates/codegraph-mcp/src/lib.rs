@@ -46,6 +46,7 @@ pub use explore_one_symbol::{
 };
 pub use handover::{AnsweredHandshake, WithoutReplyTo};
 pub use host_output::output_reader_gone;
+pub use mcp_env::NodeIds;
 pub use project_services::{
     MAX_SESSION_PROJECT_SERVICES, ProjectService, ProjectServiceBroker, ProjectServiceHandle,
     ProjectServiceStarter,

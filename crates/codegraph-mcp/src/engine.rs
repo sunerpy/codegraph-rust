@@ -6,6 +6,8 @@
 //! here too — the server owns the loop. Each handler cites the upstream source
 //! file:line for its API call + output template.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -54,6 +56,7 @@ use crate::explore_one_symbol::{
     render_one_symbol_answer,
 };
 use crate::explore_rank;
+use crate::mcp_env::NodeIds;
 use crate::outside_root::{
     CONTEXT_NOTICE_PREFIX, Containment, OutsideReason, OutsideReasonText, containment,
 };
@@ -216,26 +219,87 @@ pub struct AnswerOptions {
     /// Whether a file read also stops at the last whole line that fits the
     /// cap, less [`FILE_PAGE_BANNER_ROOM`], besides its 2,000-line page.
     pub page_files_by_bytes: bool,
+    /// Which symbol lines name their node id ([`SymbolMarks`]).
+    pub node_ids: NodeIds,
 }
 
 impl AnswerOptions {
     /// The CLI's answers: 50,000 bytes, then the closing note of a cut
-    /// answer; a file read is a page of 2,000 lines.
+    /// answer; a file read is a page of 2,000 lines; no node id.
     pub const CLI: Self = Self {
         cap: CLI_ANSWER_BYTES,
         note_inside_cap: false,
         page_files_by_bytes: false,
+        node_ids: NodeIds::Off,
     };
 
-    /// An MCP server's answers: `cap` bytes, notes and notices included, and
-    /// file reads paged by bytes too.
+    /// An MCP server's answers: `cap` bytes, notes and notices included,
+    /// file reads paged by bytes too, and the node id of a symbol whose name
+    /// is ambiguous.
     #[must_use]
     pub const fn mcp(cap: usize) -> Self {
         Self {
             cap,
             note_inside_cap: true,
             page_files_by_bytes: true,
+            node_ids: NodeIds::Ambiguous,
         }
+    }
+}
+
+/// Whether a node of `kind` leaves a name it carries out of the count of its
+/// symbols ([`CodeGraphEngine::named_more_than_once`]): a file node is named
+/// by its file, whose line already shows the path; an import by what it
+/// imports, once per importing file; a parameter by a local name such as
+/// `path`.
+fn names_no_symbol(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::File | NodeKind::Import | NodeKind::Parameter
+    )
+}
+
+/// What the symbol lines of one answer end with besides what they always
+/// said ([`CodeGraphEngine::symbol_marks`]): ` · id: <id>` on the line of a
+/// symbol [`AnswerOptions::node_ids`] says to name.
+struct SymbolMarks {
+    ids: NodeIds,
+    /// Under [`NodeIds::Ambiguous`], the names whose lines name their id.
+    ambiguous: HashSet<String>,
+}
+
+impl SymbolMarks {
+    /// Marks that add nothing to a line.
+    #[cfg(test)]
+    fn none() -> Self {
+        Self {
+            ids: NodeIds::Off,
+            ambiguous: HashSet::new(),
+        }
+    }
+
+    /// `node`'s id when its line names it.
+    fn id_of<'n>(&self, node: &'n Node) -> Option<&'n str> {
+        let named = match self.ids {
+            NodeIds::Off => false,
+            NodeIds::Ambiguous => self.ambiguous.contains(&node.name),
+            NodeIds::All => true,
+        };
+        named.then_some(node.id.as_str())
+    }
+
+    /// ` · id: <id>` when `node`'s line names its id, else nothing.
+    fn id_tail(&self, node: &Node) -> String {
+        self.id_of(node)
+            .map(|id| format!(" · id: {id}"))
+            .unwrap_or_default()
+    }
+
+    /// ` (id: <id>)` when `node`'s impact entry names its id, else nothing.
+    fn impact_tail(&self, node: &Node) -> String {
+        self.id_of(node)
+            .map(|id| format!(" (id: {id})"))
+            .unwrap_or_default()
     }
 }
 
@@ -287,6 +351,12 @@ pub struct CodeGraphEngine {
     /// How this engine's answers fit their front end: the CLI's unless
     /// [`Self::answering`] says otherwise.
     answer: AnswerOptions,
+    /// Request-local memo of [`Self::named_more_than_once`], by name.
+    /// `execute` clears it before every tool call.
+    names_more_than_once: RefCell<HashMap<String, bool>>,
+    /// How many times [`Self::named_more_than_once`] read the index.
+    #[cfg(test)]
+    name_lookups: Cell<usize>,
 }
 
 /// `refusal`, the read gate's answer for the index at `paths`, with the
@@ -353,6 +423,9 @@ impl CodeGraphEngine {
             explore_settings: process_explore_settings(),
             worktree_mismatch: None,
             answer: AnswerOptions::CLI,
+            names_more_than_once: RefCell::new(HashMap::new()),
+            #[cfg(test)]
+            name_lookups: Cell::new(0),
         })
     }
 
@@ -385,6 +458,68 @@ impl CodeGraphEngine {
     /// `text` cut to this engine's [`Self::kept_bytes`] ([`truncate_to`]).
     fn truncated(&self, text: &str) -> String {
         truncate_to(text, self.kept_bytes())
+    }
+
+    /// The marks of an answer whose symbol lines show `shown`
+    /// ([`SymbolMarks`]). Under [`NodeIds::Ambiguous`] a name is ambiguous
+    /// when two different symbols of `shown` carry it, or else when the
+    /// index holds more than one symbol of it ([`Self::named_more_than_once`]).
+    /// Any other mode reads nothing.
+    fn symbol_marks<'n>(
+        &self,
+        shown: impl IntoIterator<Item = &'n Node>,
+    ) -> anyhow::Result<SymbolMarks> {
+        let mut ambiguous = HashSet::new();
+        if self.answer.node_ids == NodeIds::Ambiguous {
+            // Each name's first symbol, and the names in the order they
+            // first show.
+            let mut first_of: HashMap<&str, &str> = HashMap::new();
+            let mut names = Vec::new();
+            for node in shown {
+                match first_of.entry(node.name.as_str()) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(node.id.as_str());
+                        names.push(node.name.as_str());
+                    }
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        if *entry.get() != node.id {
+                            ambiguous.insert(node.name.clone());
+                        }
+                    }
+                }
+            }
+            for name in names {
+                if !ambiguous.contains(name) && self.named_more_than_once(name)? {
+                    ambiguous.insert(name.to_string());
+                }
+            }
+        }
+        Ok(SymbolMarks {
+            ids: self.answer.node_ids,
+            ambiguous,
+        })
+    }
+
+    /// Whether the index holds more than one symbol named `name`, files,
+    /// imports and parameters aside ([`names_no_symbol`]). Read once per name
+    /// and call.
+    fn named_more_than_once(&self, name: &str) -> anyhow::Result<bool> {
+        if let Some(&known) = self.names_more_than_once.borrow().get(name) {
+            return Ok(known);
+        }
+        #[cfg(test)]
+        self.name_lookups.set(self.name_lookups.get() + 1);
+        let more = self
+            .store
+            .nodes_by_name(name)?
+            .iter()
+            .filter(|node| !names_no_symbol(node.kind))
+            .nth(1)
+            .is_some();
+        self.names_more_than_once
+            .borrow_mut()
+            .insert(name.to_string(), more);
+        Ok(more)
     }
 
     /// This engine with `settings` in place of the process's
@@ -665,6 +800,7 @@ impl CodeGraphEngine {
         self.source_citations.borrow_mut().clear();
         self.answer_files.borrow_mut().clear();
         self.symbol_memo.borrow_mut().clear();
+        self.names_more_than_once.borrow_mut().clear();
         let health = codegraph_watch::watch_health(&self.project_root);
         let result = match tool_name {
             "codegraph_search" => self.handle_search(args),
@@ -804,8 +940,9 @@ impl CodeGraphEngine {
         }
         let nodes: Vec<Node> = results.into_iter().map(|r| r.node).collect();
         self.mark_answer_files(&nodes);
+        let marks = self.symbol_marks(&nodes)?;
         Ok(ToolResult::text(
-            self.truncated(&format_search_results(&nodes)),
+            self.truncated(&format_search_results(&nodes, &marks)),
         ))
     }
 
@@ -911,9 +1048,15 @@ impl CodeGraphEngine {
             } else {
                 &all_matches.note
             };
+            let marks = self.symbol_marks(related[..shown].iter().map(|row| &row.node))?;
             let formatted = format!(
                 "{}{}{}{}{}",
-                format_call_list(&format!("{title} of {symbol}"), &related[..shown], dir),
+                format_call_list(
+                    &format!("{title} of {symbol}"),
+                    &related[..shown],
+                    dir,
+                    &marks
+                ),
                 cut.as_deref().unwrap_or_default(),
                 note,
                 filter_note,
@@ -922,12 +1065,22 @@ impl CodeGraphEngine {
             return Ok(ToolResult::text(self.truncated(&formatted)));
         }
 
+        let related_of = grouped
+            .groups
+            .iter()
+            .map(|group| collect(group))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let marks = self.symbol_marks(
+            related_of
+                .iter()
+                .flat_map(|related| related.iter().take(limit).map(|row| &row.node)),
+        )?;
         let mut lines = vec![format!(
             "**{title} of {symbol} — {} distinct definitions (narrow with `file`)**",
             grouped.groups.len()
         )];
         let mut any = false;
-        for group in &grouped.groups {
+        for (group, related) in grouped.groups.iter().zip(&related_of) {
             let head = &group[0];
             let location = if head.start_line == 0 {
                 String::new()
@@ -942,14 +1095,13 @@ impl CodeGraphEngine {
                 escape_name(&head.file_path),
                 location
             ));
-            let related = collect(group)?;
             if related.is_empty() {
                 lines.push(format!("- (no {label})"));
                 continue;
             }
             any = true;
             for row in related.iter().take(limit) {
-                lines.push(call_list_entry(row, dir));
+                lines.push(call_list_entry(row, dir, &marks));
             }
             if related.len() > limit {
                 lines.push(format!(
@@ -1065,9 +1217,10 @@ impl CodeGraphEngine {
             } else {
                 &all_matches.note
             };
+            let marks = self.symbol_marks(ordered.iter().copied())?;
             let formatted = format!(
                 "{}{}{}{}",
-                format_impact(&symbol, &ordered, truncated),
+                format_impact(&symbol, &ordered, truncated, &marks),
                 note,
                 filter_note,
                 godot.annotation(no_static_dependents)
@@ -1075,19 +1228,28 @@ impl CodeGraphEngine {
             return Ok(ToolResult::text(self.truncated(&formatted)));
         }
 
+        let walks = grouped
+            .groups
+            .iter()
+            .map(|group| impact_of(group))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let marks = self.symbol_marks(
+            walks
+                .iter()
+                .flat_map(|(order, nodes, _)| order.iter().filter_map(|id| nodes.get(id))),
+        )?;
         let mut sections = vec![format!(
             "**Impact of {symbol} — {} distinct definitions (each with its own blast radius; narrow with `file`)**",
             grouped.groups.len()
         )];
         let mut any_dependents = false;
-        for group in &grouped.groups {
+        for (group, (order, nodes, truncated)) in grouped.groups.iter().zip(&walks) {
             let head = &group[0];
             let line = if head.start_line == 0 {
                 String::new()
             } else {
                 format!(":{}", head.start_line)
             };
-            let (order, nodes, truncated) = impact_of(group)?;
             let ordered = order
                 .iter()
                 .filter_map(|id| nodes.get(id))
@@ -1105,7 +1267,8 @@ impl CodeGraphEngine {
                     escape_name(&head.file_path)
                 ),
                 &ordered,
-                truncated,
+                *truncated,
+                &marks,
             ));
         }
         let formatted = format!(
@@ -1191,7 +1354,8 @@ impl CodeGraphEngine {
                 )));
             }
             if pinned.len() == 1 {
-                let rendered = self.render_node_section(&pinned[0], include_code)?;
+                let marks = self.symbol_marks([&pinned[0]])?;
+                let rendered = self.render_node_section(&pinned[0], include_code, &marks)?;
                 return Ok(ToolResult::text(self.truncated(&rendered)));
             }
             return Ok(ToolResult::text(self.truncated(
@@ -1199,7 +1363,8 @@ impl CodeGraphEngine {
             )));
         }
         if matches.len() == 1 {
-            let rendered = self.render_node_section(&matches[0], include_code)?;
+            let marks = self.symbol_marks([&matches[0]])?;
+            let rendered = self.render_node_section(&matches[0], include_code, &marks)?;
             return Ok(ToolResult::text(self.truncated(&rendered)));
         }
         Ok(ToolResult::text(self.truncated(
@@ -1209,11 +1374,16 @@ impl CodeGraphEngine {
 
     /// `renderNodeSection` (`tools.ts:2802-2819`): container outline OR full
     /// body, then the trail. A node in a file outside the project root gets
-    /// its location and trail only.
-    fn render_node_section(&self, node: &Node, include_code: bool) -> anyhow::Result<String> {
+    /// its location and trail only. Its title ends as `marks` say.
+    fn render_node_section(
+        &self,
+        node: &Node,
+        include_code: bool,
+        marks: &SymbolMarks,
+    ) -> anyhow::Result<String> {
         let source = self.project_source(&node.file_path);
         if let Some(reason) = source.outside_root {
-            return self.render_outside_node_section(node, reason);
+            return self.render_outside_node_section(node, reason, marks);
         }
         if source.is_possibly_drifted() {
             if include_code
@@ -1223,7 +1393,12 @@ impl CodeGraphEngine {
             {
                 self.mark_source_cited(&node.file_path);
             }
-            return self.render_drifted_node_section(node, include_code, source.content.as_deref());
+            return self.render_drifted_node_section(
+                node,
+                include_code,
+                source.content.as_deref(),
+                marks,
+            );
         }
         let outline = if is_container(node.kind) {
             Some(self.build_container_outline(node)?)
@@ -1237,7 +1412,7 @@ impl CodeGraphEngine {
         };
         Ok(format!(
             "{}{}",
-            format_node_details(node, code.as_deref(), outline.as_deref()),
+            format_node_details(node, code.as_deref(), outline.as_deref(), marks),
             self.format_trail(node)?
         ))
     }
@@ -1249,6 +1424,7 @@ impl CodeGraphEngine {
         &self,
         node: &Node,
         reason: OutsideReason,
+        marks: &SymbolMarks,
     ) -> anyhow::Result<String> {
         let location = if node.start_line != 0 {
             format!(":{}", node.start_line)
@@ -1256,7 +1432,12 @@ impl CodeGraphEngine {
             String::new()
         };
         let lines = [
-            format!("## {} ({})", node_name(node), node.kind.as_str()),
+            format!(
+                "## {} ({}){}",
+                node_name(node),
+                node.kind.as_str(),
+                marks.id_tail(node)
+            ),
             String::new(),
             format!("**Location:** {}{}", escape_name(&node.file_path), location),
             String::new(),
@@ -1272,6 +1453,7 @@ impl CodeGraphEngine {
         node: &Node,
         include_code: bool,
         content: Option<&str>,
+        marks: &SymbolMarks,
     ) -> anyhow::Result<String> {
         let location = if node.start_line != 0 {
             format!(":{}", node.start_line)
@@ -1280,7 +1462,12 @@ impl CodeGraphEngine {
         };
         let path = escape_name(&node.file_path);
         let mut lines = vec![
-            format!("## {} ({})", node_name(node), node.kind.as_str()),
+            format!(
+                "## {} ({}){}",
+                node_name(node),
+                node.kind.as_str(),
+                marks.id_tail(node)
+            ),
             String::new(),
             format!(
                 "**Location:** {path}{location} — ⚠ as of the last index sync; the file has changed on disk, so this line may be shifted"
@@ -1429,6 +1616,7 @@ impl CodeGraphEngine {
         include_code: bool,
     ) -> anyhow::Result<String> {
         let header = format!("**{} definitions named \"{symbol}\"**", matches.len());
+        let marks = self.symbol_marks(matches)?;
         let mut paths = matches
             .iter()
             .map(|n| n.file_path.clone())
@@ -1449,11 +1637,12 @@ impl CodeGraphEngine {
         let list_line = |i: usize| {
             let n = &matches[i];
             format!(
-                "- `{}` ({}) — {}:{}",
+                "- `{}` ({}) — {}:{}{}",
                 node_name(n),
                 n.kind.as_str(),
                 escape_name(&n.file_path),
-                n.start_line
+                n.start_line,
+                marks.id_tail(n)
             )
         };
         // The listed lines, in index order, and the ones a full list leaves out.
@@ -1522,7 +1711,7 @@ impl CodeGraphEngine {
                 not_rendered.push(i);
                 continue;
             }
-            let section = self.render_node_section(n, true)?;
+            let section = self.render_node_section(n, true, &marks)?;
             // Always the first; the rest while they fit the byte budget.
             if rendered.is_empty() || used + section.len() <= body_bytes {
                 used += section.len();
@@ -1575,7 +1764,7 @@ impl CodeGraphEngine {
             }
             languages_with_body.insert(n.language);
             let mut bodies = rendered.clone();
-            bodies.push((i, self.render_node_section(n, true)?));
+            bodies.push((i, self.render_node_section(n, true, &marks)?));
             let rest = not_rendered
                 .iter()
                 .copied()
@@ -1683,7 +1872,13 @@ impl CodeGraphEngine {
             if nodes.is_empty() {
                 out.push("_No indexed symbols in this file._".to_string());
             } else {
-                out.extend(symbol_map("### Symbols", &nodes, FILE_MODE_MAX_LINES));
+                let marks = self.symbol_marks(nodes.iter().take(FILE_MODE_MAX_LINES))?;
+                out.extend(symbol_map(
+                    "### Symbols",
+                    &nodes,
+                    FILE_MODE_MAX_LINES,
+                    &marks,
+                ));
             }
             out.push(String::new());
             out.push(
@@ -1704,7 +1899,13 @@ impl CodeGraphEngine {
                     String::new(),
                 ];
                 if !nodes.is_empty() {
-                    out.extend(symbol_map("### Symbols", &nodes, FILE_MODE_MAX_LINES));
+                    let marks = self.symbol_marks(nodes.iter().take(FILE_MODE_MAX_LINES))?;
+                    out.extend(symbol_map(
+                        "### Symbols",
+                        &nodes,
+                        FILE_MODE_MAX_LINES,
+                        &marks,
+                    ));
                 }
                 out.push(String::new());
                 out.push(format!(
@@ -6958,7 +7159,7 @@ fn with_health_banner(
     result
 }
 
-fn format_search_results(nodes: &[Node]) -> String {
+fn format_search_results(nodes: &[Node], marks: &SymbolMarks) -> String {
     let mut lines = vec![
         format!("## Search Results ({} found)", nodes.len()),
         String::new(),
@@ -6969,7 +7170,12 @@ fn format_search_results(nodes: &[Node]) -> String {
         } else {
             String::new()
         };
-        lines.push(format!("### {} ({})", node_name(node), node.kind.as_str()));
+        lines.push(format!(
+            "### {} ({}){}",
+            node_name(node),
+            node.kind.as_str(),
+            marks.id_tail(node)
+        ));
         lines.push(format!("{}{}", escape_name(&node.file_path), location));
         if let Some(sig) = &node.signature {
             lines.push(format!("`{sig}`"));
@@ -6980,9 +7186,14 @@ fn format_search_results(nodes: &[Node]) -> String {
 }
 
 /// `formatNodeList` (`tools.ts:9180-9190` at v1.6.4).
-fn format_call_list(title: &str, rows: &[CallSiteRow], dir: CallDir) -> String {
+fn format_call_list(
+    title: &str,
+    rows: &[CallSiteRow],
+    dir: CallDir,
+    marks: &SymbolMarks,
+) -> String {
     let mut lines = vec![format!("## {title} ({} found)", rows.len()), String::new()];
-    lines.extend(rows.iter().map(|row| call_list_entry(row, dir)));
+    lines.extend(rows.iter().map(|row| call_list_entry(row, dir, marks)));
     lines.join("\n")
 }
 
@@ -6991,7 +7202,7 @@ fn format_call_list(title: &str, rows: &[CallSiteRow], dir: CallDir) -> String {
 /// the lines its calls sit on, the first [`CALL_SITES_SHOWN`], the lines to
 /// edit when the symbol changes; a callee at its own declaration, where a call
 /// leads. A caller whose edges carry no line reads at its declaration.
-fn call_list_entry(row: &CallSiteRow, dir: CallDir) -> String {
+fn call_list_entry(row: &CallSiteRow, dir: CallDir, marks: &SymbolMarks) -> String {
     let node = &row.node;
     let sites = match dir {
         CallDir::Callers => call_site_lines(&row.edges),
@@ -7010,10 +7221,11 @@ fn call_list_entry(row: &CallSiteRow, dir: CallDir) -> String {
         ""
     };
     format!(
-        "- {} ({}) - {}{location}{itself}",
+        "- {} ({}) - {}{location}{itself}{}",
         node_name(node),
         node.kind.as_str(),
         escape_name(&node.file_path),
+        marks.id_tail(node),
     )
 }
 
@@ -7093,7 +7305,7 @@ fn describe_omitted_definitions<'a>(nodes: impl IntoIterator<Item = &'a Node>) -
 
 /// `formatImpact` (`tools.ts:9238-9265` at v1.6.4): group by file (insertion
 /// order). A walk the safety budget stopped says so, and how to narrow it.
-fn format_impact(symbol: &str, nodes: &[&Node], truncated: bool) -> String {
+fn format_impact(symbol: &str, nodes: &[&Node], truncated: bool, marks: &SymbolMarks) -> String {
     let mut lines = vec![
         format!(
             "## Impact: \"{symbol}\" affects {} symbols{}",
@@ -7125,7 +7337,7 @@ fn format_impact(symbol: &str, nodes: &[&Node], truncated: bool) -> String {
         lines.push(format!("**{}:**", escape_name(&file)));
         let list = by_file[&file]
             .iter()
-            .map(|n| format!("{}:{}", node_name(n), n.start_line))
+            .map(|n| format!("{}:{}{}", node_name(n), n.start_line, marks.impact_tail(n)))
             .collect::<Vec<_>>()
             .join(", ");
         lines.push(list);
@@ -7135,14 +7347,24 @@ fn format_impact(symbol: &str, nodes: &[&Node], truncated: bool) -> String {
 }
 
 /// `formatNodeDetails` (`tools.ts:3402-3430`).
-fn format_node_details(node: &Node, code: Option<&str>, outline: Option<&str>) -> String {
+fn format_node_details(
+    node: &Node,
+    code: Option<&str>,
+    outline: Option<&str>,
+    marks: &SymbolMarks,
+) -> String {
     let location = if node.start_line != 0 {
         format!(":{}", node.start_line)
     } else {
         String::new()
     };
     let mut lines = vec![
-        format!("## {} ({})", node_name(node), node.kind.as_str()),
+        format!(
+            "## {} ({}){}",
+            node_name(node),
+            node.kind.as_str(),
+            marks.id_tail(node)
+        ),
         String::new(),
         format!("**Location:** {}{}", escape_name(&node.file_path), location),
     ];
@@ -7181,7 +7403,7 @@ fn format_node_details(node: &Node, code: Option<&str>, outline: Option<&str>) -
 }
 
 /// `symbolMap` (`tools.ts:2716-2724`).
-fn symbol_map(heading: &str, nodes: &[Node], limit: usize) -> Vec<String> {
+fn symbol_map(heading: &str, nodes: &[Node], limit: usize, marks: &SymbolMarks) -> Vec<String> {
     let mut lines = vec![heading.to_string()];
     for n in nodes.iter().take(limit) {
         let sig = n
@@ -7190,11 +7412,12 @@ fn symbol_map(heading: &str, nodes: &[Node], limit: usize) -> Vec<String> {
             .map(|s| format!(" {}", normalize_ws(s)))
             .unwrap_or_default();
         lines.push(format!(
-            "- `{}` ({}){} — :{}",
+            "- `{}` ({}){} — :{}{}",
             n.name,
             n.kind.as_str(),
             sig,
-            n.start_line
+            n.start_line,
+            marks.id_tail(n)
         ));
     }
     if nodes.len() > limit {
@@ -9037,6 +9260,8 @@ mod tests {
                 explore_settings: process_explore_settings(),
                 worktree_mismatch: None,
                 answer: AnswerOptions::CLI,
+                names_more_than_once: RefCell::new(HashMap::new()),
+                name_lookups: Cell::new(0),
             }),
             root: base,
         }
@@ -13419,6 +13644,280 @@ mod tests {
         assert!(v.is_object());
     }
 
+    /// The options of an MCP server whose answers name ids as `node_ids`
+    /// says.
+    fn mcp_answering(node_ids: NodeIds) -> AnswerOptions {
+        AnswerOptions {
+            node_ids,
+            ..AnswerOptions::mcp(DEFAULT_MCP_ANSWER_BYTES)
+        }
+    }
+
+    /// Two TypeScript functions `run`, in `src/a.ts` and `src/b.ts`, `main`
+    /// in `src/main.ts`, which calls the first, and `only_here`.
+    fn put_two_runs(engine: &mut CodeGraphEngine) {
+        let ts = |name: &str, file: &str, line: i64| {
+            node_lang(
+                name,
+                name,
+                file,
+                line,
+                line + 2,
+                NodeKind::Function,
+                Language::TypeScript,
+            )
+        };
+        let nodes = [
+            ts("run", "src/a.ts", 1),
+            ts("run", "src/b.ts", 1),
+            ts("main", "src/main.ts", 2),
+            ts("only_here", "src/only.ts", 1),
+        ];
+        for (file, count) in [
+            ("src/a.ts", 1),
+            ("src/b.ts", 1),
+            ("src/main.ts", 1),
+            ("src/only.ts", 1),
+        ] {
+            put_file(engine, &file_rec(file, Language::TypeScript, count));
+        }
+        put_nodes(engine, &nodes);
+        put_edges(
+            engine,
+            &[mk_edge(
+                &nodes[2].id,
+                &nodes[0].id,
+                codegraph_core::types::EdgeKind::Calls,
+            )],
+        );
+    }
+
+    /// Every answer of `engine` the ids change, in one string.
+    fn id_answers(engine: &CodeGraphEngine) -> String {
+        [
+            ("codegraph_search", serde_json::json!({ "query": "run" })),
+            (
+                "codegraph_search",
+                serde_json::json!({ "query": "only_here" }),
+            ),
+            ("codegraph_callers", serde_json::json!({ "symbol": "run" })),
+            ("codegraph_callees", serde_json::json!({ "symbol": "main" })),
+            ("codegraph_impact", serde_json::json!({ "symbol": "run" })),
+            ("codegraph_node", serde_json::json!({ "symbol": "run" })),
+            (
+                "codegraph_node",
+                serde_json::json!({ "symbol": "run", "file": "src/b.ts" }),
+            ),
+            (
+                "codegraph_node",
+                serde_json::json!({ "file": "src/a.ts", "symbolsOnly": true }),
+            ),
+        ]
+        .iter()
+        .map(|(tool, args)| format!("== {tool} {args}\n{}", text_of(&engine.execute(tool, args))))
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+
+    #[test]
+    fn node_ids_render_the_same_bytes_on_a_second_run_and_a_fresh_index() {
+        let options = mcp_answering(NodeIds::Ambiguous);
+        let mut first = test_engine();
+        put_two_runs(&mut first);
+        first.answering(options);
+        let once = id_answers(&first);
+        assert!(once.contains(" · id: Function:src/a.ts:run:1"), "{once}");
+        assert!(
+            once.contains("run:1 (id: Function:src/b.ts:run:1)"),
+            "{once}"
+        );
+        assert_eq!(id_answers(&first), once, "a second run reads differently");
+
+        let mut fresh = test_engine();
+        put_two_runs(&mut fresh);
+        fresh.answering(options);
+        assert_eq!(id_answers(&fresh), once, "a fresh index reads differently");
+    }
+
+    #[test]
+    fn node_ids_off_names_nothing_and_all_names_every_line_and_neither_reads_the_index() {
+        let mut engine = test_engine();
+        put_two_runs(&mut engine);
+        engine.answering(AnswerOptions::CLI);
+        let off = id_answers(&engine);
+        assert!(!off.contains(" · id: ") && !off.contains("(id: "), "{off}");
+        assert_eq!(engine.name_lookups.get(), 0);
+
+        engine.answering(mcp_answering(NodeIds::All));
+        let text = text_of(&engine.execute(
+            "codegraph_search",
+            &serde_json::json!({ "query": "only_here" }),
+        ));
+        assert!(
+            text.contains("### only_here (function) · id: Function:src/only.ts:only_here:1\n"),
+            "{text}"
+        );
+        assert_eq!(engine.name_lookups.get(), 0);
+    }
+
+    #[test]
+    fn node_ids_one_symbol_shown_twice_is_not_ambiguous() {
+        let mut engine = test_engine();
+        put_two_runs(&mut engine);
+        engine.answering(mcp_answering(NodeIds::Ambiguous));
+        let main = node_lang(
+            "main",
+            "main",
+            "src/main.ts",
+            2,
+            4,
+            NodeKind::Function,
+            Language::TypeScript,
+        );
+        let marks = engine.symbol_marks([&main, &main]).unwrap();
+        assert_eq!(marks.id_of(&main), None);
+        assert_eq!(engine.name_lookups.get(), 1, "the index names one `main`");
+        // A second symbol of the name in the same answer is enough.
+        let mut other = main.clone();
+        other.id = "Function:src/other.ts:main:9".to_string();
+        let marks = engine.symbol_marks([&main, &other]).unwrap();
+        assert_eq!(marks.id_of(&main), Some(main.id.as_str()));
+        assert_eq!(marks.id_of(&other), Some(other.id.as_str()));
+    }
+
+    #[test]
+    fn node_ids_in_impact_at_the_traversal_ceiling_stay_within_the_cap() {
+        let mut engine = test_engine();
+        let ts = |name: String, file: String, line: i64| {
+            node_lang(
+                &name,
+                &name,
+                &file,
+                line,
+                line + 1,
+                NodeKind::Function,
+                Language::TypeScript,
+            )
+        };
+        let target = ts("target".to_string(), "t.ts".to_string(), 1);
+        // In every file, each seventh caller has a name of its own, every
+        // other one of them shared with a symbol that calls nothing; the
+        // rest share 3,000 names, about three each.
+        let solo = |i: i64| i % 7 == 0;
+        let shared = |i: i64| (i / 7) % 2 == 0;
+        let callers = (0..10_500)
+            .map(|i| {
+                let name = if solo(i) {
+                    format!("solo_{i}")
+                } else {
+                    format!("dup_{}", i % 3_000)
+                };
+                ts(name, format!("f{:03}.ts", i / 100), (i % 100) * 3 + 1)
+            })
+            .collect::<Vec<_>>();
+        let elsewhere = (0..10_500)
+            .filter(|&i| solo(i) && shared(i))
+            .map(|i| ts(format!("solo_{i}"), "other.ts".to_string(), i + 1))
+            .collect::<Vec<_>>();
+        let mut nodes = vec![target.clone()];
+        nodes.extend(callers.iter().cloned());
+        nodes.extend(elsewhere);
+        put_nodes(&mut engine, &nodes);
+        let edges = callers
+            .iter()
+            .map(|caller| {
+                mk_edge(
+                    &caller.id,
+                    &target.id,
+                    codegraph_core::types::EdgeKind::Calls,
+                )
+            })
+            .collect::<Vec<_>>();
+        put_edges(&mut engine, &edges);
+        let options = mcp_answering(NodeIds::Ambiguous);
+        engine.answering(options);
+
+        let result = engine.execute(
+            "codegraph_impact",
+            &serde_json::json!({ "symbol": "target", "depth": 1 }),
+        );
+        let text = text_of(&cap_answer(result, "codegraph_impact", &options));
+        assert!(
+            text.starts_with(
+                "## Impact: \"target\" affects 10000 symbols (truncated at safety limit)"
+            ),
+            "{}",
+            &text[..200.min(text.len())]
+        );
+        assert!(
+            text.len() <= DEFAULT_MCP_ANSWER_BYTES,
+            "{} bytes",
+            text.len()
+        );
+        let entries = text
+            .lines()
+            .filter(|line| {
+                line.starts_with("dup_") || line.starts_with("solo_") || line.starts_with("target")
+            })
+            .flat_map(|line| line.split(", "))
+            .filter(|entry| !entry.is_empty())
+            .collect::<Vec<_>>();
+        assert!(entries.len() > 500, "{} entries", entries.len());
+        let (mut checked, mut solo_named, mut solo_unnamed, mut dup_named) = (0, 0, 0, 0);
+        let last = entries.len() - 1;
+        for (at, &entry) in entries.iter().enumerate() {
+            let (head, id) = match entry.split_once(" (id: ") {
+                Some((head, id)) => (head, id.strip_suffix(')')),
+                None => (entry, None),
+            };
+            let Some((name, line)) = head.split_once(':') else {
+                continue;
+            };
+            // The last entry may be cut short.
+            if line.parse::<i64>().is_err() {
+                continue;
+            }
+            let expect_id = if let Some(n) = name.strip_prefix("solo_") {
+                n.parse::<i64>().is_ok_and(shared)
+            } else {
+                name.starts_with("dup_")
+            };
+            match id {
+                Some(id) => {
+                    assert!(expect_id, "{entry} names an id");
+                    assert!(id.ends_with(&format!(":{name}:{line}")), "{entry}");
+                    if name.starts_with("solo_") {
+                        solo_named += 1;
+                    } else {
+                        dup_named += 1;
+                    }
+                }
+                // The last entry may be cut before its id.
+                None if at == last => {}
+                None => {
+                    assert!(!expect_id, "{entry} names no id");
+                    if name.starts_with("solo_") {
+                        solo_unnamed += 1;
+                    }
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 500, "{checked} entries checked");
+        assert!(
+            solo_named > 0 && solo_unnamed > 0 && dup_named > 0,
+            "shown: {solo_named} solo named, {solo_unnamed} solo unnamed, {dup_named} dup named"
+        );
+        // Every name the walk shows once was read once: the index read for
+        // each is in the memo, once.
+        let lookups = engine.name_lookups.get();
+        assert_eq!(lookups, engine.names_more_than_once.borrow().len());
+        assert!(
+            lookups > 0 && lookups <= 1 + 1_500 + 3_000,
+            "{lookups} lookups"
+        );
+    }
+
     #[test]
     fn ext_unknown_tool_backstop() {
         let engine = test_engine();
@@ -14915,7 +15414,7 @@ mod tests {
         let n1 = node_lang("a", "a", "x.rs", 1, 2, NodeKind::Function, Language::Rust);
         let n2 = node_lang("b", "b", "y.rs", 3, 4, NodeKind::Function, Language::Rust);
         let refs = vec![&n1, &n2];
-        let out = format_impact("sym", &refs, false);
+        let out = format_impact("sym", &refs, false, &SymbolMarks::none());
         assert!(out.contains("affects 2 symbols"));
         assert!(out.contains("**x.rs:**"));
         assert!(out.contains("**y.rs:**"));
@@ -14926,7 +15425,7 @@ mod tests {
     #[test]
     fn format_impact_says_when_the_walk_stopped_at_its_safety_limit() {
         let n1 = node_lang("a", "a", "x.rs", 1, 2, NodeKind::Function, Language::Rust);
-        let out = format_impact("a", &[&n1], true);
+        let out = format_impact("a", &[&n1], true, &SymbolMarks::none());
         assert!(
             out.starts_with("## Impact: \"a\" affects 1 symbols (truncated at safety limit)\n"),
             "{out}"
@@ -15269,7 +15768,7 @@ mod tests {
         );
         n.signature = Some("fn documented()".to_string());
         n.docstring = Some("short doc".to_string());
-        let out = format_node_details(&n, Some("fn documented() {}"), None);
+        let out = format_node_details(&n, Some("fn documented() {}"), None, &SymbolMarks::none());
         assert!(out.contains("**Signature:**"));
         assert!(out.contains("short doc"));
         assert!(out.contains("```rust"));
@@ -15292,7 +15791,7 @@ mod tests {
                 n
             })
             .collect();
-        let lines = symbol_map("### Symbols", &nodes, 2);
+        let lines = symbol_map("### Symbols", &nodes, 2, &SymbolMarks::none());
         let joined = lines.join("\n");
         assert!(joined.contains("+3 more"), "got: {joined}");
         assert!(joined.contains("fn s0()"));

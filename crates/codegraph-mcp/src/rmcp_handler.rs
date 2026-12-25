@@ -1615,8 +1615,9 @@ impl ServerHandler for CodeGraphHandler {
             .unwrap_or_else(|| json!({}));
 
         // Every answer leaves through here, held to this process's answer cap
-        // with whatever was put in front of it.
-        let options = AnswerOptions::mcp(crate::mcp_env::output_cap());
+        // with whatever was put in front of it. The node id mode is read at
+        // every call, so a value it cannot use is reported at the first one.
+        let options = crate::mcp_env::answer_options();
         let result = self
             .answer_tool_call(&tool_name, args, &context, options)
             .await?;
