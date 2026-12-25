@@ -454,6 +454,27 @@ fn g() {
     assert_eq!(seen, 1);
 }
 
+/// A line that starts another program and names `git_program` or `"git"`
+/// only in its trailing comment starts no git. A name after a string holding
+/// `//` is still code.
+#[test]
+fn a_name_only_in_a_trailing_comment_starts_no_git() {
+    let source = "\
+fn f() {
+    let _ = std::process::Command::new(\"sh\"); // unlike git_program, sh is fine
+}
+fn g() {
+    let _ = std::process::Command::new(\"cargo\"); // not \"git\"
+}
+fn h() {
+    let _ = (\"https://example.invalid/a\", std::process::Command::new(git_program()));
+}
+";
+    let (found, seen) = unhardened_spawns(source, "x.rs");
+    assert_eq!(found, ["x.rs:8"]);
+    assert_eq!(seen, 1);
+}
+
 /// A test-only field, struct-literal field, enum variant, parameter or match
 /// arm ends at its `,`, or before the `}` or `)` of the block it sits in when
 /// it is the last one: the skip never runs on into the shipped code after it.
