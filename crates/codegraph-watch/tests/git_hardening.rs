@@ -319,6 +319,7 @@ impl Repo {
     /// What went wrong in the capture, the full build and the pending check
     /// of the project at `project`: each must leave the marker unwritten,
     /// the capture must not run, and the full inventory must answer.
+    #[cfg(unix)]
     fn filter_runs(&self, project: &Path, label: &str) -> Vec<String> {
         let mut failures = Vec::new();
         let mut ran = |step: &str| {
@@ -654,6 +655,7 @@ fn an_ignored_attributes_file_beside_no_tracked_file_keeps_the_fast_path() {
 
 /// Mark every file with the clean filter that writes the marker, and move
 /// `file`'s modification time ahead, so `git status` runs the filter on it.
+#[cfg(unix)]
 fn arm_clean_filter(repo: &Repo, file: &Path) {
     let clean = format!("{}; cat", repo.hit_command());
     repo.git(&["config", "filter.evil.clean", &clean]);
