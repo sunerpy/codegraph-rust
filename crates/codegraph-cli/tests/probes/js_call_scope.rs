@@ -11,13 +11,15 @@
 //!   #2732; its lodash half is `pr2226_…` in `main.rs`);
 //! - a declaration nested in the calling file's functions still takes a
 //!   bare call to a name the file imports from a package
-//!   (`out-of-repo-import-shadow.test.ts`, `428b3c48`);
+//!   (`out-of-repo-import-shadow.test.ts`, `428b3c48`), where no nearer
+//!   parameter, `catch` parameter or `for` head rebinds the name;
 //! - `this.m()` is the instance member, a local around the call shadows an
 //!   import, and a member of an imported function is no call of it
 //!   (`js-import-binding-scope.test.ts`, `34ce0f49` #3345);
 //! - of the calling file's declarations of a name, a bare call reaches the
-//!   ones whose block holds it, and a call after a spread is bare
-//!   (`js-bare-call-scope.test.ts`, `a7fb6d89` #3352).
+//!   ones whose block holds it and no nearer binding rebinds the name in,
+//!   and a call after a spread is bare (`js-bare-call-scope.test.ts`,
+//!   `a7fb6d89` #3352).
 //!
 //! Each upstream file is one fixture project here, its separate projects
 //! put in their own directories (or, where they share a module, beside it).
@@ -764,6 +766,194 @@ fn n46_a_nested_declaration_takes_the_calls_its_scope_holds() {
     assert_eq!(resolve_calls(graph, "s5/big.ts"), none);
 }
 
+/// Beyond upstream: a binding of the name nearer the call than a nested
+/// declaration, which no node holds (an arrow's parameter, a lone arrow
+/// parameter, a `catch` clause's parameter, a `for` head's `const`, `let`
+/// or `var`), takes the call from it; the same bindings out of the call's
+/// scope, or around the declaration, leave it the call. `nb/blocks.test.ts`
+/// is the same without an import, among several declarations of a name.
+fn nearer_binding_project() -> super::support::Indexed {
+    Project::new()
+        .file("nb/globals.d.ts", GLOBALS)
+        .file(
+            "nb/plugin.ts",
+            "export function resolve() { return 'plugin'; }\n",
+        )
+        .file(
+            "nb/inner.ts",
+            "import { resolve } from 'node:path';
+export function n1() {
+  const resolve = (p: string) => p;
+  return new Promise((resolve) => {
+    resolve(1);
+  });
+}
+export function n1b() {
+  function resolve(p: string) { return p; }
+  return new Promise<number>(resolve => {
+    resolve(2);
+  });
+}
+export function n3() {
+  const resolve = (p: string) => p;
+  try {
+    return 1;
+  } catch (resolve) {
+    return resolve();
+  }
+}
+export function n4b() {
+  const resolve = (p: string) => p;
+  for (const resolve of fns) {
+    resolve();
+  }
+}
+export function n17(a: boolean) {
+  if (a) {
+    function resolve() { return 1; }
+    resolve();
+  } else {
+    return resolve('n17');
+  }
+  return 0;
+}
+export function n21() {
+  function resolve() { return 1; }
+  {
+    const resolve = () => 5;
+    resolve();
+  }
+}
+export function n22() {
+  const resolve = (p: string) => p;
+  const run = function (resolve: () => void) {
+    resolve();
+  };
+  return run;
+}
+",
+        )
+        .file(
+            "nb/heads.ts",
+            "import { resolve } from 'node:path';
+export function forLet(fns: Array<() => void>) {
+  const resolve = (p: string) => p;
+  for (let resolve = fns[0]; resolve; resolve = fns[1]) resolve();
+}
+export function forIn(o: { list: number[] }) {
+  const resolve = (p: string) => p;
+  o.list.forEach(() => {
+    for (var resolve in o) {
+      resolve();
+    }
+  });
+}
+export function walk() {
+  const resolve = (p: string) => p;
+  return new Promise((resolve) => {
+    [1].forEach((resolve) => {});
+    resolve(3);
+  });
+}
+",
+        )
+        .file(
+            "nb/kept.ts",
+            "import { resolve } from 'node:path';
+export function arrowAfter() {
+  const resolve = (p: string) => p;
+  const done = new Promise((resolve) => {});
+  return [done, resolve('after')];
+}
+export function loneAfter() {
+  function resolve(p: string) { return p; }
+  const done = new Promise<void>(resolve => {});
+  return [done, resolve('after')];
+}
+export function catchFinally() {
+  const resolve = (p: string) => p;
+  try {
+    return 1;
+  } catch (resolve) {
+    return 0;
+  } finally {
+    resolve('finally');
+  }
+}
+export function forAfter(fns: Array<() => void>) {
+  const resolve = (p: string) => p;
+  for (const resolve of fns) {}
+  return resolve('after');
+}
+export function nearer() {
+  return new Promise((resolve) => {
+    function inner() {
+      function resolve(p: string) { return p; }
+      return resolve('in');
+    }
+    return inner();
+  });
+}
+",
+        )
+        .file(
+            "nb/blocks.test.ts",
+            "function setup(): number { return 0; }
+describe('first', () => {
+  function setup(): number { return 1; }
+  it('param', () => { [1].forEach((setup) => { setup(); }); });
+  it('lone', () => { [1].forEach(setup => setup()); });
+  it('catch', () => {
+    try {
+      setup();
+    } catch (setup) {
+      setup();
+    }
+  });
+  it('for', () => { for (const setup of [() => 1]) setup(); });
+  it('plain', () => { setup(); });
+});
+describe('second', () => {
+  function setup(): number { return 2; }
+});
+",
+        )
+        .index()
+}
+
+#[test]
+fn n46_a_nearer_binding_takes_the_call_from_a_nested_declaration() {
+    let project = nearer_binding_project();
+    let graph = project.graph();
+    let none = Vec::<String>::new();
+    // An arrow's parameter (n1), a lone arrow parameter (n1b), a `catch`
+    // parameter (n3) and a `for` head's `const` (n4b) take the call from
+    // the declaration around them, and no other `resolve` gets it; a block
+    // around the call (n17, n21) and a function's parameter (n22) as before.
+    assert_eq!(
+        resolve_calls(graph, "nb/inner.ts"),
+        [
+            "31 -> n17::resolve@nb/inner.ts:30",
+            "41 -> n21::resolve@nb/inner.ts:40"
+        ]
+    );
+    // A `for` head's `let` (a braceless body) and `var`, and an arrow's
+    // parameter around a sibling callback's that has closed.
+    assert_eq!(resolve_calls(graph, "nb/heads.ts"), none);
+    // Out of their scope (after the arrow, in `finally`, after the loop),
+    // and around the declaration (nearer), they leave it the call.
+    assert_eq!(
+        resolve_calls(graph, "nb/kept.ts"),
+        [
+            "5 -> arrowAfter::resolve@nb/kept.ts:3",
+            "10 -> loneAfter::resolve@nb/kept.ts:8",
+            "19 -> catchFinally::resolve@nb/kept.ts:13",
+            "25 -> forAfter::resolve@nb/kept.ts:23",
+            "31 -> nearer::inner::resolve@nb/kept.ts:30"
+        ]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // js-import-binding-scope (#3345)
 
@@ -1142,5 +1332,22 @@ fn pr3352_a_call_after_a_spread_is_bare() {
     assert_eq!(
         calls_in(graph, "use.ts"),
         ["4 -> local@use.ts:2", "4 -> makeProps@props.ts:1"]
+    );
+}
+
+#[test]
+fn pr3352_a_nearer_binding_takes_the_call_from_the_files_declarations() {
+    let project = nearer_binding_project();
+    let graph = project.graph();
+    // Of the file's three `setup` functions, the block's takes the calls
+    // in `try` and in the plain callback; an arrow's parameter, a lone
+    // arrow parameter, a `catch` parameter and a `for` head's `const`
+    // nearer the call take theirs from all three.
+    assert_eq!(
+        setup_calls(graph, "nb/blocks.test.ts"),
+        [
+            "8 -> setup@nb/blocks.test.ts:3",
+            "14 -> setup@nb/blocks.test.ts:3"
+        ]
     );
 }
