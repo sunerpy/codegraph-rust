@@ -2224,14 +2224,25 @@ to match.
 - **A nested declaration shadows a package's name only in its scope
   (`428b3c48`).** A bare call of a name the calling file imports from a
   package links the file's declaration of the name nested in one of its
-  functions only where the declaration is in scope: through the block it
-  is declared in (a `var` through its function), a named function or class
-  expression inside itself, and in a file the scope readers don't read
-  none. colby keeps a lone nested declaration by its span
+  functions only where the declaration is in scope and nothing nearer
+  rebinds the name: through the block it is declared in (a `var` through
+  its function), a named function or class expression inside itself, in a
+  file the scope readers don't read none, and none where an arrow's or a
+  `catch` clause's parameter, a lone arrow parameter or a `for` head's
+  `const`, `let` or `var` of the name, written outside the declaration,
+  holds at the call. colby keeps a lone nested declaration by its span
   (`innerScopeShadows`) and reads its block only when the file declares the
   name more than once (`jsDeclarationsInScope`), so a call written after a
   callback that declares the name links the callback's declaration
   (`js_call_scope.rs`).
+- **A parameter or `for` head binding takes a bare call from the file's
+  declarations (#3352).** Of a calling file's several declarations of a
+  name, a bare call where an arrow's or a `catch` clause's parameter, a lone
+  arrow parameter or a `for` head's declaration of the name holds links
+  none written outside that binding: `[1].forEach((setup) => setup())` in a
+  `describe` callback that declares `setup` calls the parameter. colby's
+  `jsDeclarationsInScope` reads only each declaration's block, which holds
+  the call (`js_call_scope.rs`).
 - **A JSX tag and a local that shadows its import (#2732, #3345).** A JSX
   tag's reference keeps the tag rules (`jsx_tags.rs`, upstream #2442) and is
   not dropped when a local shadows the file's import of its name: the
