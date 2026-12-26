@@ -1,6 +1,7 @@
 //! The Vue template pass (W7-18c): upstream `callback-synthesizer.ts`'s
-//! `vueTemplateEdges` at `e8ddc4e2`, without the manual-mock filter #2790
-//! added to its lookups (OD-A1 leaves #2790 to the next round).
+//! `vueTemplateEdges` at `e8ddc4e2`, with the manual-mock filter #2790 added
+//! to its lookups: a template outside a test never means a `__mocks__/`
+//! declaration.
 //!
 //! A single-file component's script is extracted and its template's calls
 //! are the component's (#2357), but what the template renders and the
@@ -21,6 +22,7 @@ use std::rc::Rc;
 use std::sync::LazyLock;
 
 use anyhow::Result;
+use codegraph_core::file_class::is_manual_mock_hidden_from;
 use codegraph_core::types::{Edge, EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -319,9 +321,13 @@ impl Pass<'_, '_> {
         nuxt: bool,
     ) -> Result<Option<Node>> {
         let named = self.named(name)?;
+        // A manual mock's component or function renders or handles only in a
+        // test (upstream #2790): a production template never means it.
         let matches: Vec<&Node> = named
             .iter()
-            .filter(|node| kinds.contains(&node.kind))
+            .filter(|node| {
+                kinds.contains(&node.kind) && !is_manual_mock_hidden_from(&node.file_path, file)
+            })
             .collect();
         let mut local = matches.iter().filter(|node| node.file_path == file);
         match (local.next(), local.next()) {

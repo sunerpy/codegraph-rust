@@ -1776,13 +1776,17 @@ and the prompt hook's explore carry the same line, and `codegraph status`
 prints the warning for the user ([`cli.md`](cli.md#codegraph-status--an-index-from-another-git-worktree)).
 
 Nothing is said in the main checkout or a folder of it, in a submodule or an
-embedded clone, for a worktree whose files the index holds (a worktree the main
-checkout does not ignore is indexed with it), or once the worktree has an index
-of its own and answers. A call with `projectPath` is answered by the
-worktree's new index at once. A session already running in the worktree keeps
-the default project it resolved when it started, the main checkout's index,
-and its notice, until it is restarted, as upstream's does. The folders are
-classified as in
+embedded clone, for a worktree whose files the index holds, or once the worktree
+has an index of its own and answers. The index holds a nested worktree's files
+only when the main checkout does not ignore it and its `gitdir:` does not run
+through `.git/worktrees/` (or a submodule's `.git/modules/<module>/worktrees/`),
+as for a worktree of a repository made with `--separate-git-dir`; indexing skips
+the others, a plain `git worktree add` worktree among them, whatever the ignore
+settings ([`cli.md`](cli.md#live-file-watch)). A call with `projectPath` is
+answered by the worktree's new index at once. A session already running in the
+worktree keeps the default project it resolved when it started, the main
+checkout's index, and its notice, until it is restarted, as upstream's does. The
+folders are classified as in
 [How an explicit `projectPath` resolves](#how-an-explicit-projectpath-resolves),
 without git; a session remembers the classification for each pair of folder
 and index root, so a worktree that gains an index is classified again.

@@ -199,6 +199,23 @@ pub(crate) fn csharp_base_type_name(node: Node<'_>, source: &str) -> Option<Stri
     }
 }
 
+/// A C# callee with each null-conditional `?.` and null-forgiving `!.`
+/// spelled as the plain `.` it calls through (upstream #3387's
+/// `/[?!]\./g`): read left to right, a pair at a time, so the `.` one
+/// leaves is not read again. An element access through `?[` keeps its
+/// spelling. One pass over the text.
+pub(crate) fn csharp_plain_dots(callee: &str) -> String {
+    let mut out = String::with_capacity(callee.len());
+    let mut chars = callee.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '?' | '!') && chars.peek() == Some(&'.') {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn has_modifier(node: Node<'_>, modifier: &str) -> bool {
     node.children(&mut node.walk()).any(|child| {
         child.kind() == "modifier" && child.child(0).is_some_and(|inner| inner.kind() == modifier)
@@ -215,4 +232,26 @@ fn valid_ident(text: &str) -> bool {
         .next()
         .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::csharp_plain_dots;
+
+    #[test]
+    fn null_conditional_and_null_forgiving_links_read_as_plain_dots() {
+        for (callee, plain) in [
+            ("_maybe?.Send", "_maybe.Send"),
+            ("_maybe!.Send", "_maybe.Send"),
+            ("a?.Get()?.Send", "a.Get().Send"),
+            ("a!?.Send", "a!.Send"),
+            ("a?!.Send", "a?.Send"),
+            ("list?[0].Send", "list?[0].Send"),
+            ("_maybe\n    ?.Send", "_maybe\n    .Send"),
+            ("x != y", "x != y"),
+            ("plain.Send", "plain.Send"),
+        ] {
+            assert_eq!(csharp_plain_dots(callee), plain, "{callee}");
+        }
+    }
 }

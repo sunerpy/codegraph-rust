@@ -6,13 +6,15 @@
 //! Task 10, `db/queries.ts`); per-call results are memoised through the same
 //! per-resolver LRU caches the upstream uses (`index.ts:217-250`). Resolution is sync.
 
+use crate::js_class_expressions::ClassExpressions;
 use crate::lru_cache::LruCache;
 use crate::package_manifests::{ManifestScope, read_manifest_scope};
 use crate::path_aliases::{AliasMap, load_directory_aliases, load_project_aliases};
 use crate::source_facts::SourceFacts;
-use crate::types::{GoModule, ImportMapping, ReExport, ResolutionContext};
+use crate::types::{GoModule, ImportMapping, ReExport, RefView, ResolutionContext};
 use crate::workspace_packages::{WorkspacePackages, load_workspace_packages};
 use crate::{import_resolver, pathutil};
+use codegraph_core::file_class::{is_manual_mock_path, is_test_path};
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
 use rayon::prelude::*;
@@ -52,6 +54,21 @@ pub struct StoreResolutionContext<'a> {
     /// The project's custom Lua module loaders and roots
     /// ([`Self::with_lua_loaders`]); none by default.
     lua_loaders: Arc<codegraph_extract::LuaLoaders>,
+    /// Whether this context is a mockless twin
+    /// ([`ResolutionContext::mockless_view`]): its lookups by name, lower
+    /// name, qualified name and kind leave out the nodes of manual mocks.
+    hides_mocks: bool,
+    /// This context's mockless twin, decided the first time a reference
+    /// asks: `None` when the project indexes no manual mock.
+    twin: std::cell::OnceCell<Option<Box<StoreResolutionContext<'a>>>>,
+    /// Whether this context is a class-expression-free twin
+    /// ([`ResolutionContext::class_expression_free_view`]): its lookups by
+    /// name, lower name, qualified name, kind and file leave out the classes
+    /// named class expressions declare and their members.
+    hides_class_expressions: bool,
+    /// This context's class-expression-free twin, built the first time a
+    /// reference outside the class expressions asks.
+    class_expression_twin: std::cell::OnceCell<Box<StoreResolutionContext<'a>>>,
 }
 
 /// Each file's bridge facts as its `rn_bridge_surface:` row records them.
@@ -61,7 +78,7 @@ struct Caches {
     node_cache: LruCache<String, Vec<Arc<Node>>>,
     file_cache: LruCache<String, Option<Arc<str>>>,
     source_facts_cache: LruCache<String, Option<Arc<SourceFacts>>>,
-    import_mapping_cache: LruCache<String, Vec<ImportMapping>>,
+    import_mapping_cache: LruCache<String, Arc<Vec<ImportMapping>>>,
     re_export_cache: LruCache<String, Vec<ReExport>>,
     name_cache: LruCache<String, Vec<Arc<Node>>>,
     lower_name_cache: LruCache<String, Vec<Arc<Node>>>,
@@ -115,15 +132,22 @@ struct Caches {
     /// The last few compiled pattern sets, most recent last
     /// ([`ResolutionContext::compiled_patterns`]).
     patterns: std::collections::VecDeque<CompiledPatterns>,
-    /// The last few nodes read by id, most recent last.
-    nodes_by_id: std::collections::VecDeque<(String, Option<Arc<Node>>)>,
+    /// The nodes read by id for the pass.
+    nodes_by_id: LruCache<String, Option<Arc<Node>>>,
+    /// The per-name patterns compiled for the pass, by pattern
+    /// ([`ResolutionContext::compiled_regex`]).
+    regexes: LruCache<String, Option<regex::Regex>>,
     cfml_tables: Option<Arc<crate::cfml_scope::CfmlTables>>,
     swift_tables: Option<Arc<crate::swift_type_visibility::SwiftTables>>,
     objc_tables: Option<Arc<crate::objc_scope::ObjcTables>>,
     go_tables: Option<Arc<crate::go_packages::GoTables>>,
+    rust_tables: Option<Arc<crate::rust_modules::RustTables>>,
     solidity_tables: Option<Arc<crate::solidity_scope::SolidityTables>>,
     /// The routers' route tables for the pass (W7-07).
     route_tables: Option<Arc<crate::frameworks::route_href::RouteTables>>,
+    /// The graph's named class expressions for the pass (upstream #2499),
+    /// read from the store's whole graph whichever twin asks.
+    class_expressions: Option<Option<Arc<ClassExpressions>>>,
 }
 
 /// A compiled pattern set by its key.
@@ -137,9 +161,15 @@ type CompiledPatterns = (
 /// receivers one file's references write in turn.
 const PATTERN_MEMO_LIMIT: usize = 8;
 
+/// The most per-name regexes a store context keeps
+/// ([`ResolutionContext::compiled_regex`]): each a few kilobytes, far fewer
+/// than a receiver's pattern set.
+const REGEX_MEMO_LIMIT: usize = 512;
+
 /// The most nodes a store context keeps by id: the gates one reference passes
-/// read its target's node in turn, each a query of its own otherwise.
-const NODE_BY_ID_MEMO_LIMIT: usize = 8;
+/// read its target's node in turn, and a file's references share their
+/// targets, each a query of its own otherwise.
+const NODE_BY_ID_MEMO_LIMIT: usize = DEFAULT_CACHE_LIMIT;
 
 /// Bound on memoized existence answers; the memo restarts past it, as upstream.
 pub(crate) const FILE_EXISTS_MEMO_LIMIT: usize = 200_000;
@@ -188,13 +218,16 @@ impl Caches {
             dart_tables: None,
             dart_libraries: None,
             patterns: std::collections::VecDeque::new(),
-            nodes_by_id: std::collections::VecDeque::new(),
+            nodes_by_id: LruCache::new(NODE_BY_ID_MEMO_LIMIT),
+            regexes: LruCache::new(REGEX_MEMO_LIMIT),
             cfml_tables: None,
             swift_tables: None,
             objc_tables: None,
             go_tables: None,
+            rust_tables: None,
             solidity_tables: None,
             route_tables: None,
+            class_expressions: None,
         }
     }
 }
@@ -211,6 +244,122 @@ impl<'a> StoreResolutionContext<'a> {
             recorded_bridge_stale: None,
             bridge_rows: std::cell::OnceCell::new(),
             lua_loaders: codegraph_extract::LuaLoaders::empty(),
+            hides_mocks: false,
+            twin: std::cell::OnceCell::new(),
+            hides_class_expressions: false,
+            class_expression_twin: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The twin [`ResolutionContext::mockless_view`] answers with: this
+    /// context's settings over caches of its own, so every table it derives
+    /// reads the lookups without the mocks. Written out field by field: a
+    /// new setting must say whether the twin keeps it.
+    fn mockless_twin(&self) -> Self {
+        Self {
+            store: self.store,
+            project_root: self.project_root.clone(),
+            max_file_size: self.max_file_size,
+            caches: RefCell::new(Caches::new()),
+            recorded_heads_stale: self.recorded_heads_stale.clone(),
+            recorded_bridge_stale: self.recorded_bridge_stale.clone(),
+            bridge_rows: std::cell::OnceCell::new(),
+            lua_loaders: Arc::clone(&self.lua_loaders),
+            hides_mocks: true,
+            twin: std::cell::OnceCell::new(),
+            hides_class_expressions: false,
+            class_expression_twin: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The twin [`ResolutionContext::class_expression_free_view`] answers
+    /// with: this context's settings, the mocks it hides included, over
+    /// caches of its own, so every table it derives reads the lookups
+    /// without the class expressions. Written out field by field: a new
+    /// setting must say whether the twin keeps it.
+    fn class_expression_free_twin(&self) -> Self {
+        Self {
+            store: self.store,
+            project_root: self.project_root.clone(),
+            max_file_size: self.max_file_size,
+            caches: RefCell::new(Caches::new()),
+            recorded_heads_stale: self.recorded_heads_stale.clone(),
+            recorded_bridge_stale: self.recorded_bridge_stale.clone(),
+            bridge_rows: std::cell::OnceCell::new(),
+            lua_loaders: Arc::clone(&self.lua_loaders),
+            hides_mocks: self.hides_mocks,
+            twin: std::cell::OnceCell::new(),
+            hides_class_expressions: true,
+            class_expression_twin: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The graph's named class expressions, `None` when it has none: read
+    /// from the store, so every twin finds the same.
+    fn class_expressions(&self) -> Option<Arc<ClassExpressions>> {
+        if let Some(cached) = self.caches.borrow().class_expressions.clone() {
+            return cached;
+        }
+        let shared =
+            |nodes: Vec<Node>| -> Vec<Arc<Node>> { nodes.into_iter().map(Arc::new).collect() };
+        let classes = shared(
+            self.store
+                .nodes_of_kinds_in_languages(
+                    &[NodeKind::Class],
+                    &crate::js_class_expressions::CLASS_EXPRESSION_REF_LANGUAGES,
+                )
+                .unwrap_or_default(),
+        );
+        let built = ClassExpressions::of(
+            &classes,
+            |file| shared(self.store.nodes_by_file_path(file).unwrap_or_default()),
+            |name| shared(self.store.nodes_by_name(name).unwrap_or_default()),
+            |file| self.source_facts(file),
+        )
+        .map(Arc::new);
+        self.caches.borrow_mut().class_expressions = Some(built.clone());
+        built
+    }
+
+    /// The class expressions this context hides, when it is a
+    /// class-expression-free twin.
+    fn hidden_class_expressions_here(&self) -> Option<Arc<ClassExpressions>> {
+        if self.hides_class_expressions {
+            self.class_expressions()
+        } else {
+            None
+        }
+    }
+
+    /// `nodes` without the nodes of manual mocks, when this context hides
+    /// them, and without `hidden`'s class expressions and their members.
+    fn without_mocks<N: Borrow<Node>>(
+        &self,
+        mut nodes: Vec<N>,
+        hidden: Option<&ClassExpressions>,
+    ) -> Vec<N> {
+        if self.hides_mocks {
+            nodes.retain(|node| !is_manual_mock_path(&node.borrow().file_path));
+        }
+        if let Some(hidden) = hidden {
+            nodes.retain(|node| !hidden.hides(node.borrow()));
+        }
+        nodes
+    }
+
+    /// `nodes` of `file_path` without `hidden`'s class expressions and their
+    /// members, when the file holds one.
+    fn without_class_expressions_in(
+        nodes: Vec<Arc<Node>>,
+        file_path: &str,
+        hidden: Option<&ClassExpressions>,
+    ) -> Vec<Arc<Node>> {
+        match hidden {
+            Some(hidden) if hidden.holds_file(file_path) => nodes
+                .into_iter()
+                .filter(|node| !hidden.hides(node))
+                .collect(),
+            _ => nodes,
         }
     }
 
@@ -219,6 +368,7 @@ impl<'a> StoreResolutionContext<'a> {
     /// looked in first, and a literal is read as a file path as written too.
     #[must_use]
     pub fn with_lua_loaders(mut self, lua_loaders: Arc<codegraph_extract::LuaLoaders>) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.lua_loaders = lua_loaders;
         self
     }
@@ -227,6 +377,7 @@ impl<'a> StoreResolutionContext<'a> {
     /// (`indexing.max_file_size`) instead of the default one.
     #[must_use]
     pub fn with_max_file_size(mut self, max_file_size: u64) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.max_file_size = max_file_size;
         self
     }
@@ -240,6 +391,7 @@ impl<'a> StoreResolutionContext<'a> {
         mut self,
         stale: Option<Arc<std::collections::HashSet<String>>>,
     ) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.recorded_heads_stale = stale;
         self
     }
@@ -254,6 +406,7 @@ impl<'a> StoreResolutionContext<'a> {
         mut self,
         stale: Option<Arc<std::collections::HashSet<String>>>,
     ) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.recorded_bridge_stale = stale;
         self
     }
@@ -305,11 +458,21 @@ impl<'a> StoreResolutionContext<'a> {
         c.dart_libraries = None;
         c.patterns.clear();
         c.nodes_by_id.clear();
+        c.regexes.clear();
         c.cfml_tables = None;
         c.swift_tables = None;
         c.objc_tables = None;
         c.go_tables = None;
+        c.rust_tables = None;
         c.solidity_tables = None;
+        c.class_expressions = None;
+        drop(c);
+        if let Some(Some(twin)) = self.twin.get() {
+            twin.clear_caches();
+        }
+        if let Some(twin) = self.class_expression_twin.get() {
+            twin.clear_caches();
+        }
     }
 
     fn cached_all_files(&self) -> Arc<Vec<String>> {
@@ -365,17 +528,21 @@ impl ResolutionContext for StoreResolutionContext<'_> {
     }
 
     fn get_nodes_in_file_shared(&self, file_path: &str) -> Vec<Arc<Node>> {
+        let hidden = self.hidden_class_expressions_here();
         let mut c = self.caches.borrow_mut();
         if let Some(cached) = c.node_cache.get(file_path) {
             return cached;
         }
-        let result: Vec<Arc<Node>> = self
-            .store
-            .nodes_by_file_path(file_path)
-            .unwrap_or_default()
-            .into_iter()
-            .map(Arc::new)
-            .collect();
+        let result: Vec<Arc<Node>> = Self::without_class_expressions_in(
+            self.store
+                .nodes_by_file_path(file_path)
+                .unwrap_or_default()
+                .into_iter()
+                .map(Arc::new)
+                .collect(),
+            file_path,
+            hidden.as_deref(),
+        );
         c.node_cache.set(file_path.to_string(), result.clone());
         result
     }
@@ -388,11 +555,15 @@ impl ResolutionContext for StoreResolutionContext<'_> {
     }
 
     fn get_nodes_by_name_shared(&self, name: &str) -> Vec<Arc<Node>> {
+        let hidden = self.hidden_class_expressions_here();
         let mut c = self.caches.borrow_mut();
         if let Some(cached) = c.name_cache.get(name) {
             return cached;
         }
-        let mut result = self.store.nodes_by_name(name).unwrap_or_default();
+        let mut result = self.without_mocks(
+            self.store.nodes_by_name(name).unwrap_or_default(),
+            hidden.as_deref(),
+        );
         order_candidates(&mut result);
         let result: Vec<Arc<Node>> = result.into_iter().map(Arc::new).collect();
         c.name_cache.set(name.to_string(), result.clone());
@@ -407,14 +578,17 @@ impl ResolutionContext for StoreResolutionContext<'_> {
     }
 
     fn get_nodes_by_qualified_name_shared(&self, qualified_name: &str) -> Vec<Arc<Node>> {
+        let hidden = self.hidden_class_expressions_here();
         let mut c = self.caches.borrow_mut();
         if let Some(cached) = c.qualified_name_cache.get(qualified_name) {
             return cached;
         }
-        let mut result = self
-            .store
-            .nodes_by_qualified_name(qualified_name)
-            .unwrap_or_default();
+        let mut result = self.without_mocks(
+            self.store
+                .nodes_by_qualified_name(qualified_name)
+                .unwrap_or_default(),
+            hidden.as_deref(),
+        );
         order_candidates(&mut result);
         let result: Vec<Arc<Node>> = result.into_iter().map(Arc::new).collect();
         c.qualified_name_cache
@@ -423,16 +597,22 @@ impl ResolutionContext for StoreResolutionContext<'_> {
     }
 
     fn get_nodes_by_kind(&self, kind: NodeKind) -> Vec<Node> {
-        self.store.nodes_by_kind(kind).unwrap_or_default()
+        let hidden = self.hidden_class_expressions_here();
+        self.without_mocks(
+            self.store.nodes_by_kind(kind).unwrap_or_default(),
+            hidden.as_deref(),
+        )
     }
 
     fn get_nodes_by_kind_shared(&self, kind: NodeKind) -> Vec<Arc<Node>> {
-        self.store
-            .nodes_by_kind(kind)
-            .unwrap_or_default()
-            .into_iter()
-            .map(Arc::new)
-            .collect()
+        let hidden = self.hidden_class_expressions_here();
+        self.without_mocks(
+            self.store.nodes_by_kind(kind).unwrap_or_default(),
+            hidden.as_deref(),
+        )
+        .into_iter()
+        .map(Arc::new)
+        .collect()
     }
 
     fn get_nodes_by_kind_in_languages_shared(
@@ -440,12 +620,16 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         kind: NodeKind,
         languages: &[Language],
     ) -> Vec<Arc<Node>> {
-        self.store
-            .nodes_of_kinds_in_languages(&[kind], languages)
-            .unwrap_or_default()
-            .into_iter()
-            .map(Arc::new)
-            .collect()
+        let hidden = self.hidden_class_expressions_here();
+        self.without_mocks(
+            self.store
+                .nodes_of_kinds_in_languages(&[kind], languages)
+                .unwrap_or_default(),
+            hidden.as_deref(),
+        )
+        .into_iter()
+        .map(Arc::new)
+        .collect()
     }
 
     fn get_methods_named_shared(
@@ -460,8 +644,8 @@ impl ResolutionContext for StoreResolutionContext<'_> {
                 self.store.methods_by_first_keyword(language, names)
             }
         };
-        found
-            .unwrap_or_default()
+        let hidden = self.hidden_class_expressions_here();
+        self.without_mocks(found.unwrap_or_default(), hidden.as_deref())
             .into_iter()
             .map(Arc::new)
             .collect()
@@ -668,14 +852,17 @@ impl ResolutionContext for StoreResolutionContext<'_> {
     }
 
     fn get_nodes_by_lower_name_shared(&self, lower_name: &str) -> Vec<Arc<Node>> {
+        let hidden = self.hidden_class_expressions_here();
         let mut c = self.caches.borrow_mut();
         if let Some(cached) = c.lower_name_cache.get(lower_name) {
             return cached;
         }
-        let mut result = self
-            .store
-            .nodes_by_lower_name(lower_name)
-            .unwrap_or_default();
+        let mut result = self.without_mocks(
+            self.store
+                .nodes_by_lower_name(lower_name)
+                .unwrap_or_default(),
+            hidden.as_deref(),
+        );
         order_candidates(&mut result);
         let result: Vec<Arc<Node>> = result.into_iter().map(Arc::new).collect();
         c.lower_name_cache
@@ -689,21 +876,14 @@ impl ResolutionContext for StoreResolutionContext<'_> {
     }
 
     fn get_node_by_id_shared(&self, id: &str) -> Option<Arc<Node>> {
-        if let Some((_, node)) = self
-            .caches
-            .borrow()
-            .nodes_by_id
-            .iter()
-            .find(|(key, _)| key == id)
-        {
-            return node.clone();
+        if let Some(node) = self.caches.borrow_mut().nodes_by_id.get(id) {
+            return node;
         }
         let node = self.store.node_by_id(id).ok().flatten().map(Arc::new);
-        let mut c = self.caches.borrow_mut();
-        if c.nodes_by_id.len() >= NODE_BY_ID_MEMO_LIMIT {
-            c.nodes_by_id.pop_front();
-        }
-        c.nodes_by_id.push_back((id.to_string(), node.clone()));
+        self.caches
+            .borrow_mut()
+            .nodes_by_id
+            .set(id.to_string(), node.clone());
         node
     }
 
@@ -761,21 +941,76 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         supertypes.into_iter().collect()
     }
 
+    fn reads_supertype_nodes(&self) -> bool {
+        true
+    }
+
+    fn get_supertype_nodes(&self, id: &str) -> Vec<Arc<Node>> {
+        let mut edges = Vec::new();
+        for edge_kind in [EdgeKind::Implements, EdgeKind::Extends] {
+            edges.extend(
+                self.store
+                    .edges_by_source_kind(id, Some(edge_kind))
+                    .unwrap_or_default(),
+            );
+        }
+        // In the order the clauses write them, whatever order the rows were
+        // inserted in: a sync re-creates only some of a node's edges.
+        edges.sort_by(|a, b| {
+            (a.line, a.col, &a.target, a.kind.as_str()).cmp(&(
+                b.line,
+                b.col,
+                &b.target,
+                b.kind.as_str(),
+            ))
+        });
+        edges
+            .iter()
+            .filter_map(|edge| self.get_node_by_id_shared(&edge.target))
+            .collect()
+    }
+
+    fn reads_superclass_nodes(&self) -> bool {
+        true
+    }
+
+    fn get_superclass_nodes(&self, id: &str) -> Vec<Arc<Node>> {
+        let mut edges = self
+            .store
+            .edges_by_source_kind(id, Some(EdgeKind::Extends))
+            .unwrap_or_default();
+        edges.sort_by(|a, b| (a.line, a.col, &a.target).cmp(&(b.line, b.col, &b.target)));
+        edges
+            .iter()
+            .filter_map(|edge| self.get_node_by_id_shared(&edge.target))
+            .collect()
+    }
+
     fn get_import_mappings(&self, file_path: &str, language: Language) -> Vec<ImportMapping> {
+        self.get_import_mappings_shared(file_path, language)
+            .as_ref()
+            .clone()
+    }
+
+    fn get_import_mappings_shared(
+        &self,
+        file_path: &str,
+        language: Language,
+    ) -> Arc<Vec<ImportMapping>> {
         let mut c = self.caches.borrow_mut();
         if let Some(cached) = c.import_mapping_cache.get(file_path) {
             return cached;
         }
         drop(c);
         let content = self.read_file(file_path);
-        let mappings = match content {
+        let mappings = Arc::new(match content {
             Some(text) => import_resolver::extract_import_mappings(&text, language),
             None => Vec::new(),
-        };
+        });
         self.caches
             .borrow_mut()
             .import_mapping_cache
-            .set(file_path.to_string(), mappings.clone());
+            .set(file_path.to_string(), Arc::clone(&mappings));
         mappings
     }
 
@@ -966,6 +1201,18 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         set
     }
 
+    fn compiled_regex(&self, pattern: &str) -> Option<regex::Regex> {
+        if let Some(compiled) = self.caches.borrow_mut().regexes.get(pattern) {
+            return compiled;
+        }
+        let compiled = regex::Regex::new(pattern).ok();
+        self.caches
+            .borrow_mut()
+            .regexes
+            .set(pattern.to_string(), compiled.clone());
+        compiled
+    }
+
     fn cfml_tables(&self) -> Arc<crate::cfml_scope::CfmlTables> {
         Arc::clone(
             self.caches
@@ -999,6 +1246,15 @@ impl ResolutionContext for StoreResolutionContext<'_> {
                 .borrow_mut()
                 .go_tables
                 .get_or_insert_with(|| Arc::new(crate::go_packages::GoTables::new())),
+        )
+    }
+
+    fn rust_tables(&self) -> Arc<crate::rust_modules::RustTables> {
+        Arc::clone(
+            self.caches
+                .borrow_mut()
+                .rust_tables
+                .get_or_insert_with(|| Arc::new(crate::rust_modules::RustTables::new())),
         )
     }
 
@@ -1042,13 +1298,17 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         }
         // Only the file's functions and methods, by start line: the rows the
         // index keeps (W5-08).
-        let nodes: Vec<Arc<Node>> = self
-            .store
-            .callables_by_file_path(file_path)
-            .unwrap_or_default()
-            .into_iter()
-            .map(Arc::new)
-            .collect();
+        let hidden = self.hidden_class_expressions_here();
+        let nodes: Vec<Arc<Node>> = Self::without_class_expressions_in(
+            self.store
+                .callables_by_file_path(file_path)
+                .unwrap_or_default()
+                .into_iter()
+                .map(Arc::new)
+                .collect(),
+            file_path,
+            hidden.as_deref(),
+        );
         let callables = Arc::new(crate::name_matcher::FileCallables::of(&nodes));
         self.caches
             .borrow_mut()
@@ -1064,13 +1324,17 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         }
         // Only the file's methods, in the order its every node is listed
         // (the same index walk): the rows the methods keep (W5-08).
-        let nodes: Vec<Arc<Node>> = self
-            .store
-            .methods_by_file_path(file_path)
-            .unwrap_or_default()
-            .into_iter()
-            .map(Arc::new)
-            .collect();
+        let hidden = self.hidden_class_expressions_here();
+        let nodes: Vec<Arc<Node>> = Self::without_class_expressions_in(
+            self.store
+                .methods_by_file_path(file_path)
+                .unwrap_or_default()
+                .into_iter()
+                .map(Arc::new)
+                .collect(),
+            file_path,
+            hidden.as_deref(),
+        );
         let methods = Arc::new(crate::name_matcher::FileMethods::of(&nodes));
         self.caches
             .borrow_mut()
@@ -1121,7 +1385,56 @@ impl ResolutionContext for StoreResolutionContext<'_> {
     }
 
     fn has_callable_named(&self, qualified: &str) -> bool {
+        if self.hides_mocks || self.hides_class_expressions {
+            // The twin answers from its own lookup, which leaves the mocks
+            // and class expressions out; the store's query reads every node.
+            return self
+                .get_nodes_by_qualified_name_shared(qualified)
+                .iter()
+                .any(|node| matches!(node.kind, NodeKind::Function | NodeKind::Method));
+        }
         self.store.has_callable_named(qualified).unwrap_or(true)
+    }
+
+    fn mockless_view(&self, from_file: &str) -> Option<&dyn ResolutionContext> {
+        // A class-expression-free twin is asked after the mockless one
+        // (`resolve_one_pure`), so it hides the mocks already when it must.
+        if self.hides_mocks || self.hides_class_expressions {
+            return None;
+        }
+        let twin = self
+            .twin
+            .get_or_init(|| {
+                self.get_all_files_shared()
+                    .iter()
+                    .any(|file| is_manual_mock_path(file))
+                    .then(|| Box::new(self.mockless_twin()))
+            })
+            .as_deref()?;
+        if is_test_path(from_file) {
+            return None;
+        }
+        Some(twin)
+    }
+
+    fn class_expression_free_view(&self, reference: &RefView) -> Option<&dyn ResolutionContext> {
+        if self.hides_class_expressions
+            || !crate::js_class_expressions::is_class_expression_ref_language(reference.language)
+        {
+            return None;
+        }
+        if !self.class_expressions()?.hides_from(reference) {
+            return None;
+        }
+        Some(
+            self.class_expression_twin
+                .get_or_init(|| Box::new(self.class_expression_free_twin()))
+                .as_ref(),
+        )
+    }
+
+    fn hidden_class_expressions(&self) -> Option<Arc<ClassExpressions>> {
+        self.hidden_class_expressions_here()
     }
 
     fn method_files(&self, name: &str) -> Option<Arc<std::collections::HashSet<String>>> {
@@ -1411,10 +1724,17 @@ pub(crate) struct DetachedContext {
     recorded_bridge_stale: Option<Arc<std::collections::HashSet<String>>>,
     bridge_rows: std::cell::OnceCell<Arc<BridgeRows>>,
     lua_loaders: Arc<codegraph_extract::LuaLoaders>,
+    hides_mocks: bool,
+    /// The mockless twin, apart from the store as this context is.
+    twin: std::cell::OnceCell<Option<Box<DetachedContext>>>,
+    hides_class_expressions: bool,
+    /// The class-expression-free twin, apart from the store as this context
+    /// is.
+    class_expression_twin: std::cell::OnceCell<Box<DetachedContext>>,
 }
 
 impl StoreResolutionContext<'_> {
-    /// This context apart from its store.
+    /// This context apart from its store, its twins with it.
     pub(crate) fn detach(self) -> DetachedContext {
         let Self {
             store: _,
@@ -1425,6 +1745,10 @@ impl StoreResolutionContext<'_> {
             recorded_bridge_stale,
             bridge_rows,
             lua_loaders,
+            hides_mocks,
+            twin,
+            hides_class_expressions,
+            class_expression_twin,
         } = self;
         DetachedContext {
             project_root,
@@ -1434,12 +1758,22 @@ impl StoreResolutionContext<'_> {
             recorded_bridge_stale,
             bridge_rows,
             lua_loaders,
+            hides_mocks,
+            twin: twin
+                .into_inner()
+                .map(|twin| twin.map(|twin| Box::new(twin.detach())))
+                .map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from),
+            hides_class_expressions,
+            class_expression_twin: class_expression_twin
+                .into_inner()
+                .map(|twin| Box::new(twin.detach()))
+                .map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from),
         }
     }
 }
 
 impl DetachedContext {
-    /// The context again, over `store`.
+    /// The context again, over `store`, its twins with it.
     pub(crate) fn attach(self, store: &Store) -> StoreResolutionContext<'_> {
         let Self {
             project_root,
@@ -1449,6 +1783,10 @@ impl DetachedContext {
             recorded_bridge_stale,
             bridge_rows,
             lua_loaders,
+            hides_mocks,
+            twin,
+            hides_class_expressions,
+            class_expression_twin,
         } = self;
         StoreResolutionContext {
             store,
@@ -1459,6 +1797,16 @@ impl DetachedContext {
             recorded_bridge_stale,
             bridge_rows,
             lua_loaders,
+            hides_mocks,
+            twin: twin
+                .into_inner()
+                .map(|twin| twin.map(|twin| Box::new(twin.attach(store))))
+                .map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from),
+            hides_class_expressions,
+            class_expression_twin: class_expression_twin
+                .into_inner()
+                .map(|twin| Box::new(twin.attach(store)))
+                .map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from),
         }
     }
 }
@@ -1496,6 +1844,35 @@ mod tests {
         ));
         let other = StoreResolutionContext::new(&store, root.to_string_lossy());
         assert!(!Arc::ptr_eq(&context.route_tables(), &other.route_tables()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A pass compiles each per-name pattern once: the second ask is the
+    /// first's regex (its pattern text is the same allocation), which matches
+    /// as a fresh compile does. A pattern that does not compile is `None`
+    /// every time, and another pass compiles its own.
+    #[test]
+    fn a_pass_compiles_each_per_name_pattern_once() {
+        let root = temp_root("regex-memo");
+        let store = open_store(&root);
+        let context = StoreResolutionContext::new(&store, root.to_string_lossy());
+        let pattern = r"(?-u:\b)value\s*(?:<[^<>()]*>)?\s*\(";
+        let first = context.compiled_regex(pattern).expect("compiles");
+        let again = context.compiled_regex(pattern).expect("compiles");
+        assert_eq!(first.as_str().as_ptr(), again.as_str().as_ptr());
+        let fresh = regex::Regex::new(pattern).unwrap();
+        for text in ["out.value(x)", "value <T> (", "values(", "avalue("] {
+            assert_eq!(
+                again.find(text).map(|m| m.range()),
+                fresh.find(text).map(|m| m.range()),
+                "{text}"
+            );
+        }
+        assert!(context.compiled_regex("(unclosed").is_none());
+        assert!(context.compiled_regex("(unclosed").is_none());
+        let other = StoreResolutionContext::new(&store, root.to_string_lossy());
+        let elsewhere = other.compiled_regex(pattern).expect("compiles");
+        assert_ne!(first.as_str().as_ptr(), elsewhere.as_str().as_ptr());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1823,6 +2200,40 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// A pass reads each node by id once, however many other ids it reads
+    /// in between: the second read is the first's node, and an id with no
+    /// node stays `None`.
+    #[test]
+    fn a_pass_reads_each_node_by_id_once() {
+        let root = temp_root("node-by-id");
+        let mut store = open_store(&root);
+        store.upsert_file(&file_record("a.ts", 20)).unwrap();
+        let nodes: Vec<Node> = (0..20)
+            .map(|i| {
+                node(
+                    &format!("f{i}"),
+                    &format!("f{i}"),
+                    NodeKind::Function,
+                    "a.ts",
+                    i + 1,
+                    0,
+                )
+            })
+            .collect();
+        store.upsert_nodes(&nodes).unwrap();
+        let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        let first: Vec<Arc<Node>> = (0..20)
+            .map(|i| ctx.get_node_by_id_shared(&format!("f{i}")).unwrap())
+            .collect();
+        for (i, node) in first.iter().enumerate() {
+            let again = ctx.get_node_by_id_shared(&format!("f{i}")).unwrap();
+            assert!(Arc::ptr_eq(node, &again), "f{i}");
+        }
+        assert!(ctx.get_node_by_id_shared("missing").is_none());
+        assert!(ctx.get_node_by_id_shared("missing").is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// W5-09b: the files a Lua `require` suffix names come from one scan of
     /// the file list per pass, the same files in the same order as scanning
     /// for each `require`, kept apart per suffix.
@@ -2145,6 +2556,32 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// A pass hands out one list of a file's import mappings: the shared
+    /// read is the same list each time, and the copying read equals it.
+    #[test]
+    fn a_pass_shares_a_files_import_mappings() {
+        let root = temp_root("imports-shared");
+        let store = open_store(&root);
+        std::fs::write(
+            root.join("A.java"),
+            "package p;\nimport java.util.List;\nimport java.net.URI;\nclass A {}\n",
+        )
+        .unwrap();
+        let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        let first = ctx.get_import_mappings_shared("A.java", Language::Java);
+        assert_eq!(first.len(), 2);
+        assert!(Arc::ptr_eq(
+            &first,
+            &ctx.get_import_mappings_shared("A.java", Language::Java)
+        ));
+        assert_eq!(ctx.get_import_mappings("A.java", Language::Java), *first);
+        assert!(
+            ctx.get_import_mappings_shared("gone.java", Language::Java)
+                .is_empty()
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn store_context_project_config_caches() {
         let root = temp_root("config");
@@ -2249,6 +2686,66 @@ mod tests {
         assert_eq!(supers, vec!["Base".to_string()]);
         // Unknown type yields empty.
         assert!(ctx.get_supertypes("Nope", Language::TypeScript).is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Upstream #2726: a node's supertype nodes come in the order its
+    /// clauses write them, whatever order the rows were inserted in (a sync
+    /// re-creates only some of them), in the store and the snapshot alike.
+    #[test]
+    fn supertype_nodes_come_in_the_order_the_clauses_write_them() {
+        let root = temp_root("supertype-nodes");
+        let mut store = open_store(&root);
+        store.upsert_file(&file_record("a.ts", 4)).unwrap();
+        store
+            .upsert_nodes(&[
+                node("widget", "IWidget", NodeKind::Interface, "a.ts", 1, 0),
+                node("middle", "IMiddle", NodeKind::Interface, "a.ts", 2, 0),
+                node("sized", "ISized", NodeKind::Interface, "a.ts", 3, 0),
+                node(
+                    "renderable",
+                    "IRenderable",
+                    NodeKind::Interface,
+                    "a.ts",
+                    4,
+                    0,
+                ),
+            ])
+            .unwrap();
+        let edge = |target: &str, line: i64, col: i64| Edge {
+            id: None,
+            source: "widget".to_string(),
+            target: target.to_string(),
+            kind: EdgeKind::Extends,
+            metadata: None,
+            line: Some(line),
+            col: Some(col),
+            provenance: None,
+        };
+        // Inserted last-written first.
+        store
+            .insert_edges(&[
+                edge("renderable", 6, 4),
+                edge("middle", 2, 4),
+                edge("sized", 3, 4),
+            ])
+            .unwrap();
+        let written = ["IMiddle", "ISized", "IRenderable"];
+        let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        assert!(ctx.reads_supertype_nodes());
+        let names =
+            |nodes: Vec<Arc<Node>>| nodes.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(ctx.get_supertype_nodes("widget")), written);
+        assert!(ctx.get_supertype_nodes("middle").is_empty());
+        let snapshot = crate::snapshot_context::SnapshotResolutionContext::from_store(
+            &store,
+            root.to_str().unwrap(),
+        )
+        .unwrap()
+        .with_edge_adjacency(crate::snapshot_context::build_edge_adjacency(&store).unwrap());
+        assert!(snapshot.reads_supertype_nodes());
+        assert_eq!(names(snapshot.get_supertype_nodes("widget")), written);
+        assert!(snapshot.get_supertype_nodes("middle").is_empty());
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -2445,6 +2942,384 @@ mod tests {
             ["swift:run"]
         );
         drop(ctx);
+        drop(store);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Upstream #2790: the mockless twin of the store context and of the
+    /// snapshot answers every lookup by name, lower name, qualified name and
+    /// kind as the whole graph does without the manual mocks' nodes, in the
+    /// whole graph's order; code that is a test, the twin itself, and a
+    /// project without mocks resolve on the whole graph.
+    #[test]
+    fn the_mockless_twins_answer_as_the_graph_without_its_mocks() {
+        use crate::snapshot_context::SnapshotResolutionContext;
+        use crate::types::MethodKey;
+        let root = temp_root("mockless");
+        let mut store = open_store(&root);
+        let method = |id: &str, file: &str, line: i64| Node {
+            qualified_name: "Client::send".to_string(),
+            ..node(id, "send", NodeKind::Method, file, line, 0)
+        };
+        let nodes = vec![
+            node("r1", "fetchUser", NodeKind::Function, "src/api.ts", 1, 0),
+            node("r2", "Widget", NodeKind::Class, "src/widget.ts", 1, 0),
+            method("r3", "src/client.ts", 2),
+            node(
+                "m1",
+                "fetchUser",
+                NodeKind::Function,
+                "src/__mocks__/api.ts",
+                1,
+                0,
+            ),
+            node(
+                "m2",
+                "onlyMock",
+                NodeKind::Function,
+                "src/__mocks__/api.ts",
+                2,
+                0,
+            ),
+            node(
+                "m3",
+                "widget",
+                NodeKind::Function,
+                "src/__MOCKS__/widget.ts",
+                1,
+                0,
+            ),
+            method("m4", "src/__mocks__/client.ts", 2),
+            node(
+                "t1",
+                "fetchUser",
+                NodeKind::Function,
+                "src/api.test.ts",
+                1,
+                0,
+            ),
+        ];
+        for file in [
+            "src/api.ts",
+            "src/widget.ts",
+            "src/client.ts",
+            "src/__mocks__/api.ts",
+            "src/__MOCKS__/widget.ts",
+            "src/__mocks__/client.ts",
+            "src/api.test.ts",
+        ] {
+            store.upsert_file(&file_record(file, 1)).unwrap();
+        }
+        store.upsert_nodes(&nodes).unwrap();
+        let ids = |found: Vec<Arc<Node>>| -> Vec<String> {
+            found.iter().map(|node| node.id.clone()).collect()
+        };
+        let real = |found: Vec<Arc<Node>>| -> Vec<String> {
+            found
+                .iter()
+                .filter(|node| !node.file_path.to_lowercase().contains("__mocks__/"))
+                .map(|node| node.id.clone())
+                .collect()
+        };
+        let names = [
+            "fetchUser",
+            "onlyMock",
+            "widget",
+            "Widget",
+            "send",
+            "absent",
+        ];
+        let qualified = ["fetchUser", "onlyMock", "widget", "Client::send", "absent"];
+        let check = |label: &str, base: &dyn ResolutionContext| {
+            assert!(base.mockless_view("src/page.test.ts").is_none(), "{label}");
+            assert!(
+                base.mockless_view("src/__mocks__/api.ts").is_none(),
+                "{label}"
+            );
+            let view = base.mockless_view("src/page.ts").expect("a twin");
+            assert!(view.mockless_view("src/page.ts").is_none(), "{label}");
+            for name in names {
+                assert_eq!(
+                    ids(view.get_nodes_by_name_shared(name)),
+                    real(base.get_nodes_by_name_shared(name)),
+                    "{label} by name {name}"
+                );
+                let lower = name.to_lowercase();
+                assert_eq!(
+                    ids(view.get_nodes_by_lower_name_shared(&lower)),
+                    real(base.get_nodes_by_lower_name_shared(&lower)),
+                    "{label} by lower name {lower}"
+                );
+                assert_eq!(
+                    view.get_nodes_by_name(name)
+                        .into_iter()
+                        .map(|node| node.id)
+                        .collect::<Vec<_>>(),
+                    real(base.get_nodes_by_name_shared(name)),
+                    "{label} owned by name {name}"
+                );
+            }
+            for name in qualified {
+                assert_eq!(
+                    ids(view.get_nodes_by_qualified_name_shared(name)),
+                    real(base.get_nodes_by_qualified_name_shared(name)),
+                    "{label} by qualified name {name}"
+                );
+                let callable = base
+                    .get_nodes_by_qualified_name_shared(name)
+                    .iter()
+                    .any(|node| {
+                        !node.file_path.to_lowercase().contains("__mocks__/")
+                            && matches!(node.kind, NodeKind::Function | NodeKind::Method)
+                    });
+                assert_eq!(
+                    view.has_callable_named(name),
+                    callable,
+                    "{label} callable {name}"
+                );
+            }
+            assert!(base.has_callable_named("onlyMock"), "{label}");
+            assert!(!view.has_callable_named("onlyMock"), "{label}");
+            for kind in [NodeKind::Function, NodeKind::Method, NodeKind::Class] {
+                assert_eq!(
+                    ids(view.get_nodes_by_kind_shared(kind)),
+                    real(base.get_nodes_by_kind_shared(kind)),
+                    "{label} by kind {kind:?}"
+                );
+                assert_eq!(
+                    view.get_nodes_by_kind(kind)
+                        .into_iter()
+                        .map(|node| node.id)
+                        .collect::<Vec<_>>(),
+                    real(base.get_nodes_by_kind_shared(kind)),
+                    "{label} owned by kind {kind:?}"
+                );
+                assert_eq!(
+                    ids(view.get_nodes_by_kind_in_languages_shared(kind, &[Language::TypeScript])),
+                    real(base.get_nodes_by_kind_in_languages_shared(kind, &[Language::TypeScript])),
+                    "{label} by kind in languages {kind:?}"
+                );
+            }
+            let send = ["send".to_string()];
+            let mut methods =
+                ids(view.get_methods_named_shared(Language::TypeScript, MethodKey::Name, &send));
+            methods.sort();
+            assert_eq!(methods, ["r3"], "{label} methods named send");
+            // What the twin does not filter: a file's nodes and a node by id.
+            assert_eq!(
+                ids(view.get_nodes_in_file_shared("src/__mocks__/api.ts")),
+                ids(base.get_nodes_in_file_shared("src/__mocks__/api.ts")),
+                "{label}"
+            );
+            assert!(view.get_node_by_id("m2").is_some(), "{label}");
+        };
+        let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        check("store", &ctx);
+        let snapshot =
+            SnapshotResolutionContext::from_store(&store, root.to_str().unwrap()).unwrap();
+        check("snapshot", &snapshot);
+        let chunk = snapshot.with_edge_adjacency(Arc::new(HashMap::new()));
+        check("snapshot chunk", &chunk);
+        drop(ctx);
+        drop(snapshot);
+        drop(chunk);
+        drop(store);
+        std::fs::remove_dir_all(&root).ok();
+
+        // A project without a manual mock resolves on the whole graph.
+        let root = temp_root("no-mocks");
+        let mut store = open_store(&root);
+        store.upsert_file(&file_record("src/api.ts", 1)).unwrap();
+        store
+            .upsert_nodes(&[node(
+                "r1",
+                "fetchUser",
+                NodeKind::Function,
+                "src/api.ts",
+                1,
+                0,
+            )])
+            .unwrap();
+        let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        assert!(ctx.mockless_view("src/page.ts").is_none());
+        let snapshot =
+            SnapshotResolutionContext::from_store(&store, root.to_str().unwrap()).unwrap();
+        assert!(snapshot.mockless_view("src/page.ts").is_none());
+        drop(ctx);
+        drop(snapshot);
+        drop(store);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Upstream #2499: the class-expression-free twins of the store context
+    /// and of the snapshot context answer by name, lower name, qualified
+    /// name, kind and a file's nodes as the whole graph does without the
+    /// classes named class expressions declare and their members, in the
+    /// whole graph's order. A reference written in a class expression
+    /// resolves on the whole graph unless it names another one; a class a
+    /// CommonJS module exports is not hidden; a twin of a mockless twin
+    /// hides the mocks too.
+    #[test]
+    fn the_class_expression_free_twins_answer_as_the_graph_without_them() {
+        use crate::snapshot_context::SnapshotResolutionContext;
+        let root = temp_root("class-expressions");
+        let write = |relative: &str, text: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "src/widgets.ts",
+            "register(class Widget {\n  run() {}\n});\nexport class Gadget {}\n",
+        );
+        write(
+            "src/router.ts",
+            "module.exports = class Router {\n  route() {}\n};\n",
+        );
+        write("src/run.ts", "export function run() {}\n");
+        write("src/__mocks__/run.ts", "export function run() {}\n");
+        let mut store = open_store(&root);
+        let expression = |id: &str, name: &str, file: &str, line: i64, col: i64, end: i64| Node {
+            signature: Some(format!("class {name}")),
+            end_line: end,
+            end_column: 1,
+            ..node(id, name, NodeKind::Class, file, line, col)
+        };
+        let member = |id: &str, owner: &str, file: &str, line: i64| Node {
+            qualified_name: format!("{owner}::run"),
+            ..node(id, "run", NodeKind::Method, file, line, 2)
+        };
+        let nodes = vec![
+            expression("c1", "Widget", "src/widgets.ts", 1, 9, 3),
+            member("c2", "Widget", "src/widgets.ts", 2),
+            node("d1", "Gadget", NodeKind::Class, "src/widgets.ts", 4, 0),
+            expression("j1", "Router", "src/router.ts", 1, 17, 3),
+            Node {
+                qualified_name: "Router::route".to_string(),
+                ..node("j2", "route", NodeKind::Method, "src/router.ts", 2, 2)
+            },
+            node("f1", "run", NodeKind::Function, "src/run.ts", 1, 0),
+            node(
+                "m1",
+                "run",
+                NodeKind::Function,
+                "src/__mocks__/run.ts",
+                1,
+                0,
+            ),
+        ];
+        for file in [
+            "src/widgets.ts",
+            "src/router.ts",
+            "src/run.ts",
+            "src/__mocks__/run.ts",
+        ] {
+            store.upsert_file(&file_record(file, 1)).unwrap();
+        }
+        store.upsert_nodes(&nodes).unwrap();
+        let ids = |found: Vec<Arc<Node>>| -> Vec<String> {
+            found.iter().map(|node| node.id.clone()).collect()
+        };
+        let reference = |name: &str, file: &str, line: i64, column: i64| RefView {
+            row_id: None,
+            from_node_id: "f1".to_string(),
+            reference_name: name.to_string(),
+            reference_kind: EdgeKind::Calls,
+            line,
+            column,
+            file_path: file.to_string(),
+            language: Language::TypeScript,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        let check = |label: &str, base: &dyn ResolutionContext| {
+            // Written in `Widget`, a reference sees the whole graph; naming
+            // the expression from outside, it sees the twin.
+            assert!(
+                base.class_expression_free_view(&reference("run", "src/widgets.ts", 2, 4))
+                    .is_none(),
+                "{label}"
+            );
+            assert!(
+                base.class_expression_free_view(&reference("Widget", "src/other.ts", 1, 0))
+                    .is_some(),
+                "{label}"
+            );
+            let mut python = reference("Widget", "src/other.py", 1, 0);
+            python.language = Language::Python;
+            assert!(
+                base.class_expression_free_view(&python).is_none(),
+                "{label}"
+            );
+            let view = base
+                .class_expression_free_view(&reference("run", "src/page.ts", 1, 0))
+                .expect("a twin");
+            assert!(
+                view.class_expression_free_view(&reference("run", "src/page.ts", 1, 0))
+                    .is_none(),
+                "{label}"
+            );
+            let only = view.hidden_class_expressions().expect("hidden");
+            assert!(only.only_names().contains("Widget"), "{label}");
+            assert!(!only.only_names().contains("run"), "{label}");
+            assert_eq!(
+                ids(view.get_nodes_by_name_shared("Widget")),
+                Vec::<String>::new()
+            );
+            let mut run = ids(view.get_nodes_by_name_shared("run"));
+            run.sort();
+            assert_eq!(run, ["f1", "m1"], "{label} by name run");
+            assert_eq!(
+                ids(view.get_nodes_by_lower_name_shared("widget")),
+                Vec::<String>::new()
+            );
+            assert!(
+                view.get_nodes_by_qualified_name_shared("Widget::run")
+                    .is_empty()
+            );
+            assert!(!view.has_callable_named("Widget::run"), "{label}");
+            assert_eq!(
+                ids(view.get_nodes_in_file_shared("src/widgets.ts")),
+                ["d1"],
+                "{label} the expression's file"
+            );
+            // A class a CommonJS module exports is read as a declaration.
+            assert_eq!(
+                ids(view.get_nodes_by_name_shared("Router")),
+                ["j1"],
+                "{label}"
+            );
+            assert_eq!(
+                ids(view.get_nodes_by_qualified_name_shared("Router::route")),
+                ["j2"],
+                "{label}"
+            );
+            let mut classes = ids(view.get_nodes_by_kind_shared(NodeKind::Class));
+            classes.sort();
+            assert_eq!(classes, ["d1", "j1"], "{label} by kind");
+            assert!(view.get_node_by_id("c1").is_some(), "{label}");
+            // A mockless twin's twin hides both.
+            let mockless = base.mockless_view("src/page.ts").expect("a mockless twin");
+            let both = mockless
+                .class_expression_free_view(&reference("run", "src/page.ts", 1, 0))
+                .expect("a twin of the twin");
+            assert_eq!(ids(both.get_nodes_by_name_shared("run")), ["f1"], "{label}");
+            assert!(
+                both.get_nodes_by_name_shared("Widget").is_empty(),
+                "{label}"
+            );
+            assert!(both.mockless_view("src/page.ts").is_none(), "{label}");
+        };
+        let ctx = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        check("store", &ctx);
+        let snapshot =
+            SnapshotResolutionContext::from_store(&store, root.to_str().unwrap()).unwrap();
+        check("snapshot", &snapshot);
+        let chunk = snapshot.with_edge_adjacency(Arc::new(HashMap::new()));
+        check("snapshot chunk", &chunk);
+        drop(ctx);
+        drop(snapshot);
+        drop(chunk);
         drop(store);
         std::fs::remove_dir_all(&root).ok();
     }

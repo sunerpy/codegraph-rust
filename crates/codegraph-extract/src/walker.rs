@@ -14,17 +14,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tree_sitter::Node as SyntaxNode;
 
+use crate::engine::{
+    clamped_end_position, clamped_start_byte, clamped_start_position, clamped_text,
+};
 use crate::lang::rust_impl_type_name;
 use crate::spec::{LanguageSpec, has_type};
 
+/// `node`'s text in `source`, cut at `source`'s end (see
+/// [`crate::engine::parser_input`]); empty when the node's range does not
+/// fall on character boundaries.
 pub fn node_text(node: SyntaxNode<'_>, source: &str) -> String {
-    let bytes = source.as_bytes();
-    let start = node.start_byte();
-    let end = node.end_byte();
-    if start > end || end > bytes.len() {
-        return String::new();
-    }
-    node.utf8_text(bytes).unwrap_or_default().to_string()
+    clamped_text(node, source).unwrap_or_default().to_string()
 }
 
 pub fn child_by_field<'tree>(node: SyntaxNode<'tree>, field: &str) -> Option<SyntaxNode<'tree>> {
@@ -121,6 +121,7 @@ const LITERAL_RECEIVER_KINDS: &[&str] = &[
     "none",
     "null",
     "nil",
+    "nil_literal",
     "null_literal",
     "undefined",
     // collection literals
@@ -227,6 +228,125 @@ fn swift_type_path_receiver(text: &str) -> Option<String> {
 
 fn is_member_shaped_callee(node: SyntaxNode<'_>) -> bool {
     MEMBER_SHAPED_CALLEE_KINDS.contains(&node.kind())
+}
+
+/// The name of a Swift member call written after an infix `+`, `-`, `*`,
+/// `/` or `%` (`a + b.c()`, `a + -b.c()`), named as tree-sitter-swift 0.7.3
+/// named it. 0.7.4 parses such a call as a call of the operator expression
+/// whose right operand is the member access (`(a + b.c)()`), and, after
+/// `try`, `try?` or `try!`, as a call of the `try` expression around it
+/// (`(try a + b.c)()`, the `try` stripped before this reads it,
+/// [`peel_swift_call_wrappers`]); 0.7.3 parsed it as a member access on that
+/// expression (`(a + b).c()`), so the call kept the method's name, with the
+/// last segment of a receiver chain before it (`a + b.c.d()` calls `c.d`)
+/// and never the name written right after the operator, which was part of
+/// that expression. A prefix operator after the infix one (`a + -b.c()`) is
+/// read through. `None` for any other callee: one with no infix operator,
+/// and one whose right operand is no member access (`a + f()`).
+fn swift_call_after_operator(func: SyntaxNode<'_>, source: &str) -> Option<String> {
+    let mut operand = func;
+    let mut after_operator = false;
+    loop {
+        operand = match operand.kind() {
+            "additive_expression" | "multiplicative_expression" => {
+                after_operator = true;
+                child_by_field(operand, "rhs")?
+            }
+            "prefix_expression"
+                if after_operator && child_by_field(operand, "operation").is_some() =>
+            {
+                child_by_field(operand, "target")?
+            }
+            _ => break,
+        };
+    }
+    if !after_operator || operand.kind() != "navigation_expression" {
+        return None;
+    }
+    let method = node_text(member_name_of(operand)?, source);
+    let receiver = child_by_field(operand, "target").or_else(|| operand.named_child(0))?;
+    let segment = (receiver.kind() == "navigation_expression")
+        .then(|| member_name_of(receiver))
+        .flatten()
+        .map(|segment| node_text(segment, source))
+        .filter(|segment| is_plain_receiver_segment(segment));
+    Some(match segment {
+        Some(segment) => format!("{segment}.{method}"),
+        None => method,
+    })
+}
+
+/// Whether `node` is a Swift wrapper that leaves a call's target the same
+/// (upstream #2686 `isSwiftCallWrapper`): `try`, `await`, Swift 6.2's
+/// `unsafe`, or a prefix operator other than an implicit member's `.`
+/// (`.success(x)`, whose dot is part of the name). tree-sitter-swift 0.7.4
+/// wraps a prefix operator around the member access or name written after it
+/// (`!store.contains(id)` is a call of `!store.contains`), and `try` /
+/// `await` / `unsafe` before a chain around the part before its last call
+/// (`try! A().b()` is `.b()` on `try! A()`, `unsafe A().b()` `.b()` on
+/// `unsafe A()`).
+fn is_swift_call_wrapper(node: SyntaxNode<'_>) -> bool {
+    match node.kind() {
+        "try_expression" | "await_expression" | "unsafe_expression" => true,
+        "prefix_expression" => {
+            child_by_field(node, "operation").is_some_and(|operation| operation.kind() != ".")
+        }
+        _ => false,
+    }
+}
+
+/// The operand an [`is_swift_call_wrapper`] wrapper wraps (upstream
+/// `swiftWrappedOperand`): a prefix operator's `target`, else `expr`.
+fn swift_wrapped_operand(node: SyntaxNode<'_>) -> Option<SyntaxNode<'_>> {
+    let field = if node.kind() == "prefix_expression" {
+        "target"
+    } else {
+        "expr"
+    };
+    child_by_field(node, field)
+}
+
+/// [`is_swift_call_wrapper`] wrappers stripped off a Swift callee or
+/// receiver (upstream `peelSwiftCallWrappers`): each step goes one node down,
+/// so the work is bounded by the expression's depth.
+fn peel_swift_call_wrappers(node: SyntaxNode<'_>) -> SyntaxNode<'_> {
+    let mut current = node;
+    while is_swift_call_wrapper(current) {
+        let Some(inner) = swift_wrapped_operand(current) else {
+            break;
+        };
+        current = inner;
+    }
+    current
+}
+
+/// A Swift receiver's text from its innermost wrapped operand on (upstream
+/// `swiftUnwrappedText`): the wrappers sit on the chain's left edge, so the
+/// callee `!Config.make` of `!Config.make().isOn()`, which tree-sitter-swift
+/// 0.7.4 parses as `.isOn()` on `(!Config.make)()`, reads `Config.make`, and
+/// `try! Foo.make().bar` reads `Foo.make().bar`. The walk goes down the first
+/// child of each member access and call and through each wrapper, one node a
+/// step, so the work is bounded by the expression's depth.
+fn swift_unwrapped_text(node: SyntaxNode<'_>, source: &str) -> String {
+    let mut start = node.start_byte();
+    let mut current = Some(node);
+    while let Some(cur) = current {
+        if is_swift_call_wrapper(cur) {
+            current = swift_wrapped_operand(cur);
+            if let Some(inner) = current {
+                start = inner.start_byte();
+            }
+        } else if matches!(cur.kind(), "navigation_expression" | "call_expression") {
+            current = cur.named_child(0);
+        } else {
+            break;
+        }
+    }
+    let start = start.min(source.len());
+    source
+        .get(start..crate::engine::clamped_end_byte(node, source).max(start))
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// A Dart member access through `?.` (`x?.m`), whose `object` and
@@ -419,6 +539,102 @@ enum CfmlDialect {
     Script,
     /// A `<cfquery>` SQL body with its `#hash#` expressions.
     Query,
+}
+
+/// Whether a `class` node of `language` is a class expression (upstream
+/// `CLASS_EXPRESSION_LANGUAGES`, #2499).
+fn is_class_expression_language(language: Language) -> bool {
+    matches!(
+        language,
+        Language::TypeScript
+            | Language::Tsx
+            | Language::JavaScript
+            | Language::Jsx
+            | Language::ArkTs
+    )
+}
+
+/// A class expression's head, `class Widget extends Base`: its text up to
+/// its body, without the whitespace before the body (upstream
+/// `classExpressionHead`).
+fn class_expression_head(
+    source: &str,
+    node: SyntaxNode<'_>,
+    body: SyntaxNode<'_>,
+) -> Option<String> {
+    let head = source.get(node.start_byte()..body.start_byte())?;
+    Some(head.trim_end_matches([' ', '\t', '\r', '\n']).to_string())
+}
+
+/// A Pascal file's routines by the names an implementation's header can
+/// write them with, lowercased (upstream `methodIndex`): each method and
+/// function by its name, the first of a name kept, and each method by every
+/// dotted suffix of its qualified name (`TAuthService.Login`), a later one
+/// taking a suffix over.
+fn pascal_routine_index(nodes: &[Node]) -> HashMap<String, String> {
+    let mut index = HashMap::new();
+    for node in nodes {
+        if !matches!(node.kind, NodeKind::Method | NodeKind::Function) {
+            continue;
+        }
+        index
+            .entry(node.name.to_lowercase())
+            .or_insert_with(|| node.id.clone());
+        if node.kind == NodeKind::Method {
+            let parts: Vec<&str> = node.qualified_name.split("::").collect();
+            for from in 0..parts.len().saturating_sub(1) {
+                index.insert(parts[from..].join(".").to_lowercase(), node.id.clone());
+            }
+        }
+    }
+    index
+}
+
+/// Whether a Pascal `declClass` or `declIntf` head reads without an error,
+/// a missing token or an error inside one: its children up to the `)` that
+/// closes its parent list, or, with no list, up to its first member. The
+/// body is not the head: a member the grammar does not read (`procedure
+/// Exec; safecall;`) leaves the parents the head names. A comment or a
+/// `{$…}` directive is no member: it is checked and passed over, so an
+/// error after it in the head still counts.
+fn pascal_head_reads_cleanly(node: SyntaxNode<'_>) -> bool {
+    let mut cursor = node.walk();
+    let mut in_parents = false;
+    for child in node.children(&mut cursor) {
+        if child.is_error() || child.is_missing() || child.has_error() {
+            return false;
+        }
+        if child.is_extra() {
+            continue;
+        }
+        match child.kind() {
+            "(" => in_parents = true,
+            ")" if in_parents => return true,
+            kind if !in_parents && child.is_named() && !kind.starts_with('k') => return true,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The name a Pascal class or interface head's parent `typeref` is written
+/// with: a name or a dotted name as written, a generic one's without its
+/// type arguments; `None` for any other shape.
+fn pascal_parent_name(typeref: SyntaxNode<'_>, source: &str) -> Option<String> {
+    let mut cursor = typeref.walk();
+    let mut named = typeref.named_children(&mut cursor);
+    let written = named.next()?;
+    if named.next().is_some() {
+        return None;
+    }
+    let written = if written.kind() == "typerefTpl" {
+        child_by_field(written, "entity")?
+    } else {
+        written
+    };
+    matches!(written.kind(), "identifier" | "typerefDot")
+        .then(|| node_text(written, source))
+        .filter(|name| !name.is_empty())
 }
 
 /// [`utf16_column`] of the byte at 1-based `line` and byte `column`.
@@ -624,6 +840,12 @@ pub struct TreeSitterWalker<'a, 'tree> {
     /// a plain string literal is an import, as `require` is. None by
     /// default.
     lua_loaders: &'a crate::lua_loaders::LuaLoaders,
+    /// A Pascal file's routines by the names an implementation's header
+    /// writes them with, lowercased (upstream `methodIndex`): built from the
+    /// method and function nodes the walk has made when it reaches the
+    /// file's first `defProc`, then given each routine an implementation
+    /// mints ([`Self::extract_pascal_def_proc`]).
+    pascal_routines: Option<HashMap<String, String>>,
 }
 
 /// The signature of a function node minted for an RTK Query generated hook
@@ -680,6 +902,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             raw_source: source,
             cpp_local_fn_ptrs: HashMap::new(),
             lua_loaders: crate::lua_loaders::LuaLoaders::unconfigured(),
+            pascal_routines: None,
         }
     }
 
@@ -699,6 +922,32 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             self.raw_source = raw_source;
         }
         self
+    }
+
+    /// The text a callable's signature is sliced from: a Kotlin or Pascal
+    /// file's source as written, whose pre-parse rewrites keep every offset,
+    /// so none of their blanks or `;` shows in a stored signature (a Delphi
+    /// parameter attribute stays in it, upstream #2778); the parsed text for
+    /// every other language.
+    fn signature_source(&self) -> &'a str {
+        if matches!(self.spec.language(), Language::Kotlin | Language::Pascal) {
+            self.raw_source
+        } else {
+            self.source
+        }
+    }
+
+    /// The text a node id's UTF-16 column is counted in: a Pascal file's
+    /// source as written, whose pre-parse blanks a character byte by byte
+    /// (a two-byte `é` becomes two spaces), so a column counted after one
+    /// on its line is the column of the text as written; the parsed text for
+    /// every other language.
+    fn column_source(&self) -> &'a str {
+        if self.spec.language() == Language::Pascal {
+            self.raw_source
+        } else {
+            self.source
+        }
     }
 
     pub fn extract(mut self, duration_ms: i64) -> ExtractionResult {
@@ -912,7 +1161,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 self.extract_function(node, None);
             }
             skip_children = true;
-        } else if has_type(self.spec.class_types(), node_type) {
+        } else if self.is_class_type_node(node, node_type) {
             self.extract_classified_class(node);
             skip_children = true;
         } else if has_type(self.spec.module_types(), node_type) {
@@ -923,7 +1172,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             skip_children = true;
         } else if has_type(self.spec.method_types(), node_type)
             && !(matches!(self.spec.language(), Language::TypeScript | Language::Tsx)
-                && node_type == "method_signature"
+                && matches!(node_type, "method_signature" | "abstract_method_signature")
                 && !self.is_inside_class_like_node())
         {
             if self.spec.class_member_is_method(node, self.source) {
@@ -981,13 +1230,16 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
             self.maybe_cpp_construction(node);
             // A type walked above captured its own function values, and so
-            // did a Go initializer walked under the spec it declares.
+            // did a Go initializer walked under the spec it declares and a
+            // Python value walked under the name it assigns.
             let mut walked: Vec<usize> = defined_type
                 .map(|defined| defined.id())
                 .into_iter()
                 .collect();
             if self.spec.language() == Language::Go {
                 walked.extend(self.extract_go_variable(node));
+            } else if self.spec.language() == Language::Python {
+                walked.extend(self.extract_python_assignment(node));
             } else {
                 self.extract_variable(node);
             }
@@ -1069,10 +1321,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         } else if has_type(self.spec.field_types(), node_type) && self.is_inside_class_like_node() {
             let walked = self.extract_field(node);
             // Scan the declaration for function-as-value candidates (#756):
-            // Java `List<IntConsumer> table = List.of(Main::cb)`. A C#
-            // declarator `extract_field` walked captured its own (`List<
-            // Action<int>> table = new() { TargetCb }` is the field's), so
-            // the scan skips it.
+            // Java `Runnable r = Main::cb`. A C# declarator or a Java
+            // initializer `extract_field` walked captured its own (`List<
+            // Action<int>> table = new() { TargetCb }` and `List.of(Main::cb)`
+            // are the field's), so the scan skips it.
             self.scan_fn_ref_subtree(node, 0, &walked);
             skip_children = true;
         } else if is_rust_impl_item(self.spec.language(), node_type) {
@@ -1162,7 +1414,145 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             Language::Terraform => self.visit_terraform_node(node),
             Language::Erlang => self.visit_erlang_node(node),
             Language::Cfml => self.visit_cfml_node(node),
+            Language::Pascal => self.visit_pascal_node(node),
             _ => false,
+        }
+    }
+
+    /// Pascal extraction beyond the spec's type sets: a routine's
+    /// implementation (`defProc`), whose `block` body tree-sitter-pascal
+    /// puts beside its `declProc` header, not in it (G19, upstream
+    /// `extractPascalDefProc`).
+    fn visit_pascal_node(&mut self, node: SyntaxNode<'tree>) -> bool {
+        if node.kind() == "defProc" {
+            self.extract_pascal_def_proc(node);
+            return true;
+        }
+        false
+    }
+
+    /// A Pascal routine's implementation: its body is walked for calls under
+    /// the routine's node, the one its declaration made. That node is found
+    /// by the name the header writes (`TAuthService.Login`, then `Login`), in
+    /// any case; an implementation of a routine nothing declared and whose
+    /// name has no `.` (`procedure Helper;` only in `implementation`) makes
+    /// it, a function on the header's line. Anything else's body is the
+    /// enclosing scope's, the file's. An implementation makes no second node
+    /// for a declared routine.
+    fn extract_pascal_def_proc(&mut self, node: SyntaxNode<'tree>) {
+        let Some(header) = node
+            .named_children(&mut node.walk())
+            .find(|child| child.kind() == "declProc")
+        else {
+            return;
+        };
+        let Some(name_node) = child_by_field(header, "name") else {
+            return;
+        };
+        let full_name = node_text(name_node, self.source).trim().to_string();
+        let short_name = full_name.rsplit('.').next().unwrap_or(&full_name);
+        let full_key = full_name.to_lowercase();
+        let short_key = short_name.to_lowercase();
+        let index = self
+            .pascal_routines
+            .get_or_insert_with(|| pascal_routine_index(&self.nodes));
+        let mut routine = index
+            .get(&full_key)
+            .or_else(|| index.get(&short_key))
+            .cloned();
+        if routine.is_none() && !full_name.contains('.') {
+            if let Some(id) = self.extract_pascal_free_function(header) {
+                let index = self.pascal_routines.get_or_insert_with(HashMap::new);
+                index.insert(full_key, id.clone());
+                index.entry(short_key).or_insert_with(|| id.clone());
+                routine = Some(id);
+            }
+        }
+        let Some(routine) = routine.or_else(|| self.node_stack.last().cloned()) else {
+            return;
+        };
+        self.walk_pascal_routine(node, routine);
+    }
+
+    /// A routine nested in another, before its body. Pascal declares it
+    /// nowhere else, so it is a function of its own on its header's line,
+    /// whatever else in the file shares its name: it is neither looked up
+    /// in the file's routine index nor added to it, so no routine of the
+    /// unit or method of a class takes its calls, and no routine written
+    /// after it takes it for theirs. Its body, and the routines nested in
+    /// it, are read under it. A header whose name has a `.` makes none; its
+    /// body is the enclosing scope's.
+    fn extract_pascal_nested_routine(&mut self, node: SyntaxNode<'tree>) {
+        let Some(header) = node
+            .named_children(&mut node.walk())
+            .find(|child| child.kind() == "declProc")
+        else {
+            return;
+        };
+        let Some(name_node) = child_by_field(header, "name") else {
+            return;
+        };
+        let routine = if node_text(name_node, self.source).contains('.') {
+            None
+        } else {
+            self.extract_pascal_free_function(header)
+        };
+        let Some(routine) = routine.or_else(|| self.node_stack.last().cloned()) else {
+            return;
+        };
+        self.walk_pascal_routine(node, routine);
+    }
+
+    /// The function a routine's `declProc` header makes in the enclosing
+    /// scope, a free one on the header's line: its id, or `None` when the
+    /// header makes no function.
+    fn extract_pascal_free_function(&mut self, header: SyntaxNode<'tree>) -> Option<String> {
+        let made = self.nodes.len();
+        self.extract_function(header, None);
+        self.nodes
+            .get(made)
+            .filter(|minted| minted.kind == NodeKind::Function)
+            .map(|minted| minted.id.clone())
+    }
+
+    /// A routine's body, walked for its calls with `routine` as their
+    /// caller (upstream `walkPascalRoutine`). Only its first `block` is: a
+    /// `{$IFDEF}` around two bodies leaves a second. A routine nested in it,
+    /// before its body, is a function of its own
+    /// ([`Self::extract_pascal_nested_routine`]). Where the routine's tree
+    /// has errors, its parse can swallow the routines after it, which start
+    /// their lines where it does or further left: those, and any routine
+    /// after its body, are the enclosing scope's, found by name as any
+    /// implementation is, and read once its body is.
+    fn walk_pascal_routine(&mut self, node: SyntaxNode<'tree>, routine: String) {
+        let broken = node.has_error();
+        let column = node.start_position().column;
+        let mut block = None;
+        let mut nested = Vec::new();
+        let mut misplaced = Vec::new();
+        for child in node.named_children(&mut node.walk()) {
+            match child.kind() {
+                "defProc" => {
+                    if block.is_some() || (broken && child.start_position().column <= column) {
+                        misplaced.push(child);
+                    } else {
+                        nested.push(child);
+                    }
+                }
+                "block" if block.is_none() => block = Some(child),
+                _ => {}
+            }
+        }
+        for child in nested {
+            self.extract_pascal_nested_routine(child);
+        }
+        if let Some(block) = block {
+            self.node_stack.push(routine);
+            self.visit_function_body(block);
+            self.node_stack.pop();
+        }
+        for child in misplaced {
+            self.extract_pascal_def_proc(child);
         }
     }
 
@@ -2575,18 +2965,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 self.node_stack.pop();
             }
         } else {
-            let init_value = node_text(value, self.source);
-            let init_slice: String = init_value.chars().take(100).collect();
-            let signature = if init_slice.is_empty() {
-                None
-            } else {
-                let ellipsis = if init_value.chars().count() >= 100 {
-                    "..."
-                } else {
-                    ""
-                };
-                Some(format!("= {init_slice}{ellipsis}"))
-            };
+            let signature = utf16_value_signature(Some(value), self.source);
             self.create_node(
                 NodeKind::Variable,
                 &name,
@@ -3413,6 +3792,14 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     if let Some(type_node) = child_by_field(node, "type") {
                         self.extract_type_refs_from_subtree(type_node, &created.id);
                     }
+                    // The value is code the declared symbol runs (upstream
+                    // #1802): `val cb = () => target()`, a plain `val x =
+                    // compute()` and a `lazy val` call from it.
+                    if let Some(value) = child_by_field(node, "value") {
+                        self.node_stack.push(created.id);
+                        self.visit_function_body(value);
+                        self.node_stack.pop();
+                    }
                 }
                 true
             }
@@ -3579,14 +3966,18 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             return None;
         }
 
-        let start_line = node.start_position().row as u32 + 1;
+        // Positions in the file: a node of a padded parse can end past it
+        // (see `crate::engine::parser_input`).
+        let start = clamped_start_position(node, self.source);
+        let end = clamped_end_position(node, self.source);
+        let start_line = start.row as u32 + 1;
         let value_target = !extra.local_value;
         let id = self.node_ids.generate(
             self.file_path,
             kind,
             name,
             start_line,
-            utf16_column(self.source, node.start_byte()),
+            utf16_column(self.column_source(), clamped_start_byte(node, self.source)),
         );
         let mut new_node = Node {
             id: id.clone(),
@@ -3596,9 +3987,9 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             file_path: self.file_path.to_string(),
             language: self.spec.language(),
             start_line: start_line as i64,
-            end_line: node.end_position().row as i64 + 1,
-            start_column: node.start_position().column as i64,
-            end_column: node.end_position().column as i64,
+            end_line: end.row as i64 + 1,
+            start_column: start.column as i64,
+            end_column: end.column as i64,
             docstring: extra.docstring,
             signature: extra.signature,
             visibility: extra.visibility,
@@ -3634,6 +4025,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 self.spec.language(),
                 kind,
                 name,
+                &new_node.qualified_name,
                 &id,
                 node,
                 self.node_stack
@@ -3754,7 +4146,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             node,
             NodeExtra {
                 docstring: self.docstring_for(node),
-                signature: self.spec.get_signature(node, self.source),
+                signature: self.spec.get_signature(node, self.signature_source()),
                 visibility: self.spec.get_visibility(node),
                 is_exported: common_js_export || self.spec.is_exported(node, self.source),
                 is_async: self.spec.is_async(node),
@@ -3924,6 +4316,17 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
 
     // Upstream tree-sitter.ts:389-404: classifyClassNode routes a classTypes node
     // to the struct/enum/interface/trait/class extractor.
+    /// Whether `node` is a class to extract: one of the language's class
+    /// types, except a TS/JS class expression without a name
+    /// (`register(class extends Base {…})`), which is passed over as before
+    /// (upstream `isClassTypeNode`, #2499).
+    fn is_class_type_node(&self, node: SyntaxNode<'tree>, node_type: &str) -> bool {
+        has_type(self.spec.class_types(), node_type)
+            && (node_type != "class"
+                || !is_class_expression_language(self.spec.language())
+                || child_by_field(node, "name").is_some())
+    }
+
     fn extract_classified_class(&mut self, node: SyntaxNode<'tree>) {
         match self.spec.classify_class_node(node) {
             NodeKind::Struct => self.extract_struct(node),
@@ -3946,6 +4349,13 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         }
         let name = self.extract_name(node);
         let resolved_body = self.resolve_body(node);
+        // A class expression's name is bound inside the expression alone, so
+        // the class is never what a module exports by it, and it carries its
+        // head (`class Widget extends Base`) as its signature: a class
+        // declaration has none, which is how resolution tells the two apart
+        // (upstream #2499).
+        let expression =
+            node.kind() == "class" && is_class_expression_language(self.spec.language());
         let class_node = self.create_node(
             kind,
             &name,
@@ -3953,7 +4363,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             NodeExtra {
                 docstring: self.docstring_for(node),
                 visibility: self.spec.get_visibility(node),
-                is_exported: self.spec.is_exported(node, self.source),
+                is_exported: !expression && self.spec.is_exported(node, self.source),
+                signature: resolved_body
+                    .filter(|_| expression)
+                    .and_then(|body| class_expression_head(self.source, node, body)),
                 end: self.cpp_body_end(resolved_body),
                 ..NodeExtra::default()
             },
@@ -3961,16 +4374,98 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         let Some(class_node) = class_node else { return };
         self.open_cpp_class_scope(&class_node.id, resolved_body);
         self.extract_inheritance(node, &class_node.id);
+        self.extract_dart_primary_ctor_refs(node, &class_node.id);
         self.extract_decorators_for(node, &class_node.id);
         self.node_stack.push(class_node.id.clone());
+        self.extract_dart_named_primary_ctor(node, &class_node.name);
         let body = self.resolve_body(node).unwrap_or(node);
         self.visit_named_children(body);
         // After the body, so a hand-written member wins, and while the class
-        // is on the stack, so containment and qualified names attach.
+        // is on the stack, so containment and qualified names attach. A
+        // record's components come first, as upstream synthesizes them.
         if self.spec.language() == Language::Java {
+            if node.kind() == "record_declaration" {
+                self.synthesize_record_components(node, &class_node);
+            }
             self.synthesize_lombok_members(node, &class_node);
         }
         self.node_stack.pop();
+    }
+
+    /// A record header's components (upstream `synthesizeRecordComponents`,
+    /// `3a93f57a`): per component a private field `<Type> <name>` and a
+    /// public accessor `name()` returning the component's type, each
+    /// anchored on the component's name token, unless the record's body
+    /// declares a member of that kind and name. The accessor is marked as
+    /// the record's, with a `record` decorator and upstream's docstring;
+    /// resolution reaches it only through what types its receiver. The
+    /// canonical constructor is not synthesized (`new Point(…)` instantiates
+    /// the record), and a varargs component is skipped.
+    fn synthesize_record_components(&mut self, record: SyntaxNode<'tree>, record_node: &Node) {
+        let Some(parameters) = child_by_field(record, "parameters") else {
+            return;
+        };
+        let mut taken_methods: HashSet<String> = HashSet::new();
+        let mut taken_fields: HashSet<String> = HashSet::new();
+        for node in &self.nodes {
+            if node.file_path != self.file_path
+                || node.qualified_name != format!("{}::{}", record_node.qualified_name, node.name)
+            {
+                continue;
+            }
+            match node.kind {
+                NodeKind::Method | NodeKind::Function => {
+                    taken_methods.insert(node.name.clone());
+                }
+                NodeKind::Field | NodeKind::Variable | NodeKind::Constant | NodeKind::Property => {
+                    taken_fields.insert(node.name.clone());
+                }
+                _ => {}
+            }
+        }
+        for parameter in parameters.named_children(&mut parameters.walk()) {
+            if parameter.kind() != "formal_parameter" {
+                continue;
+            }
+            let (Some(name_node), Some(type_node)) = (
+                child_by_field(parameter, "name"),
+                child_by_field(parameter, "type"),
+            ) else {
+                continue;
+            };
+            let name = node_text(name_node, self.source).trim().to_string();
+            let type_text = node_text(type_node, self.source).trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            if taken_fields.insert(name.clone()) {
+                self.create_node(
+                    NodeKind::Field,
+                    &name,
+                    name_node,
+                    NodeExtra {
+                        visibility: Some("private".to_string()),
+                        signature: Some(format!("{type_text} {name}")),
+                        ..NodeExtra::default()
+                    },
+                );
+            }
+            if taken_methods.insert(name.clone()) {
+                self.create_node(
+                    NodeKind::Method,
+                    &name,
+                    name_node,
+                    NodeExtra {
+                        visibility: Some("public".to_string()),
+                        signature: Some(format!("{type_text} {name}()")),
+                        docstring: Some(crate::lang::IMPLICIT_RECORD_ACCESSOR_DOC.to_string()),
+                        decorators: vec![crate::lang::RECORD_ACCESSOR_DECORATOR.to_string()],
+                        return_type: crate::lang::normalize_java_type(type_node, self.source),
+                        ..NodeExtra::default()
+                    },
+                );
+            }
+        }
     }
 
     /// The members Lombok generates at compile time, which no source declares
@@ -4294,13 +4789,20 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
             return;
         }
+        // A method that is a top-level declaration (Go's `func (r *T)
+        // Name()`) is exported by the rule a function is, its name's case:
+        // another package can name it. Class members keep the flag unset:
+        // their reachability is the class's (upstream `90c5dc6f`).
+        let is_exported =
+            self.spec.methods_are_top_level() && self.spec.is_exported(node, self.source);
         let method_node = self.create_node(
             NodeKind::Method,
             &name,
             node,
             NodeExtra {
                 docstring: self.docstring_for(node),
-                signature: self.spec.get_signature(node, self.source),
+                is_exported,
+                signature: self.spec.get_signature(node, self.signature_source()),
                 visibility: self.spec.get_visibility(node),
                 is_async: self.spec.is_async(node),
                 is_static: self.spec.is_static(node, self.source),
@@ -4395,7 +4897,9 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         );
         let Some(enum_node) = enum_node else { return };
         self.extract_inheritance(node, &enum_node.id);
+        self.extract_dart_primary_ctor_refs(node, &enum_node.id);
         self.node_stack.push(enum_node.id);
+        self.extract_dart_named_primary_ctor(node, &enum_node.name);
         for i in 0..body.named_child_count() {
             if let Some(child) = body.named_child(i as u32) {
                 if has_type(self.spec.enum_member_types(), child.kind()) {
@@ -4529,6 +5033,11 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 docstring: self.docstring_for(node),
                 is_exported: self.spec.is_exported(node, self.source),
                 signature,
+                // #2692 — a Rust type alias records its visibility, as a
+                // function or struct does: a private one stays in its module.
+                visibility: (self.spec.language() == Language::Rust)
+                    .then(|| self.spec.get_visibility(node))
+                    .flatten(),
                 ..NodeExtra::default()
             },
         );
@@ -4545,10 +5054,20 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 if let Some(type_child) = child_by_field(node, "type") {
                     self.extract_inheritance(type_child, &type_alias_node.id);
                 }
+                // #2655 — a Go struct references the types its fields are
+                // declared with, as the struct: Go fields mint no nodes, and
+                // impact never climbs from a member to its container (Dart's
+                // fields are the same, #2327).
+                if self.spec.language() == Language::Go && alias_kind == NodeKind::Struct {
+                    for name_node in go_struct_field_type_names(node, self.source) {
+                        let name = node_text(name_node, self.source);
+                        self.push_ref(&type_alias_node.id, &name, EdgeKind::References, name_node);
+                    }
+                }
                 self.node_stack.push(type_alias_node.id.clone());
                 if self.spec.language() == Language::Go && alias_kind == NodeKind::Interface {
                     if let Some(type_child) = child_by_field(node, "type") {
-                        self.extract_go_interface_methods(type_child);
+                        self.extract_go_interface_methods(type_child, node);
                     }
                 } else if let Some(type_child) = child_by_field(node, "type") {
                     let body =
@@ -4562,6 +5081,12 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
             if let Some(value) = child_by_field(node, "value") {
                 self.extract_type_refs_from_subtree(value, &type_alias_node.id);
+            } else if self.spec.language() == Language::Dart {
+                // #2763 — a Dart typedef has no fields: the type it aliases
+                // is the rest of the declaration, `void Function(Report r)`
+                // in `typedef ReportCallback = void Function(Report r);`, or
+                // a legacy one's return and parameter types.
+                self.push_dart_type_alias_refs(node, &type_alias_node.id);
             } else if self.spec.language() == Language::Go {
                 // Go's `type Event = mvccpb.Event` names its type in the
                 // `type` field, and so does a defined type, `type WatchChan
@@ -4574,7 +5099,19 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         }
     }
 
-    fn extract_go_interface_methods(&mut self, interface_type: SyntaxNode<'tree>) {
+    /// A Go interface's methods, each a node of the interface. Each method
+    /// references the types its parameters and results name (upstream
+    /// #2659), as a function does: a call through the interface reaches the
+    /// method, so impact on a type reaches its callers. `decl` declares the
+    /// interface: its own type parameters, written bare, are no types (`T` in
+    /// `type Store[T any] interface`), but its own name is (`Children()
+    /// []Node`).
+    fn extract_go_interface_methods(
+        &mut self,
+        interface_type: SyntaxNode<'tree>,
+        decl: SyntaxNode<'tree>,
+    ) {
+        let params = go_type_parameter_names(decl, self.source);
         for method in interface_type.named_children(&mut interface_type.walk()) {
             if !matches!(method.kind(), "method_elem" | "method_spec") {
                 continue;
@@ -4584,16 +5121,29 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 continue;
             };
             let name = node_text(name_node, self.source);
-            if !name.is_empty() {
-                self.create_node(
-                    NodeKind::Method,
-                    &name,
-                    method,
-                    NodeExtra {
-                        signature: self.spec.get_signature(method, self.source),
-                        ..NodeExtra::default()
-                    },
-                );
+            if name.is_empty() {
+                continue;
+            }
+            let Some(method_node) = self.create_node(
+                NodeKind::Method,
+                &name,
+                method,
+                NodeExtra {
+                    signature: self.spec.get_signature(method, self.signature_source()),
+                    ..NodeExtra::default()
+                },
+            ) else {
+                continue;
+            };
+            let mut types = Vec::new();
+            for field in ["parameters", "result"] {
+                if let Some(part) = child_by_field(method, field) {
+                    collect_go_type_names(part, &params, self.source, &mut types);
+                }
+            }
+            for type_node in types {
+                let type_name = node_text(type_node, self.source);
+                self.push_ref(&method_node.id, &type_name, EdgeKind::References, type_node);
             }
         }
     }
@@ -4601,10 +5151,6 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     fn extract_variable(&mut self, node: SyntaxNode<'tree>) {
         if matches!(self.spec.language(), Language::Lua | Language::Luau) {
             self.extract_lua_variable(node);
-            return;
-        }
-        if self.spec.language() == Language::Python {
-            self.extract_python_assignment(node);
             return;
         }
         if self.spec.language() == Language::Solidity {
@@ -4713,13 +5259,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 }
             }
             let name = node_text(name_node, self.source);
-            let signature = value_node.map(|value| {
-                let init = node_text(value, self.source)
-                    .chars()
-                    .take(100)
-                    .collect::<String>();
-                format!("= {}{}", init, if init.len() >= 100 { "..." } else { "" })
-            });
+            let signature = value_signature(value_node, self.source);
             // A React component declared through a wrapper whose result is a
             // component (`forwardRef`/`memo`/`styled`, upstream #841 and
             // #2429). The initializer is a call or a tagged template, not a
@@ -5569,28 +6109,36 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
 
     /// #897 — a Kotlin property is a node by where it is declared: at the top
     /// level or in an `object` / companion object a shared value (`val` a
-    /// constant, `var` a variable), in a class a field. A local is none and
-    /// stays the default path's. The property's subtree is not walked, as
-    /// before; its declared type is a reference from it (W2-03d, KEEP-RUST:
-    /// upstream reads no property type).
+    /// constant, `var` a variable), in a class a field. Its declared type is
+    /// a reference from it (W2-03d, KEEP-RUST: upstream reads no property
+    /// type), and its initializer, `by` delegate and accessors are code it
+    /// runs, walked with it on the stack (upstream #1802). A local (one in
+    /// an `init` block) and a destructuring declaration mint no node, but
+    /// their initializers are still code: the enclosing scope's.
     fn visit_kotlin_node(&mut self, node: SyntaxNode<'tree>) -> bool {
+        // `object : Api.Listener { … }`: an anonymous class, as Java's `new
+        // Api.Listener() { … }` is (upstream #3051).
+        if node.kind() == "object_literal" {
+            return self.extract_kotlin_object_literal(node, false);
+        }
         if node.kind() != "property_declaration" {
             return false;
         }
-        let Some(declaration) = node
+        let declared = node
             .named_children(&mut node.walk())
             .find(|child| child.kind() == "variable_declaration")
+            .and_then(|declaration| {
+                declaration
+                    .named_children(&mut declaration.walk())
+                    .find(|child| child.kind() == "identifier")
+                    .map(|name_node| (declaration, name_node))
+            });
+        let (Some((declaration, name_node)), Some(scope)) = (declared, kotlin_property_scope(node))
         else {
-            return false;
-        };
-        let Some(name_node) = declaration
-            .named_children(&mut declaration.walk())
-            .find(|child| child.kind() == "identifier")
-        else {
-            return false;
-        };
-        let Some(scope) = kotlin_property_scope(node) else {
-            return false;
+            for initializer in kotlin_property_initializers(node) {
+                self.visit_function_body(initializer);
+            }
+            return true;
         };
         let is_val = node
             .children(&mut node.walk())
@@ -5613,6 +6161,11 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             // The type is written inside the declaration; an extension
             // property's receiver comes before it and is not its type.
             self.kotlin_types_among_children(declaration, &property.id);
+            self.node_stack.push(property.id);
+            for initializer in kotlin_property_initializers(node) {
+                self.visit_function_body(initializer);
+            }
+            self.node_stack.pop();
         }
         true
     }
@@ -5680,6 +6233,153 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         true
     }
 
+    /// A Dart 3.13 primary constructor in a class or enum header, `class
+    /// Point(final Offset origin, {Size? size})` (upstream #3406): the types
+    /// its parameters name are the type's, as a field's declared type is,
+    /// since a `final` or `var` parameter declares one.
+    fn extract_dart_primary_ctor_refs(&mut self, node: SyntaxNode<'tree>, owner_id: &str) {
+        if self.spec.language() != Language::Dart {
+            return;
+        }
+        if let Some(parameters) = crate::lang::dart_primary_constructor(node)
+            .and_then(|ctor| child_by_field(ctor, "parameters"))
+        {
+            self.push_dart_type_refs(parameters, owner_id);
+        }
+    }
+
+    /// A named Dart 3.13 primary constructor, `class Point.origin(final int
+    /// x)` (upstream #3406), is the type's named constructor, as
+    /// `Point.origin(…)` in its body would be: a method named `origin` that
+    /// returns the type, which a call `Point.origin(…)` links. An unnamed
+    /// one, like `Point()`, mints no node. An extension type's named
+    /// representation, `extension type const Meters.of(final double value)`,
+    /// is one too: its node spans `.of(final double value)`, as a class's
+    /// spans `.origin(final int x)`, where the resolver reads it as a
+    /// constructor.
+    fn extract_dart_named_primary_ctor(&mut self, node: SyntaxNode<'tree>, type_name: &str) {
+        if self.spec.language() != Language::Dart {
+            return;
+        }
+        let mut end = None;
+        let (name, ctor, parameters) =
+            if let Some(name) = crate::lang::dart_extension_type_constructor_name(node) {
+                let Some(representation) = child_by_field(node, "representation") else {
+                    return;
+                };
+                let end_at = crate::engine::clamped_end_position(representation, self.source);
+                end = Some((end_at.row as i64 + 1, end_at.column as i64));
+                let dot = name.prev_sibling().filter(|dot| dot.kind() == ".");
+                (name, dot.unwrap_or(name), Some(representation))
+            } else {
+                let Some(ctor) = crate::lang::dart_primary_constructor(node) else {
+                    return;
+                };
+                let Some(name) =
+                    child_by_field(ctor, "name").filter(|name| name.kind() == "identifier")
+                else {
+                    return;
+                };
+                (name, ctor, child_by_field(ctor, "parameters"))
+            };
+        let signature = parameters
+            .map(|parameters| node_text(parameters, self.source).trim().to_string())
+            .filter(|signature| !signature.is_empty());
+        self.create_node(
+            NodeKind::Method,
+            &node_text(name, self.source),
+            ctor,
+            NodeExtra {
+                signature,
+                visibility: Some("public".to_string()),
+                return_type: Some(type_name.to_string()),
+                end,
+                ..NodeExtra::default()
+            },
+        );
+    }
+
+    /// A `references` ref from the typedef `node` for every type its aliased
+    /// type names (upstream #2763 `pushDartTypeAliasRefs`): a function
+    /// type's return and parameter types, generic arguments, record fields,
+    /// a type parameter's bound, and the legacy form's return and parameter
+    /// types, each on the type's name. A type parameter, the typedef's own or
+    /// a generic function type's (`T Function<T>(T a)`), means that parameter
+    /// and no type of the project's, unless written through an import prefix
+    /// (`p.T`); the typedef's name and annotations are not its type. One walk
+    /// of the declaration, with the type parameters in scope counted as it
+    /// enters and leaves the nodes declaring them.
+    fn push_dart_type_alias_refs(&mut self, node: SyntaxNode<'tree>, from_node_id: &str) {
+        enum Step<'t> {
+            Enter(SyntaxNode<'t>),
+            Leave(Vec<String>),
+        }
+        let name = crate::lang::dart_type_alias_name(node).map(|name| name.id());
+        let mut scope: HashMap<String, usize> = HashMap::new();
+        let declared = |node: SyntaxNode<'tree>, source: &str| -> Vec<String> {
+            node.named_children(&mut node.walk())
+                .filter(|child| child.kind() == "type_parameters")
+                .flat_map(|parameters| {
+                    parameters
+                        .named_children(&mut parameters.walk())
+                        .filter(|parameter| parameter.kind() == "type_parameter")
+                        .filter_map(|parameter| {
+                            parameter
+                                .named_children(&mut parameter.walk())
+                                .find(|child| child.kind() == "type_identifier")
+                                .map(|id| node_text(id, source))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let own = declared(node, self.source);
+        for parameter in &own {
+            *scope.entry(parameter.clone()).or_default() += 1;
+        }
+        let mut stack: Vec<Step<'tree>> = node
+            .named_children(&mut node.walk())
+            .filter(|child| child.kind() != "annotation" && Some(child.id()) != name)
+            .map(Step::Enter)
+            .collect();
+        stack.reverse();
+        while let Some(step) = stack.pop() {
+            let current = match step {
+                Step::Enter(current) => current,
+                Step::Leave(parameters) => {
+                    for parameter in parameters {
+                        if let Some(count) = scope.get_mut(&parameter) {
+                            *count -= 1;
+                            if *count == 0 {
+                                scope.remove(&parameter);
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+            if current.kind() == "type_identifier" {
+                let text = node_text(current, self.source);
+                let parameter = scope.contains_key(&text)
+                    && current
+                        .prev_sibling()
+                        .is_none_or(|before| before.kind() != ".");
+                if !parameter && self.is_dart_type_name(current) {
+                    self.push_ref(from_node_id, &text, EdgeKind::References, current);
+                }
+                continue;
+            }
+            let parameters = declared(current, self.source);
+            for parameter in &parameters {
+                *scope.entry(parameter.clone()).or_default() += 1;
+            }
+            stack.push(Step::Leave(parameters));
+            let start = stack.len();
+            stack.extend(current.named_children(&mut current.walk()).map(Step::Enter));
+            stack[start..].reverse();
+        }
+    }
+
     /// A `references` ref from `from_node_id` for every type named inside
     /// `node` that names one (upstream #2327 `pushDartTypeRefs`).
     fn push_dart_type_refs(&mut self, node: SyntaxNode<'tree>, from_node_id: &str) {
@@ -5699,14 +6399,18 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// at (upstream `isDartTypeName`): Dart writes types UpperCamel (`_Private`
     /// and `$Generated` too), so a lowercase one is a built-in (`num`,
     /// `dynamic`). Two more are no type of their own: the import prefix of
-    /// `p.Foo`, and the class a `new` / `const` constructor call names, which
-    /// the call links (in this grammar, the first `type` of the call).
+    /// `p.Foo`, and the class a constructor call names, which the call links
+    /// (in this grammar, the first `type` of a `new` / `const` call, and the
+    /// `type`s of a named constructor's `constructor_invocation`).
     fn is_dart_type_name(&self, node: SyntaxNode<'tree>) -> bool {
         let text = node_text(node, self.source);
         if !crate::lang::dart_writes_a_type(&text) || is_builtin_type(&text) {
             return false;
         }
         if node.next_sibling().is_some_and(|next| next.kind() == ".") {
+            return false;
+        }
+        if crate::lang::is_dart_invoked_named_constructor_type(node) {
             return false;
         }
         let Some(ty) = node.parent().filter(|parent| parent.kind() == "type") else {
@@ -5742,7 +6446,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// #2338 `dartMemberRead`). Reading a getter runs it, so the resolver links
     /// the read to a getter, as a call, and to nothing else. The receiver must
     /// be a plain name, the one shape whose type the resolver can look up
-    /// (past an arrow this grammar ended in front of it, [`crate::lang::dart_arrow_tail`]);
+    /// (past an arrow the grammar ended in front of it, [`crate::lang::dart_arrow_tail`]);
     /// a member that is called (`x.grow()`) is the call's, and an assignment's
     /// target is no `member_expression` here.
     fn extract_dart_member_read(&mut self, node: SyntaxNode<'tree>, owner_id: &str) {
@@ -5803,30 +6507,45 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         );
     }
 
-    fn extract_python_assignment(&mut self, node: SyntaxNode<'tree>) {
-        let Some(left) = child_by_field(node, "left").or_else(|| node.named_child(0)) else {
-            return;
+    /// A Python assignment the walk reaches outside a class or function
+    /// body: one to a single name (`app = FastAPI()`, `registry: Registry =
+    /// Registry()`) is a variable of that name, signed with its value's text.
+    /// The value is walked under it, so what a module builds at import time
+    /// (`ENGINE = create_engine(url)`, `handler = lambda: run()`) is that
+    /// name's (upstream #693). Any other target (a tuple, an attribute, a
+    /// subscript) mints nothing, and its value is walked under the scope
+    /// around it, the file. Returns the value walked under a node: it
+    /// captured its own function values, so the declaration's scan skips it,
+    /// as the file would otherwise keep a second reference to each function
+    /// from the same spot (upstream #2743 for Python).
+    fn extract_python_assignment(&mut self, node: SyntaxNode<'tree>) -> Vec<usize> {
+        let right = child_by_field(node, "right");
+        let created = child_by_field(node, "left")
+            .or_else(|| node.named_child(0))
+            .filter(|left| left.kind() == "identifier")
+            .and_then(|left| {
+                let name = node_text(left, self.source);
+                self.create_node(
+                    NodeKind::Variable,
+                    &name,
+                    node,
+                    NodeExtra {
+                        signature: value_signature(right, self.source),
+                        ..NodeExtra::default()
+                    },
+                )
+            });
+        let Some(right) = right else {
+            return Vec::new();
         };
-        if left.kind() != "identifier" {
-            return;
-        }
-        let name = node_text(left, self.source);
-        let signature = child_by_field(node, "right").map(|value| {
-            let init = node_text(value, self.source)
-                .chars()
-                .take(100)
-                .collect::<String>();
-            format!("= {}{}", init, if init.len() >= 100 { "..." } else { "" })
-        });
-        self.create_node(
-            NodeKind::Variable,
-            &name,
-            node,
-            NodeExtra {
-                signature,
-                ..NodeExtra::default()
-            },
-        );
+        let Some(created) = created else {
+            self.visit_function_body(right);
+            return Vec::new();
+        };
+        self.node_stack.push(created.id.clone());
+        self.visit_function_body(right);
+        self.node_stack.pop();
+        vec![right.id()]
     }
 
     /// A Go `var` or `const` declaration (upstream `extractVariable`'s Go
@@ -5877,6 +6596,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     spec,
                     NodeExtra {
                         docstring: self.docstring_for(spec).or_else(|| docstring.clone()),
+                        // Exported by its own name's case, read from the
+                        // spec: the declaration around it has no name
+                        // (upstream #3043).
+                        is_exported: self.spec.is_exported(spec, self.source),
                         signature: utf16_value_signature(last, self.source),
                         ..NodeExtra::default()
                     },
@@ -5963,13 +6686,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 continue;
             }
 
-            let signature = value.map(|value| {
-                let init = node_text(value, self.source)
-                    .chars()
-                    .take(100)
-                    .collect::<String>();
-                format!("= {}{}", init, if init.len() >= 100 { "..." } else { "" })
-            });
+            let signature = value_signature(value, self.source);
             self.create_node(
                 NodeKind::Variable,
                 &name,
@@ -6048,7 +6765,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             node,
             NodeExtra {
                 docstring,
-                signature: self.spec.get_signature(node, self.source),
+                signature: self.spec.get_signature(node, self.signature_source()),
                 qualified_name,
                 is_exported: false,
                 ..NodeExtra::default()
@@ -6227,7 +6944,8 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     }
 
     /// A node per declarator of a class field declaration. Returns the C#
-    /// declarators it walked, for the function-as-value scan to skip.
+    /// declarators and the Java initializers it walked, for the
+    /// function-as-value scan to skip.
     fn extract_field(&mut self, node: SyntaxNode<'tree>) -> Vec<usize> {
         let mut walked = Vec::new();
         let declarators = field_declarators(node).collect::<Vec<_>>();
@@ -6345,6 +7063,18 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     self.extract_target_typed_new(initializer, declared_type);
                     walked.push(declarator.id());
                     self.visit_function_body(declarator);
+                    self.node_stack.pop();
+                } else if self.spec.language() == Language::Java
+                    && let Some(value) = child_by_field(declarator, "value")
+                {
+                    // A Java declarator's `value` is walked the same way
+                    // (upstream #1802): a lambda, an anonymous class (named
+                    // under the field) or an eager call in the initializer is
+                    // code the field runs. The declarator itself stays to the
+                    // function-value scan, as upstream's dispatcher reads it.
+                    self.node_stack.push(field_node.id);
+                    walked.push(value.id());
+                    self.visit_function_body(value);
                     self.node_stack.pop();
                 }
             }
@@ -6764,9 +7494,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         // #2375 — a Dart generic call `ref.read<Repo>(p)` wraps its callee in
         // an `instantiation_expression`; the type arguments are no part of
         // the name it calls.
-        // KEEP-RUST: an arrow this grammar ended in front of the call
-        // (`(ref) => createDio()`, read as a call of `(ref) => createDio`)
-        // calls what its body ends with ([`crate::lang::dart_arrow_tail`]).
+        // KEEP-RUST: an arrow the grammar ended in front of the call
+        // (tree-sitter-dart 0.2.0 read `(ref) => createDio()` as a call of
+        // `(ref) => createDio`) calls what its body ends with
+        // ([`crate::lang::dart_arrow_tail`]).
         let func = func.map(|func| {
             let mut func = func;
             while self.spec.language() == Language::Dart {
@@ -6782,12 +7513,43 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
             func
         });
+        // #2720 — a Rust turbofish call (`s.get::<u32>()`, `helper::<u8>()`)
+        // calls the function the turbofish wraps.
+        let func = if self.spec.language() == Language::Rust {
+            func.map(crate::lang::rust_turbofish_callee)
+        } else {
+            func
+        };
         // Such a call is written where that tail starts.
         let position = if self.spec.language() == Language::Dart {
             crate::lang::dart_misparsed_call_start(node).unwrap_or(node)
         } else {
             node
         };
+        // #2686 — a Swift call through a prefix operator, `try`, `await` or
+        // `unsafe` calls what it would without them: `!isReady()` calls
+        // `isReady`, `!store.contains(id)` calls `store.contains`. An
+        // operator applied to a parenthesized value (`-(a + b)`) leaves the
+        // call no callee node, only its arguments, which name nothing it
+        // calls; `!(x)` keeps its `!` callee (a project may declare a
+        // `prefix func !`).
+        let func = if self.spec.language() == Language::Swift {
+            if func.is_some_and(|func| func.kind() == "call_suffix") {
+                return;
+            }
+            func.map(peel_swift_call_wrappers)
+        } else {
+            func
+        };
+        // A Swift member call after an infix operator, which
+        // tree-sitter-swift 0.7.4 parses as a call of the operator
+        // expression, after `try` too (the wrappers above stripped).
+        if self.spec.language() == Language::Swift
+            && let Some(name) = func.and_then(|func| swift_call_after_operator(func, self.source))
+        {
+            self.push_ref(&caller_id, &name, EdgeKind::Calls, position);
+            return;
+        }
         if let Some(func) = func {
             // G13 — a C++ call keeps the scope it is written with: `ns::f()`
             // calls `ns::f`, `Base::m()` calls `Base::m`, and `::f()`, from
@@ -6816,6 +7578,11 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                         .map(|receiver| {
                             if ts_js {
                                 peel_ts_js_receiver(receiver)
+                            } else if self.spec.language() == Language::Swift {
+                                // #2686 — `try! A().b()` is `.b()` on
+                                // `try! A()`: the receiver is `A()`, as
+                                // through `await` or `unsafe`.
+                                peel_swift_call_wrappers(receiver)
                             } else if self.spec.language() == Language::Dart {
                                 // `(ref) => ref.read(p)`, read as `.read(p)` on
                                 // `(ref) => ref` (upstream #2375 `dartReceiverOf`).
@@ -6853,11 +7620,20 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                             // factory calls `Foo.getInstance().bar()` re-encode
                             // as `<inner>().<method>` ONLY when the inner
                             // callee starts with a capitalized type; lowercase
-                            // instance chains keep the bare method name.
+                            // instance chains keep the bare method name. A
+                            // Swift inner callee is read without the wrappers
+                            // on its left edge (#2686): `!Config.make().isOn()`
+                            // is `Config.make().isOn`.
+                            let swift = self.spec.language() == Language::Swift;
                             let inner = receiver
                                 .named_child(0)
                                 .map(|inner| {
-                                    node_text(inner, self.source).replace(char::is_whitespace, "")
+                                    let text = if swift {
+                                        swift_unwrapped_text(inner, self.source)
+                                    } else {
+                                        node_text(inner, self.source)
+                                    };
+                                    text.replace(char::is_whitespace, "")
                                 })
                                 .unwrap_or_default();
                             let reencode =
@@ -6870,14 +7646,29 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                         } else if receiver.kind() == "call_expression"
                             && matches!(self.spec.language(), Language::Rust | Language::Go)
                         {
-                            let inner = child_by_field(receiver, "function")
+                            let rust = self.spec.language() == Language::Rust;
+                            // #2720 — the inner call's turbofish is no part of
+                            // its name either (`Pool::<u8>::create::<u16>()`).
+                            let inner_fn = child_by_field(receiver, "function").map(|inner| {
+                                if rust {
+                                    crate::lang::rust_turbofish_callee(inner)
+                                } else {
+                                    inner
+                                }
+                            });
+                            let inner = inner_fn
                                 .map(|inner| {
-                                    node_text(inner, self.source).replace(char::is_whitespace, "")
+                                    let text = node_text(inner, self.source)
+                                        .replace(char::is_whitespace, "");
+                                    if rust {
+                                        crate::lang::strip_rust_turbofish(&text)
+                                    } else {
+                                        text
+                                    }
                                 })
                                 .unwrap_or_default();
-                            let reencode = if self.spec.language() == Language::Rust {
-                                child_by_field(receiver, "function")
-                                    .is_some_and(|inner| inner.kind() == "scoped_identifier")
+                            let reencode = if rust {
+                                inner_fn.is_some_and(|inner| inner.kind() == "scoped_identifier")
                             } else {
                                 child_by_field(receiver, "function")
                                     .is_some_and(|inner| inner.kind() == "identifier")
@@ -7042,9 +7833,22 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 }
             } else if matches!(func.kind(), "scoped_identifier" | "scoped_call_expression") {
                 callee_name = node_text(func, self.source);
+                // #2720 — a path's turbofish is no part of the name either
+                // (`Pool::<u8>::new` calls `Pool::new`).
+                if self.spec.language() == Language::Rust {
+                    callee_name = crate::lang::strip_rust_turbofish(&callee_name);
+                }
             } else {
                 callee_name = node_text(func, self.source);
             }
+        }
+        // #3387 — a C# call through a null-conditional or null-forgiving
+        // receiver (`_maybe?.Send()`, `_maybe!.Send()`) calls the member a
+        // plain `.` does: the chain is spelled with plain dots.
+        if self.spec.language() == Language::CSharp
+            && (callee_name.contains("?.") || callee_name.contains("!."))
+        {
+            callee_name = crate::lang::csharp_plain_dots(&callee_name);
         }
         if let Some(converted) = normalize_parenthesized_go_conversion(&callee_name) {
             callee_name = converted;
@@ -7069,6 +7873,20 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         }
         if !callee_name.is_empty() {
             self.push_ref(&caller_id, &callee_name, EdgeKind::Calls, position);
+        }
+    }
+
+    /// The calls and variant paths in the arguments of a Rust expression
+    /// macro (upstream #3384 `extractRustMacroCalls`), read from its token
+    /// tree as the call extractor names them
+    /// ([`crate::lang::rust_macro_arg_refs`]), each where its expression
+    /// starts.
+    fn extract_rust_macro_arg_refs(&mut self, node: SyntaxNode<'tree>) {
+        let Some(caller_id) = self.node_stack.last().cloned() else {
+            return;
+        };
+        for reference in crate::lang::rust_macro_arg_refs(node, self.source) {
+            self.push_ref(&caller_id, &reference.name, reference.kind, reference.at);
         }
     }
 
@@ -7423,7 +8241,9 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// A Java anonymous class (upstream `34240eb2`) is a class named for its
     /// type and line, `<T$anon@12>`, that extends T, so the interface-impl
     /// pass can bridge T's methods to the overrides it declares, and that owns
-    /// the members of its body.
+    /// the members of its body. Its supertype keeps the path it is written
+    /// with, `Api.Listener` of `new Api.Listener() { … }` (upstream #3051):
+    /// the last segment alone is a nested type nothing finds.
     fn extract_anonymous_class(&mut self, node: SyntaxNode<'tree>, body: SyntaxNode<'tree>) {
         let type_name = self
             .constructed_type_name(node)
@@ -7434,7 +8254,18 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             return;
         };
         let type_node = Self::constructed_type(node).unwrap_or(node);
-        self.push_ref(&class_node.id, &type_name, EdgeKind::Extends, type_node);
+        let written = Self::constructed_type(node)
+            .map(|ctor| {
+                let text = node_text(ctor, self.source);
+                text.split('<')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
+            .filter(|written| !written.is_empty())
+            .unwrap_or_else(|| "Object".to_string());
+        self.push_ref(&class_node.id, &written, EdgeKind::Extends, type_node);
         self.node_stack.push(class_node.id.clone());
         for child in body.named_children(&mut body.walk()) {
             self.visit_node(child);
@@ -7603,6 +8434,16 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     fn visit_body_node_inner(&mut self, node: SyntaxNode<'tree>) {
         let node_type = node.kind();
         self.maybe_capture_fn_refs(node, node_type);
+        // A Kotlin object expression in a body or an initializer, `object :
+        // Listener { … }`: an anonymous class with its own members, as
+        // Java's `new Listener() { … }` (upstream #3051). Its header
+        // (constructor arguments, a delegate) is still this body's code.
+        if node_type == "object_literal"
+            && self.spec.language() == Language::Kotlin
+            && self.extract_kotlin_object_literal(node, true)
+        {
+            return;
+        }
         // A named object literal in a body, an IIFE's `const App = {…}` or a
         // handler map in a function, owns its function members as one at
         // module scope does, and so does `window.App = {…}` written in here
@@ -7635,6 +8476,12 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             self.ruby_receiver_call(node);
             self.visit_ruby_call_arguments(node);
             return;
+        }
+        // #3384 — the calls and variant paths written in the arguments of a
+        // Rust expression macro (`format!`, `assert_eq!`, `vec!`, `matches!`),
+        // whose token tree holds no call node.
+        if self.spec.language() == Language::Rust && node_type == "macro_invocation" {
+            self.extract_rust_macro_arg_refs(node);
         }
         if is_jsx_element_kind(node_type) {
             self.extract_jsx_component_ref(node);
@@ -7703,7 +8550,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
         }
 
-        if has_type(self.spec.class_types(), node_type) {
+        if self.is_class_type_node(node, node_type) {
             self.extract_classified_class(node);
             return;
         }
@@ -7841,7 +8688,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         if self.is_callee_of_call(callee) {
             return;
         }
-        // Past an arrow this grammar ended in front of the access (upstream
+        // Past an arrow the grammar ended in front of the access (upstream
         // #2375 `dartReceiverOf`).
         let Some(receiver) = child_by_field(node, "object").map(crate::lang::dart_arrow_tail)
         else {
@@ -7915,6 +8762,142 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         }
     }
 
+    /// The name a supertype clause's `target` is referenced by (upstream
+    /// `supertypeName`, `8f8f04b7`): in TypeScript and Java a `generic_type`
+    /// (`Store<string>`, `ns.Other<number>`, `Base<Integer>`) by its first
+    /// named child that is not its `type_arguments`, since the index holds
+    /// `Store`, never `Store<string>`; any other type by its own text.
+    fn supertype_name(&self, target: SyntaxNode<'tree>) -> String {
+        if matches!(
+            self.spec.language(),
+            Language::TypeScript | Language::Tsx | Language::Java
+        ) && target.kind() == "generic_type"
+            && let Some(name) = target
+                .named_children(&mut target.walk())
+                .find(|child| child.kind() != "type_arguments")
+        {
+            return node_text(name, self.source);
+        }
+        node_text(target, self.source)
+    }
+
+    /// A Kotlin `user_type`'s path, every segment joined by `.` and its type
+    /// arguments left out (`Outer.Inner` of `Outer.Inner<T>`), with the node
+    /// its first segment is written at; the type's own text when it has no
+    /// segment.
+    fn kotlin_user_type_path(&self, user_type: SyntaxNode<'tree>) -> (String, SyntaxNode<'tree>) {
+        self.kotlin_user_type_segments(user_type)
+            .unwrap_or_else(|| (node_text(user_type, self.source), user_type))
+    }
+
+    /// [`Self::kotlin_user_type_path`], `None` for a type with no segment.
+    fn kotlin_user_type_segments(
+        &self,
+        user_type: SyntaxNode<'tree>,
+    ) -> Option<(String, SyntaxNode<'tree>)> {
+        let segments: Vec<SyntaxNode<'tree>> = user_type
+            .named_children(&mut user_type.walk())
+            .filter(|c| matches!(c.kind(), "type_identifier" | "identifier"))
+            .collect();
+        let first = *segments.first()?;
+        let path = segments
+            .iter()
+            .map(|segment| node_text(*segment, self.source))
+            .collect::<Vec<_>>()
+            .join(".");
+        Some((path, first))
+    }
+
+    /// A Kotlin object expression, `object : Api.Listener { … }` or `object :
+    /// Base(x), Runnable { … }` (upstream #3051
+    /// `extractKotlinObjectLiteral`): an anonymous class, as Java's `new T()
+    /// { … }` is. The class, `<Listener$anon@line>`, extends each supertype
+    /// as written (the dotted path, type arguments left out), the code
+    /// around it instantiates the class it builds, else its first supertype,
+    /// also as written, and its body's declarations are its members. The
+    /// header (a constructor's arguments, a `by` delegate) runs in the
+    /// enclosing scope: walked as a body when `in_body`, else by the
+    /// declaration walk. False, with nothing done, for one without a body.
+    fn extract_kotlin_object_literal(&mut self, node: SyntaxNode<'tree>, in_body: bool) -> bool {
+        let Some(body) = node
+            .named_children(&mut node.walk())
+            .find(|child| child.kind() == "class_body")
+        else {
+            return false;
+        };
+        // kotlin-ng groups the specifiers under `delegation_specifiers`.
+        let mut specs: Vec<SyntaxNode<'tree>> = Vec::new();
+        for child in node.named_children(&mut node.walk()) {
+            match child.kind() {
+                "delegation_specifier" => specs.push(child),
+                "delegation_specifiers" => specs.extend(
+                    child
+                        .named_children(&mut child.walk())
+                        .filter(|spec| spec.kind() == "delegation_specifier"),
+                ),
+                _ => {}
+            }
+        }
+        // (path as written, where its first segment is, whether built)
+        let mut supertypes: Vec<(String, SyntaxNode<'tree>, bool)> = Vec::new();
+        for spec in &specs {
+            let holder = spec.named_children(&mut spec.walk()).find(|child| {
+                matches!(
+                    child.kind(),
+                    "constructor_invocation" | "explicit_delegation"
+                )
+            });
+            let owner = holder.unwrap_or(*spec);
+            let user_type = owner
+                .named_children(&mut owner.walk())
+                .find(|child| child.kind() == "user_type");
+            if let Some((path, at)) = user_type.and_then(|ut| self.kotlin_user_type_segments(ut)) {
+                let built = holder.is_some_and(|h| h.kind() == "constructor_invocation");
+                supertypes.push((path, at, built));
+            }
+        }
+        for spec in &specs {
+            self.walk_kotlin_object_header(*spec, in_body);
+        }
+        let primary = supertypes
+            .iter()
+            .find(|(_, _, built)| *built)
+            .or_else(|| supertypes.first());
+        let short_name = primary.map_or("Object", |(path, _, _)| {
+            path.rsplit('.').next().unwrap_or(path)
+        });
+        let name = format!("<{short_name}$anon@{}>", node.start_position().row + 1);
+        if let (Some((path, at, _)), Some(owner_id)) = (primary, self.node_stack.last().cloned()) {
+            self.push_ref(&owner_id, path, EdgeKind::Instantiates, *at);
+        }
+        let Some(class_node) = self.create_node(NodeKind::Class, &name, node, NodeExtra::default())
+        else {
+            for child in body.named_children(&mut body.walk()) {
+                self.walk_kotlin_object_header(child, in_body);
+            }
+            return true;
+        };
+        for (path, at, _) in &supertypes {
+            self.push_ref(&class_node.id, path, EdgeKind::Extends, *at);
+        }
+        self.node_stack.push(class_node.id.clone());
+        for child in body.named_children(&mut body.walk()) {
+            self.visit_node(child);
+        }
+        self.node_stack.pop();
+        true
+    }
+
+    /// Part of a Kotlin object expression the enclosing scope runs, walked
+    /// as a body when `in_body`, else by the declaration walk.
+    fn walk_kotlin_object_header(&mut self, header: SyntaxNode<'tree>, in_body: bool) {
+        if in_body {
+            self.visit_body_node(header);
+        } else {
+            self.visit_node(header);
+        }
+    }
+
     fn extract_inheritance(&mut self, node: SyntaxNode<'tree>, class_id: &str) {
         // G5 (upstream `61153f96`) — Objective-C `@interface Sub : Base <P, Q>`
         // extends its superclass and implements each adopted protocol.
@@ -7943,7 +8926,32 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             self.extract_dart_supertypes(node, class_id);
             return;
         }
+        if self.spec.language() == Language::Pascal {
+            self.extract_pascal_parents(node, class_id);
+            return;
+        }
         for child in node.named_children(&mut node.walk()) {
+            // G25 (upstream `e97012eb`, #2726) — a TypeScript interface's
+            // `extends A, ns.B, Repo<T>` is an `extends_type_clause`: each of
+            // its `type`s is a supertype, a parameterized one named by its
+            // `name` (`Repo`, never `Repo<T>`), a qualified one as written.
+            if child.kind() == "extends_type_clause"
+                && matches!(self.spec.language(), Language::TypeScript | Language::Tsx)
+            {
+                for target in child.children_by_field_name("type", &mut child.walk()) {
+                    let named = if target.kind() == "generic_type" {
+                        child_by_field(target, "name").unwrap_or(target)
+                    } else {
+                        target
+                    };
+                    self.push_ref(
+                        class_id,
+                        &node_text(named, self.source),
+                        EdgeKind::Extends,
+                        target,
+                    );
+                }
+            }
             if matches!(
                 child.kind(),
                 "extends_clause" | "superclass" | "extends_interfaces"
@@ -7959,41 +8967,33 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     }
                 } else if let Some(types) = type_list(child) {
                     // Java's `interface I extends A, B` wraps them in a
-                    // `type_list` (upstream `tree-sitter.ts`): one each.
+                    // `type_list` (upstream `tree-sitter.ts`): one each, a
+                    // parameterized one (`Store<T>`) by its type.
                     for target in types.named_children(&mut types.walk()) {
-                        self.push_ref(
-                            class_id,
-                            &node_text(target, self.source),
-                            EdgeKind::Extends,
-                            target,
-                        );
+                        let name = self.supertype_name(target);
+                        self.push_ref(class_id, &name, EdgeKind::Extends, target);
                     }
                 } else if let Some(target) = child.named_child(0) {
-                    self.push_ref(
-                        class_id,
-                        &node_text(target, self.source),
-                        EdgeKind::Extends,
-                        target,
-                    );
+                    // Java's `extends Base<Integer>` names `Base`.
+                    let name = self.supertype_name(target);
+                    self.push_ref(class_id, &name, EdgeKind::Extends, target);
                 }
             }
             if matches!(child.kind(), "implements_clause" | "super_interfaces") {
                 // Java's `implements A, B` is a `type_list`, read type by type.
                 let list = type_list(child).unwrap_or(child);
                 for iface in list.named_children(&mut list.walk()) {
-                    self.push_ref(
-                        class_id,
-                        &node_text(iface, self.source),
-                        EdgeKind::Implements,
-                        iface,
-                    );
+                    let name = self.supertype_name(iface);
+                    self.push_ref(class_id, &name, EdgeKind::Implements, iface);
                 }
             }
             // tree-sitter.ts:3445-3465 — Kotlin `class Foo : Bar(), Baz`:
             // each delegation_specifier wraps a user_type (interface) or
             // constructor_invocation > user_type (superclass call); the upstream
-            // emits `extends` named by the inner type identifier for both.
-            // kotlin-ng groups them under a delegation_specifiers container.
+            // emits `extends` for both, named by every segment of the type
+            // (`Outer.Inner` of `: Outer.Inner()`, upstream #3051), its type
+            // arguments left out. kotlin-ng groups them under a
+            // delegation_specifiers container.
             if child.kind() == "delegation_specifiers" {
                 self.extract_inheritance(child, class_id);
             }
@@ -8011,16 +9011,8 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                             })
                     });
                 if let Some(user_type) = user_type {
-                    let type_id = user_type
-                        .named_children(&mut user_type.walk())
-                        .find(|c| matches!(c.kind(), "type_identifier" | "identifier"))
-                        .unwrap_or(user_type);
-                    self.push_ref(
-                        class_id,
-                        &node_text(type_id, self.source),
-                        EdgeKind::Extends,
-                        type_id,
-                    );
+                    let (name, at) = self.kotlin_user_type_path(user_type);
+                    self.push_ref(class_id, &name, EdgeKind::Extends, at);
                 }
             }
             // tree-sitter.ts:3467-3483 — Swift `class Sub: Base, Proto`:
@@ -8067,6 +9059,22 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 }
             }
             if child.kind() == "class_heritage" {
+                // G26 — tree-sitter-javascript's heritage is `extends` and one
+                // expression, no clause: a name or a member expression
+                // (`React.Component`) is the supertype as written; a call
+                // (`extends mixin(Base)`) builds a class and names none.
+                if matches!(self.spec.language(), Language::JavaScript | Language::Jsx) {
+                    for target in child.named_children(&mut child.walk()) {
+                        if matches!(target.kind(), "identifier" | "member_expression") {
+                            self.push_ref(
+                                class_id,
+                                &node_text(target, self.source),
+                                EdgeKind::Extends,
+                                target,
+                            );
+                        }
+                    }
+                }
                 self.extract_inheritance(child, class_id);
             }
             // G10 (upstream `1244c621`, #2397) — Go embedding: a struct's
@@ -8132,10 +9140,21 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
             // G6 (upstream v1.0.1) — Python `class Flask(Scaffold, mixins.Mixin)`:
             // each identifier or dotted base in the argument list is a
-            // supertype; `metaclass=M` (a keyword argument) and `Generic[T]`
-            // (a subscript) are not.
+            // supertype; `metaclass=M` (a keyword argument) is not. A
+            // parameterized base, `class Leaf(Base[str])`, is a `subscript`
+            // whose value names the class (upstream `3fca009e`); a
+            // subscript of a subscript (`Base[int][str]`) and any other
+            // computed base name none.
             if child.kind() == "argument_list" && node.kind() == "class_definition" {
                 for base in child.named_children(&mut child.walk()) {
+                    let base = if base.kind() == "subscript" {
+                        match child_by_field(base, "value") {
+                            Some(value) => value,
+                            None => continue,
+                        }
+                    } else {
+                        base
+                    };
                     if matches!(base.kind(), "identifier" | "attribute") {
                         let name = node_text(base, self.source);
                         self.push_ref(class_id, &name, EdgeKind::Extends, base);
@@ -8187,12 +9206,42 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// `mixins` of its own, and `class A = B with M implements I;` in a
     /// `mixin_application`. The base is `extends`; every mixin and interface
     /// is `implements`. A mixin's `on` constraint is no supertype.
+    /// G20 (upstream `extractPascalInheritance`): the parents a Pascal
+    /// `class(TBase, IFoo)` or `interface(IBase)` names. A class extends the
+    /// first and implements the rest; an interface extends its parent. A
+    /// parent is named as written, its type arguments left out
+    /// (`TList<Integer>` is `TList`, `Vcl.Forms.TForm` stays dotted). A head
+    /// the tree reads with errors (`class sealed(TBase)`), and a parent of
+    /// another shape (`specialize TList<T>`), name none; an error in the
+    /// body, after the head, leaves the head's parents named.
+    fn extract_pascal_parents(&mut self, node: SyntaxNode<'tree>, class_id: &str) {
+        if !matches!(node.kind(), "declClass" | "declIntf") || !pascal_head_reads_cleanly(node) {
+            return;
+        }
+        let interface = node.kind() == "declIntf";
+        let parents: Vec<SyntaxNode<'tree>> = node
+            .children_by_field_name("parent", &mut node.walk())
+            .filter(|parent| parent.kind() == "typeref")
+            .collect();
+        for (at, parent) in parents.into_iter().enumerate() {
+            let Some(name) = pascal_parent_name(parent, self.source) else {
+                continue;
+            };
+            let kind = if at == 0 || interface {
+                EdgeKind::Extends
+            } else {
+                EdgeKind::Implements
+            };
+            self.push_ref(class_id, &name, kind, parent);
+        }
+    }
+
     fn extract_dart_supertypes(&mut self, node: SyntaxNode<'tree>, class_id: &str) {
         for child in node.named_children(&mut node.walk()) {
             match child.kind() {
                 "superclass" | "mixin_application" => {
-                    // The base is the first `type`; the `type`s after it carry
-                    // its type arguments.
+                    // The base is the first `type`; its type arguments are a
+                    // `type_arguments` inside it.
                     let base = child
                         .named_children(&mut child.walk())
                         .find(|c| c.kind() == "type")
@@ -8438,10 +9487,11 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             node
         };
         if signature.kind() == "redirecting_factory_constructor_signature" {
-            // KEEP-RUST: this grammar writes the target as `type`s of the
-            // signature (`= p.Impl.named` one holding `p`, `Impl` and
-            // `named`; the `<T>` of `= Impl<T>` a second), upstream's as
-            // `type_identifier`s of the signature itself (#2380).
+            // KEEP-RUST: this grammar writes the target as a `type` of the
+            // signature (`= p.Impl.named` one holding `p` and `Impl`, with
+            // `named` an identifier beside it; the `<T>` of `= Impl<T>` a
+            // `type_arguments` inside it), upstream's as `type_identifier`s
+            // of the signature itself (#2380).
             for child in signature.named_children(&mut signature.walk()) {
                 let parts: Vec<SyntaxNode<'tree>> = if child.kind() == "type" {
                     child.named_children(&mut child.walk()).collect()
@@ -8577,8 +9627,8 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
         }
         // #2382 — a Dart member's annotations are written inside the wrappers
-        // around it (its `class_member`, a bodiless member's `declaration`),
-        // before it.
+        // around it (its `member_declaration`, a bodiless member's
+        // `declaration`), before it.
         if self.spec.language() == Language::Dart {
             let wrappers = crate::lang::dart_member_wrappers(decl_node);
             if !wrappers.is_empty() {
@@ -8631,10 +9681,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 break;
             }
             // KEEP-RUST: this grammar writes a dotted Dart annotation's name
-            // as a `qualified` node (`@meta.immutable`, `@Riverpod.scoped`,
+            // as a `qualified_name` node (`@meta.immutable`, `@Riverpod.scoped`,
             // `@p.Foo.named(…)`), which is recorded by its last name, as
             // upstream records it (#2390).
-            if child.kind() == "qualified" && self.spec.language() == Language::Dart {
+            if child.kind() == "qualified_name" && self.spec.language() == Language::Dart {
                 target = Some(child);
                 break;
             }
@@ -8961,13 +10011,14 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         kind: EdgeKind,
         node: SyntaxNode<'tree>,
     ) {
+        let start = clamped_start_position(node, self.source);
         self.unresolved_references.push(UnresolvedRef {
             id: None,
             from_node_id: from_node_id.to_string(),
             reference_name: reference_name.to_string(),
             reference_kind: kind,
-            line: node.start_position().row as i64 + 1,
-            col: node.start_position().column as i64,
+            line: start.row as i64 + 1,
+            col: start.column as i64,
             candidates: None,
             file_path: self.file_path.to_string(),
             language: self.spec.language(),
@@ -9101,13 +10152,38 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 first += 1;
             }
         }
-        if first == comments.len() {
+        // Walk back from the declaration: the last comment must end on the
+        // line above it, and each one before joins while it ends on the line
+        // the next one starts, or the line before that (upstream #2678, Go).
+        if self.spec.docstring_skips_detached_comments() {
+            let mut start = comments.len();
+            if start > first
+                && comments[start - 1].end_position().row + 1 == anchor.start_position().row
+            {
+                start -= 1;
+                while start > first
+                    && comments[start - 1].end_position().row + 1
+                        >= comments[start].start_position().row
+                {
+                    start -= 1;
+                }
+            }
+            first = start;
+        }
+        let skip_directives = self.spec.docstring_skips_directives();
+        let doc_comments: Vec<_> = comments[first..]
+            .iter()
+            .filter(|comment| {
+                !skip_directives || !is_go_comment_directive(&node_text(**comment, self.source))
+            })
+            .collect();
+        if doc_comments.is_empty() {
             return None;
         }
         Some(
-            comments[first..]
+            doc_comments
                 .iter()
-                .map(|comment| clean_comment(&node_text(*comment, self.source)))
+                .map(|comment| clean_comment(&node_text(**comment, self.source)))
                 .collect::<Vec<_>>()
                 .join("\n")
                 .trim()
@@ -9142,20 +10218,17 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     }
 
     /// Whether this file's capitalized JSX tags are component references:
-    /// a tsx or jsx file's, and a JavaScript file's own (W7-28, OD-B46;
-    /// colby's jsx-render pass reads the tags of every language that can
-    /// write JSX). A Vue or Svelte `<script>` block is extracted as
-    /// JavaScript under its component's path, and colby folds the block
-    /// into the component's language, whose tags it does not read: a file
-    /// an embedded extractor reads records none.
+    /// a tsx, jsx or JavaScript file's own (W7-28, OD-B46; colby's
+    /// jsx-render pass reads the tags of every language that can write
+    /// JSX). A Vue or Svelte `<script>` block is extracted as JavaScript, or
+    /// a Vue `lang="tsx"` block as TSX, under its component's path, and
+    /// colby folds the block into the component's language, whose tags it
+    /// does not read: a file an embedded extractor reads records none.
     fn reads_jsx_tags(&self) -> bool {
-        match self.spec.language() {
-            Language::Tsx | Language::Jsx => true,
-            Language::JavaScript => {
-                crate::embedded::detect_embedded_language(self.file_path).is_none()
-            }
-            _ => false,
-        }
+        matches!(
+            self.spec.language(),
+            Language::Tsx | Language::Jsx | Language::JavaScript
+        ) && crate::embedded::detect_embedded_language(self.file_path).is_none()
     }
 
     fn extract_jsx_component_ref(&mut self, node: SyntaxNode<'tree>) {
@@ -9776,46 +10849,36 @@ fn is_r_constant_name(name: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '.' || c == '_')
 }
 
-/// `= <initializer>`, cut at 100 characters, as a value's signature.
-fn value_signature(value: Option<SyntaxNode<'_>>, source: &str) -> Option<String> {
-    value.map(|value| {
-        let init = node_text(value, source)
-            .chars()
-            .take(100)
-            .collect::<String>();
-        format!("= {}{}", init, if init.len() >= 100 { "..." } else { "" })
-    })
-}
+/// The UTF-16 code units of an initializer a value's signature keeps,
+/// upstream's `slice(0, 100)`.
+const VALUE_SIGNATURE_UNITS: usize = 100;
 
-/// A Go spec's signature as upstream writes it, `= ${text.slice(0, 100)}`
+/// A value's signature as upstream writes it, `= ${text.slice(0, 100)}`
 /// with `...` when the text's `length` is 100 or more, both in UTF-16 code
-/// units as JavaScript counts a string; none for an empty text. A pair the
-/// cut splits leaves upstream a lone high surrogate, which its SQLite
-/// binding stores as U+FFFD, so this writes U+FFFD. [`value_signature`]'s
-/// callers still count characters and bytes.
-fn utf16_value_signature(value: Option<SyntaxNode<'_>>, source: &str) -> Option<String> {
-    let text = node_text(value?, source);
-    if text.is_empty() {
-        return None;
-    }
-    let mut units = 0;
-    let mut init = String::new();
-    for c in text.chars() {
-        if units + c.len_utf16() > 100 {
-            if units < 100 {
-                init.push(char::REPLACEMENT_CHARACTER);
-            }
-            break;
-        }
-        units += c.len_utf16();
-        init.push(c);
-    }
-    let ellipsis = if text.encode_utf16().nth(99).is_some() {
+/// units as JavaScript counts a string: 50 CJK characters keep no `...`,
+/// and a pair the cut splits is written U+FFFD ([`utf16_prefix`]).
+fn utf16_signature(text: &str) -> String {
+    let init = utf16_prefix(text, VALUE_SIGNATURE_UNITS);
+    let ellipsis = if text.encode_utf16().nth(VALUE_SIGNATURE_UNITS - 1).is_some() {
         "..."
     } else {
         ""
     };
-    Some(format!("= {init}{ellipsis}"))
+    format!("= {init}{ellipsis}")
+}
+
+/// A value's signature, [`utf16_signature`] of its initializer: `= ` for an
+/// empty one.
+fn value_signature(value: Option<SyntaxNode<'_>>, source: &str) -> Option<String> {
+    value.map(|value| utf16_signature(&node_text(value, source)))
+}
+
+/// A Go spec's or a Nix binding's signature, [`utf16_signature`] of its
+/// initializer: none for an empty one, as upstream writes none for an empty
+/// `initValue`.
+fn utf16_value_signature(value: Option<SyntaxNode<'_>>, source: &str) -> Option<String> {
+    let text = node_text(value?, source);
+    (!text.is_empty()).then(|| utf16_signature(&text))
 }
 
 /// A Ruby assignment whose left side is a `constant` (`MAX = 3`).
@@ -9860,6 +10923,30 @@ fn swift_stored_property(node: SyntaxNode<'_>, source: &str) -> Option<(String, 
         .find(|child| child.kind() == "value_binding_pattern")
         .is_some_and(|binding| node_text(binding, source).trim_start().starts_with("let"));
     Some((node_text(name, source), is_let))
+}
+
+/// A Kotlin property's code (upstream `kotlinPropertyInitializers`): the
+/// expression after its `=`, its `by` delegate and its accessors, which
+/// kotlin-ng nests under the declaration on either line. The declaration
+/// itself (modifiers, `val` / `var`, the name and type, an extension
+/// receiver) is not code. A comment after the `=` is skipped.
+fn kotlin_property_initializers(node: SyntaxNode<'_>) -> Vec<SyntaxNode<'_>> {
+    let mut initializers = Vec::new();
+    let mut after_eq = false;
+    for child in node.children(&mut node.walk()) {
+        if child.is_extra() {
+            continue;
+        }
+        if !child.is_named() {
+            after_eq |= child.kind() == "=";
+            continue;
+        }
+        if after_eq || matches!(child.kind(), "property_delegate" | "getter" | "setter") {
+            initializers.push(child);
+        }
+        after_eq = false;
+    }
+    initializers
 }
 
 #[derive(Clone, Copy)]
@@ -10165,6 +11252,34 @@ fn go_embedded_type_name<'tree>(
     (name == "error" || !is_go_predeclared_type(&name)).then_some(ty)
 }
 
+/// Whether a comment is a directive Go tools read, which go doc leaves out
+/// of a doc comment's text (go/ast's `isDirective`, upstream #2679): a `//`
+/// comment with no space after the slashes that is `//line `, `//extern ` or
+/// `//export ` followed by text, or that opens with a lowercase word, a colon
+/// and a lowercase letter or digit, like `//go:embed static` or
+/// `//nolint:errcheck`. Reads ASCII bytes only, at most the comment's length.
+fn is_go_comment_directive(comment: &str) -> bool {
+    let Some(text) = comment.strip_prefix("//") else {
+        return false;
+    };
+    if ["line ", "extern ", "export "]
+        .iter()
+        .any(|keyword| text.starts_with(keyword))
+    {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let word = bytes
+        .iter()
+        .take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        .count();
+    word > 0
+        && bytes.get(word) == Some(&b':')
+        && bytes
+            .get(word + 1)
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
 /// Whether code comes before `node` on the line it starts on.
 fn follows_code_on_its_line(node: SyntaxNode<'_>, source: &str) -> bool {
     let bytes = source.as_bytes();
@@ -10173,6 +11288,61 @@ fn follows_code_on_its_line(node: SyntaxNode<'_>, source: &str) -> bool {
         at -= 1;
     }
     at > 0 && !matches!(bytes[at - 1], b'\n' | b'\r')
+}
+
+/// The names a type name written bare inside a Go type declaration can mean
+/// without naming another type (upstream `goDeclaredNames`): the
+/// declaration's own type parameters, and its own name, which in a recursive
+/// type is the declaration itself.
+fn go_declared_names(decl: SyntaxNode<'_>, source: &str) -> HashSet<String> {
+    let mut names = go_type_parameter_names(decl, source);
+    if let Some(name) = child_by_field(decl, "name") {
+        names.insert(node_text(name, source));
+    }
+    names
+}
+
+/// The type parameters a Go type declaration declares: `T` and `K` in `type
+/// Store[T any, K comparable] …` (upstream `goTypeParameterNames`).
+fn go_type_parameter_names(decl: SyntaxNode<'_>, source: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    if let Some(list) = child_by_field(decl, "type_parameters") {
+        for declaration in list.named_children(&mut list.walk()) {
+            for child in declaration.named_children(&mut declaration.walk()) {
+                if child.kind() == "identifier" {
+                    names.insert(node_text(child, source));
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Push onto `out`, in source order, the name nodes of the types `ty` names
+/// (upstream `collectGoTypeNames`): every `type_identifier` in it but Go's
+/// predeclared types and, written bare, the `declared` names of the
+/// declaration it is written in. The name of a `pkg.Name` is that package's,
+/// whatever this one declares. One visit per node of `ty`, on an explicit
+/// stack: a type nested however deep costs its size and no call depth.
+fn collect_go_type_names<'tree>(
+    ty: SyntaxNode<'tree>,
+    declared: &HashSet<String>,
+    source: &str,
+    out: &mut Vec<SyntaxNode<'tree>>,
+) {
+    let mut stack = vec![(ty, false)];
+    while let Some((node, qualified)) = stack.pop() {
+        if node.kind() == "type_identifier" {
+            let text = node_text(node, source);
+            if !is_go_predeclared_type(&text) && (qualified || !declared.contains(&text)) {
+                out.push(node);
+            }
+            continue;
+        }
+        let qualified = node.kind() == "qualified_type";
+        let children: Vec<_> = node.named_children(&mut node.walk()).collect();
+        stack.extend(children.into_iter().rev().map(|child| (child, qualified)));
+    }
 }
 
 /// The name nodes of the types a Go `type_spec` or `type_alias` names on its
@@ -10188,41 +11358,52 @@ fn go_alias_type_names<'tree>(node: SyntaxNode<'tree>, source: &str) -> Vec<Synt
     let Some(ty) = child_by_field(node, "type") else {
         return Vec::new();
     };
-    let own = child_by_field(node, "name").map(|name| node_text(name, source));
-    let mut params: HashSet<String> = HashSet::new();
-    if let Some(list) = child_by_field(node, "type_parameters") {
-        for declaration in list.named_children(&mut list.walk()) {
-            for child in declaration.named_children(&mut declaration.walk()) {
-                if child.kind() == "identifier" {
-                    params.insert(node_text(child, source));
-                }
-            }
-        }
-    }
-    fn walk<'tree>(
-        node: SyntaxNode<'tree>,
-        qualified: bool,
-        source: &str,
-        own: Option<&str>,
-        params: &HashSet<String>,
-        out: &mut Vec<SyntaxNode<'tree>>,
-    ) {
-        if node.kind() == "type_identifier" {
-            let text = node_text(node, source);
-            if !is_go_predeclared_type(&text)
-                && (qualified || (!params.contains(&text) && own != Some(text.as_str())))
-            {
-                out.push(node);
-            }
-            return;
-        }
-        let qualified = node.kind() == "qualified_type";
-        for child in node.named_children(&mut node.walk()) {
-            walk(child, qualified, source, own, params, out);
-        }
-    }
     let mut names = Vec::new();
-    walk(ty, false, source, own.as_deref(), &params, &mut names);
+    collect_go_type_names(ty, &go_declared_names(node, source), source, &mut names);
+    names
+}
+
+/// The name nodes of the types a Go struct's fields are declared with, in
+/// source order (upstream `goStructFieldTypeNames`, #2655): `ResponseHeader`
+/// in etcd's `Header *ResponseHeader`, `HandlersChain` in gin's `handlers
+/// HandlersChain`, and every type a field's function, map, channel or
+/// anonymous struct type names. `node` declares the struct (a `type_spec`,
+/// or a `type_alias` of a struct literal). An embedded field's type is a
+/// supertype ([`go_embedded_type_name`]), but the types it is instantiated
+/// with are not: `Pod` in client-go's `listers.ResourceIndexer[*v1.Pod]`.
+/// Skipped as in [`go_alias_type_names`]: the struct's own type parameters,
+/// the predeclared types, and its own name written bare, which a linked
+/// list's `next *node` names.
+fn go_struct_field_type_names<'tree>(
+    node: SyntaxNode<'tree>,
+    source: &str,
+) -> Vec<SyntaxNode<'tree>> {
+    let mut names = Vec::new();
+    let Some(fields) = child_by_field(node, "type").and_then(|ty| {
+        ty.named_children(&mut ty.walk())
+            .find(|child| child.kind() == "field_declaration_list")
+    }) else {
+        return names;
+    };
+    let declared = go_declared_names(node, source);
+    for field in fields.named_children(&mut fields.walk()) {
+        if field.kind() != "field_declaration" {
+            continue;
+        }
+        let mut ty = child_by_field(field, "type");
+        // Embedded: no field name (extract_inheritance's test).
+        if !field
+            .named_children(&mut field.walk())
+            .any(|child| child.kind() == "field_identifier")
+        {
+            ty = ty
+                .filter(|ty| ty.kind() == "generic_type")
+                .and_then(|ty| child_by_field(ty, "type_arguments"));
+        }
+        if let Some(ty) = ty {
+            collect_go_type_names(ty, &declared, source, &mut names);
+        }
+    }
     names
 }
 
@@ -10671,6 +11852,275 @@ mod tests {
             .iter()
             .find(|n| n.kind == kind && n.name == name)
             .unwrap_or_else(|| panic!("missing {kind:?} {name}"))
+    }
+
+    // ---- Value signatures: cut in UTF-16 code units, as upstream counts ----
+
+    /// The three initializers a value signature is checked on, each written
+    /// `open`, a body, then `close` (both ASCII), with the signature upstream
+    /// writes for it, `= ${text.slice(0, 100)}` and `...` when the text's
+    /// `length` is 100 or more, in UTF-16 code units:
+    /// - 50 CJK characters, 150 bytes but fewer than 100 units: no `...`;
+    /// - an emoji whose pair the 100th unit splits: the cut writes U+FFFD
+    ///   (upstream keeps the high half, which its SQLite binding stores as
+    ///   U+FFFD), then `...`;
+    /// - exactly 100 ASCII units: `...`.
+    fn signature_cut_values(open: &str, close: &str) -> [(String, String); 3] {
+        let cjk = format!("{open}{}{close}", "中".repeat(50));
+        let pad = "a".repeat(99 - open.len());
+        let split = format!("{open}{pad}\u{1F600}{close}");
+        let ascii = format!(
+            "{open}{}{close}",
+            "x".repeat(100 - open.len() - close.len())
+        );
+        [
+            (cjk.clone(), format!("= {cjk}")),
+            (split, format!("= {open}{pad}\u{FFFD}...")),
+            (ascii.clone(), format!("= {ascii}...")),
+        ]
+    }
+
+    /// Extracts the source `declare` writes for the three [`signature_cut_values`]
+    /// bound to `CJK`, `SPLIT` and `ASCII`, and checks that each name has one
+    /// signed node, with the signature upstream writes.
+    #[track_caller]
+    fn assert_signature_cuts(
+        file: &str,
+        lang: Language,
+        (open, close): (&str, &str),
+        declare: impl Fn(&[(&str, &str)]) -> String,
+    ) {
+        let values = signature_cut_values(open, close);
+        let names = ["CJK", "SPLIT", "ASCII"];
+        let bindings = names
+            .iter()
+            .zip(&values)
+            .map(|(name, (text, _))| (*name, text.as_str()))
+            .collect::<Vec<_>>();
+        let source = declare(&bindings);
+        let (nodes, _) = run(file, &source, lang);
+        let signatures = names
+            .iter()
+            .map(|name| {
+                let signatures = nodes
+                    .iter()
+                    .filter(|node| node.name == *name)
+                    .filter_map(|node| node.signature.as_deref())
+                    .collect::<Vec<_>>();
+                (*name, signatures)
+            })
+            .collect::<Vec<_>>();
+        let expected = names
+            .iter()
+            .zip(&values)
+            .map(|(name, (_, expected))| (*name, vec![expected.as_str()]))
+            .collect::<Vec<_>>();
+        assert_eq!(signatures, expected, "{lang:?}\n{source}");
+    }
+
+    #[test]
+    fn typescript_variable_signature_counts_utf16_units() {
+        assert_signature_cuts(
+            "src/values.ts",
+            Language::TypeScript,
+            ("\"", "\""),
+            |bindings| {
+                bindings
+                    .iter()
+                    .map(|(name, value)| format!("export const {name} = {value};\n"))
+                    .collect()
+            },
+        );
+    }
+
+    #[test]
+    fn javascript_local_object_owner_signature_counts_utf16_units() {
+        assert_signature_cuts(
+            "src/owners.js",
+            Language::JavaScript,
+            ("{f() {}, k: \"", "\"}"),
+            |bindings| {
+                let locals = bindings
+                    .iter()
+                    .map(|(name, value)| format!("  const {name} = {value};\n"))
+                    .collect::<String>();
+                format!("function outer() {{\n{locals}}}\n")
+            },
+        );
+    }
+
+    #[test]
+    fn javascript_assigned_object_owner_signature_counts_utf16_units() {
+        assert_signature_cuts(
+            "src/globals.js",
+            Language::JavaScript,
+            ("{f() {}, k: \"", "\"}"),
+            |bindings| {
+                bindings
+                    .iter()
+                    .map(|(name, value)| format!("window.{name} = {value};\n"))
+                    .collect()
+            },
+        );
+    }
+
+    #[test]
+    fn rust_value_item_signature_counts_utf16_units() {
+        assert_signature_cuts("src/values.rs", Language::Rust, ("\"", "\""), |bindings| {
+            bindings
+                .iter()
+                .map(|(name, value)| format!("pub const {name}: &str = {value};\n"))
+                .collect()
+        });
+    }
+
+    #[test]
+    fn ruby_constant_signature_counts_utf16_units() {
+        assert_signature_cuts("lib/values.rb", Language::Ruby, ("\"", "\""), |bindings| {
+            bindings
+                .iter()
+                .map(|(name, value)| format!("{name} = {value}\n"))
+                .collect()
+        });
+    }
+
+    #[test]
+    fn c_global_signature_counts_utf16_units() {
+        assert_signature_cuts("src/values.c", Language::C, ("\"", "\""), |bindings| {
+            bindings
+                .iter()
+                .map(|(name, value)| format!("const char *{name} = {value};\n"))
+                .collect()
+        });
+    }
+
+    #[test]
+    fn dart_constant_signature_counts_utf16_units() {
+        assert_signature_cuts("lib/values.dart", Language::Dart, ("'", "'"), |bindings| {
+            bindings
+                .iter()
+                .map(|(name, value)| format!("const {name} = {value};\n"))
+                .collect()
+        });
+    }
+
+    #[test]
+    fn go_variable_signature_counts_utf16_units() {
+        assert_signature_cuts("values.go", Language::Go, ("\"", "\""), |bindings| {
+            let vars = bindings
+                .iter()
+                .map(|(name, value)| format!("var {name} = {value}\n"))
+                .collect::<String>();
+            format!("package values\n\n{vars}")
+        });
+    }
+
+    #[test]
+    fn python_assignment_signature_counts_utf16_units() {
+        assert_signature_cuts(
+            "pkg/values.py",
+            Language::Python,
+            ("\"", "\""),
+            |bindings| {
+                bindings
+                    .iter()
+                    .map(|(name, value)| format!("{name} = {value}\n"))
+                    .collect()
+            },
+        );
+    }
+
+    #[test]
+    fn lua_variable_signature_counts_utf16_units() {
+        assert_signature_cuts("values.lua", Language::Lua, ("\"", "\""), |bindings| {
+            bindings
+                .iter()
+                .map(|(name, value)| format!("local {name} = {value}\n"))
+                .collect()
+        });
+    }
+
+    #[test]
+    fn nix_binding_signature_counts_utf16_units() {
+        assert_signature_cuts("values.nix", Language::Nix, ("\"", "\""), |bindings| {
+            let attrs = bindings
+                .iter()
+                .map(|(name, value)| format!("  {name} = {value};\n"))
+                .collect::<String>();
+            format!("{{\n{attrs}}}\n")
+        });
+    }
+
+    /// A zero-width initializer, as error recovery reads `var broken = ;`.
+    fn with_empty_initializer(
+        source: &str,
+        lang: Language,
+        test: impl FnOnce(super::SyntaxNode<'_>, &str),
+    ) {
+        let spec = crate::lang::spec_for_language(lang).expect("grammar");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&spec.tree_sitter_language_for_source(source))
+            .expect("grammar");
+        let tree = parser.parse(source, None).expect("tree");
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.is_named() && node.start_byte() == node.end_byte() {
+                return test(node, source);
+            }
+            let mut cursor = node.walk();
+            stack.extend(node.children(&mut cursor));
+        }
+        panic!("no zero-width node in {source:?}");
+    }
+
+    /// An empty initializer keeps the form `value_signature` gives it, `= `.
+    #[test]
+    fn value_signature_of_an_empty_initializer_is_bare() {
+        with_empty_initializer(
+            "package p\n\nvar broken = ;\n",
+            Language::Go,
+            |value, source| {
+                assert_eq!(super::node_text(value, source), "");
+                assert_eq!(
+                    super::value_signature(Some(value), source).as_deref(),
+                    Some("= ")
+                );
+            },
+        );
+        // A C global, one of its callers, reads `int broken = ;` the same way.
+        let (nodes, _) = run("src/broken.c", "int broken = ;\n", Language::C);
+        assert_eq!(
+            node(&nodes, NodeKind::Variable, "broken")
+                .signature
+                .as_deref(),
+            Some("= ")
+        );
+    }
+
+    /// An empty initializer keeps the form `utf16_value_signature` gives
+    /// it, none, as do Go's and Nix's declarations.
+    #[test]
+    fn utf16_value_signature_of_an_empty_initializer_is_none() {
+        with_empty_initializer(
+            "package p\n\nvar broken = ;\n",
+            Language::Go,
+            |value, source| {
+                assert_eq!(super::node_text(value, source), "");
+                assert_eq!(super::utf16_value_signature(Some(value), source), None);
+            },
+        );
+        for (file, source, lang) in [
+            ("broken.go", "package p\n\nvar broken = ;\n", Language::Go),
+            ("broken.nix", "{\n  broken = ;\n}\n", Language::Nix),
+        ] {
+            let (nodes, _) = run(file, source, lang);
+            assert_eq!(
+                node(&nodes, NodeKind::Variable, "broken").signature,
+                None,
+                "{lang:?}"
+            );
+        }
     }
 
     // ---- R language (hook-driven; no R node types in the generic walker) ----
@@ -11895,6 +13345,38 @@ export function add(a: number, b: number): number { return a + b; }
         assert_eq!(add.docstring.as_deref(), Some("Adds two numbers."));
     }
 
+    /// Upstream #3384: an expression macro's arguments give the references
+    /// the same expressions give outside a macro, by name and kind.
+    #[test]
+    fn rust_macro_arguments_name_what_the_call_extractor_names() {
+        const EXPRS: &str = "label(), v.get(), self.m(), self.code.as_str(), Foo::new().a(), \
+            x.y.z(), g().h(), \"s\".len(), v.iter().collect::<Vec<_>>(), a::b::<u8>(1), \
+            Mode::A.flip(), helper::<u8>(), ::std::mem::take(x)";
+        let src = format!(
+            "impl S {{\n    fn inside(&self) {{\n        println!(\"{{:?}}\", ({EXPRS}));\n    }}\n    \
+             fn outside(&self) {{\n        let _ = ({EXPRS});\n    }}\n}}\n"
+        );
+        let (nodes, refs) = run("m.rs", &src, Language::Rust);
+        let of = |name: &str| {
+            let id = &nodes
+                .iter()
+                .find(|n| n.name == name && n.kind == NodeKind::Method)
+                .unwrap()
+                .id;
+            let mut out: Vec<(String, EdgeKind)> = refs
+                .iter()
+                .filter(|r| &r.from_node_id == id)
+                .filter(|r| matches!(r.reference_kind, EdgeKind::Calls | EdgeKind::References))
+                .map(|r| (r.reference_name.clone(), r.reference_kind))
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.as_str().cmp(b.1.as_str())));
+            out
+        };
+        let inside = of("inside");
+        assert!(!inside.is_empty());
+        assert_eq!(inside, of("outside"));
+    }
+
     #[test]
     fn rust_line_doc_comment_is_cleaned() {
         let src = r#"
@@ -12202,6 +13684,123 @@ NAME = "x"
 "#;
         let (nodes, _) = run("v.py", src, Language::Python);
         assert!(has_node(&nodes, NodeKind::Variable, "config"));
+    }
+
+    /// The `name<-kind:owner` of every `calls` reference of `refs`, sorted
+    /// (upstream's `owners` in the #693 Python test).
+    fn call_owners(nodes: &[Node], refs: &[UnresolvedRef]) -> Vec<String> {
+        let mut owners: Vec<String> = refs
+            .iter()
+            .filter(|r| r.reference_kind == EdgeKind::Calls)
+            .map(|r| {
+                let owner = nodes.iter().find(|n| n.id == r.from_node_id).map_or_else(
+                    || "?".to_string(),
+                    |n| format!("{}:{}", n.kind.as_str(), n.name),
+                );
+                format!("{}<-{owner}", r.reference_name)
+            })
+            .collect();
+        owners.sort();
+        owners
+    }
+
+    /// Upstream `extraction.test.ts` "walks a module-level assignment
+    /// initializer scoped to the name (#693 for Python)" (`9181dd1e`): what
+    /// a module builds at import time, `APP = compute()`, a lambda's body, a
+    /// dict's values, is the assigned name's; a tuple target mints no node,
+    /// so its right-hand side is the file's; a class attribute's call stays
+    /// the class's.
+    #[test]
+    fn python_module_assignment_initializer_is_the_assigned_names() {
+        let src = r#"
+def target(): pass
+def compute(): return 1
+
+APP = compute()
+handler = lambda: target()
+MAPPING = {"a": compute()}
+first, second = compute(), target()
+
+class K:
+    ATTR = compute()
+"#;
+        let (nodes, refs) = run("app.py", src, Language::Python);
+        assert_eq!(
+            call_owners(&nodes, &refs),
+            [
+                "compute<-class:K",
+                "compute<-file:app.py",
+                "compute<-variable:APP",
+                "compute<-variable:MAPPING",
+                "target<-file:app.py",
+                "target<-variable:handler",
+            ]
+        );
+        assert!(!has_node(&nodes, NodeKind::Variable, "first"));
+        assert!(!has_node(&nodes, NodeKind::Variable, "second"));
+    }
+
+    /// An assignment in a function body stays that function's code, its
+    /// right-hand side included, and mints no node; at module level an
+    /// attribute or subscript target mints none either, so its right-hand
+    /// side is the file's, as a tuple target's is; an annotation with no
+    /// value walks nothing.
+    #[test]
+    fn python_assignment_targets_that_mint_no_node_leave_the_call_to_the_scope() {
+        let src = r#"
+def compute(): return 1
+
+def setup():
+    local = compute()
+    return local
+
+registry = {}
+registry["a"] = compute()
+setup.attr = compute()
+declared: int
+"#;
+        let (nodes, refs) = run("app.py", src, Language::Python);
+        assert_eq!(
+            call_owners(&nodes, &refs),
+            [
+                "compute<-file:app.py",
+                "compute<-file:app.py",
+                "compute<-function:setup"
+            ]
+        );
+        assert!(!has_node(&nodes, NodeKind::Variable, "local"));
+        assert!(has_node(&nodes, NodeKind::Variable, "registry"));
+    }
+
+    /// A function a module-level assignment's right-hand side passes as a
+    /// value is referenced once, by the assigned name (upstream #2743 for
+    /// Python, which walks the right-hand side under the name and leaves it
+    /// out of the declaration's scan): `urlpatterns = [path("", view)]`.
+    /// The declaration's own value, `alias = view`, is still read by the
+    /// declaration's scan, from the file, as before.
+    #[test]
+    fn python_module_assignment_function_value_is_referenced_once_by_the_name() {
+        let src = r#"
+def view(): pass
+def path(route, fn): pass
+
+urlpatterns = [path("", view)]
+alias = view
+"#;
+        let (nodes, refs) = run("urls.py", src, Language::Python);
+        let mut values: Vec<String> = refs
+            .iter()
+            .filter(|r| r.reference_kind == EdgeKind::References && r.reference_name == "view")
+            .map(|r| {
+                let owner = nodes.iter().find(|n| n.id == r.from_node_id).map_or_else(
+                    || "?".to_string(),
+                    |n| format!("{}:{}", n.kind.as_str(), n.name),
+                );
+                format!("{}:{}<-{owner}", r.line, r.col)
+            })
+            .collect();
+        values.sort();
+        assert_eq!(values, ["5:24<-variable:urlpatterns", "6:8<-file:urls.py"]);
     }
 
     #[test]
@@ -16278,5 +17877,40 @@ impl Greet for Bits { fn greet(&self) -> String { "bits".to_string() } }
                 "{phantom} must mint no node of any kind"
             );
         }
+    }
+
+    /// `node_text` cuts a node of a padded parse at the end of the text it
+    /// is given. `val s = "abc` reaches the parser with a newline appended
+    /// (`crate::engine::parser_input`); the root, the ERROR around the
+    /// declaration and the string's content end on that newline, one byte
+    /// past the text.
+    #[test]
+    fn node_text_cuts_a_node_ending_on_the_appended_newline_at_the_text() {
+        let source = "val s = \"abc";
+        let spec = crate::lang::spec_for_language(Language::Kotlin).expect("kotlin");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&spec.tree_sitter_language_for_source(source))
+            .expect("grammar");
+        let padded = crate::engine::parser_input(source, Language::Kotlin);
+        let tree = parser.parse(padded.as_ref(), None).expect("tree");
+        let mut past = Vec::new();
+        let mut stack = vec![tree.root_node()];
+        while let Some(node) = stack.pop() {
+            if node.end_byte() > source.len() {
+                past.push((node.kind(), super::node_text(node, source)));
+            }
+            let mut cursor = node.walk();
+            let children: Vec<_> = node.children(&mut cursor).collect();
+            stack.extend(children.into_iter().rev());
+        }
+        assert_eq!(
+            past,
+            [
+                ("source_file", source.to_string()),
+                ("ERROR", source.to_string()),
+                ("string_content", "abc".to_string()),
+            ]
+        );
     }
 }

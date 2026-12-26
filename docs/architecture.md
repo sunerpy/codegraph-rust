@@ -224,7 +224,7 @@ An indexing pass sorts a failed source read with `SourceText::of_failed_read`.
 A path that names no regular file any more (`NotFound`, `NotADirectory`, a
 link that loops, or `InvalidInput`, the refusal of an entry that is no regular
 file) gets no row, as a deleted file gets none. Any other failure is
-`SourceText::Unreadable`: the file is recorded with the error's kind and no
+`SourceText::Unreadable`: the file is recorded with how its read failed and no
 content ([`data-model.md`](data-model.md#files)), and the rest of the project
 is indexed. The scan takes each entry's type from its directory's listing and
 admits a file only at a regular file reached through directories and links it
@@ -333,14 +333,103 @@ Store()` there) reaches the method of the class that file imports or
    project extension method in scope that takes that type as `this` and fits
    its arguments; a class-name receiver also reaches the class
    methods its declared supertypes provide; a receiver-word guess never takes
-   a framework-dispatched handler, an unnamed test double or the caller
-   itself; in a language that overloads by arity, a call then moves to the
-   same-owner overload its argument count fits, or in Swift its argument
-   labels), then a
+   a framework-dispatched handler, an unnamed test double or, through
+   another object, the caller itself (below); in a language that overloads
+   by arity, a call then moves to the same-owner overload its argument count
+   fits, or in Swift its argument labels), then a
    last-resort fuzzy match that ignores case only in PHP, Pascal and CFML,
    whose identifiers do;
 3. detected `FrameworkResolver` implementations; and
 4. bounded follow-up passes for relationships that require graph conformance.
+
+A reference from code that is no test (`is_test_path`), in a project that
+indexes Jest or Vitest manual mocks (files under a `__mocks__/` directory),
+resolves on a mockless view: a twin of the snapshot or store context, built
+the first time such a reference asks, whose lookups by name, lower name,
+qualified name and kind, and the method and callable lookups over them,
+answer as if no mock were indexed, in the whole graph's order. The twin
+keeps run caches of its own, so every table derived from those lookups is
+the view's; lookups by file, id, file list and basename, and the
+conformance pass, read the whole graph. Test code, a mock included,
+resolves on the whole graph. A mock that comes or goes needs no sync lane:
+the nodes it adds or removes touch the names it declares, which re-opens
+the references to them as any declaration does, and they resolve again on
+the view.
+
+A TypeScript, TSX, JavaScript, JSX or ArkTS reference, or one in a Vue,
+Svelte or Astro script, written outside every named class expression
+(`register(class Widget {…})`), or naming one it is not written in,
+resolves the same way on a class-expression-free view: a twin, built
+the first time such a reference asks, whose lookups by name, lower name,
+qualified name, kind and file, and the method and callable lookups over
+them, leave out the classes those expressions declare and their members,
+and whose name pre-filter drops a name only they carry. The classes are
+read from the whole graph once per pass: class nodes with a signature (a
+class expression's head; a declaration has none), less one a CommonJS
+module exports (`module.exports = class Router {…}`), which importers bind
+as a declaration. A mockless view's twin hides both. A reference inside
+a class expression resolves on the whole graph.
+
+Exact-name matching scores its pick by the evidence that decided it. The one
+candidate its scope filters leave scores 0.9, or 0.5 in another language
+family (a `.tsx` call to a `.ts` helper stays in one, as does Kotlin calling
+Java or C++ calling C); a survivor the filters cut out of several, in another
+language family, is declined instead when its language or the reference's has
+no code family: the language gate after the pipeline would let it through.
+Of several candidates, the pick (ranked by file, directory proximity, language,
+kind and export, with C, C++ and Objective-C ranking as one language and the
+very language only breaking a tie) scores 0.9 when it is the one candidate in
+the reference's own file, is not the caller itself, and, as a member of a
+type, module or namespace, belongs to one the caller is inside; 0.8 when the
+candidates ranked as the reference's language are all copies of one symbol
+(the same qualified name, kind and file name) and it is the copy whose path
+shares the most leading directories with the reference's, unless it is the
+caller itself; else 0.7 when the two paths share two leading directories and
+0.4 when they do not. Directory proximity is capped, so on a deep tree the
+copies of a symbol tie; wherever the ranking is used, a tie goes to the copy
+that shares more leading directories with the reference than any other.
+
+Before that ranking, and before its ceiling on candidates, a call that means a
+member of the class it is written in is looked up by scope (upstream
+`25776014`, `enclosing_members.rs`): a receiver-less call in Java or Scala, or
+a `this.`, `self.` or `super.` call in TypeScript, JavaScript or Python
+(Python's `cls.` too), whose receiver is read back from the call's line. The
+caller's own class's member comes first, then what the class inherits through
+its resolved `extends` and `implements` edges, at most four levels up (five
+for Python, as a call through a class name reads them), a
+class's member before an interface's or an abstract declaration; then, for a
+bare call only, the classes it is nested in. The supertypes are walked breadth
+first, in the order the clauses write them; a Python class's in its method
+resolution order (C3, formed from those edges), where `self.m` is looked up. A
+`super.` call skips its own class and never reaches an abstract declaration.
+The member found scores 0.9; when its class declares the name more than once,
+the ranking picks among those overloads only, so a sibling class's namesake
+declared nearer the call stays out. A bare call stops at a type that has no
+resolved supertype edge but whose head names a supertype, which may declare
+the member, and the call keeps the ranking's answer; so does a call the edges
+reach no member through, a Python class whose bases have no consistent order
+(or lead back to a type being ordered, or reach past the five levels: a type
+read at the last level has resolved bases of its own), a JS `self.` (the browser's global
+unless the file binds it), a line too long around the call's column to read, a
+class with more supertypes than the walk's budget, and C, C++ and Objective-C,
+which keep their own lookups. Each type's supertypes are read once a pass, and
+a call reads only the innermost scopes of a very long qualified name.
+
+A receiver-word guess whose one candidate is the method making the call, on
+a receiver that is another object, gives no edge: that guess would otherwise
+make a wrapper handing its call on (`wrapped.unbind(value)` inside `unbind`)
+look recursive, and a method value taken the same way (`later(wrapped.once)`
+inside `once`) is matched as that call is. Recursion through another
+instance of the caller's own type gets no edge either. The guess stays for a
+receiver naming the current object (`this`, `self`, `Self`, `super`, `cls`;
+such a call reaches the guess only when the owner's name has that word); for
+a Go call, which reaches it only on a local the resolver could not type,
+mostly a range variable over the type's own children; and for a C# extension
+method calling itself on an element a lambda of its body receives
+(`Select(value => value.LiteralValue())`). Only the guess's self loop goes:
+a Scala or Swift call down a receiver chain (`holder.wrapped.unbind(value)`
+inside `unbind`) then matches its bare name, and the exact-name match links
+it to the caller itself, as upstream's does.
 
 The selected target then passes fail-closed correctness gates: language/module
 visibility, C-family macro and translation-unit scope, Go local bindings,
@@ -353,12 +442,71 @@ framework's virtual module (`$app/…`, `astro:…`); an alias the resolver does
 not follow (`$lib/…`, `~/…`) stays the project's. A JS-family import's path
 alias comes from the `tsconfig.json` or `jsconfig.json` nearest the importing
 file below the root that declares `paths` (a monorepo app's own `@/*`, upstream
-#2165), then from the root's. An ArkTS import resolves as a TypeScript one,
-with ArkTS's own extensions and ohpm's `Index.ets` entry, and a bare name an
+#2165), then from the root's. A bare JS-family import of a workspace member's
+package resolves into the member's folder. The members are the folders the root
+`package.json`'s `workspaces` (an array, or Yarn's `{ "packages": [...] }`) and
+`pnpm-workspace.yaml`'s `packages` name, a glob matched folder by folder: `*`,
+`?` and `{a,b}` within a name, `**` across folders, breadth-first with each
+folder's names in name order, so a member nearer the root keeps a name a deeper
+one also declares. A wildcard never matches a dot folder, `node_modules` or
+`bower_components`, and a `**` also skips `test` and `tests`; a folder the glob
+writes out is entered whatever its name. One load reads each entry once, by its
+normalized text, lists each folder once, however many globs reach it, and reads
+each folder's manifest once; its globs together list at most 10,000 folders,
+none more than eight levels below its glob's literal prefix, and the load counts
+its work against one budget of 200,000 steps: a glob matching a folder's name,
+each place a negated glob may be at matching a folder of a member's path, and
+an exact entry, or a `**` that matches no folder, naming its folder each take
+one; a wildcard match takes one for each 32 of its byte pairs (the segment's
+bytes times the name's), the first of them that step, so `*` on a name of up to
+32 bytes still takes one; compiling a wildcard segment's expression, a negated
+glob's too, takes 500 for each 32 bytes of the segment; and probing a member
+folder's manifest, or an ohpm member's for its `main`, takes 18, its first
+4 KiB included, and each further 4 KiB it reads 220. These rates follow the
+costs measured: the worst for a match, a compile and a piece, and a small
+manifest's for a probe. So one load compiles at most 12,800 bytes of segment
+(and at most 400 expressions), matches at most 6.4 million byte pairs beyond
+the first 32 of each match, probes at most about 10,500 member manifests (each
+after the step that names its folder) and, with ohpm members' probes, which
+take no such step, at most 11,111 manifests (200,000 / 18), and reads at most
+about 3.6 MiB of them past their first 4 KiB. A monorepo whose members'
+manifests each pass 4 KiB therefore stops at the step budget after about 840
+members (each takes 1 + 18 + 220 steps or more), with the warning below. A
+charge past those first steps is taken only when the budget holds it whole,
+and otherwise its work is not done: a walk stops there, keeping the members it
+found, and no later walk lists a folder, as none does once the steps are
+spent; a folder whose negation check, probe or read the budget refuses is no
+member, and no import of an ohpm name whose `main` probe or read it refuses
+resolves, so nothing is guessed in its folder, which stays a member's folder,
+and later entries go on with the steps left. Folders a walk queued before it stopped
+stay counted among the 10,000 though unlisted; since no later walk lists, none
+loses a folder to them. A run of `**` is read as one. When an index's or a sync's control-input read of the workspace
+stops at either budget, the process logs a warning, once for each project, and
+each later read that stops logs it at debug level (a daemon reads the
+workspace again on every sync). A load whose budget is spent finds no member
+past the point it stopped. What a negated glob (`!**/example`) matches is no
+member. An entry is read with `\` as `/` and
+normalized lexically (`lexical_relative`): one that could leave the root
+(`../x`, `../*`, `packages/../../x`, an absolute, drive or UNC path) names no
+member, and nothing outside the project is read or listed for it. Every folder
+the loader reads is joined to the root under the same rule, which also refuses
+a first segment shaped like a drive (`C:web`). A member folder an entry writes
+out, or a glob's literal prefix before its first wildcard, that is a link inside
+the project to a folder outside it still counts: the rule is lexical, and
+indexing follows such a link too. A wildcard, and the literal segments after it,
+never step into a link, as upstream's walk does not. An ArkTS import resolves as a TypeScript
+one, with ArkTS's own extensions and ohpm's `Index.ets` entry, and a bare name an
 `oh-package.json5` `file:` dependency declares is the workspace member it
 names, which resolves to the member's `main`: a bounded walk reads every
-`oh-package.json5` of the project, and a name two manifests point at different
-directories, or a target or entry outside the project, is no member. Nix has
+`oh-package.json5` of the project, a member's manifest is read for its `main`
+under the same step budget, once a load however many names, or paths through
+links inside the project, point at the file, and a name two manifests point at
+different directories, or a target or entry outside the project, is no member.
+No import of a name whose manifest probe or read the budget refuses resolves,
+neither the bare name nor a path into its folder, and no shorter member's
+folder takes its imports; the folder, which the `file:` dependency names
+without the read, is still a member's, so the ArkUI router and emitter bridges
+scope its files by it as they do when the read fits. Nix has
 no ambient cross-file namespace: a static relative path import (`import
 ./x.nix`, `callPackage ./pkgs/hello`, a module's `imports = [ ./a.nix ]`)
 resolves by import alone, to the indexed file its path names or a directory's
@@ -412,7 +560,9 @@ the module does not export (the `export` keyword, an `export { … }` list,
 `export default x` and `export default { … }` export it; classic scripts,
 CommonJS and `.d.ts` files keep their globals), nor a declaration in a Svelte
 instance `<script>` or a Vue `<script setup>` (a `<script module>`, a plain
-Vue `<script>` and a type a `<script setup>` exports stay importable). A name
+Vue `<script>` and a type a `<script setup>` exports stay importable); the
+blocks are the `<script>` elements the extractors read, so a self-closing
+`<script … />` opens none. A name
 match from another file never reaches into a minified script (`*.min.js`, `*-min.js`, a script
 whose text is mostly code on lines of a thousand characters, or a webpack
 build), though what an import names still binds and calls inside the script
@@ -440,7 +590,7 @@ to an indexed file, then those deeper above JavaScript-family code
 framework may name the packages its apps declare (upstream #2129); when some
 manifest declares one, its extractor runs only on files whose nearest
 `package.json` naming any such framework names it, so a router reads its own
-app in a monorepo. Nuxt names `nuxt`, `nuxt3` and `@nuxt/kit`, Next.js `next`, Vue Router `vue-router`, `nuxt` and `nuxt3`, Expo Router `expo-router`. Nuxt is detected by one of them or a `nuxt.config.*` file (upstream #2130) and reads its file routes: a `pages/` file is a screen route (a top-level `pages/index.vue` is `/`) that `calls` its own file's component (#2267), never a same-named one; `server/api/` files are endpoints and `middleware/` files functions. Vue resolves component references, compiler macros and Nuxt's auto-imports and extracts nothing. Next.js is detected by its dependency or a `next.config.*` beside a route file and reads `app/` and `pages/` file routes (F3): a page is a route named by its path (a `(group)` dropped, `[slug]` as `:slug`, `[...all]` as `:all*`) that `calls` its default export; a `route.ts` handler is one `GET /path`-style endpoint per exported method, referencing it; a `pages/api/` file is `ANY /path`; layouts, parallel and intercepting routes are none. A Next navigation call (`router.push`, `replace`, `prefetch`, `redirect`, `permanentRedirect`, `NextResponse.redirect`) under a Next app whose href names a page becomes a `navigates` edge with the `href` and `navMethod`, one per arm of a conditional; a path two apps serve goes to the calling app's page. Expo Router is detected by its dependency or an `app/_layout` beside an `app.config.*` and reads the files under `app/` (or `src/app/`) as screens (F2): a screen is a route named by its path (a `(group)` dropped, `[id]` and `[...rest]` kept, `index` the directory's own path) that `calls` its default export; layouts, `_` and `+` files other than `+not-found` are none, and a `+api` file is one `GET /path`-style endpoint per exported method (#2135). A navigation call (`router.push`, `replace`, `navigate`, `dismissTo`, or a project wrapper named like `safePush`) becomes a `navigates` edge to the screen its href names, a relative href read from the calling screen's directory; the call matches only the screens of its own Expo app (the longest directory above an `app/` that holds it), so a file under no Expo app is not read, and a path two screens of that app serve stays unresolved. React extracts only React Router routes, from `.tsx`/`.jsx` files too (components and hooks are the tree-sitter extractor's, upstream #841): a JSX-capable file's `<Route>` elements and, in a file that makes a router (`createBrowserRouter`, `createRoutesFromElements`, `useRoutes`, …), its route objects, each a route named by its path with nesting composed (F4). An index route is the page at its parent's address, a route around others is the layout they render inside (a reference whose edge carries `layout: true`), a route that renders `<Outlet />` renders nothing of its own, a `lazy: () => import('./x')` route renders the module's default export or else its `Component` export, through barrels (#2400), a loader that picks an export (`const { Page } = await import('./x'); return { Component: Page }`, a `.then` callback, `(await import('./x')).Page`, an `async lazy()` method, React Router 7's object of lazy properties) renders that export (#2480), one that hands back `Outlet` renders nothing of its own, one that hands over only a `loader` makes no page, and a path built from a constant (`paths.app.root.path`) is named from the constant's object literal before anything resolves, keeping its id; the route's language is tsx in a `.tsx` file and jsx elsewhere. A table another file hands the router is read too (#2400, #2423, #2668, #2672): from each non-test file that imports React Router and hands a table to `useRoutes` or `create*Router`, or maps an array into `<Route>`s from each item's own fields (`AppRoutes.map(({ element, ...rest }) => <Route {...rest} … />)`), the table is found where it is declared, imported or re-exported, or as what a function a value calls returns (each `return` of its own, through `useMemo`), and its route objects and the tables they name (`...authRoutes`, `children: adminRoutes`) become routes under the path they are mounted at, inside the layouts around them when the table is written in the same file; a `{ path, element }` menu nothing hands the router is none. These routes (`route:<file>:<line>:table:<path>`) are cross-file nodes: after the constant naming, a pass compares the routes every table gives now with the ones stored, inserts the new ones with their references and replaces one whose name or references changed, the edges that reached a removed one re-resolved, before anything resolves, in an index, a migration, every sync and the orphan sweep. A PascalCase module-level value a file declares is, wherever that file uses it, the component of the module its lazy wrapper loads (`Loadable(lazy(() => import('./x')))`, `dynamic(…)`, either branch of a conditional), else the function it wraps, else the declaration itself (#2420). React leaves a name the file imports to import resolution, but for a component tag imported from a module of the project: it renders what that module exports under the name, through an `index` that forwards it, past a wrapper around it (`export default observer(AppSidebar)`, `memo(Blurhash)`) or a value holding another module's component (#2563), where import resolution's answer differs or is missing. React reaches a hook or context by name only in the file that declares it (#2120, #2240). React Router is detected by `react-router`, `react-router-dom` or `react-router-native`: a navigation call (`history.push`, `history.replace`, `navigate`, `router.navigate`, `redirect`) whose href names a route of its own app (the directory above the file's first `src`, `pages`, `app` or `routes` segment, else its own) becomes a `navigates` edge with the `href` and `navMethod`, a route-config helper's href (`paths.x.getHref(id)`) and a local's static initializer read too, one edge per arm of a conditional; a path two routes of that app serve stays unresolved. TanStack Router is detected by `@tanstack/react-router`, `@tanstack/solid-router`, `@tanstack/router`, `@tanstack/react-start` or `@tanstack/start` and reads each file's own routes (F5): `createFileRoute('/posts/$postId')` names its route by the pattern, `$id` written `:id`, a bare `$` a splat, `_layout` and `(group)` segments dropped and an index's trailing `/` its parent's address, and `createRoute({ path, getParentRoute })` composes its address through the parents its file declares; a pathless layout, a root route, a route whose index child renders its address, and a file route in a file that renders `<Outlet />` or is named `*.route.tsx` are no address of their own, one address of a file is one route with its index winning, and each route `calls` the component it names. A navigation call (`navigate({ to })`, `router.navigate`, `Route.navigate`, `throw redirect({ to })`) whose `to` pattern names a route of its own app becomes a `navigates` edge with the `href` and `navMethod`; a computed `to`, a search-only navigation and a path two routes of that app serve stay unresolved. Vue Router is detected by `vue-router`, `nuxt` or `nuxt3` and reads the routes tables (F6) of a file that builds a router (`createRouter`, `new Router`, a `create*History` call), imports `vue-router`, writes a `routes` array or sits in a `router/` or `routes/` directory: a `routes: [` field or a declaration named for routes (`constantRoutes`, `const routes: RouteRecordRaw[]`, `tableRouter`) holds route objects, each entry a route of its own named by its path, a child's joined onto its parent's (`children` read only from an array written in place), that `calls` the component it names and references each parent's component as a layout (`layout: true`); a parent that a child's path claims or that redirects is a frame, not a page, and a top-level path not starting with `/` is none (#2130). The component is what the router file's import of an identifier takes (a named import the module-level node exported under that name, at its declaration or through an export list or the modules that re-export it, a default import the module's default export), or the default export of the module a lazy `() => import(…)` names, a `.vue` file's own component; the module is found as the router file resolves the import or else, for an alias, as the one file of its app whose path ends as the specifier does. A route names an identifier through a reference only Vue Router answers (`component:<name>`): where the import names a module that is not found or holds no such component, the route renders nothing, and only an identifier no import reaches is looked up by name (a declaration of the routes file, else a component of that name). A navigation call (`router.push`, `router.replace`, `this.$router.push`, `$router.push`, `navigateTo`) reaches by name the route of its own app that the table names so (`{ name: 'login' }`, an edge with `by: name`), and otherwise by its path a config route or a Nuxt page of that app. The destination is read whole: a string, a template whose holes fill whole segments (`` `/posts/${id}` ``), a conditional of them or a local initialized to one, and of an object destination only its own `name` and `path`; a concatenation (`'/redirect' + fullPath`, a comment between the two or not) or a hole sharing a segment (`` `/redirect${fullPath}` ``) reaches nothing, and a name or path two entries of the app carry stays unresolved. A bare `navigateTo` is the Vue resolver's Nuxt auto-import first, as in colby at `e8ddc4e2`: it binds to its own caller and navigates nowhere. Svelte is detected by `svelte` or `@sveltejs/kit` in the root `package.json` or by any `.svelte` file and reads a SvelteKit page's route: a `+page.svelte` under a `routes/` directory is a route named by its directory below the first `/routes/`, a `(group)` folder and a parameter's `=matcher` dropped (#2131: `[slug]` is `:slug`, `[[lang]]` `:lang?`, `[...rest]` `*rest`); a layout, error page, endpoint or loader is none. It resolves a Svelte 5 rune to its own caller, `$store` in a component to the one variable or constant of that name its file declares, an import of `$lib/x` to the file `src/lib/x` of the importing file's app (as written, or with `.ts`, `.js`, `.svelte`, `/index.ts` or `/index.js`), an import of `$app/…` or `$env/…` to its own file, as colby does, and a capitalized call to the one component of that name in the calling file's directory or below, else to the one anywhere. SvelteKit is detected by `@sveltejs/kit` in any `package.json` detection reads: a `goto(path)` or `redirect(status, path)` whose destination names a page of its own app becomes a `navigates` edge with the `href` and `navMethod`, one per arm of a conditional; the destination is read whole, as Vue Router reads it (for `goto` also a local initialized to one), and a `[[optional]]` page also serves its path without the parameter unless a page serves that path. A rest page, a computed destination, an absolute URL and a path two pages of the app serve stay unresolved. Angular Router is detected by `@angular/router` or `@angular/core` and reads the routes arrays of each TypeScript file (no declaration file) that imports `@angular/router` (upstream #2113): an array typed `Routes` or `Route[]`, handed to `RouterModule.forRoot`, `RouterModule.forChild` or `provideRouter`, a file's `export default [`, or a `const` whose array says `as Routes` or `satisfies Routes` holds route objects, their fields in any order, each child's path joined onto its parent's (`children` read only from an array written in place). Each screen is a route (`route:<file>:<line>:<path>:angular`) that references the component it renders, a `component` class through import resolution or the `@Component` class a `loadComponent` import picks (the member `.then(m => m.X)` or `(await import(…)).X` takes, else the file's default-exported component, else its only one, else its default-exported class), and references the component of each layout around it in its own file (`layout: true`; the layouts around a mount are not carried into the file it loads). A route with `children` is a layout, a screen only where no child claims its address; a `redirectTo` entry, a `**` path, a custom `matcher` and a computed path are no screens, and of two entries of a file at one path the first is the route. A file's routes are named as if the file were mounted at `/` and renamed after extraction under the path that lazy-loads the file (#2133): a `loadChildren` import, followed through barrels (an Nx library's `src/index.ts`, up to four hops) and through the routing modules an NgModule imports, a file mounted from two places under the first mount in path order, as in colby, and each file of a cycle of mounts under its own chain up to the file that repeats. A constant path segment (`internalRoutes.account.path`, an enum member, a class's static field or the object it holds, a destructured or plain alias, a `$localize` default, a `+` of strings and constants, a template whose holes are constants) is read from its declaration, through the barrels that forward it, and a constant's nested object only where it is written in place. A navigation call (`router.navigate`, `navigateByUrl`, `createUrlTree` or `parseUrl`, on `this.router` or `this._router` too) whose destination names a route of its own app becomes a `navigates` edge with the `href` and `navMethod`: the app is the nearest directory above a routes file that holds an `angular.json` or an `nx.json`, else its conventional app root, and a file under no app's root uses the only app's routes. The destination is a command array (`['/article', slug]`: a hole for each computed element, a matrix-params object ignored, and for a call a bare first segment such as `['project', 'issue', id]` read from the root), a static string, `'/editor/' + slug`, a route constant (`internalRoutes.zen.routerLink`, or one whose arrow function builds the commands), a property of the calling class, or any of those `.concat(…)`, one segment per argument; a conditional or a template is read whole, a relative arm or one that leaves the site (`//auth.example.com/login`) drops out first, and a call with `relativeTo` reaches nothing. A redirect gives its path the route it leads to, followed through the other redirects at most four hops, and `/` that no route or redirect serves takes the route of the app's root `**` redirect; a path two routes serve, or whose redirects lead to two routes, stays unresolved, and a route or a redirect whose path holds a constant the cross-file pass could not read is in no table, though its app still counts among the apps. Its templates' `routerLink`s are the synthesis stage's Angular pass's. Astro is detected by a truthy `astro` among the root `package.json`'s `dependencies` and `devDependencies` (a dev dependency overriding) or by any `.astro` file. Each `.astro`, `.ts`, `.js` or `.mjs` file under a `src/pages/` directory, but for one with a segment starting with `_` below it and a `*.config.*` file, is a route `route:<file>:<path>:1` named by its path (`index` its directory's, `[slug]` as `:slug`, `[...rest]` as `*rest`): a page `calls` its own file's component (#2267), never a same-named one, and an endpoint references each HTTP method it exports (`export const GET`, `export async function POST`). Astro resolves the `Astro` global and its members (`Astro.redirect`, `Astro.cookies.has`), which it claims ahead of the name prefilter, and an `astro:*` module import (`astro:content`, `astro:assets`, …) to their own source node, and, in a `.astro` file only (#2245), a PascalCase name it references or calls to the one component of that name whose path starts with the file's directory, else to the one component of that name in the project; two candidates resolve nothing. Express is detected by `express`, `fastify`, `koa`, `hapi` or `@hapi/hapi`, or by a file whose path holds `routes`, `controllers` or `middleware` and whose text holds `express`, `app.get` or `router.get`, and reads the routes of each `.js`, `.mjs`, `.cjs` and `.ts` file (#1957): an `app.get('/path', …)`-style call on `app` or `router` (a `use` only with a `/` path), and each method of a `router.route('/path').get(…).put(…)` chain, is a route `route:<file>:<line>:<METHOD>:<path>` named `METHOD /path`. The handler alone, the last non-empty argument (a trailing options object dropped, an array read as its last element), decides what the route references: an inline arrow, or a `function` that opens the argument, wrapped in calls or not (`asyncHandler(function …)`), lends the route the calls its body makes, each once, a member call keeping its receiver (`userService.lookup`, `c.text`; #2200, #2261), with keywords, a nested declaration's name, an expression's members and upstream's framework-noise names (`json`, `status`, `find`, …) skipped and each reply (`res.status(404).json(…)`) a call at its own line and column; any other handler is a reference to its last name. A string, template or regex literal never ends an argument (a regex told from a division by upstream's `regexLiteralEndAt` rules, its windows counted in UTF-16 code units), and neither does a comma in a type-argument list (`asyncHandler<Req, Res>(`). After extraction each mount `X.use('/prefix', …, target)` whose last argument names a project file (an inline `require('./x')`, an imported name, or one the file binds to `require('./x')`, with `.default`, `.router` or `.routes` after it or not) composes its prefix down the mount tree, and the mounted file's own Express routes are renamed `METHOD /prefix/path`, keeping their ids: a file mounted at two prefixes keeps its names, another framework's route in a mounted file keeps its name, and a route that no mount renames any more gets its file's name back, in an index and in every sync. Express resolves three name patterns, each through the one candidate of the reference's own file (#2243): a middleware name (`auth`, `cors`, `logger`, `validate…`, `…Middleware`, …) to the file's function, method, variable, constant or class of that name, never an import (#2244); `xController.m` to the method or function `m` whose path names the controller; and `xService.m` (or `Helper`, `Util`, `Utils`) to the one whose path names the service. Its answers are below `0.9`, and a pattern with two candidates answers nothing, leaving the reference to import and name resolution. NestJS takes a provider by its naming convention (`*Service`, `*Controller`, …) only from the reference's own file or the convention file beside it (#2246), and names each route by the path a request takes to it: its module's `RouterModule` prefix and its app's global prefix and URI version (#2117), where a test's `NestFactory.create` (an e2e spec) configures only its own feature's app and never one with an entry point of its own. The routes are renamed in place after extraction, keeping their ids, and a route nothing renames any more gets the name its file gives it back. This finalization runs after framework extraction and before resolution, in an index and in every sync. Django is detected by `django` (in any case) in the root `requirements.txt`, `setup.py` or `pyproject.toml`, or by a root `manage.py`; Flask by the word `flask` in a root `requirements.txt`, `pyproject.toml`, `Pipfile` or `setup.py`, or by an entry script (`app.py`, `application.py`, `main.py`, `wsgi.py` or `__init__.py`, at the root or below; the first 50 in path order) that imports `flask` and calls `Flask(`; FastAPI by the word `fastapi` in a root `requirements.txt` or `pyproject.toml`, by `FastAPI(` in a root `app.py`, `main.py` or `api.py`, or by either below the root (`950686de`): a `requirements.txt`, `requirements-dev.txt` or `pyproject.toml` at any depth, or such a script at most four path segments deep, at most 40 of them read in path order. The root files are read whether or not they are indexed. Each reads its routes from `.py` files, comments and docstrings blanked, columns and the 4,000-unit argument window counted in UTF-16 code units. Django: a `path`, `re_path` or `url` call is a route named by its URL that references the handler's last name, a trailing `.as_view(…)` or other method call dropped (`views.handler.decorated()` references `handler`), or, for `include('app.urls')`, imports that module, which import resolution maps to its `urls.py`; a DRF `router.register(r'prefix', XViewSet)` of a `…View` or `…ViewSet` is a `VIEWSET /prefix` route referencing it. Flask: an `@x.route('/path', methods=…)` decorator is `METHOD /path` with the first method it lists (`GET` without one) and references the next `def`, past other decorators; a Flask-RESTful `add_resource` (or a variant such as `add_org_resource`) makes one `ANY /path` route per path, referencing the resource class; and an `add_url_rule('/path', …)` call, or a call handing a list of paths and a `view_func=` over (a project's wrapper, #2154), makes one route per `/` path and listed method, each once, `ANY` for a class-based view and `GET` for a function when `methods=` lists nothing, referencing the target's last name. FastAPI: an `@x.get('/path')`-style decorator is `METHOD /path` (`/` for an empty path), referencing the next `def`. After extraction each FastAPI router's prefix composes down its mount tree (`bc45e907`): its own `APIRouter(prefix=…)` and each literal `X.include_router(router, prefix=…)` whose router is the file's own or, through a relative import, a module's (`items.router`) or an alias import's (an absolute import's module is not followed yet), and FastAPI's own routes are renamed `METHOD /prefix/path`, keeping their ids: a computed prefix leaves its mount out, a router mounted at two paths keeps its names, another framework's route keeps its name, and a route that nothing renames any more gets its file's name back, in an index and in every sync. Django resolves a model (`…Model`, or one capitalized word), a view (`…View` or `…ViewSet`, a class or a function) and a form (`…Form`), each preferring a file whose path holds `models`, `views` or `forms`, and claims an `…urls` module name past the name prefilter for import resolution; Flask a blueprint variable (`…_bp`, `…_blueprint`); FastAPI a router variable (`router`, `…_router`, preferring a path that holds `/routers/`, `/api/`, `/routes/` or `/endpoints/`) and, at `0.75`, a dependency function (`get_…`, `Depends…`, preferring `/dependencies/`, `/deps/` or `/core/`), the others at `0.8`, none of them for a name the reference's file imports, which import resolution answers. Their name heuristics share one pick (#2225): of the declarations of the name and the resolver's kinds that the reference can see (none inside a function body, a type nested in another file's type only from its own file, one another file may name under its language's rules, no test suite from code that is no test, and for an `extends` never the reference's own type), the one in the reference's file, else in its directory, else in a preferred folder, else in the project; a tier with two or more answers nothing and stops the search, and a pick in another code family than the reference answers nothing. Rails is detected by a root `Gemfile` naming the `rails` or `railties` gem, read whether or not it is indexed, by a root `config/application.rb`, `app/controllers/application_controller.rb` or `config/routes.rb`, or by an indexed `config/routes.rb` at any depth (an engine's), and reads each `.rb` file on its comment-stripped text (`=begin`…`=end` blocks and `#` comments blanked, strings kept). A routes file, one whose text calls `routes.draw` or that sits in a `config/routes/` directory, is read with its blocks (#2155): `namespace` prefixes the paths and controllers of the routes inside it and `scope` their paths (a leading string or `path:`) or controllers (`module:`), a `resources … do` block nests its children under the parent's `:<singular>_id`, `member` and `collection` blocks add actions to the member and collection paths, a statement whose `[` or `(` stays open takes the following lines, and `root`, a verb route (`to:` or `=>`, or bare inside a resource) and `match` (method `ANY`) are routes `route:<file>:<line>:<METHOD>:<path>:<target>` named `METHOD /path`, qualified `<file>::route:<target>` and recorded once per id. Any other `.rb` file contributes its explicit `get 'path', to: 'c#a'` routes (`route:<file>:<line>:<METHOD>:<path>`, qualified `<file>::route:<path>`) and its `resources :x` lines (seven REST routes, six for `resource`; `route:<file>:<line>:<VERB>:<controller>#<action>`, qualified `<file>::route:<controller>#<action>`). Both read `only:` and `except:` in each form Rails accepts (#2269: an array, `%i[]` or `%w()`, a symbol, a string, `:only =>`), and every route references its `controller#action` at its line, column 0. Rails resolves `controller#action` at `0.85` to the action, a Ruby method or function, in `app/controllers/<controller>_controller.rb`, else to the one in the files of the Ruby classes named for the controller's last segment (`ZonesController` for `admin/zones`), of those whose path ends with `/<controller>_controller.rb` when the controller has a module and some do; two answer nothing. A CamelCase name resolves at `0.8` to the model class in `app/models/<snake>.rb`, then `app/models/concerns/<snake>.rb`, else to the one Ruby class of its name in a path holding `app/models/`; a `…Controller` at `0.85` to the class in `app/controllers/<snake>.rb`, `app/controllers/api/<snake>.rb` or `app/controllers/api/v1/<snake>.rb`, else to the one Ruby class of its name in a path holding `controllers/`; a `…Helper` at `0.8` to the module in `app/helpers/<snake>.rb`, and a `…Service` or `…Job` to the class in `app/services/`, `app/jobs/` or `app/workers/`. Spring is detected by `spring-boot` or `springframework` in a root `pom.xml`, `build.gradle` or `build.gradle.kts`, or by an indexed `.java` file holding `@SpringBootApplication`, `@RestController`, `@Service` or `@Repository` (read 256 at a time in path order, the first batch holding one ending the scan); Play by `playframework`, `"play"`, `sbt-plugin`, `PlayScala` or `PlayJava` (ASCII letters in any case) in a root `build.sbt`, by a root `conf/routes` or `conf/application.conf`, or by any indexed Play routes file (#2156): `conf/routes`, a path ending in `/conf/routes` or one ending in `.routes`, matched case-sensitively, which is indexed as a YAML file whether or not Play is detected. The root files are read whether or not they are indexed. Spring reads its config files and the `.java` and `.kt` files, comments blanked, columns and the 600-unit method window counted in UTF-16 code units. A `@GetMapping`-style annotation (`Get`, `Post`, `Put`, `Patch`, `Delete`) or a method's `@RequestMapping` (the HTTP method its `method =` names, else `ANY`) is a route `route:<file>:<line>:<METHOD>:<path>` named `METHOD /path`, one per path of the file's first class-level `@RequestMapping` (an empty prefix without one) joined with each path it lists (`value`, `path` or the unnamed argument, each a string or a `static final String` constant of the same file; #1461, #1811), that references the first method declared (`fun name(`, or `public … name(` and the like) in the 600 units after it. A config file (`application` or `bootstrap`, with a `-profile` suffix or not, `.yml`, `.yaml` or `.properties`) holds a `constant` per leaf key, `spring-config:<file>:<line>:<key>`, qualified by its dotted key, and never its value (#722). An `@Value("${key}")` or `@ConfigurationProperties("prefix")` is a binding constant (`spring-value:…`, `spring-cp:…`) whose reference only Spring resolves: to the key spelt alike once lower-cased with `-` and `_` dropped (relaxed binding), one at `0.9` and of several the base file's (`application.yml`, `bootstrap.properties` and the like, without a profile), else the shortest file name's, at `0.75`, and for a prefix to the shortest key under it at `0.85`, of keys alike in rank the one whose file shares the most directories with the binding's; a key no config file holds, or one without a dot (#1180's gate), leaves the binding unresolved. A Java or Kotlin name other than an `extends` or `implements` is, by Spring's conventions (#1827), the declaration of that name the shared name pick above finds: a class or interface for `…Service` and `…Repository` and a class for `…Controller`, at `0.85`, preferring a `/service/`, `/repository/` or `/controller/` folder (or its plural), a class for one capitalized word at `0.7` (`/entity/`, `/model/`, `/domain/`), and a class for `…Component` or `…Config` at `0.8` (`/component/`, `/config/`); a rule whose pick answers nothing ends the conventions. Play reads each line `METHOD /path pkg.Controller.action(…)` of a routes file (`GET` to `OPTIONS`; a comment or a `->` include is none) as a Scala route `route:<file>:<line>:<METHOD>:<path>` named `METHOD /path` that references `Controller.action`, and resolves that name at `0.9` to the first method or function `action` in the file of a class `Controller`, of those classes the one whose file shares the most directories with the reference's; two at that distance, or a pick in another code family than the reference, answer nothing. Only a routes file's references are Play's, and they take no other strategy's answer: a line Play answers nothing for stays unresolved, and a `Controller.action` that Scala or Java code writes is import and name resolution's. Laravel is detected by a root `artisan` or `app/Http/Kernel.php`, read whether or not they are indexed, and reads each `.php` file holding `Route::` on its comment-stripped text (#2099): a `Route::get` call (to `options`, and `any`) is a PHP route `route:<file>:<line>:<METHOD>:<path>` named `METHOD /path`, and a `Route::resource` or `apiResource` call one named `resource:path`, each path under the prefixes of the groups around it (`Route::prefix('admin')->…->group(…)`, `Route::group(['prefix' => …], …)`; a computed prefix is the segment `{prefix}`) and qualified `<file>::route:/path`. A verb route references its handler as `Controller@action` (`[C::class, 'm']` drops C's namespace; a string `'Ns\C@m'` keeps it below `App\Http\Controllers\`, #2271), and a resource route imports its controller, its options array skipped. Each route is then renamed, keeping its id, by the prefix its file is served under: a group whose last argument is no closure mounts the file that argument names under its prefixes, a `require`, `include` or `loadRoutesFrom` under the prefixes of the groups around it, and Laravel 11's `withRouting` its `web:` file at the root and its `api:` file under `apiPrefix:` (`api` by default), a mount naming an existing `.php` file inside the project by `base_path('x')`, `__DIR__.'x'`, `dirname(__DIR__).'x'` or `'x.php'`, and read from each `routes/` file and each other `.php` file naming `routes/` or `withRouting(`; `routes/api.php` is served under `/api` when nothing mounts it and no `withRouting(using:)` loads routes by code, prefixes compose down the include tree (eight rounds at most), a file reached at two prefixes keeps its in-file paths, and every name is recomputed from the qualified name, so a mount that goes away is undone, in an index and in every sync. Laravel resolves `Controller@action` at `0.9` to the method in `app/Http/Controllers/<path>.php`, else to the one method of that name in the files of the PHP classes so named in a path holding `Controllers`, those whose file ends with a written namespace path first, and a resource route's controller at `0.9` to the one such class whose file ends with the written path, else to the only one of its name; two candidates answer nothing. Its `Model::method`, facade and helper rules, ported from upstream, answer no reference an extractor writes. Drupal is detected by a root `composer.json`, read whether or not it is indexed, whose `name` starts with `drupal/`, whose `type` starts with `drupal-` or whose `require` or `require-dev` names a `drupal/` package, or by an indexed `*.info.yml` beside a `*.routing.yml`, `.module`, `.install` or `.theme` file (#271). Each route of a `*.routing.yml`, a name line a `path:` follows, is a YAML route `route:<file>:<line>:<path>` named by its path (`/hello [GET,POST]` with a `methods:` list) and qualified `<file>::<route name>`, referencing its `_controller`, `_form`, `_entity_form`, `_entity_list` and `_entity_view` handlers; each procedural hook implementation in a `.module`, `.install`, `.theme`, `.inc` or `.php` file references `hook_X` from the function's node, by an `Implements hook_X()` docblock or, failing one, by its module's name prefix (`mymodule_form_alter` is `hook_form_alter`). Drupal resolves a routing file's `\Drupal\…\Class::method` (or a service's `name:method`) at `0.9` to the method in the file of the one PHP class so named, or of several the only one whose file holds it, and at `0.7` to the class when its file has none; a bare namespaced class at `0.85` to the one PHP class of its last segment; and `hook_X` at `0.75` to the one PHP function of a hook file whose name ends with `_X`, which a definition `function hook_X` (in an `*.api.php`) outranks at name matching's exact `0.9`. Go is detected by a root `go.mod` that reads and is not empty (one holding only spaces counts, as upstream's truthy string does), read whether or not it is indexed, or by an indexed `.go` file. It reads each `.go` file on its comment-stripped text (block and line comments blanked; interpreted, raw and rune literals kept; columns counted in UTF-16 code units): a call `x.GET("/path", handler)` on any identifier, with Gin's and Echo's `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` and `HEAD`, Chi's and Fiber's `Get`, `Post`, `Put`, `Patch` and `Delete`, or `net/http`'s `Handle` and `HandleFunc`, whose first argument is a string starting with `/`, is a route named `METHOD /path` (`ANY` for `Handle` and `HandleFunc`), `route:<file>:<line>:<METHOD>:<path>` qualified `<file>::route:<path>`, at the line the call starts (columns 0 to the call's length, as upstream), that references the last identifier of its handler expression at that line, column 0 (`h.Follow` is `Follow`; a function literal, read up to the call's first `)`, is its last parameter's type, `Context` for `func(c *gin.Context) {…}`, as upstream). On `Handle` and `HandleFunc` a Go 1.22 pattern, `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `HEAD`, `CONNECT` or `TRACE` and white space before the path (`"GET /users/{id}"`), names the route's method instead (`e1f339f`, #1308); a call whose first argument is neither is no route (`cache.Put("key", v)`, #1259), and a group's prefix is not applied. Go resolves a Go name written bare (#2408), never an embedded type, which name matching and the import resolver link (#2397), by its conventions, in upstream's order, each through the shared name pick among the declarations of the reference's own package, its own file's first: a function for `…Handler` or `Handle…` at `0.8`, a struct or interface for `…Service`, `…Repository` or `…Store` at `0.8`, a function for `…Middleware`, `Auth…` or `Log…` at `0.75`, and a struct, interface or type alias for a name of two or more ASCII letters that starts with a capital at `0.7`; a rule with no candidate hands over to the next, and one whose pick answers nothing ends them. GoFrame is detected by `github.com/gogf/gf` in the root `go.mod` and reads each Go file's request types (#747): a type whose first field is a `g.Meta` with a `path:` tag is a route named `METHOD /path` (`ANY` when the tag names no method), its request type qualified by the file's package kept for the synthesis stage, which joins the route to the method serving it; it resolves no reference, and an addon's routes under `addons/` are read only where a project re-includes that directory, which the default skips for Godot. Rust (the `rust` resolver, upstream `rust.ts`: axum's and actix's routes) is detected by a root `Cargo.toml`, read whether or not it is indexed. It reads each `.rs` file holding `.route`, `#[` or `web::resource` on its comment-stripped text (nested `/* */` and `//` comments blanked byte for byte, strings kept; an attribute's end column and a resource chain's window counted in UTF-16 code units) for three kinds of route, each named `METHOD /path`, `route:<file>:<line>:<METHOD>:<path>` qualified `<file>::route:<path>`: an attribute (`#[get("/users")]`, actix's and rocket's) on its line, referencing the next `fn` declared after it at that line, column 0; an axum `.route("/users", get(list_users).post(create_user))`, a route on the `.route` line for each method router at the call's top level (a `get(` inside a closure handler is none, #2359); and actix's builder API, each `web::get().to(handler)` of a `web::resource("/path")` chain on the line of its `web::get()`, else a chain's leading `.to(handler)` as `ANY` on the resource's line (the chain reaching 500 units, the next resource, or the `)` that closes the call it is an argument of), and an App-level `.route("/path", web::get().to(handler))` on its line. An axum or builder route references its handler expression's last `::` segment where that name is written, on its line and at its byte column (#2359), which the Rust scope rule reads. It resolves a Rust name by upstream's conventions, in order, the first three through the shared name pick under the Rust scope rule, so a pick is an item the reference can name and never one inside a function body (#2214, #2224): a function for `…_handler` or `handle_…` (`/handlers/`, `/handler/`, `/api/`, `/routes/`, `/controllers/`) and a struct or trait for `…Service` or `…Repository` (`/services/`, `/service/`, `/repository/`, `/domain/`) at `0.8`, and a struct for a letters-only capitalized name at `0.7` (`/models/`, `/model/`, `/entities/`, `/entity/`, `/domain/`, `/types/`); a rule with no candidate hands over to the next, and one whose pick answers nothing ends them, the module rule's too. A name of lowercase letters and underscores then names a module: the file node of the root's `src/<name>.rs` or `src/<name>/mod.rs` at `0.6`, else of the `src/lib.rs` or `src/main.rs` of the Cargo workspace crate `<name>` at `0.95` (#151), the first the index holds. The workspace's crates come from the root manifest's `[workspace] members`, read by lines and quotes as upstream reads them (a glob member walks the project's directories, sorted by name, at most six levels below its static prefix, skipping `target`, `node_modules`, `.git`, `dist`, `build` and every directory whose name starts with `.`), each named by its manifest's `[package] name` and by that name with `-` read as `_`; a member outside the project root is neither read nor listed, and a name two members give names neither. ASP.NET is detected by an indexed `.csproj` naming `Microsoft.AspNetCore`, `Microsoft.NET.Sdk.Web` or `System.Web.Mvc` (the index holds no project file, here or in upstream, unless a configuration adds one), by a root `Program.cs` holding `WebApplication`, `CreateHostBuilder` or `UseStartup`, or a root `Startup.cs`, both read whether or not they are indexed, or by an indexed controller, entry point, endpoint or extension file (`…Controller.cs`, `Program.cs`, `Startup.cs`, `…Endpoint.cs`, `…Endpoints.cs`, `…Extensions.cs`, or a file directly in an `Endpoints/` folder) whose source holds an `[ApiController]`, `[Route` or `[HttpGet`-style attribute or one of `ControllerBase`, `: Controller`, `MapControllers`, `WebApplication`, `Microsoft.AspNetCore`, `IEndpointGroup`, `EndpointGroupBase` and `RouteGroupBuilder` (read 256 at a time in path order, the first batch holding one ending the scan). It reads each `.cs` file holding `[Http`, `.Map` or `Configure` on its comment-stripped text (stripped as Java is; columns and windows counted in UTF-16 code units) for four kinds of C# route, each named `METHOD /path` and referencing its handler at its line, column 0: a verb attribute (`[HttpGet]`, `[HttpPost("{id}")]`) under the file's first class-level `[Route("…")]` prefix (a `[controller]` placeholder kept as written), `route:<file>:<line>:<METHOD>:<path>` qualified `<file>::route:<path>`, that references the first method declared in the 600 units after it; a minimal API (`app.MapGet("api/todos", GetTodos)`, its path from the root, #2158) that references its handler expression's last identifier, a lambda none; an endpoint group's handler-first call (`group.MapPost(CreateTodoItem)`, `group.MapPut(UpdateTodoItem, "{id}")`, `bc45e907`), its group the last class declared before it, served under the file's first `RoutePrefix` literal or `/<group>` and qualified `<file>::group:<group>:<METHOD>:<sub-path>`; and a FastEndpoints endpoint's verb calls (#2158), from its class's `void Configure() {` on, within 3000 units and up to the first one past that method's closing brace, one route per string literal (`{nameof(X)}` read as `X`) or, for a lone `X.Y` constant, one named `METHOD X.Y` and qualified `<file>::fastendpoint:<METHOD>:const:X.Y`, each referencing the first `HandleAsync` or `ExecuteAsync` from the class on. Each pass then renames, keeping the id, a constant route by the one value the C# classes and structs named `X` give their `const`, `static readonly` or `static` string field `Y`, and the group routes of a file with no `RoutePrefix` literal under the app's head, `/api/` in `MapGroup($"/api/{groupName}")`, which the first of the `.cs` files holding `MapGroup` (400 at most, in path order) that writes one gives; every name is recomputed from the qualified name, so a constant or head that goes away is undone, in an index and in every sync. ASP.NET resolves a C# or Razor name (a page's `@model IndexModel`, #2415) by its conventions, in upstream's order, each through the shared name pick: a class for `…Controller` (`/Controllers/`), a class or interface for `…Service` or `I…` (`/Services/`, `/Service/`, `/Application/`) and for `…Repository` (`/Repositories/`, `/Repository/`, `/Data/`, `/Infrastructure/`), at `0.85`, a class for a letters-only name at `0.7` (`/Models/`, `/Model/`, `/Entities/`, `/Entity/`, `/Domain/`), and a class for `…ViewModel` or `…Dto` at `0.8` (`/ViewModels/`, `/ViewModel/`, `/DTOs/`, `/Dto/`); a rule with no candidate hands over to the next, and one whose pick answers nothing ends them. SwiftUI is detected by an indexed `.swift` file holding `import SwiftUI` or an indexed path ending in `.xcodeproj` or `.xcworkspace` (Xcode's are directories, so the second holds only where a configuration indexes a file so named, in upstream too), UIKit by an indexed `.swift` file holding `import UIKit`, `UIViewController` or `UIView` (a comment's and `UIViewRepresentable`'s count), and Vapor by a root `Package.swift` holding `vapor`, read whether or not it is indexed, or an indexed `.swift` file holding `import Vapor`; each reads the `.swift` files 256 at a time in path order, the first batch holding one ending the scan. The three resolve only Swift names (#2242: an Objective-C reference takes no Swift convention), each by its conventions in upstream's order through the shared name pick: SwiftUI a struct for a capitalized `…View` (`/Views/`, `/View/`, `/Screens/`, `/Components/`, `/UI/`) and a class for `…ViewModel`, `…Store` or `…Manager` (`/ViewModels/`, `/ViewModel/`, `/Stores/`, `/Managers/`, `/Services/`), at `0.85`, then a struct or class for a capitalized letters-only name at `0.7` (`/Models/`, `/Model/`, `/Entities/`, `/Domain/`); UIKit a class for `…ViewController` (`/ViewControllers/`, `/ViewController/`, `/Controllers/`, `/Screens/`) at `0.85`, for `…View` (`/Views/`, `/View/`, `/UI/`, `/Components/`) at `0.8` and for `…Cell` (`/Cells/`, `/Cell/`, `/Views/`, `/TableViewCells/`, `/CollectionViewCells/`) at `0.85`, then a protocol for `…Delegate` or `…DataSource` at `0.8` in any folder (a Swift `protocol` is an interface node, so only an Objective-C `@protocol` is one); Vapor a class or struct for `…Controller` (`/Controllers/`, `/Controller/`, `/Routes/`) at `0.85`, a class for a capitalized letters-only name at `0.75` (`/Models/`, `/Model/`, `/Entities/`, `/Database/`) and a class or struct for `…Middleware` at `0.8` (`/Middleware/`, `/Middlewares/`); a rule with no candidate hands over to the next, and one whose pick answers nothing ends them. Vapor reads each `.swift` file holding `use:`, `.get`, `.post`, `.put`, `.patch`, `.delete`, `.head`, `.options`, `.webSocket` or `.on` on its comment-stripped text (stripped as Java is; columns counted in UTF-16 code units) for three kinds of Swift route, each named `METHOD /path` (`/` when the path is empty), `route:<file>:<line>:<METHOD>:<path>` qualified `<file>::route:<path>`, from column 0 to the end of its match, its path the receiver's group prefix (`let todos = routes.grouped("todos")`, `routes.group("todos") { todos in`, under the group it is made from) and its arguments' string literals: `builder.get([segments,] use: handler)` (#1547's linear pattern) and `builder.on(.POST, "x", body: …, use: handler)` (only an argument that is a string literal alone is a segment), each referencing its handler at its line, column 0, by the type the route names (`use: API.PackageController.get` as `API.PackageController@get`; `self.index`, `Self.index` and a bare `index` as `@index`; `todos.index` as `TodoController@index` where the file writes `let todos = TodoController(` or `var todos: TodoController = …(`), and a trailing closure's route (#2157: `app.get("hello") { req in … }`, `app.webSocket("chat") {` named `WS`, `routes.on(.GET, "x") {`) written as a statement of its own, with no `use:`, no `client` receiver and no `"http:` or `"https:` first argument, whose closure, paired past string literals, lends the route its calls (#2273), each `name(` or `receiver.name(` once at the route's line, column 0, but a keyword (`if`, `guard`, `switch`, `return`, …) and a bare call right after a `)`, `.` or `]`, even a line before, as upstream reads them. A handler resolves at `0.9` to a Swift method or function of its method's name on the type it names (#2106), and to nothing else when none is found: for `@m`, of the innermost class, struct, enum or protocol holding the route, its own method in the route's file, else the method of another extension of it, or, for a route outside any type, the function of that name in the route's file, else the project's one function of it; for `A.B@m`, the method whose type is `A::B`, else the one whose type ends in `::A::B`, else (an `extension A.B` names its methods `B::m`) the one in a type whose first three lines write `extension A.B`. Candidates on two types give none, and of one type's overloads only the sole one whose first lines declare a `Request` parameter is taken (Rust's own; upstream takes the earliest). Godot also extracts project/scene/resource relationships; Tauri bridges
+app in a monorepo. Nuxt names `nuxt`, `nuxt3` and `@nuxt/kit`, Next.js `next`, Vue Router `vue-router`, `nuxt` and `nuxt3`, Expo Router `expo-router`. Nuxt is detected by one of them or a `nuxt.config.*` file (upstream #2130) and reads its file routes: a `pages/` file is a screen route (a top-level `pages/index.vue` is `/`) that `calls` its own file's component (#2267), never a same-named one; `server/api/` files are endpoints and `middleware/` files functions. Vue resolves component references, compiler macros and Nuxt's auto-imports and extracts nothing. Next.js is detected by its dependency or a `next.config.*` beside a route file and reads `app/` and `pages/` file routes (F3): a page is a route named by its path (a `(group)` dropped, `[slug]` as `:slug`, `[...all]` as `:all*`) that `calls` its default export; a `route.ts` handler is one `GET /path`-style endpoint per exported method, referencing it; a `pages/api/` file is `ANY /path`; layouts, parallel and intercepting routes are none. A Next navigation call (`router.push`, `replace`, `prefetch`, `redirect`, `permanentRedirect`, `NextResponse.redirect`) under a Next app whose href names a page becomes a `navigates` edge with the `href` and `navMethod`, one per arm of a conditional; a path two apps serve goes to the calling app's page. Expo Router is detected by its dependency or an `app/_layout` beside an `app.config.*` and reads the files under `app/` (or `src/app/`) as screens (F2): a screen is a route named by its path (a `(group)` dropped, `[id]` and `[...rest]` kept, `index` the directory's own path) that `calls` its default export; layouts, `_` and `+` files other than `+not-found` are none, and a `+api` file is one `GET /path`-style endpoint per exported method (#2135). A navigation call (`router.push`, `replace`, `navigate`, `dismissTo`, or a project wrapper named like `safePush`) becomes a `navigates` edge to the screen its href names, a relative href read from the calling screen's directory; the call matches only the screens of its own Expo app (the longest directory above an `app/` that holds it), so a file under no Expo app is not read, and a path two screens of that app serve stays unresolved. React extracts only React Router routes, from `.tsx`/`.jsx` files too (components and hooks are the tree-sitter extractor's, upstream #841): a JSX-capable file's `<Route>` elements and, in a file that makes a router (`createBrowserRouter`, `createRoutesFromElements`, `useRoutes`, …), its route objects, each a route named by its path with nesting composed (F4). An index route is the page at its parent's address, a route around others is the layout they render inside (a reference whose edge carries `layout: true`), a route that renders `<Outlet />` renders nothing of its own, a `lazy: () => import('./x')` route renders the module's default export or else its `Component` export, through barrels (#2400), a loader that picks an export (`const { Page } = await import('./x'); return { Component: Page }`, a `.then` callback, `(await import('./x')).Page`, an `async lazy()` method, React Router 7's object of lazy properties) renders that export (#2480), one that hands back `Outlet` renders nothing of its own, one that hands over only a `loader` makes no page, and a path built from a constant (`paths.app.root.path`) is named from the constant's object literal before anything resolves, keeping its id; the route's language is tsx in a `.tsx` file and jsx elsewhere. A table another file hands the router is read too (#2400, #2423, #2668, #2672): from each non-test file that imports React Router and hands a table to `useRoutes` or `create*Router`, or maps an array into `<Route>`s from each item's own fields (`AppRoutes.map(({ element, ...rest }) => <Route {...rest} … />)`), the table is found where it is declared, imported or re-exported, or as what a function a value calls returns (each `return` of its own, through `useMemo`), and its route objects and the tables they name (`...authRoutes`, `children: adminRoutes`) become routes under the path they are mounted at, inside the layouts around them when the table is written in the same file; a `{ path, element }` menu nothing hands the router is none. These routes (`route:<file>:<line>:table:<path>`) are cross-file nodes: after the constant naming, a pass compares the routes every table gives now with the ones stored, inserts the new ones with their references and replaces one whose name or references changed, the edges that reached a removed one re-resolved, before anything resolves, in an index, a migration, every sync and the orphan sweep. A PascalCase module-level value a file declares is, wherever that file uses it, the component of the module its lazy wrapper loads (`Loadable(lazy(() => import('./x')))`, `dynamic(…)`, either branch of a conditional), else the function it wraps, else the declaration itself (#2420). React leaves a name the file imports to import resolution, but for a component tag imported from a module of the project: it renders what that module exports under the name, through an `index` that forwards it, past a wrapper around it (`export default observer(AppSidebar)`, `memo(Blurhash)`) or a value holding another module's component (#2563), where import resolution's answer differs or is missing. React reaches a hook or context by name only in the file that declares it (#2120, #2240). React Router is detected by `react-router`, `react-router-dom` or `react-router-native`: a navigation call (`history.push`, `history.replace`, `navigate`, `router.navigate`, `redirect`) whose href names a route of its own app (the directory above the file's first `src`, `pages`, `app` or `routes` segment, else its own) becomes a `navigates` edge with the `href` and `navMethod`, a route-config helper's href (`paths.x.getHref(id)`) and a local's static initializer read too, one edge per arm of a conditional; a path two routes of that app serve stays unresolved. TanStack Router is detected by `@tanstack/react-router`, `@tanstack/solid-router`, `@tanstack/router`, `@tanstack/react-start` or `@tanstack/start` and reads each file's own routes (F5): `createFileRoute('/posts/$postId')` names its route by the pattern, `$id` written `:id`, a bare `$` a splat, `_layout` and `(group)` segments dropped and an index's trailing `/` its parent's address, and `createRoute({ path, getParentRoute })` composes its address through the parents its file declares; a pathless layout, a root route, a route whose index child renders its address, and a file route in a file that renders `<Outlet />` or is named `*.route.tsx` are no address of their own, one address of a file is one route with its index winning, and each route `calls` the component it names. A navigation call (`navigate({ to })`, `router.navigate`, `Route.navigate`, `throw redirect({ to })`) whose `to` pattern names a route of its own app becomes a `navigates` edge with the `href` and `navMethod`; a computed `to`, a search-only navigation and a path two routes of that app serve stay unresolved. Vue Router is detected by `vue-router`, `nuxt` or `nuxt3` and reads the routes tables (F6) of a file that builds a router (`createRouter`, `new Router`, a `create*History` call), imports `vue-router`, writes a `routes` array or sits in a `router/` or `routes/` directory: a `routes: [` field or a declaration named for routes (`constantRoutes`, `const routes: RouteRecordRaw[]`, `tableRouter`) holds route objects, each entry a route of its own named by its path, a child's joined onto its parent's (`children` read only from an array written in place), that `calls` the component it names and references each parent's component as a layout (`layout: true`); a parent that a child's path claims or that redirects is a frame, not a page, and a top-level path not starting with `/` is none (#2130). The component is what the router file's import of an identifier takes (a named import the module-level node exported under that name, at its declaration or through an export list or the modules that re-export it, a default import the module's default export), or the default export of the module a lazy `() => import(…)` names, a `.vue` file's own component; the module is found as the router file resolves the import or else, for an alias, as the one file of its app whose path ends as the specifier does. A route names an identifier through a reference only Vue Router answers (`component:<name>`): where the import names a module that is not found or holds no such component, the route renders nothing, and only an identifier no import reaches is looked up by name (a declaration of the routes file, else a component of that name). A navigation call (`router.push`, `router.replace`, `this.$router.push`, `$router.push`, `navigateTo`) reaches by name the route of its own app that the table names so (`{ name: 'login' }`, an edge with `by: name`), and otherwise by its path a config route or a Nuxt page of that app. The destination is read whole: a string, a template whose holes fill whole segments (`` `/posts/${id}` ``), a conditional of them or a local initialized to one, and of an object destination only its own `name` and `path`; a concatenation (`'/redirect' + fullPath`, a comment between the two or not) or a hole sharing a segment (`` `/redirect${fullPath}` ``) reaches nothing, and a name or path two entries of the app carry stays unresolved. A bare `navigateTo` is the Vue resolver's Nuxt auto-import first, as in colby at `e8ddc4e2`: it binds to its own caller and navigates nowhere. Svelte is detected by `svelte` or `@sveltejs/kit` in the root `package.json` or by any `.svelte` file and reads a SvelteKit page's route: a `+page.svelte` under a `routes/` directory is a route named by its directory below the first `/routes/`, a `(group)` folder and a parameter's `=matcher` dropped (#2131: `[slug]` is `:slug`, `[[lang]]` `:lang?`, `[...rest]` `*rest`); a layout, error page, endpoint or loader is none. It resolves a Svelte 5 rune to its own caller, `$store` in a component to the one variable or constant of that name its file declares, an import of `$lib/x` to the file `src/lib/x` of the importing file's app (as written, or with `.ts`, `.js`, `.svelte`, `/index.ts` or `/index.js`), an import of `$app/…` or `$env/…` to its own file, as colby does, and a capitalized call to the one component of that name in the calling file's directory or below, else to the one anywhere. SvelteKit is detected by `@sveltejs/kit` in any `package.json` detection reads: a `goto(path)` or `redirect(status, path)` whose destination names a page of its own app becomes a `navigates` edge with the `href` and `navMethod`, one per arm of a conditional; the destination is read whole, as Vue Router reads it (for `goto` also a local initialized to one), and a `[[optional]]` page also serves its path without the parameter unless a page serves that path. A rest page, a computed destination, an absolute URL and a path two pages of the app serve stay unresolved. Angular Router is detected by `@angular/router` or `@angular/core` and reads the routes arrays of each TypeScript file (no declaration file) that imports `@angular/router` (upstream #2113): an array typed `Routes` or `Route[]`, handed to `RouterModule.forRoot`, `RouterModule.forChild` or `provideRouter`, a file's `export default [`, or a `const` whose array says `as Routes` or `satisfies Routes` holds route objects, their fields in any order, each child's path joined onto its parent's (`children` read only from an array written in place). Each screen is a route (`route:<file>:<line>:<path>:angular`) that references the component it renders, a `component` class through import resolution or the `@Component` class a `loadComponent` import picks (the member `.then(m => m.X)` or `(await import(…)).X` takes, else the file's default-exported component, else its only one, else its default-exported class), and references the component of each layout around it in its own file (`layout: true`; the layouts around a mount are not carried into the file it loads). A route with `children` is a layout, a screen only where no child claims its address; a `redirectTo` entry, a `**` path, a custom `matcher` and a computed path are no screens, and of two entries of a file at one path the first is the route. A file's routes are named as if the file were mounted at `/` and renamed after extraction under the path that lazy-loads the file (#2133): a `loadChildren` import, followed through barrels (an Nx library's `src/index.ts`, up to four hops) and through the routing modules an NgModule imports, a file mounted from two places under the first mount in path order, as in colby, and each file of a cycle of mounts under its own chain up to the file that repeats. A constant path segment (`internalRoutes.account.path`, an enum member, a class's static field or the object it holds, a destructured or plain alias, a `$localize` default, a `+` of strings and constants, a template whose holes are constants) is read from its declaration, through the barrels that forward it, and a constant's nested object only where it is written in place. A navigation call (`router.navigate`, `navigateByUrl`, `createUrlTree` or `parseUrl`, on `this.router` or `this._router` too) whose destination names a route of its own app becomes a `navigates` edge with the `href` and `navMethod`: the app is the nearest directory above a routes file that holds an `angular.json` or an `nx.json`, else its conventional app root, and a file under no app's root uses the only app's routes. The destination is a command array (`['/article', slug]`: a hole for each computed element, a matrix-params object ignored, and for a call a bare first segment such as `['project', 'issue', id]` read from the root), a static string, `'/editor/' + slug`, a route constant (`internalRoutes.zen.routerLink`, or one whose arrow function builds the commands), a property of the calling class, or any of those `.concat(…)`, one segment per argument; a conditional or a template is read whole, a relative arm or one that leaves the site (`//auth.example.com/login`) drops out first, and a call with `relativeTo` reaches nothing. A redirect gives its path the route it leads to, followed through the other redirects at most four hops, and `/` that no route or redirect serves takes the route of the app's root `**` redirect; a path two routes serve, or whose redirects lead to two routes, stays unresolved, and a route or a redirect whose path holds a constant the cross-file pass could not read is in no table, though its app still counts among the apps. Its templates' `routerLink`s are the synthesis stage's Angular pass's. Astro is detected by a truthy `astro` among the root `package.json`'s `dependencies` and `devDependencies` (a dev dependency overriding) or by any `.astro` file. Each `.astro`, `.ts`, `.js` or `.mjs` file under a `src/pages/` directory, but for one with a segment starting with `_` below it and a `*.config.*` file, is a route `route:<file>:<path>:1` named by its path (`index` its directory's, `[slug]` as `:slug`, `[...rest]` as `*rest`): a page `calls` its own file's component (#2267), never a same-named one, and an endpoint references each HTTP method it exports (`export const GET`, `export async function POST`). Astro resolves the `Astro` global and its members (`Astro.redirect`, `Astro.cookies.has`), which it claims ahead of the name prefilter, and an `astro:*` module import (`astro:content`, `astro:assets`, …) to their own source node, and, in a `.astro` file only (#2245), a PascalCase name it references or calls to the one component of that name in the file's directory or a directory below it, directories compared whole, else to the one component of that name in the project; two candidates resolve nothing. Express is detected by `express`, `fastify`, `koa`, `hapi` or `@hapi/hapi`, or by a file whose path holds `routes`, `controllers` or `middleware` and whose text holds `express`, `app.get` or `router.get`, and reads the routes of each `.js`, `.mjs`, `.cjs` and `.ts` file (#1957): an `app.get('/path', …)`-style call on `app` or `router` (a `use` only with a `/` path), and each method of a `router.route('/path').get(…).put(…)` chain, is a route `route:<file>:<line>:<METHOD>:<path>` named `METHOD /path`. The handler alone, the last non-empty argument (a trailing options object dropped, an array read as its last element), decides what the route references: an inline arrow, or a `function` that opens the argument, wrapped in calls or not (`asyncHandler(function …)`), lends the route the calls its body makes, each once, a member call keeping its receiver (`userService.lookup`, `c.text`; #2200, #2261), with keywords, a nested declaration's name, an expression's members and upstream's framework-noise names (`json`, `status`, `find`, …) skipped and each reply (`res.status(404).json(…)`) a call at its own line and column; any other handler is a reference to its last name. A string, template or regex literal never ends an argument (a regex told from a division by upstream's `regexLiteralEndAt` rules, its windows counted in UTF-16 code units), and neither does a comma in a type-argument list (`asyncHandler<Req, Res>(`). After extraction each mount `X.use('/prefix', …, target)` whose last argument names a project file (an inline `require('./x')`, an imported name, or one the file binds to `require('./x')`, with `.default`, `.router` or `.routes` after it or not) composes its prefix down the mount tree, and the mounted file's own Express routes are renamed `METHOD /prefix/path`, keeping their ids: a file mounted at two prefixes keeps its names, another framework's route in a mounted file keeps its name, and a route that no mount renames any more gets its file's name back, in an index and in every sync. Express resolves three name patterns, each through the one candidate of the reference's own file (#2243): a middleware name (`auth`, `cors`, `logger`, `validate…`, `…Middleware`, …) to the file's function, method, variable, constant or class of that name, never an import (#2244); `xController.m` to the method or function `m` whose path names the controller; and `xService.m` (or `Helper`, `Util`, `Utils`) to the one whose path names the service. Its answers are below `0.9`, and a pattern with two candidates answers nothing, leaving the reference to import and name resolution. NestJS takes a provider by its naming convention (`*Service`, `*Controller`, …) only from the reference's own file or the convention file beside it (#2246), and names each route by the path a request takes to it: its module's `RouterModule` prefix and its app's global prefix and URI version (#2117), where a test's `NestFactory.create` (an e2e spec) configures only its own feature's app and never one with an entry point of its own. The routes are renamed in place after extraction, keeping their ids, and a route nothing renames any more gets the name its file gives it back. This finalization runs after framework extraction and before resolution, in an index and in every sync. Django is detected by `django` (in any case) in the root `requirements.txt`, `setup.py` or `pyproject.toml`, or by a root `manage.py`; Flask by the word `flask` in a root `requirements.txt`, `pyproject.toml`, `Pipfile` or `setup.py`, or by an entry script (`app.py`, `application.py`, `main.py`, `wsgi.py` or `__init__.py`, at the root or below; the first 50 in path order) that imports `flask` and calls `Flask(`; FastAPI by the word `fastapi` in a root `requirements.txt` or `pyproject.toml`, by `FastAPI(` in a root `app.py`, `main.py` or `api.py`, or by either below the root (`950686de`): a `requirements.txt`, `requirements-dev.txt` or `pyproject.toml` at any depth, or such a script at most four path segments deep, at most 40 of them read in path order. The root files are read whether or not they are indexed. Each reads its routes from `.py` files, comments and docstrings blanked, columns and the 4,000-unit argument window counted in UTF-16 code units. Django: a `path`, `re_path` or `url` call is a route named by its URL that references the handler's last name, a trailing `.as_view(…)` or other method call dropped (`views.handler.decorated()` references `handler`), or, for `include('app.urls')`, imports that module, which import resolution maps to its `urls.py`; a DRF `router.register(r'prefix', XViewSet)` of a `…View` or `…ViewSet` is a `VIEWSET /prefix` route referencing it. Flask: an `@x.route('/path', methods=…)` decorator is `METHOD /path` with the first method it lists (`GET` without one) and references the next `def`, past other decorators; a Flask-RESTful `add_resource` (or a variant such as `add_org_resource`) makes one `ANY /path` route per path, referencing the resource class; and an `add_url_rule('/path', …)` call, or a call handing a list of paths and a `view_func=` over (a project's wrapper, #2154), makes one route per `/` path and listed method, each once, `ANY` for a class-based view and `GET` for a function when `methods=` lists nothing, referencing the target's last name. FastAPI: an `@x.get('/path')`-style decorator is `METHOD /path` (`/` for an empty path), referencing the next `def`. After extraction each FastAPI router's prefix composes down its mount tree (`bc45e907`): its own `APIRouter(prefix=…)` and each literal `X.include_router(router, prefix=…)` whose router is the file's own or, through a relative import, a module's (`items.router`) or an alias import's (an absolute import's module is not followed yet), and FastAPI's own routes are renamed `METHOD /prefix/path`, keeping their ids: a computed prefix leaves its mount out, a router mounted at two paths keeps its names, another framework's route keeps its name, and a route that nothing renames any more gets its file's name back, in an index and in every sync. Django resolves a model (`…Model`, or one capitalized word), a view (`…View` or `…ViewSet`, a class or a function) and a form (`…Form`), each preferring a file whose path holds `models`, `views` or `forms`, and claims an `…urls` module name past the name prefilter for import resolution; Flask a blueprint variable (`…_bp`, `…_blueprint`); FastAPI a router variable (`router`, `…_router`, preferring a path that holds `/routers/`, `/api/`, `/routes/` or `/endpoints/`) and, at `0.75`, a dependency function (`get_…`, `Depends…`, preferring `/dependencies/`, `/deps/` or `/core/`), the others at `0.8`, none of them for a name the reference's file imports, which import resolution answers. Their name heuristics share one pick (#2225): of the declarations of the name and the resolver's kinds that the reference can see (none inside a function body, a type nested in another file's type only from its own file, one another file may name under its language's rules, no test suite from code that is no test, and for an `extends` never the reference's own type), the one in the reference's file, else in its directory, else in a preferred folder, else in the project; a tier with two or more answers nothing and stops the search, and a pick in another code family than the reference answers nothing. Rails is detected by a root `Gemfile` naming the `rails` or `railties` gem, read whether or not it is indexed, by a root `config/application.rb`, `app/controllers/application_controller.rb` or `config/routes.rb`, or by an indexed `config/routes.rb` at any depth (an engine's), and reads each `.rb` file on its comment-stripped text (`=begin`…`=end` blocks and `#` comments blanked, strings kept). A routes file, one whose text calls `routes.draw` or that sits in a `config/routes/` directory, is read with its blocks (#2155): `namespace` prefixes the paths and controllers of the routes inside it and `scope` their paths (a leading string or `path:`) or controllers (`module:`), a `resources … do` block nests its children under the parent's `:<singular>_id`, `member` and `collection` blocks add actions to the member and collection paths, a statement whose `[` or `(` stays open takes the following lines, and `root`, a verb route (`to:` or `=>`, or bare inside a resource) and `match` (method `ANY`) are routes `route:<file>:<line>:<METHOD>:<path>:<target>` named `METHOD /path`, qualified `<file>::route:<target>` and recorded once per id. Any other `.rb` file contributes its explicit `get 'path', to: 'c#a'` routes (`route:<file>:<line>:<METHOD>:<path>`, qualified `<file>::route:<path>`) and its `resources :x` lines (seven REST routes, six for `resource`; `route:<file>:<line>:<VERB>:<controller>#<action>`, qualified `<file>::route:<controller>#<action>`). Both read `only:` and `except:` in each form Rails accepts (#2269: an array, `%i[]` or `%w()`, a symbol, a string, `:only =>`), and every route references its `controller#action` at its line, column 0. Rails resolves `controller#action` at `0.85` to the action, a Ruby method or function, in `app/controllers/<controller>_controller.rb`, else to the one in the files of the Ruby classes named for the controller's last segment (`ZonesController` for `admin/zones`), of those whose path ends with `/<controller>_controller.rb` when the controller has a module and some do; two answer nothing. A CamelCase name resolves at `0.8` to the model class in `app/models/<snake>.rb`, then `app/models/concerns/<snake>.rb`, else to the one Ruby class of its name in a path holding `app/models/`; a `…Controller` at `0.85` to the class in `app/controllers/<snake>.rb`, `app/controllers/api/<snake>.rb` or `app/controllers/api/v1/<snake>.rb`, else to the one Ruby class of its name in a path holding `controllers/`; a `…Helper` at `0.8` to the module in `app/helpers/<snake>.rb`, and a `…Service` or `…Job` to the class in `app/services/`, `app/jobs/` or `app/workers/`. Spring is detected by `spring-boot` or `springframework` in a root `pom.xml`, `build.gradle` or `build.gradle.kts`, or by an indexed `.java` file holding `@SpringBootApplication`, `@RestController`, `@Service` or `@Repository` (read 256 at a time in path order, the first batch holding one ending the scan); Play by `playframework`, `"play"`, `sbt-plugin`, `PlayScala` or `PlayJava` (ASCII letters in any case) in a root `build.sbt`, by a root `conf/routes` or `conf/application.conf`, or by any indexed Play routes file (#2156): `conf/routes`, a path ending in `/conf/routes` or one ending in `.routes`, matched case-sensitively, which is indexed as a YAML file whether or not Play is detected. The root files are read whether or not they are indexed. Spring reads its config files and the `.java` and `.kt` files, comments blanked, columns and the 600-unit method window counted in UTF-16 code units. A `@GetMapping`-style annotation (`Get`, `Post`, `Put`, `Patch`, `Delete`) or a method's `@RequestMapping` (the HTTP method its `method =` names, else `ANY`) is a route `route:<file>:<line>:<METHOD>:<path>` named `METHOD /path`, one per path of the file's first class-level `@RequestMapping` (an empty prefix without one) joined with each path it lists (`value`, `path` or the unnamed argument, each a string or a `static final String` constant of the same file; #1461, #1811), that references the first method declared (`fun name(`, or `public … name(` and the like) in the 600 units after it. A config file (`application` or `bootstrap`, with a `-profile` suffix or not, `.yml`, `.yaml` or `.properties`) holds a `constant` per leaf key, `spring-config:<file>:<line>:<key>`, qualified by its dotted key, and never its value (#722). An `@Value("${key}")` or `@ConfigurationProperties("prefix")` is a binding constant (`spring-value:…`, `spring-cp:…`) whose reference only Spring resolves: to the key spelt alike once lower-cased with `-` and `_` dropped (relaxed binding), one at `0.9` and of several the base file's (`application.yml`, `bootstrap.properties` and the like, without a profile), else the shortest file name's, at `0.75`, and for a prefix to the shortest key under it at `0.85`, of keys alike in rank the one whose file shares the most directories with the binding's; a key no config file holds, or one without a dot (#1180's gate), leaves the binding unresolved. A Java or Kotlin name other than an `extends` or `implements` is, by Spring's conventions (#1827), the declaration of that name the shared name pick above finds: a class or interface for `…Service` and `…Repository` and a class for `…Controller`, at `0.85`, preferring a `/service/`, `/repository/` or `/controller/` folder (or its plural), a class for one capitalized word at `0.7` (`/entity/`, `/model/`, `/domain/`), and a class for `…Component` or `…Config` at `0.8` (`/component/`, `/config/`); a rule whose pick answers nothing ends the conventions. Play reads each line `METHOD /path pkg.Controller.action(…)` of a routes file (`GET` to `OPTIONS`; a comment or a `->` include is none) as a Scala route `route:<file>:<line>:<METHOD>:<path>` named `METHOD /path` that references `Controller.action`, and resolves that name at `0.9` to the first method or function `action` in the file of a class `Controller`, of those classes the one whose file shares the most directories with the reference's; two at that distance, or a pick in another code family than the reference, answer nothing. Only a routes file's references are Play's, and they take no other strategy's answer: a line Play answers nothing for stays unresolved, and a `Controller.action` that Scala or Java code writes is import and name resolution's. Laravel is detected by a root `artisan` or `app/Http/Kernel.php`, read whether or not they are indexed, and reads each `.php` file holding `Route::` on its comment-stripped text (#2099): a `Route::get` call (to `options`, and `any`) is a PHP route `route:<file>:<line>:<METHOD>:<path>` named `METHOD /path`, and a `Route::resource` or `apiResource` call one named `resource:path`, each path under the prefixes of the groups around it (`Route::prefix('admin')->…->group(…)`, `Route::group(['prefix' => …], …)`; a computed prefix is the segment `{prefix}`) and qualified `<file>::route:/path`. A verb route references its handler as `Controller@action` (`[C::class, 'm']` drops C's namespace; a string `'Ns\C@m'` keeps it below `App\Http\Controllers\`, #2271), and a resource route imports its controller, its options array skipped. Each route is then renamed, keeping its id, by the prefix its file is served under: a group whose last argument is no closure mounts the file that argument names under its prefixes, a `require`, `include` or `loadRoutesFrom` under the prefixes of the groups around it, and Laravel 11's `withRouting` its `web:` file at the root and its `api:` file under `apiPrefix:` (`api` by default), a mount naming an existing `.php` file inside the project by `base_path('x')`, `__DIR__.'x'`, `dirname(__DIR__).'x'` or `'x.php'`, and read from each `routes/` file and each other `.php` file naming `routes/` or `withRouting(`; `routes/api.php` is served under `/api` when nothing mounts it and no `withRouting(using:)` loads routes by code, prefixes compose down the include tree (eight rounds at most), a file reached at two prefixes keeps its in-file paths, and every name is recomputed from the qualified name, so a mount that goes away is undone, in an index and in every sync. Laravel resolves `Controller@action` at `0.9` to the method in `app/Http/Controllers/<path>.php`, else to the one method of that name in the files of the PHP classes so named in a path holding `Controllers`, those whose file ends with a written namespace path first, and a resource route's controller at `0.9` to the one such class whose file ends with the written path, else to the only one of its name; two candidates answer nothing. Its `Model::method`, facade and helper rules, ported from upstream, answer no reference an extractor writes. Drupal is detected by a root `composer.json`, read whether or not it is indexed, whose `name` starts with `drupal/`, whose `type` starts with `drupal-` or whose `require` or `require-dev` names a `drupal/` package, or by an indexed `*.info.yml` beside a `*.routing.yml`, `.module`, `.install` or `.theme` file (#271). Each route of a `*.routing.yml`, a name line a `path:` follows, is a YAML route `route:<file>:<line>:<path>` named by its path (`/hello [GET,POST]` with a `methods:` list) and qualified `<file>::<route name>`, referencing its `_controller`, `_form`, `_entity_form`, `_entity_list` and `_entity_view` handlers; each procedural hook implementation in a `.module`, `.install`, `.theme`, `.inc` or `.php` file references `hook_X` from the function's node, by an `Implements hook_X()` docblock or, failing one, by its module's name prefix (`mymodule_form_alter` is `hook_form_alter`). Drupal resolves a routing file's `\Drupal\…\Class::method` (or a service's `name:method`) at `0.9` to the method in the file of the one PHP class so named, or of several the only one whose file holds it, and at `0.7` to the class when its file has none; a bare namespaced class at `0.85` to the one PHP class of its last segment; and `hook_X` at `0.75` to the one PHP function of a hook file whose name ends with `_X`, which a definition `function hook_X` (in an `*.api.php`) outranks at name matching's exact `0.9`. Go is detected by a root `go.mod` that reads and is not empty (one holding only spaces counts, as upstream's truthy string does), read whether or not it is indexed, or by an indexed `.go` file. It reads each `.go` file on its comment-stripped text (block and line comments blanked; interpreted, raw and rune literals kept; columns counted in UTF-16 code units): a call `x.GET("/path", handler)` on any identifier, with Gin's and Echo's `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` and `HEAD`, Chi's and Fiber's `Get`, `Post`, `Put`, `Patch` and `Delete`, or `net/http`'s `Handle` and `HandleFunc`, whose first argument is a string starting with `/`, is a route named `METHOD /path` (`ANY` for `Handle` and `HandleFunc`), `route:<file>:<line>:<METHOD>:<path>` qualified `<file>::route:<path>`, at the line the call starts (columns 0 to the call's length, as upstream), that references the last identifier of its handler expression at that line, column 0 (`h.Follow` is `Follow`; a function literal, read up to the call's first `)`, is its last parameter's type, `Context` for `func(c *gin.Context) {…}`, as upstream). On `Handle` and `HandleFunc` a Go 1.22 pattern, `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, `HEAD`, `CONNECT` or `TRACE` and white space before the path (`"GET /users/{id}"`), names the route's method instead (`e1f339f`, #1308); a call whose first argument is neither is no route (`cache.Put("key", v)`, #1259), and a group's prefix is not applied. Go resolves a Go name written bare (#2408), never an embedded type, which name matching and the import resolver link (#2397), by its conventions, in upstream's order, each through the shared name pick among the declarations of the reference's own package, its own file's first: a function for `…Handler` or `Handle…` at `0.8`, a struct or interface for `…Service`, `…Repository` or `…Store` at `0.8`, a function for `…Middleware`, `Auth…` or `Log…` at `0.75`, and a struct, interface or type alias for a name of two or more ASCII letters that starts with a capital at `0.7`; a rule with no candidate hands over to the next, and one whose pick answers nothing ends them. GoFrame is detected by `github.com/gogf/gf` in the root `go.mod` and reads each Go file's request types (#747): a type whose first field is a `g.Meta` with a `path:` tag is a route named `METHOD /path` (`ANY` when the tag names no method), its request type qualified by the file's package kept for the synthesis stage, which joins the route to the method serving it; it resolves no reference, and an addon's routes under `addons/` are read only where a project re-includes that directory, which the default skips for Godot. Rust (the `rust` resolver, upstream `rust.ts`: axum's and actix's routes) is detected by a root `Cargo.toml`, read whether or not it is indexed. It reads each `.rs` file holding `.route`, `#[` or `web::resource` on its comment-stripped text (nested `/* */` and `//` comments blanked byte for byte, strings kept; an attribute's end column and a resource chain's window counted in UTF-16 code units) for three kinds of route, each named `METHOD /path`, `route:<file>:<line>:<METHOD>:<path>` qualified `<file>::route:<path>`: an attribute (`#[get("/users")]`, actix's and rocket's) on its line, referencing the next `fn` declared after it at that line, column 0; an axum `.route("/users", get(list_users).post(create_user))`, a route on the `.route` line for each method router at the call's top level (a `get(` inside a closure handler is none, #2359); and actix's builder API, each `web::get().to(handler)` of a `web::resource("/path")` chain on the line of its `web::get()`, else a chain's leading `.to(handler)` as `ANY` on the resource's line (the chain reaching 500 units, the next resource, or the `)` that closes the call it is an argument of), and an App-level `.route("/path", web::get().to(handler))` on its line. An axum or builder route references its handler expression's last `::` segment where that name is written, on its line and at its byte column (#2359), which the Rust scope rule reads. It resolves a Rust name by upstream's conventions, in order, the first three through the shared name pick under the Rust scope rule, so a pick is an item the reference can name and never one inside a function body (#2214, #2224): a function for `…_handler` or `handle_…` (`/handlers/`, `/handler/`, `/api/`, `/routes/`, `/controllers/`) and a struct or trait for `…Service` or `…Repository` (`/services/`, `/service/`, `/repository/`, `/domain/`) at `0.8`, and a struct for a letters-only capitalized name at `0.7` (`/models/`, `/model/`, `/entities/`, `/entity/`, `/domain/`, `/types/`); a rule with no candidate hands over to the next, and one whose pick answers nothing ends them, the module rule's too. A name of lowercase letters and underscores then names a module: the file node of the root's `src/<name>.rs` or `src/<name>/mod.rs` at `0.6`, else of the `src/lib.rs` or `src/main.rs` of the Cargo workspace crate `<name>` at `0.95` (#151), the first the index holds. The workspace's crates come from the root manifest's `[workspace] members`, read by lines and quotes as upstream reads them (a glob member walks the project's directories, sorted by name, at most six levels below its static prefix, skipping `target`, `node_modules`, `.git`, `dist`, `build` and every directory whose name starts with `.`), each named by its manifest's `[package] name` and by that name with `-` read as `_`; a member outside the project root is neither read nor listed, and a name two members give names neither. ASP.NET is detected by an indexed `.csproj` naming `Microsoft.AspNetCore`, `Microsoft.NET.Sdk.Web` or `System.Web.Mvc` (the index holds no project file, here or in upstream, unless a configuration adds one), by a root `Program.cs` holding `WebApplication`, `CreateHostBuilder` or `UseStartup`, or a root `Startup.cs`, both read whether or not they are indexed, or by an indexed controller, entry point, endpoint or extension file (`…Controller.cs`, `Program.cs`, `Startup.cs`, `…Endpoint.cs`, `…Endpoints.cs`, `…Extensions.cs`, or a file directly in an `Endpoints/` folder) whose source holds an `[ApiController]`, `[Route` or `[HttpGet`-style attribute or one of `ControllerBase`, `: Controller`, `MapControllers`, `WebApplication`, `Microsoft.AspNetCore`, `IEndpointGroup`, `EndpointGroupBase` and `RouteGroupBuilder` (read 256 at a time in path order, the first batch holding one ending the scan). It reads each `.cs` file holding `Http`, `Route`, `AcceptVerbs`, `.Map` or `Configure` on its comment-stripped text (stripped as Java is; columns and windows counted in UTF-16 code units) for four kinds of C# route, each named `METHOD /path` and referencing its handler at its line, column 0: an action's attribute routes, read as ASP.NET Core builds them (#3389) in one pass over the text with its preprocessor lines blanked and its string and char literals skipped, from a public method's (neither static, abstract nor generic) `[HttpGet]` … `[HttpOptions]`, `[AcceptVerbs]` and `[Route]` attributes (in one list or several, its head starting within 600 units of the last) under each of its class's own `[Route]` templates, else its nearest base's in the file (a nested class is a class of its own): a verb attribute with a template is a route of its own, those without one take the class's template, and an action's `[Route]` takes their verbs or serves every verb (`ANY`); a template starting with `/` or `~/` stands alone; `[controller]` (the class's own `[ControllerName]`, else its name without a `Controller` suffix in any case), `[action]` (`[ActionName]`, or the method's name without `Async`) and `[area]` are replaced; a `[NonAction]` method, a template that is no string literal, or a `[ControllerName]` that is none, or an abstract or generic class (ASP.NET Core makes no controller of it), under a template reading `[controller]` (or one a base's template in another file joins) gives none; `route:<file>:<line>:<METHOD>:<path>` (the attribute's line, its list's length the end column) qualified `<file>::route:<path>`, or `<file>::aspnet-base:<base>:<controller>:<action>:<METHOD>:<the action template as JSON>` for a class whose template would come from a base in another file (a controller name, action or verb holding a `:` or a line terminator gives no such route); a minimal API (`app.MapGet("api/todos", GetTodos)`, its path from the root, #2158) that references its handler expression's last identifier, a lambda none; an endpoint group's handler-first call (`group.MapPost(CreateTodoItem)`, `group.MapPut(UpdateTodoItem, "{id}")`, `bc45e907`), its group the last class declared before it, served under the file's first `RoutePrefix` literal or `/<group>` and qualified `<file>::group:<group>:<METHOD>:<sub-path>`; and a FastEndpoints endpoint's verb calls (#2158), from its class's `void Configure() {` on, within 3000 units and up to the first one past that method's closing brace, one route per string literal (`{nameof(X)}` read as `X`) or, for a lone `X.Y` constant, one named `METHOD X.Y` and qualified `<file>::fastendpoint:<METHOD>:const:X.Y`, each referencing the first `HandleAsync` or `ExecuteAsync` from the class on. Each pass then renames, keeping the id, a constant route by the one value the C# classes and structs named `X` give their `const`, `static readonly` or `static` string field `Y`, the group routes of a file with no `RoutePrefix` literal under the app's head, `/api/` in `MapGroup($"/api/{groupName}")`, which the first of the `.cs` files holding `MapGroup` (400 at most, in path order) that writes one gives, and an `aspnet-base` route by the first template of the nearest base class that declares one, followed from file to file for five files at most, each step's name naming exactly one C# class (with no template, the name its own file gives it, without the area); every name is recomputed from the qualified name, so a constant, head or base template that goes away is undone, in an index and in every sync. ASP.NET resolves a C# or Razor name (a page's `@model IndexModel`, #2415) by its conventions, in upstream's order, each through the shared name pick: a class for `…Controller` (`/Controllers/`), a class or interface for `…Service` or `I…` (`/Services/`, `/Service/`, `/Application/`) and for `…Repository` (`/Repositories/`, `/Repository/`, `/Data/`, `/Infrastructure/`), at `0.85`, a class for a letters-only name at `0.7` (`/Models/`, `/Model/`, `/Entities/`, `/Entity/`, `/Domain/`), and a class for `…ViewModel` or `…Dto` at `0.8` (`/ViewModels/`, `/ViewModel/`, `/DTOs/`, `/Dto/`); a rule with no candidate hands over to the next, and one whose pick answers nothing ends them. SwiftUI is detected by an indexed `.swift` file holding `import SwiftUI` or an indexed path ending in `.xcodeproj` or `.xcworkspace` (Xcode's are directories, so the second holds only where a configuration indexes a file so named, in upstream too), UIKit by an indexed `.swift` file holding `import UIKit`, `UIViewController` or `UIView` (a comment's and `UIViewRepresentable`'s count), and Vapor by a root `Package.swift` holding `vapor`, read whether or not it is indexed, or an indexed `.swift` file holding `import Vapor`; each reads the `.swift` files 256 at a time in path order, the first batch holding one ending the scan. The three resolve only Swift names (#2242: an Objective-C reference takes no Swift convention), each by its conventions in upstream's order through the shared name pick: SwiftUI a struct for a capitalized `…View` (`/Views/`, `/View/`, `/Screens/`, `/Components/`, `/UI/`) and a class for `…ViewModel`, `…Store` or `…Manager` (`/ViewModels/`, `/ViewModel/`, `/Stores/`, `/Managers/`, `/Services/`), at `0.85`, then a struct or class for a capitalized letters-only name at `0.7` (`/Models/`, `/Model/`, `/Entities/`, `/Domain/`); UIKit a class for `…ViewController` (`/ViewControllers/`, `/ViewController/`, `/Controllers/`, `/Screens/`) at `0.85`, for `…View` (`/Views/`, `/View/`, `/UI/`, `/Components/`) at `0.8` and for `…Cell` (`/Cells/`, `/Cell/`, `/Views/`, `/TableViewCells/`, `/CollectionViewCells/`) at `0.85`, then a protocol for `…Delegate` or `…DataSource` at `0.8` in any folder (a Swift `protocol` is an interface node, so only an Objective-C `@protocol` is one); Vapor a class or struct for `…Controller` (`/Controllers/`, `/Controller/`, `/Routes/`) at `0.85`, a class for a capitalized letters-only name at `0.75` (`/Models/`, `/Model/`, `/Entities/`, `/Database/`) and a class or struct for `…Middleware` at `0.8` (`/Middleware/`, `/Middlewares/`); a rule with no candidate hands over to the next, and one whose pick answers nothing ends them. Vapor reads each `.swift` file holding `use:`, `.get`, `.post`, `.put`, `.patch`, `.delete`, `.head`, `.options`, `.webSocket` or `.on` on its comment-stripped text (stripped as Java is; columns counted in UTF-16 code units) for three kinds of Swift route, each named `METHOD /path` (`/` when the path is empty), `route:<file>:<line>:<METHOD>:<path>` qualified `<file>::route:<path>`, from column 0 to the end of its match, its path the receiver's group prefix (`let todos = routes.grouped("todos")`, `routes.group("todos") { todos in`, under the group it is made from) and its arguments' string literals: `builder.get([segments,] use: handler)` (#1547's linear pattern) and `builder.on(.POST, "x", body: …, use: handler)` (only an argument that is a string literal alone is a segment), each referencing its handler at its line, column 0, by the type the route names (`use: API.PackageController.get` as `API.PackageController@get`; `self.index`, `Self.index` and a bare `index` as `@index`; `todos.index` as `TodoController@index` where the file writes `let todos = TodoController(` or `var todos: TodoController = …(`), and a trailing closure's route (#2157: `app.get("hello") { req in … }`, `app.webSocket("chat") {` named `WS`, `routes.on(.GET, "x") {`) written as a statement of its own, with no `use:`, no `client` receiver and no `"http:` or `"https:` first argument, whose closure, paired past string literals, lends the route its calls (#2273), each `name(` or `receiver.name(` once at the route's line, column 0, but a keyword (`if`, `guard`, `switch`, `return`, …) and a bare call right after a `)`, `.` or `]`, even a line before, as upstream reads them. A handler resolves at `0.9` to a Swift method or function of its method's name on the type it names (#2106), and to nothing else when none is found: for `@m`, of the innermost class, struct, enum or protocol holding the route, its own method in the route's file, else the method of another extension of it, or, for a route outside any type, the function of that name in the route's file, else the project's one function of it; for `A.B@m`, the method whose type is `A::B`, else the one whose type ends in `::A::B`, else (an `extension A.B` names its methods `B::m`) the one in a type whose first three lines write `extension A.B`. Candidates on two types give none, and of one type's overloads only the sole one whose first lines declare a `Request` parameter is taken (Rust's own; upstream takes the earliest). Godot also extracts project/scene/resource relationships; Tauri bridges
 literal JS-family `invoke` calls to uniquely registered Rust commands. Ambiguous
 or dynamic targets remain unresolved rather than falling through to a global
 same-name guess.
@@ -478,7 +628,11 @@ standard-library types included, at the interface's parameter and result
 counts (`go-implements`). It runs its passes, at once on several threads
 when it can (the end of this section says when), merges their edges in
 upstream's registry order (the first pass to pair a source and a target keeps
-the pair), and replaces the synthesized edges in one transaction, an edge whose identity a base edge holds being ignored while its
+the pair; an edge from a node of code that is no test into a node a manual
+mock declares is dropped, whichever pass drew it, as the Vue template pass
+and the emitter's handler lookup leave a mock out for such code), and
+replaces the synthesized edges in one transaction, an edge whose identity a
+base edge holds being ignored while its
 pair stays taken. It writes only the difference: an edge it makes again
 unchanged keeps its row and id, the stored ones it no longer makes, or makes
 differently, go, and the new ones come, so the rows are the ones deleting
@@ -504,7 +658,9 @@ reaching the `@Entry` struct of its page under `src/main/ets/`, the caller's
 module's when several modules have the page (`arkui-route`), the components a function's JSX tags render
 (`jsx-render`), a C++ virtual override (`cpp-override`), a call through
 an interface or a base type reaching the same-named methods of the types that
-implement or extend it, a Go interface's unexported method only those of its
+implement or extend it (TypeScript, TSX, JavaScript and JSX classes alike,
+across their files, a static method only a static one and an instance
+method only an instance one), a Go interface's unexported method only those of its
 package, and the method a Go struct's embedding promotes into it
 (`interface-impl`, with `promotedInto`), a Kotlin Multiplatform
 declaration's `actual`s (`kotlin-expect-actual`), a generated gRPC server
@@ -939,7 +1095,11 @@ uses Unix local sockets or Windows named pipes. Project lock/state files stay un
 selected index root; long Unix socket paths may use a deterministic temporary
 socket location recorded in the rendezvous metadata.
 
-The watcher maintains per-directory watches outside ignored trees, debounces
+The watcher maintains per-directory watches outside ignored trees (the scan's
+own reading, a linked worktree nested in the project among them, read from
+its `.git` file when the watch policy is asked; such a worktree's folder is
+watched itself for that file, whose coming or going moves the folder's files
+in or out of scope), debounces
 bursts, reloads project control files, and reconciles additions, modifications,
 deletions, and scope changes through `codegraph-watch`. Only an event that
 queues a change the index keeps restarts the debounce: one it keeps nothing of
@@ -958,9 +1118,15 @@ whole is walked and its files join the batch; one holding more than 500
 escalates like a dropped event. On Linux and macOS an idle watcher that knows a
 symlink reads each link again once a minute, as the scan reads it: each link
 the scan met, followed or not, and each in a watched directory, but none the
-scan prunes by its name alone. The scan meets a JVM package `build` link,
-which it prunes only while the link leads to no directory, so the recheck reads
-it. A change to a directory above a link target outside the project sends no
+scan prunes by its name alone. The scan meets a link it prunes for what the
+link leads to (a JVM package `build` or a `build` below `src/` that leads to no
+directory, a directory a default glob names, a linked worktree), so the recheck
+reads it, as far as the scan does: what it leads to, a file or a directory, and
+how the scan prunes it, not where it leads. So a link whose target gains or
+loses a linked worktree's `.git` reads differently, while one whose target is
+made again, or that is made to lead to another target the scan prunes alike,
+reads the same, and the watcher does not read the links from the scan again. A
+change to a directory above a link target outside the project sends no
 event: a link that stopped or started resolving that way
 makes the watcher read the links from the scan again, and when they differ it
 watches them again and runs one full reconcile, without RECOVERING; when they
@@ -968,9 +1134,12 @@ do not, a followed file link that now leads to another file runs one full
 reconcile too, also when a link event reads the links again before the recheck
 does; no watch changes. A link read only after the scan is compared with what
 the scan read of it, and the next recheck is due at once when they differ: a
-followed link by its kind and target, a link the scan did not follow by its
-kind, once it resolves. So a link the scan did not follow, made to lead to
-another target of the same kind in between, waits for the next full sync. A
+followed link by its kind and target and the scan's prune keeping it, a link
+the scan did not follow by its kind, once it resolves, and one the scan left as
+a linked worktree by the prune still leaving it as one. So a link the scan did
+not follow, made to lead to another target of the same kind in between, waits
+for the next full sync; one whose target gains a linked worktree's `.git` in
+between stays unfollowed, as the scan would leave it. A
 watched directory that is removed or moved away, or whose permissions or owner
 change, escalates to the full reconcile as well, without RECOVERING, because the
 tracked files under it may send no events
@@ -1001,13 +1170,23 @@ since resolution there reads declaration text no node records (a C function's
 `static`); an Erlang function that came, went or changed touches its name with
 its arity as well (`do_get/3`), the name a bare call is written and parked
 under, so a call waiting for the module it imports from or a header to declare
-the function is retried however many share it; a Python import statement that comes or goes counts the names it
+the function is retried however many share it; a node whose holder changes
+(the nearest function or method, and the nearest Java, Kotlin or Scala field,
+constant or variable, that its qualified name is filed under and whose lines
+hold it: a class moving from a property's initializer, a value's block or a
+function's body to an `object` or class of the same name at the same lines)
+touches its name, though nothing else of it changed, since a holder keeps a
+node from a reference elsewhere; a Java type whose owner, the node of its
+owner's qualified name whose span holds it, turns between a type and another
+node at the same lines (a class moving between an enum constant's body and a
+nested type of the constant's name) touches its name, since a bare name
+elsewhere does not reach a type nested in a type; a Python import statement that comes or goes counts the names it
 can re-export as changed (what it binds, and for a star import every name the
 module offers, as deep as the re-export walk looks), since an importer's name
 then moves with no node of it changing; and a changed Python file refreshes the
 method values that read through a module global it declares or can write, in
-that module and its importers, since the global's type is read from statements
-no node records; a changed `conftest.py`, or a module one pulls in, refreshes
+that module and its importers, and the calls through such a global in its own
+module, since the global's type is read from statements no node records; a changed `conftest.py`, or a module one pulls in, refreshes
 the functions under its reach that take a parameter named like one of its
 fixtures, since a fixture's return type types that parameter; a
 JavaScript-family file whose module surface moved (its re-exports, export
@@ -1027,10 +1206,119 @@ went or names another type by its recorded declaration, a class-like type or
 enum that came or went under an alias's name, a class whose bases changed),
 compared with one snapshot of the store taken before the sync first changed a
 C or C++ file, sends every unchanged C or C++ file whose text mentions a
-touched name down the same lane, the names closed over the aliases whose
+touched name (one of its words, a word read as the resolver's Unicode `\w`
+reads one; an ASCII run inside a word outside ASCII, as the resolver's ASCII
+readers read a name, past the digits it starts with right after a character
+outside ASCII; or a word that starts outside ASCII, or with a digit right after
+a character outside ASCII, read from its first ASCII letter or `_` on, as the
+declarator pattern's `[A-Za-z_][\w:]*`, which has no left boundary, reads a
+type: `Größe` of `ÖGröße`) down the same lane, the names closed over the aliases whose
 declarations mention them and over the classes deriving from a class whose
 bases changed, since an alias lookup reads those declarations by name across
-the project; a C or C++ file whose namespace row moved (a namespace alias or a
+the project; a class-like type or enum that came or went under any name, with
+the classes deriving from it and the aliases whose declarations may name it
+or whose constructions may pick it as the only class of the type they write
+(the alias's type read by the resolver's own alias reading),
+re-resolves, in each unchanged C or C++ file whose text or whose same-stem
+header's text mentions one, only the references whose lookup may now find it,
+or no longer find it, at their sites: a base naming it, looked up from the
+class's scope; a construction of it, by the constructor's owner choice; a
+qualified reference through it, by its qualified tail (one past it only when
+it has a member of the reference's last name); and a member call
+through a receiver that a line mentioning it declares (the line read as
+receiver inference reads it, by the resolver's own line reading, a type's
+qualifiers read both as written and as its declarator pattern reads them, with
+no white space around their `::`s (on a line outside ASCII also by ASCII runs,
+past the digits a run starts with right after a character outside ASCII, as a
+range-`for` type is read, and as any when the path starts outside ASCII,
+which the declarator pattern reads from its first ASCII name character on), a `::` that white space parts from the name
+before it read both as global (past a keyword, `static ::ns::Slice`) and through
+that name, a variable right after `auto` taking its
+initializer's type rather than one,
+with the line after it and the lines a template argument list left open since
+the last statement end runs on to, a declaration whose type a line above opens
+read also as the text receiver inference joins for it (by the resolver's own
+joining of up to six lines, read once for all the names of a line, so a
+qualifier that ends a line above counts), a line or a run of lines that a
+declaration runs on over reading as any declaration past sixteen bytes of
+written paths read back and copied for each of its bytes,
+through a typedef or using alias the file
+writes of it, and on through the range-`for` loops over `auto` elements of
+such a receiver, a loop over a name taking the readings of that name's own
+declaration as the first template argument of a container, looked up from
+the calling function and from its class, and a loop over anything else any
+class), on a line receiver inference may read for the call (the
+calling function's own lines up to the call, a class body of the caller's
+class, a line in no function, or a function's own declaration line),
+when the lookup from the calling function may reach it as the resolver's C++
+name lookup does: from a scope around the call, through a using of the file
+(read by the resolver's own using reading) or a namespace alias of a qualifier's
+first segment (the file's or the project's, for a name written with a leading
+`::` too, where a using-declaration counts only without it),
+from the global scope, or by the only-namesake fallback when no scope around
+the call holds another declaration of the name. Before any of that, each such
+file is told as a whole, from its text and the nodes the store holds for all
+of them at once (and, when its text may change it, again from its code as a
+C++ lexer reads it and from each line as receiver inference reads it, the file
+left alone only when both leave it, a name or a mark in a comment being none;
+its usings are read from the text either way, by the resolver's own using
+reading, so a using a string or a raw string holds, one on the rest of a line
+past `'"'`, one past a line comment whatever it ends in, and one spaced by
+Unicode white space count): a file is left alone when none of its or its same-stem
+headers' nodes is in the type's namespace, no text writes a path through the
+namespace to the type or ends a using or a namespace alias with the
+namespace, no text writes the type `::`-qualified alone, as a template's
+member or after a first segment an alias or a using may bring in (that
+qualifier read on the name's own line), and no
+function, class or alias outside every scope that holds an unchanged C++
+class of the name in a header writes the name alone on its lines; when its
+own text writes the name next to a member access or as a qualifier of a name
+one of the types holds, its
+stored references doing so decide by their own site test, as they do when its
+code leaves a bracket unclosed and writes the name at all, since the extractor's
+parser may join the name to a member access the text writes apart as it
+recovers. A type nested in a
+class, oddly named, declared under its qualified name in another unchanged
+file, global, or in a file that uses a namespace macro counts at every
+mention, since a receiver's declared or held type and a base are looked up
+by name and a class's bases decide whether it surely lacks a method. A
+method a C or C++
+class gains re-resolves, at their sites and however many references share
+its name's tail, the parked calls of its name through receivers the same
+reading types with the class, a class deriving from it or an alias naming
+them, and those qualified past such a class (`Foo::Make()`, `&Foo::Make`),
+the method it gained being the member they reach, since a typed call on a
+class that surely lacks a method waits unresolved; these lanes keep to a work
+budget, counting in every build each item of a loop over files, nodes, lines,
+names or targets, each byte of a text read or copied, each scope, using and
+name a class lookup reads, and each byte a closure, a reading or a kept answer
+holds as it grows (a class's declaring files once, one list shared by every
+copy of its target however many methods it gained, each copy's names, and the
+keys a file is read by, which number each list of files and each set of names
+once rather than spell them out for every method), against what they read (each file's
+bytes once, each node and reference read from the index): at most 64 units for
+each unit read, plus 2^20, past which the charge unwinds out of the lane and the
+sync re-resolves whole every unchanged C or C++ file the change may reach (the
+name lane's files, and every file whose text writes a type that came or went, a
+class that gained a method or a name joined to one, a class deriving from it by
+its base's name or an alias whose declaration writes it, closed with nothing
+told apart, with a header's same-stem sources), or, when the budget runs out while
+the site lane tells a file's references, every file of the site lane, which
+holds every file the lanes would send and more, so the answers stay a fresh
+index's while the lanes' work and what they hold stay linear in what they read
+(a sync logs the lanes' work, what they read, the limit and whether it was
+passed at debug level); a second limit rests on nothing the lanes count: while
+a lane runs, the process's own memory is read every 8,192 units of work (on
+Linux its resident pages less those shared with files, from `/proc/self/statm`;
+on macOS its physical footprint, from `proc_pid_rusage`; on Windows its private
+committed bytes, from `GetProcessMemoryInfo`), and once it has grown since the
+sync's first lane began by 32 bytes for each unit read plus 128 MiB, the lane
+stops and the sync goes the same way as past the budget; the process is shared
+with other threads (a daemon serves other projects and requests), so whether a
+sync reaches this watermark may differ between runs of one edit, but the files
+it then re-resolves whole hold every file the lanes would send, so the graph
+comes out the same either way (the debug line adds the readings, the most the
+memory grew by at one, the watermark and whether the lanes stopped at it); a C or C++ file whose namespace row moved (a namespace alias or a
 namespace macro definition that came, went or changed, with the names its body
 writes, or a changed use of an opener or closer, with the namespaces it opens,
 closed over every alias and macro whose body names a seed) sends every
@@ -1046,11 +1334,26 @@ rows (a base that becomes a namesake in another namespace, and a class gaining
 or losing its `template <…>` head while no alias's text changes, are not
 detected); a Java file whose head row moved (a class, interface or enum whose
 head names other types, by the two readers resolution uses and in file order,
-came, went or now names others; the rows are kept per file in
-`project_metadata`) sends every unchanged file declaring a Java type of a
-touched name, or an anonymous class instantiating one, down the whole-file lane,
-the names closed over every head that names one, since a bare call's scope walk
-and a type name's ancestor walk read those heads by name across the project; a
+came, went or now names others, or the file's package or imports changed, which
+decide the types each name its heads write can mean, touching every name the
+file's heads carry; the rows are kept per file in `project_metadata`), sends
+every unchanged file declaring a Java type of a touched name, or an anonymous
+class instantiating one, down the whole-file lane, the names closed over every
+head that names one, since a bare call's scope walk and a type name's ancestor
+walk read those heads by name across the project; one whose named Java types
+changed (a type came, went, took another qualified name or is now read in
+another package, which moves the types a name some head writes means while no
+row's entries do; the row records the package a file is read in where
+resolution reads another than the one its package declaration gives the
+qualified names, a text block's `package zz;` line in a file of no package or a
+package line it does not read; a type moving to another changed file read in
+the same package moves nothing) touches only the heads writing such a name
+whose meaning of it moved, compared by the types in it whose heads write a name
+(one whose head writes nothing adds no name to a walk, so renaming gson's
+`TypeToken` touches none); closed over every head naming a touched name, the
+references inside each unchanged type of a touched name and each anonymous
+class instantiating one go down the site lane, picked by line, since a site
+walks up from the types around it by line; a
 package the sync makes the project declare, or stop declaring (only Java and
 Kotlin files declare one), sends every unchanged Java file with an import from
 under it down the same lane, since an import from outside the project owns its
@@ -1085,7 +1388,18 @@ listing a reached name as a base to either reader), since a nested type is
 reached from a type deriving from its owner, and a bare member from the types
 around it and their bases, through heads read by name; and a C# type
 that keeps its node while its owner turns from a type into a namespace of the
-same name, or back, has its name touched for the name lane; the
+same name, or back, has its name touched for the name lane; a C# method that
+came, went or changed the type it is declared to return, and a method a changed
+head's closure newly reaches through its bases, retries the C# references
+parked under that name as their tail in unchanged files (`this.Ping`,
+`_maybe.Send`, `worker.Run`, `Make().Send`) at their sites, each alone,
+however many there are; a C# property, field, constant or event that went or
+moved to another type (one hides its bases' methods of its name from a method
+group), and a value member of a type the closure no longer reaches, retries
+the method groups parked under that name the same way, since no value member
+moves a call; a value member that came, went or moved has its name touched for
+the name lane, since an event has no node (a value member that only came
+hides, so it retries nothing); the
 `csharp_surface_version` marker is withdrawn and restored with the others; a
 C#, Java, Kotlin, Swift or Dart file whose member surface row moved (a class's head, type
 parameters or member-level lines changed, by a digest, or a class came or went)
@@ -1135,6 +1449,12 @@ ignored, so the watcher hands its events to the sync whether or not it is
 source or in scope, watches an ignored `config/` or `layout/` itself for one,
 and counts a marker folder removed or moved away as its marker gone; the
 `shopify_themes_version` marker is withdrawn and restored with the others; a
+`project.godot` a sync is handed, while the default `ignore_dirs` reads
+`addons` only beside one, hands the files of the `addons/` beside it, indexed
+and on disk, to the per-path pass, which keeps or drops each as a scan would,
+and the watcher meets that folder as if it had an event of its own, so a
+folder back in scope is watched and walked again; the git fast path for
+pending status declines such a file among its candidates; a
 Swift file whose head row moved (a type
 declaration came or went, became or stopped being an extension, moved to
 another qualified name, names other supertypes, writes another nested path, or
@@ -1158,13 +1478,38 @@ Objective-C files with unresolved messages written with a receiver ending in
 one down the whole-file lane however many there are, since a message to `self`
 or `super`, an untyped receiver and a typed local read a hierarchy from the
 heads' text; the `objc_heads_version` marker is withdrawn and restored with the
-others; a Go file whose head row moved (a type declaration came or went or its
-text changed) touches the methods of every type its old and new declarations
-mention and of the types those embed, before the change and after it, sending
-the unchanged Go files with unresolved calls written with a receiver ending in
-one down the whole-file lane however many there are, since a receiver's
-embeddings, an alias's target and a field chain's field type are read from the
-declarations' text; the `go_heads_version` marker is withdrawn and restored with the others;
+others; a Go file whose head row moved for a type declaration (it came or went,
+or its text or the imports its qualifiers are bound to changed) touches the
+methods of every type its old and new declarations mention and of the types
+those embed, before the change and after it, sending the unchanged Go files with
+unresolved calls written with a receiver ending in one down the whole-file lane
+however many there are, since a receiver's embeddings, an alias's target and a
+field chain's field type are read from the declarations' text; one whose row
+moved for a package-level variable or constant retries, at their sites, the
+calls written through that value in the unchanged Go files of its package, the
+only ones that read its spec, each file's references read once for all the values
+(each such file whole when the stored references do not stand in for extraction); a Go file whose methods came or went retries at
+its site every unresolved Go call of such a method's name in an unchanged file,
+however many there are, whose receiver may be read as a type reaching the method
+(its file names the type, one embedding it, or a field or package-level value
+declared with one, a layer further out for each dot of the receiver; a call on
+its way returns such a type; or the receiver shares a word with the type's name)
+or is a parameter or local named like a standard-library package, since such a
+call waits for the project's one method of the name, but never one written
+through an import of a package from outside the project, which no project
+method settles; the types that moved one method are read together, so each such
+call is tested once, and a file's waiting calls are read once for all the names a
+site decides; a Go file whose functions' first results moved (a bare one
+with the paths its file dot-imports), of those that may name no project type
+before or after (a predeclared type, a type through an outside import, an
+alias), or whose type alias moved (its head entry changed, or it became or
+stopped being an alias), which the functions returning the alias in its package
+or in a file dot-importing it read, re-resolves whole every unchanged Go file
+binding such a local from a call of one of them, a file read for its scopes only
+once one of its `:=` or `=` has a standard-library package's name among the
+names right before it and the function's name, read as the scope reader's `\w`
+words, after it on its line; these questions are put to the resolver's own readers over the
+synced store; the `go_heads_version` marker is withdrawn and restored with the others;
 a PHP file whose head row moved (a type came, went or changed kind, or its `extends` or
 trait `use`s name other types, read through its file's imports) touches the names of the
 methods of every type a changed type's ancestry gained or lost and of a type that changed kind,
@@ -1202,12 +1547,20 @@ re-resolves every Dart file;
 a Dart file whose library row moved, or a Dart file added or removed, has the sync read the Dart
 library model twice, from the rows before the change and after it: an unchanged Dart file whose
 scope (its library and the files its imports apply from), imported libraries (an unprefixed import
-naming no project library left out) or directive targets moved re-resolves whole, and, library by
+naming no project library left out) or directive targets moved re-resolves whole; since a `_name`
+is its library's, read from `part` and `part of` alone, pubspec or none (upstream #2832), so does
+every unchanged Dart file that joined or left a library or whose library changed, and in every
+unchanged Dart file that stays in a library whose files changed the references naming a `_name`
+declared in the files that joined or left re-resolve at their sites (from the stored references, or
+the file's extraction when those are not its extraction's; when a file that joined or left was
+itself changed, added or removed, the staying files re-resolve whole); and, library by
 library, every name a namespace brings in or lets out before against after (a file joining or
 leaving it touches its top-level names and its unnamed extensions' members) is touched for the
 name lane, since a receiver-less Dart name reaches what its library and the libraries it imports
 export along export chains read from the files' heads; a type whose reach moved for a file that
-writes it in an `extends` or `implements` touches, too, the names of the members of its ancestry
+writes it in an `extends` or `implements` (for a `_` type, whether the type's file is of that
+file's library, pubspec or none; the inheritance clauses of a file that joined or left a library,
+changed or not, are read too) touches, too, the names of the members of its ancestry
 and of the extensions `on` one of those types (read from the head rows), and retries at its site
 every parked Dart call written with a receiver to such a name, however many there are, since a
 call on a subclass reaches them through that edge; an added Dart file retries at its site every
@@ -1273,9 +1626,169 @@ reaches an enum only while it declares the variant; a Rust type, trait or alias 
 Rust file whose text writes it as a path receiver (`Name::`, `Name.`), the references written
 through it, since a CamelCase path receiver is an outside type unless the project declares a
 type of its name, and the `rust_receivers_version` marker is withdrawn and restored with the
-others; a bare Rust name's scope reads its own file's `use` items, which re-resolve with it, and the
-`Cargo.toml` files at or above it, which are no source files (a `Cargo.toml` change is the
-control-input lane's, below);
+others; a bare Rust name's scope, and a Rust `use` or module path, read other files' module
+structure (upstream #3014): each Rust file's `rust_module:<path>` row records its module-level
+`use`s and how far each `pub` reaches (the second and later `use`s of one name in one module, and its second and
+later globs, by their order as `x#2` and `*#2`, since a path from another file walks the first `use` of a name that
+names a module and links the first item they bring in), the names its `use`s rename, its `mod` declarations (and which reach outside
+their module, and the block of each `mod` line of a name an inline module declares by one) and `#[path]` attributes (with the block of
+each `#[path]` module of a name an inline module declares with one), its inline modules (the second and later of one name in one module, cfg alternatives, keyed apart as `name#2`, …, since a path from another file reads the first), its module-level items (and which have a restricted `pub`, each by its block and its place among its namesakes there, since a glob from outside sees each by its own reach)
+and whether its braces close and its `use`s read, and a sync compares a changed
+file's row before and after the change and touches the names whose reach moved — the name
+and item of a module-level `use` that came or went, and what a path finds in the module of
+its name the module's globs bring in, which the `use` shadows or no longer does (`use std::q;`
+beside `pub use crate::c::*;`; a module name such a `use` binds from `std` or an outside crate is
+no module of the project to a step past a path's head or to another module's glob or `use`, so the
+files that reach it so need no touch); for a glob, and for a `use` that binds a
+module (`pub use crate::a as m;`, whose paths end in the module's items or walk on into the
+modules it holds, `m::r::take` for `src/a/r.rs`), the items (and what they pass on, through
+their own globs, and for the `use` what each holds below it) of the modules named like the path's last segment,
+or like a name a `use` renames to it, a file's own (a file named `lib.rs` or `main.rs` for `lib` or `main`, a
+target root or not) or one declared inline in any file (all of
+that file's items count), and of a crate of that name (none for a path from `std`,
+`core`, `alloc` or `proc_macro`), a glob's read as the resolver's lookup reads them: at each
+module's own level, all of a module the glob's file is inside (`use super::*;` sees its parent's
+private `use`s), the `pub` part of any other; for a `#[path]` attribute or a `cfg_attr` path that came or went (on a `mod`
+line, or with a `mod` line or a file that holds one), or such a module that moved between the file's top level and an
+inline module, or between two (a glob from outside reads the block of a private one), every Rust file re-resolves whole, as for a manifest edit, since a
+walk through such a module can't be followed and what any Rust name reaches through it may move; so it does where the lane's walks would read more
+than 256 row entries per entry of the rows they can read, plus about four million, the globs and files their scans of the project go through counted
+with them: they stop there, and a fresh index's answers come from the whole re-resolve; for an inline module that came or went, or braces that stopped closing or a `use` that stopped reading, the
+file's own items and those of the file the module shadows, and for the braces or the `use`, the names
+its `use`s bind, the items they rename and what its globs bring in, which a path through it, or through a module that
+globs it, reaches only while the walk follows it; for a module that came or went (an inline module, a `pub`
+declaration, a `mod` line or a Rust file) in a module whose `use` binds its name, which a path finds ahead of the import
+(`use crate::a::x;` beside `mod x {}`), what the `use` binds, as for a `use` that came or went (for a `mod` line, what
+each `use` of that name in the file binds, at the top level or in an inline module, whether the file has a glob or not);
+a `mod` line that moved between a file's top level and an inline module, or between two, which a row records by its
+block for a name an inline module declares by a `mod` line, counts as one that came or went at either block, and a
+`use` that moved past another `use` of its name in its module, or a glob past another glob, which a row records by their
+order, counts as one that came and went; for a Rust
+file that
+came or went, which
+a module path walks through or no longer can whatever the file declares, what each Rust file below
+its module's directory passes on, and those files re-resolve whole, since a walk up out of them
+(`super::super`) climbs through it; for an item that moved into or out of an inline module, its
+name; for an item whose restricted `pub` changed reach (`pub(super)` to `pub`), beside a namesake of the same reach
+or not (in another inline module or at the same level, which the row tells apart by block and place), its name; for a
+`mod` line that came or went in the root of a binary, a test, an example, a bench or a build script
+(`src/main.rs` too, and one named `lib.rs` or `mod.rs`: `tests/lib.rs`, `[[test]] path =
+"tests/mod.rs"`), whose modules the resolver reads by those lines alone, what the file it names and
+the files below it pass on, and those files re-resolve whole, as for a file that came or went (the file
+looked for in the root's own directory and, for a root not named `mod.rs`, in the directory of its name:
+`tests/lib/` for `tests/lib.rs` under `mod lib;` in `tests/it.rs`); a name a module neither holds nor passes on needs no touch when
+the module's file comes or goes or its braces flip, since a walk through a module the project
+does not hold finds nothing, as through an empty one or one that can't be told; a module holds, and has
+inside it, the Rust files below the directory the resolver places its modules in, the directory of its
+name for a file's own module (`src/sync/` for `src/sync.rs` and `src/sync/mod.rs`) and a Cargo target's
+root's own directory whatever the file is named (`src/` for `src/lib.rs`, `lib/` for `[lib] path =
+"lib/root.rs"`, `tools/` for `[[bin]] path = "tools/x.rs"`), and for such a root not named `mod.rs`
+the directory of its name as well, where the modules of the module another file makes of it live
+(`src/bin/cli/` for `src/bin/cli.rs` under `mod cli;` in `src/bin/tool.rs`, `tests/lib/` for
+`tests/lib.rs` under `mod lib;` in `tests/it.rs`, `src/lib/` for the library's `src/lib.rs` under `mod
+lib;` in `src/main.rs`, `src/main/` for `src/main.rs` that the library reads as `crate::main`), which
+every one of these rules reads beside the root's own (for a root named `lib.rs` or `main.rs` it is below
+the root's own directory, which a rule that reads the files below a directory covers either way, but a
+rule that looks for a module's file at its place, `tests/lib/x.rs` for a `pub mod x;` that came in
+`tests/lib.rs` or `src/lib/x.rs` for an inline module `x` that came over it, finds it only there; a root
+named `mod.rs` has no second directory, its own being that of its name),
+while a `lib.rs` or a `main.rs` that is no target's root is a module of that name (`src/util/lib.rs` under
+`pub mod lib;` in `src/util.rs`), which every rule that looks a module up by its name knows by `lib` or `main`
+(the modules a path may name, whether a step of a glob's path names a module of the project, the namesakes of a
+module that comes or goes, the module a Rust file that comes or goes shadows), as it knows a target root so named,
+and the root of a
+test, a bench, an example, a build script
+or a binary the manifest doesn't place (`tests/it.rs`, `src/bin/tool.rs`, `build.rs`) has inside it
+only the files below the directory of its name, whose paths alone reach it (by `super`; no other file's
+path names it as its crate), and a path through it walks into the modules its `mod` lines declare and
+those files, while such a root named `lib.rs`, `main.rs` or `mod.rs` (`tests/lib.rs`, `[[test]] path =
+"tests/mod.rs"`) has its whole directory inside it, since `super` from below that directory names it
+(the resolver reads a directory's `mod.rs` first); wherever these rules read what a
+module passes on, or what it and the files below it hold, they read what a path through the module
+finds there, as the resolver reads it for the paths the rule moves (written in the module of a `use`
+or glob with no `pub` that came or went, unless an import with a `pub` written there reads it and
+passes it on, `pub use super::q;` in a child for `use super::q;`, or a module that globs it from
+inside passes it on by `pub`; anywhere for one with a `pub` of any form, for one so passed on and for
+the other rules): the module's items, the names its module-level `use`s bind, what each of its globs brings in
+from where it is written, and in turn the same of the modules such a glob may name, of a module such a
+`use` binds (`pub use crate::z as zz;`, `use crate::zz;`, which a path through it walks on into) and of
+the files below them; a `use` or glob with no `pub` gives them only to paths written inside its
+module, as Rust keeps a private import there, so a `use` coming in `src/sync/mutex.rs` that binds
+`crate::runtime::task` reads `task`'s `pub` imports alone and a path from outside a module never steps
+on through its private module `use` (`super::q::zz::w` below a glob that brings `q` in names nothing),
+and where only some of a rule's paths are written inside the module (those of a rule whose paths may
+be written anywhere, or inside a module around it), the names the `use` or glob binds count and, in
+place of a walk through what it binds or brings in, the files the module holds re-resolve whole
+(`crate::p::m::q::zz::w()` in `src/p/q/r.rs` through `q`'s `use crate::zz;`, as `src/p/m.rs` gains
+`pub use super::*;`), unless the walk reads every file it would go on to past the import for those
+paths anyway (a test module's `use super::*;`), whose names it already gives; a glob of any
+module brings in the modules it may see there (all of a module it is written inside, the part of
+another that reaches the glob's module: `pub`, `pub(crate)` within its crate, `pub(super)` and `pub(in
+path)` within the module they name), and when a glob comes or goes, `pub` or not, a path's head in
+its module and below it, and a step through that module written inside it, may find another module
+through it: what a path finds through the modules it brings in (what each module the glob may name
+holds below it, in turn through the modules its `use`s bind and its own globs bring in), the names of
+those modules (from inside a library's module, every module it holds by its file alone, `mod` line or
+not, as the resolver reads it; a root of another target holds only those its `mod` lines declare) and
+the namesakes of those names the module's other globs bring in, and those the other globs of a
+module that sees what the glob brings in through a glob of its own bring in there (one whose glob
+may name the module, from inside it, or from anywhere where what it sees passes on by `pub`, in
+turn), or of a module that binds one of those modules by a `use` through the glob's module (`use
+super::q;`, in turn through a module that passes it on), which two of one name leave to name
+matching and a `use` takes ahead of a glob, are touched; for a private glob that no module
+passes on by `pub` (none of those modules globs it by `pub`), a path's head or step finds the
+modules it brings in only where it reads the glob's module, so what a path's head or step finds
+through them re-resolves at its sites in the files that module holds alone (the edges to those
+names, the unresolved references by their tails, the names a rename or a `let` written there takes
+from them), and those files re-resolve whole where the lane can't read a module the glob may name,
+while the names the glob brings in, those of its modules, and what a `use` or another glob written
+in the module or below it gives whose walk reads them (its head one of them in a module that sees
+them, or a step to one past a part that may name such a module; for a glob such as `pub use q::*;`
+or a child's `use super::q::*;`, what each module it may name passes on and holds) are touched
+everywhere, a superset of the files that module holds, where alone a lookup of a path's last segment
+or of a `use`'s name reads its private glob; for any other glob
+where the lane can't read a
+module the glob may name (a glob path from
+`std` or an outside crate, through a `#[path]` module, through a step that names no module of the
+project, or whose head the module binds by such a `use`; no module the lane knows by the path's last
+segment; a module whose braces don't close or a `use` of which doesn't read, or that declares a
+`#[path]` module; a `use` it passes on that binds a module from outside the project), a path through
+it may fall back to name matching for any name, and the files below the glob's module re-resolve
+whole as well, beside what the rest of the walk, read on past that module, tells (a path or a glob written outside that module finds no item of the project that only a
+glob or `use` of it leaving the project may bring in, and no path, wherever it is written, finds a
+module past its head, or through another module's glob, that only such a one may hold, so those
+files need no touch for a glob of `std` or an outside crate, or one through a step only they may
+fill); a `pub` glob passes those
+modules on to a path through its module from anywhere, so the names a path finds in them (the
+items of their inline modules and what every Rust file below them passes on, through the `pub`
+`use`s and globs of the modules it names, in turn) are touched too; when a module declared `pub`
+comes or goes (a `mod` line turning `pub` or private, or its inline module), what its file
+passes on and what the module and the files below it hold are touched, as when its declaration's reach
+changes; a module that comes or goes in a
+module with a glob (an inline module, a Rust file, a `pub` declaration, or a `mod` line in a
+file with a glob) shadows, or no longer shadows, the module of its name the glob brings in,
+so what a path finds in that one (the module each glob's module declares under the name, and
+in turn the one its own globs and its `use`s of the name bring in) is touched, and so is what a
+path finds in the namesakes the other globs bring in of a module that reaches it otherwise (one
+whose glob may name the module it comes or goes in, from inside or outside, in turn one whose glob
+may name such a one, or one whose `use` path ends in the name past a path that may name that
+module, in turn through those that pass it on), which it shadows there or no longer does; with no other module of the name in the project
+(a file, an inline module, a module a `use` renames to the name), none is read; where a crate's bare `use` paths start (its root in a Rust 2015 crate, the `use`'s
+module from 2018 on) is its manifest's `edition`, or its workspace root's for one that inherits
+it, and a manifest is a Rust control input, whose change re-resolves every Rust file (below);
+a glob of `self`s and `super`s alone names the module that many
+levels up from the one its `use` is written in, an inline module's parent being the module around
+it; a name a `use` renames, or a local a `let` binds to an item's path, is touched with its
+path's item, by this lane or by a node that came or went; the edges inside one unchanged Rust
+file to a name this lane touches re-resolve at their sites, as the edges into other files do for
+every touched name; and the unresolved module-path references (`crate::util::take`) whose tail
+is a touched name re-resolve at their sites however many share the tail, and so do the edges a bare
+name's module convention links to the file of a module of that name (`z()` to `src/z.rs`,
+`src/z/mod.rs` or a project crate's root), from the unchanged Rust files, when the lane or the sync
+touches the name; the `rust_modules_version` marker is
+withdrawn and restored with the others, and a sync that finds it missing or at another version
+re-resolves every Rust file and rebuilds the rows; the `Cargo.toml` files at or above a Rust file are no source files
+(a `Cargo.toml` change is the control-input lane's, below);
 a Spring config file (`application.yml`, `bootstrap-dev.properties`, …) that a sync of a
 Spring project rebuilds or removes re-resolves every reference a key can bind (a Java or
 Kotlin `references` whose name holds a `.` and no `::`, and each `…:prefix` one), the
@@ -1429,14 +1942,90 @@ such a type, with what each declaration's own head writes, and a sync seeds the
 types whose entries came, went or changed, re-resolves at their sites the edges
 to methods named like those of a seed's old or new supertypes (five levels up),
 and retries the calls parked through a seed or a type up to four levels below
-it, however many there are; while it resolves, a sync whose rows were current
+it, however many there are. A Python head is read to the `)` that closes its
+base list, past a PEP 695 type parameter list and without type arguments, so a
+change on a wrapped list's second line seeds the class and a change of a type
+argument alone does not. A TS/JS head is read from its keyword to its body,
+past its type parameters, and a TS/JS call typed by a declaration below a seed
+climbs that declaration's own `extends` and `implements` edges, so the calls
+parked under the name of a TS/JS supertype's method, through any receiver, are
+retried at their sites too, however many there are. A call on the caller's own
+class or what it inherits (Java, Scala, Python, TS/JS) climbs the resolved edges
+above its class, not the rows' names (`class_heads/walks.rs`): the lane reads
+the supertype edges the change moves, as the sync will resolve them (a changed
+file's types with their new references, an unchanged type whose edge led into a
+changed file, or whose reference names a type that came, went or was renamed,
+and the moved types of the dependents re-resolved whole or at sites that hold
+a reference to a supertype, as a Python import whose module now re-exports
+another class under that class's own name, a seed's namesakes among them), and
+compares each with what it held before, in the order the walk reads them,
+whenever a seed moved; a type whose targets keep their nodes and move their order
+is a seed (two import aliases swapped in a changed file, or a barrel swapping
+two names a whole dependent's head writes, leave its heads and the set of its
+supertypes and reverse their order). What the changed files themselves move is
+read once a sync, however many times the dependents are compared. The types whose
+direct supertypes differ, and those below one along the stored edges and the
+new ones (so a head naming its base through an import alias is reached), as
+many edges as their own walk climbs levels (five for Python, whose walk also
+reads whether the types at its last level have bases, four for the others),
+have their walks read before and after. In each, the calls that may now answer otherwise are retried
+at their sites, resolved or not, however many share a name: those named like a
+member, of any kind, of a supertype in the part of the walk that differs
+(between what both sides start and end with alike), or of any supertype when
+its Python order is formed on one side only or its walk is cut at its budget on
+one side only, and every Java or Scala call when the walk's stop moves (the
+type gains its first resolved supertype or loses its last, or crosses the
+budget). A file whose sites are more than half of its references is
+re-resolved whole instead. A TS/JS, Java,
+Scala or Python
+type whose head reads the same is a seed as well when its `extends` or
+`implements` references,
+resolved again over the store the sync has written, lead to other nodes than its
+edges did (an import naming another module, or one removed), or to the same nodes
+in another order by site (two import aliases swapped, which a typed call and the
+walks read in order), with the types
+those edges led to and lead to among its supertypes: a type of a changed file,
+or of an unchanged file the sync re-resolves whole, such as an importer of a
+barrel whose re-exports moved, of a file that now answers its parked import, or
+of a module that now comes ahead of its import's answer, or at sites that hold
+such a reference (a Python import through a module whose re-exports moved).
+A Python module that binds an import alias to another class instead (`from
+pkg.y import Y as First` for `from pkg.x import X as First`, or two such aliases
+swapped) leaves an importer the sync does not otherwise re-resolve with its own
+`imports` and `extends` edges, and the walks below it, at the old class. The unchanged files are
+compared once every lane has sent its files whole, before their edges are
+refreshed, and again for the files the moved types' sites send whole, until none
+joins; no lane sends a file whole after that point. The refresh itself still
+re-resolves whole a file whose recorded site matches no stored reference, but
+its `extends` target can move only with an import answer that moved, whose lane
+sent the file whole before the comparison, or with a name the changed files'
+rows and the moved types already retry. The edges into a changed file's
+types, gone with its old nodes, count among what such an importer's edges led
+to; while it resolves, a sync whose rows were current
 as it started reads the heads of a file it neither rebuilds nor removes from
 that file's row rather than its source; the `class_heads_version` marker is
-withdrawn and restored with the others. Resolution also reads control files, which are no
+withdrawn and restored with the others. A Python call through a module-level
+instance (`_svc.delete(obj)` after `_svc = SceneService()` in the same module)
+reads the heads of its class and of the supertypes above it, the files that
+bind the names those heads write, and each one's body, the method, an
+attribute or a property of the name, which may change with no head changing: a
+sync re-resolves, at their sites and however many there are, the calls through
+the instances of a seed or a type below it, of every Python class a changed
+file declares before or after the change, of each name a Python import
+statement that came or went binds or re-exports, and of the classes below one
+of these at most five levels down the rows' heads, each level read through the
+names stored imports bind its classes to (`class Child(B)` after `from base
+import Base as B`), each in the instance's own module. The
+instances are found by the stored values of the modules' variables (`=
+SceneService(…)`, or `= Svc(…)` where a stored import binds the class, or a
+name it is imported as, as `Svc`), never by reading a file, and the calls among
+the module's stored references, or the module whole while those do not stand
+in for its extraction; the rows keep their format. Resolution also reads control files, which are no
 source files: the JS/TS path-alias configs along their `extends` chains (the
 root's, and those in each directory above a JavaScript-family file), the
-workspace manifests and the folders a workspace glob lists, the
-`oh-package.json5` manifests the ohpm walk reads, the `package.json`
+workspace manifests and each folder a workspace glob's walk lists, the
+`oh-package.json5` manifests the ohpm walk reads and those a member's `main`
+is read from (once for each file, a missing one included), the `package.json`
 and Deno manifests above each JavaScript-family file and the `package.json`
 files framework detection reads, the `angular.json` and `nx.json` in each
 directory above a JavaScript-family file (an Angular app's root is the
@@ -1463,9 +2052,26 @@ row (the detected frameworks, sorted, and, when a framework runs only in its
 own apps, a digest of where it runs). The `angular.json` and `nx.json` markers
 and the `package.json` files framework detection reads are probed only where
 `lexical_relative`, the rule their readers apply, keeps them; it also refuses a
-first segment shaped like a Windows drive (`C:web`) on every host. A workspace
-member's `package.json` keeps its digest there, since the workspace loader reads
-it without that rule.
+first segment shaped like a Windows drive (`C:web`) on every host. The workspace
+loader applies the same rule to its entries and to every folder it reads, so a
+member's `package.json` is read, and given a digest, only where the rule keeps
+it. Of the workspace loader's inputs, the `js` row holds, under
+`workspace:members`, the digest of the member map it found (each member's name
+and folder, and each entry an ohpm manifest names, in name order, as upstream's
+`workspaceFingerprint` digests them, then, when the budget refused an ohpm
+member's read, each refused name and its folder), and the digest of each file
+that makes the map: the root's `package.json` and `pnpm-workspace.yaml`, each
+ohpm manifest, and each member folder's own `package.json`, a refused ohpm
+name's folder included. Each folder a glob's walk
+lists, each manifest the loader looks for and finds no file at, and each other
+manifest the walk probes in a folder that names no member, whatever name it
+declares (such as a build's `{"type":"module"}` marker in `dist/esm`, or a copy
+of the package's manifest in `dist`, whose name the member keeps), holds
+`"trigger"`, which no sync compares: it only has the kind read again. Another
+reader of the `js` kind that reads such a manifest keeps its own digest for it.
+A folder or a manifest that comes into the walk and names no member so
+re-resolves no file, and the sync still writes the row as a fresh index writes
+it.
 A `tsconfig.json`, a `jsconfig.json` or a config an `extends` chain reaches is
 digested by what the alias loaders read of it, parsed as they parse it (comments
 and trailing commas stripped, then JSON whose top level is an object): its
@@ -1479,7 +2085,8 @@ keeps its whole text's digest, since framework detection reads all of it
 (GoFrame's requirement, Go's non-empty file), and so does a config the loaders
 cannot parse (a byte-order mark, a missing brace), a file that is not UTF-8,
 and a config another JavaScript reader records too (an `extends` that names a
-`package.json`): any edit to one of them counts. A digest without the prefix
+`package.json`, also one the workspace walk probes as a trigger): any edit to one
+of them counts. A digest without the prefix
 is of the whole text, as engines before this one recorded every file's: a sync
 counts one that still matches the file's text as unchanged and rewrites the
 row in the new digests, also in a sync that writes no other row; once the text
@@ -1489,7 +2096,7 @@ A sync re-reads a kind's inputs (a CLI sync always; a watcher's when a
 path it was handed is a recorded input, a control file of the kind, or a folder
 coming into a workspace glob's listing, or when a file of the kind came, went
 or changed language), whole, with no size or time shortcut; a kind whose inputs
-moved re-resolves every file of its languages whole (the `python`, `jvm`, `php`,
+moved (its triggers aside) re-resolves every file of its languages whole (the `python`, `jvm`, `php`,
 `ruby`, `dotnet` and `swift` kinds have none: a move, or a row missing from an older index, only has the sync detect
 the frameworks again), and a framework that came
 or went, or an app that moved onto or off a framework that runs only in its

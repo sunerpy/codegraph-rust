@@ -17,6 +17,9 @@ use codegraph_core::types::Language;
 
 use crate::{Case, Change, support};
 
+pub use crate::c_preparse_cases::*;
+pub use crate::rust_cases::*;
+
 // ----- a file appears that satisfies an existing import --------------------
 
 pub fn typescript_named_import_of_an_added_file() -> Case {
@@ -350,6 +353,253 @@ pub fn typescript_out_of_repo_call_ignores_an_added_namesake() -> Case {
         )
         .edge_after("function run", "calls", "function test @src/helpers.ts")
         .no_edge_after("file:src/a.test.ts", "calls", "function test")
+}
+
+// Upstream #2790: production code resolves as if the project's Jest or
+// Vitest manual mocks (`__mocks__/`) were not indexed, so a mock that comes,
+// goes or comes back leaves its edges as a fresh index draws them; test code
+// still reaches the mock.
+
+const MOCK_MONOREPO_PACKAGE: &str =
+    "{\"name\":\"acme-monorepo\",\"private\":true,\"workspaces\":[\"packages/*\"]}";
+const MOCK_SHARED_PACKAGE: &str = "{\"name\":\"acme-shared\",\"version\":\"1.0.0\"}";
+const MOCK_API_PACKAGE: &str = "{\"name\":\"acme-api\",\"dependencies\":{\"acme-shared\":\"workspace:*\",\"react\":\"^18.0.0\"}}";
+const MOCK_REAL_PATH: &str = "packages/common/utils.tsx";
+const MOCK_REAL: &str = "export function formatLabel(name: string): string { return name.trim(); }\nexport function isAdmin(role: string): boolean { return role === 'admin'; }\nexport interface Label { text: string }\nexport class Client { send(): number { return 1; } }\nexport class BaseStore { load(): number { return 1; } }\nexport function Chart() { return null; }\n";
+const MOCK_PATH: &str = "packages/api/__mocks__/acme-shared.tsx";
+const MOCK: &str = "export function formatLabel(name: string): string { return 'mock'; }\nexport function isAdmin(role: string): boolean { return true; }\nexport interface Label { text: string; mocked: true }\nexport class Client { send(): number { return 0; } }\nexport class BaseStore { load(): number { return 0; } }\nexport function Chart() { return null; }\nexport function resetMocks(): void {}\n";
+const MOCK_HANDLER_PATH: &str = "packages/api/src/handler.tsx";
+const MOCK_HANDLER: &str = "import { formatLabel, isAdmin, Client, BaseStore, Chart } from 'acme-shared';\nimport type { Label } from 'acme-shared';\n\nexport function handleRequest(name: string, role: string): string {\n  if (!isAdmin(role)) return 'forbidden';\n  return formatLabel(name);\n}\nexport function label(l: Label): string { return l.text; }\nexport function send() { return new Client().send(); }\nexport class Store extends BaseStore {}\nexport function View() { return <Chart />; }\n";
+const MOCK_TEST_PATH: &str = "packages/api/src/handler.test.ts";
+const MOCK_TEST: &str = "export function setUp(): void { resetMocks(); }\n";
+
+/// The upstream sync test's tree: the workspace package and the production
+/// file that imports it, with the test that calls the mock's own helper.
+fn manual_mock_case(change: Change) -> Case {
+    Case::new(change, &[Language::Tsx, Language::TypeScript])
+        .file("package.json", MOCK_MONOREPO_PACKAGE)
+        .file("packages/common/package.json", MOCK_SHARED_PACKAGE)
+        .file(MOCK_REAL_PATH, MOCK_REAL)
+        .file("packages/api/package.json", MOCK_API_PACKAGE)
+        .file(MOCK_HANDLER_PATH, MOCK_HANDLER)
+        .file(MOCK_TEST_PATH, MOCK_TEST)
+}
+
+/// The production edges the mock never takes, before and after.
+fn real_package_edges_throughout(case: Case) -> Case {
+    case.edge_throughout(
+        "function handleRequest",
+        "calls",
+        "function formatLabel @packages/common/utils.tsx",
+    )
+    .edge_throughout(
+        "function send",
+        "instantiates",
+        "class Client @packages/common/utils.tsx",
+    )
+    .edge_throughout(
+        "class Store",
+        "extends",
+        "class BaseStore @packages/common/utils.tsx",
+    )
+}
+
+/// A mock appears beside production code that imports the package: what
+/// production code calls stays the package's own; the test reaches the mock.
+pub fn typescript_manual_mock_appears() -> Case {
+    real_package_edges_throughout(manual_mock_case(Change::AddCompetitor))
+        .write(MOCK_PATH, MOCK)
+        .no_edge_after(
+            "function handleRequest",
+            "calls",
+            "function formatLabel @packages/api/__mocks__/acme-shared.tsx",
+        )
+        .edge_after(
+            "function setUp",
+            "calls",
+            "function resetMocks @packages/api/__mocks__/acme-shared.tsx",
+        )
+}
+
+/// The mock is deleted: production code kept the package all along.
+pub fn typescript_manual_mock_deleted() -> Case {
+    real_package_edges_throughout(manual_mock_case(Change::DeleteImportedModule))
+        .file(MOCK_PATH, MOCK)
+        .remove(MOCK_PATH)
+        .edge_before(
+            "function setUp",
+            "calls",
+            "function resetMocks @packages/api/__mocks__/acme-shared.tsx",
+        )
+}
+
+/// The mock is deleted, then restored.
+pub fn typescript_manual_mock_deleted_then_restored() -> Case {
+    real_package_edges_throughout(manual_mock_case(Change::AddCompetitor))
+        .file(MOCK_PATH, MOCK)
+        .remove(MOCK_PATH)
+        .then()
+        .write(MOCK_PATH, MOCK)
+        .edge_after(
+            "function setUp",
+            "calls",
+            "function resetMocks @packages/api/__mocks__/acme-shared.tsx",
+        )
+}
+
+/// Only the mock declares the names at first, so production code means
+/// nothing by them; then the package arrives and production code reaches it.
+pub fn typescript_real_module_arrives_after_its_manual_mock() -> Case {
+    Case::new(
+        Change::AddImportTarget,
+        &[Language::Tsx, Language::TypeScript],
+    )
+    .file("package.json", MOCK_MONOREPO_PACKAGE)
+    .file("packages/api/package.json", MOCK_API_PACKAGE)
+    .file(MOCK_PATH, MOCK)
+    .file(MOCK_HANDLER_PATH, MOCK_HANDLER)
+    .file(MOCK_TEST_PATH, MOCK_TEST)
+    .write("packages/common/package.json", MOCK_SHARED_PACKAGE)
+    .write(MOCK_REAL_PATH, MOCK_REAL)
+    .no_edge_before(
+        "function handleRequest",
+        "calls",
+        "function formatLabel @packages/api/__mocks__/acme-shared.tsx",
+    )
+    .edge_after(
+        "function handleRequest",
+        "calls",
+        "function formatLabel @packages/common/utils.tsx",
+    )
+    .edge_throughout(
+        "function setUp",
+        "calls",
+        "function resetMocks @packages/api/__mocks__/acme-shared.tsx",
+    )
+}
+
+/// Production code beside a mock is edited: its references, resolved again,
+/// still mean the package's names.
+pub fn typescript_production_edit_beside_a_manual_mock() -> Case {
+    real_package_edges_throughout(manual_mock_case(Change::BodyEdit))
+        .file(MOCK_PATH, MOCK)
+        .write(
+            MOCK_HANDLER_PATH,
+            "import { formatLabel, isAdmin, Client, BaseStore, Chart } from 'acme-shared';\nimport type { Label } from 'acme-shared';\n\nexport function handleRequest(name: string, role: string): string {\n  if (!isAdmin(role)) return 'denied';\n  return formatLabel(name);\n}\nexport function label(l: Label): string { return l.text; }\nexport function send() { return new Client().send(); }\nexport class Store extends BaseStore {}\nexport function View() { return <Chart />; }\n",
+        )
+}
+
+const MOCK_VUE_PACKAGE: &str = "{\"name\":\"web\",\"dependencies\":{\"vue\":\"^3.0.0\"}}\n";
+const MOCK_VUE_CARD: &str = "<template><div><Badge /><Avatar /></div></template>\n";
+
+/// A Vue component's template tags beside component mocks: one mock sorts
+/// after the real component (`Badge.vue`), one before (`avatar/`).
+fn vue_manual_mock_case(change: Change) -> Case {
+    Case::new(change, &[Language::Vue])
+        .file("package.json", MOCK_VUE_PACKAGE)
+        .file(
+            "src/components/Badge.vue",
+            "<template><span /></template>\n",
+        )
+        .file(
+            "src/components/avatar/Avatar.vue",
+            "<template><img /></template>\n",
+        )
+        .file("src/components/Card.vue", MOCK_VUE_CARD)
+        .edge_throughout(
+            "component src/components/Card.vue::Card",
+            "calls",
+            "component src/components/Badge.vue::Badge",
+        )
+        .edge_throughout(
+            "component src/components/Card.vue::Card",
+            "calls",
+            "component src/components/avatar/Avatar.vue::Avatar",
+        )
+}
+
+/// Component mocks appear beside the components a template renders.
+pub fn vue_manual_mock_components_appear() -> Case {
+    vue_manual_mock_case(Change::AddCompetitor)
+        .write(
+            "src/components/__mocks__/Badge.vue",
+            "<template><i /></template>\n",
+        )
+        .write(
+            "src/components/__mocks__/Avatar.vue",
+            "<template><i /></template>\n",
+        )
+}
+
+/// The component mocks are deleted.
+pub fn vue_manual_mock_components_deleted() -> Case {
+    vue_manual_mock_case(Change::DeleteImportedModule)
+        .file(
+            "src/components/__mocks__/Badge.vue",
+            "<template><i /></template>\n",
+        )
+        .file(
+            "src/components/__mocks__/Avatar.vue",
+            "<template><i /></template>\n",
+        )
+        .remove("src/components/__mocks__/Badge.vue")
+        .remove("src/components/__mocks__/Avatar.vue")
+}
+
+/// An event bus whose production registration names a handler a mock
+/// declares too, and whose test registers the mock's own handler.
+fn emitter_manual_mock_case(change: Change) -> Case {
+    Case::new(change, &[Language::TypeScript])
+        .file(
+            "src/bus.ts",
+            "import { EventEmitter } from 'events';\nexport const bus = new EventEmitter();\nexport function start() {\n  bus.emit('ready');\n  bus.emit('saved');\n}\n",
+        )
+        .file(
+            "src/wire.ts",
+            "import { bus } from './bus';\nimport { handleReady } from './handlers';\nexport function wire() {\n  bus.on('ready', handleReady);\n}\n",
+        )
+        .file("src/handlers.ts", "export function handleReady(): void {}\n")
+        .file(
+            "src/bus.test.ts",
+            "import { bus } from './bus';\nimport { onSavedMock } from '../__mocks__/handlers';\nexport function listen() {\n  bus.on('saved', onSavedMock);\n}\n",
+        )
+        .edge_throughout(
+            "function start",
+            "calls",
+            "function handleReady @src/handlers.ts",
+        )
+}
+
+const MOCK_HANDLERS: &str =
+    "export function handleReady(): void {}\nexport function onSavedMock(): void {}\n";
+
+/// A handler mock appears: production code's emit still reaches only the
+/// handler production code registers.
+pub fn typescript_emitter_manual_mock_appears() -> Case {
+    emitter_manual_mock_case(Change::AddCompetitor)
+        .write("__mocks__/handlers.ts", MOCK_HANDLERS)
+        .no_edge_after(
+            "function start",
+            "calls",
+            "function onSavedMock @__mocks__/handlers.ts",
+        )
+        .no_edge_after(
+            "function start",
+            "calls",
+            "function handleReady @__mocks__/handlers.ts",
+        )
+}
+
+/// The handler mock is deleted.
+pub fn typescript_emitter_manual_mock_deleted() -> Case {
+    emitter_manual_mock_case(Change::DeleteImportedModule)
+        .file("__mocks__/handlers.ts", MOCK_HANDLERS)
+        .remove("__mocks__/handlers.ts")
+        .no_edge_before(
+            "function start",
+            "calls",
+            "function onSavedMock @__mocks__/handlers.ts",
+        )
 }
 
 /// Upstream #2136: a `super` call inside an override is the parent's, never a
@@ -735,6 +985,1817 @@ pub fn java_overload_delegation_body_edit() -> Case {
         )
 }
 
+/// The utility class a field initializer calls into.
+const JAVA_INIT_UTIL: &str = "package app;\n\npublic class Util {\n    public static int compute() { return 1; }\n    public static int other() { return 2; }\n}\n";
+const JAVA_INIT_COMPUTE: &str =
+    "package app;\n\npublic class Config {\n    private final int eager = Util.compute();\n}\n";
+const JAVA_INIT_OTHER: &str =
+    "package app;\n\npublic class Config {\n    private final int eager = Util.other();\n}\n";
+
+/// Upstream #1802: a Java field initializer's call is the field's, so when
+/// the initializer calls another method the field's edge moves with it.
+pub fn java_field_initializer_call_moves() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/app/Util.java", JAVA_INIT_UTIL)
+        .file("src/app/Config.java", JAVA_INIT_COMPUTE)
+        .write("src/app/Config.java", JAVA_INIT_OTHER)
+        .edge_before(
+            "field app::Config::eager",
+            "calls",
+            "method app::Util::compute",
+        )
+        .edge_after(
+            "field app::Config::eager",
+            "calls",
+            "method app::Util::other",
+        )
+        .no_edge_after(
+            "field app::Config::eager",
+            "calls",
+            "method app::Util::compute",
+        )
+}
+
+/// The same edit, synced, then undone and synced again.
+pub fn java_field_initializer_call_moves_and_back() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/app/Util.java", JAVA_INIT_UTIL)
+        .file("src/app/Config.java", JAVA_INIT_COMPUTE)
+        .write("src/app/Config.java", JAVA_INIT_OTHER)
+        .then()
+        .write("src/app/Config.java", JAVA_INIT_COMPUTE)
+        .edge_after(
+            "field app::Config::eager",
+            "calls",
+            "method app::Util::compute",
+        )
+        .no_edge_after(
+            "field app::Config::eager",
+            "calls",
+            "method app::Util::other",
+        )
+}
+
+/// Upstream #1802: a Kotlin `by lazy { … }` delegate's call is the
+/// property's, and moves with it.
+pub fn kotlin_lazy_delegate_call_moves() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file(
+            "src/app/Fns.kt",
+            "package app\n\nfun a(): Int = 1\n\nfun b(): Int = 2\n",
+        )
+        .file(
+            "src/app/Repo.kt",
+            "package app\n\nclass Repo {\n    val cache by lazy { a() }\n}\n",
+        )
+        .write(
+            "src/app/Repo.kt",
+            "package app\n\nclass Repo {\n    val cache by lazy { b() }\n}\n",
+        )
+        .edge_before("field app::Repo::cache", "calls", "function app::a")
+        .edge_after("field app::Repo::cache", "calls", "function app::b")
+        .no_edge_after("field app::Repo::cache", "calls", "function app::a")
+}
+
+const KOTLIN_PING_USE: &str = "package app\n\nfun work(): Int = ping()\n";
+const KOTLIN_PING_TOP: &str = "package app\n\nfun ping(): Int = 1\n\nclass Tasks {\n    val job = object : Runnable {\n        override fun run() {\n        }\n    }\n}\n";
+const KOTLIN_PING_HELD: &str = "package app\n\nclass Tasks {\n    val job = object : Runnable {\n        override fun run() {\n        }\n        fun ping(): Int = 1\n    }\n}\n";
+
+/// A top-level function moves into an object expression a property holds:
+/// an unchanged file's bare call of it no longer reaches it, the object's
+/// member being the property's alone.
+pub fn kotlin_function_moves_into_a_property_s_object() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Kotlin])
+        .file("src/app/Use.kt", KOTLIN_PING_USE)
+        .file("src/app/Tasks.kt", KOTLIN_PING_TOP)
+        .write("src/app/Tasks.kt", KOTLIN_PING_HELD)
+        .edge_before("function app::work", "calls", "function app::ping")
+        .no_edge_after(
+            "function app::work",
+            "calls",
+            "method app::Tasks::job::<Runnable$anon@4>::ping",
+        )
+}
+
+/// The reverse move: the unchanged file's bare call reaches the function
+/// once it is top-level.
+pub fn kotlin_function_moves_out_of_a_property_s_object() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Kotlin])
+        .file("src/app/Use.kt", KOTLIN_PING_USE)
+        .file("src/app/Tasks.kt", KOTLIN_PING_HELD)
+        .write("src/app/Tasks.kt", KOTLIN_PING_TOP)
+        .no_edge_before(
+            "function app::work",
+            "calls",
+            "method app::Tasks::job::<Runnable$anon@4>::ping",
+        )
+        .edge_after("function app::work", "calls", "function app::ping")
+}
+
+const KOTLIN_OBJECT_LISTENER_ON_EVENT: &str =
+    "package k\n\ninterface Listener {\n    fun onEvent()\n}\n";
+const KOTLIN_OBJECT_LISTENER_ON_FIRE: &str =
+    "package k\n\ninterface Listener {\n    fun onFire()\n}\n";
+const KOTLIN_OBJECT_HOST: &str = "package k\n\nclass Host {\n    fun wire(): Listener = object : Listener {\n        override fun onEvent() {\n        }\n\n        fun onFire() {\n        }\n    }\n}\n";
+
+/// Upstream #3051: a Kotlin object expression is an anonymous class, its
+/// override reached through the interface it implements; when another file
+/// renames the interface's method to the object's other member, the link
+/// moves to that member.
+pub fn kotlin_object_expression_override_follows_a_renamed_interface_method() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Kotlin])
+        .file("src/k/Listener.kt", KOTLIN_OBJECT_LISTENER_ON_EVENT)
+        .file("src/k/Host.kt", KOTLIN_OBJECT_HOST)
+        .write("src/k/Listener.kt", KOTLIN_OBJECT_LISTENER_ON_FIRE)
+        .edge_before(
+            "method k::Listener::onEvent",
+            "calls",
+            "method k::Host::wire::<Listener$anon@4>::onEvent",
+        )
+        .edge_after(
+            "method k::Listener::onFire",
+            "calls",
+            "method k::Host::wire::<Listener$anon@4>::onFire",
+        )
+}
+
+const JAVA_LOCAL_USE: &str = "package app;\n\npublic class Use {\n    Object make() {\n        return new Helper();\n    }\n}\n";
+const JAVA_LOCAL_TOP: &str = "package app;\n\nclass Helper {\n}\n\npublic class Holder {\n    private final Runnable r = () -> {\n    };\n}\n";
+const JAVA_LOCAL_HELD: &str = "package app;\n\npublic class Holder {\n    private final Runnable r = () -> {\n        class Helper {\n        }\n        new Helper();\n    };\n}\n";
+
+/// A package-private class moves into a Java field's lambda: an unchanged
+/// file's `new Helper()` no longer reaches it, the local class being the
+/// field's alone.
+pub fn java_class_moves_into_a_field_s_lambda() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/app/Use.java", JAVA_LOCAL_USE)
+        .file("src/app/Holder.java", JAVA_LOCAL_TOP)
+        .write("src/app/Holder.java", JAVA_LOCAL_HELD)
+        .edge_before("method app::Use::make", "instantiates", "class app::Helper")
+        .no_edge_after(
+            "method app::Use::make",
+            "instantiates",
+            "class app::Holder::r::Helper",
+        )
+        .edge_after(
+            "field app::Holder::r",
+            "instantiates",
+            "class app::Holder::r::Helper",
+        )
+}
+
+/// The reverse move: the unchanged file's `new Helper()` reaches the class
+/// once it is top-level.
+pub fn java_class_moves_out_of_a_field_s_lambda() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/app/Use.java", JAVA_LOCAL_USE)
+        .file("src/app/Holder.java", JAVA_LOCAL_HELD)
+        .write("src/app/Holder.java", JAVA_LOCAL_TOP)
+        .no_edge_before(
+            "method app::Use::make",
+            "instantiates",
+            "class app::Holder::r::Helper",
+        )
+        .edge_after("method app::Use::make", "instantiates", "class app::Helper")
+}
+
+const SCALA_LOCAL_USE: &str = "package p\n\nobject Use {\n  def make(): Any = new Loc()\n}\n";
+const SCALA_LOCAL_TOP: &str =
+    "package p\n\nclass Loc\n\nobject Holder {\n  val built = {\n    1\n  }\n}\n";
+const SCALA_LOCAL_HELD: &str =
+    "package p\n\nobject Holder {\n  val built = {\n    class Loc\n    new Loc()\n  }\n}\n";
+
+/// A top-level Scala class moves into a `val`'s block: an unchanged file's
+/// `new Loc()` no longer reaches it.
+pub fn scala_class_moves_into_a_val_s_block() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Scala])
+        .file("src/p/Use.scala", SCALA_LOCAL_USE)
+        .file("src/p/Holder.scala", SCALA_LOCAL_TOP)
+        .write("src/p/Holder.scala", SCALA_LOCAL_HELD)
+        .edge_before("method Use::make", "instantiates", "class Loc")
+        .no_edge_after(
+            "method Use::make",
+            "instantiates",
+            "class Holder::built::Loc",
+        )
+        .edge_after(
+            "constant Holder::built",
+            "instantiates",
+            "class Holder::built::Loc",
+        )
+}
+
+/// The reverse move: the unchanged file's `new Loc()` reaches the class
+/// once it is top-level.
+pub fn scala_class_moves_out_of_a_val_s_block() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Scala])
+        .file("src/p/Use.scala", SCALA_LOCAL_USE)
+        .file("src/p/Holder.scala", SCALA_LOCAL_HELD)
+        .write("src/p/Holder.scala", SCALA_LOCAL_TOP)
+        .no_edge_before(
+            "method Use::make",
+            "instantiates",
+            "class Holder::built::Loc",
+        )
+        .edge_after("method Use::make", "instantiates", "class Loc")
+}
+
+const KOTLIN_HOLDER_PROPERTY: &str = "package a\n\nobject Holders {\n    val built = run {\n        class Local { class Deep }\n        Local()\n    }\n}\n";
+const KOTLIN_HOLDER_FUNCTION: &str = "package a\n\nobject Holders {\n    fun built(): Any = run {\n        class Local { class Deep }\n        Local()\n    }\n}\n";
+const KOTLIN_HOLDER_OBJECT: &str = "package a\n\nobject Holders {\n    object built {\n        class Local { class Deep }\n        val o = Local()\n    }\n}\n";
+const KOTLIN_HOLDER_IMPORT_USE: &str = "package c\n\nimport a.Holders.built.Local\n\nfun use(): Any = Local()\nfun use2(): Any = Local.Deep()\n";
+const KOTLIN_HOLDER_BARE_USE: &str =
+    "package b\n\nfun use(): Any = Local()\nfun use2(): Any = Deep()\n";
+
+/// A Kotlin property becomes an `object` of the same name at the same
+/// lines: the class its initializer declared keeps its node and qualified
+/// name, and an unchanged file's import of it now reaches it, as on a fresh
+/// index.
+pub fn kotlin_property_becomes_an_object_whose_class_an_import_names() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/a/N.kt", KOTLIN_HOLDER_PROPERTY)
+        .write("src/a/N.kt", KOTLIN_HOLDER_OBJECT)
+        .no_edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+}
+
+/// The reverse change: the class is the property's again, and the unchanged
+/// file's import no longer reaches it.
+pub fn kotlin_object_becomes_a_property_whose_class_an_import_names() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/a/N.kt", KOTLIN_HOLDER_OBJECT)
+        .write("src/a/N.kt", KOTLIN_HOLDER_PROPERTY)
+        .edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .no_edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+}
+
+/// The property becomes an `object` under another package's bare calls: a
+/// class nested in the initializer's class is reached too, as on a fresh
+/// index.
+pub fn kotlin_property_becomes_an_object_whose_nested_class_a_bare_call_reaches() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/b/U.kt", KOTLIN_HOLDER_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_HOLDER_PROPERTY)
+        .write("src/a/N.kt", KOTLIN_HOLDER_OBJECT)
+        .no_edge_before(
+            "function b::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+        .edge_after(
+            "function b::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function b::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+}
+
+/// A Kotlin function becomes an `object` of the same name: the class its
+/// body declared is reached through an unchanged file's import, as on a
+/// fresh index.
+pub fn kotlin_function_becomes_an_object_whose_class_an_import_names() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/a/N.kt", KOTLIN_HOLDER_FUNCTION)
+        .write("src/a/N.kt", KOTLIN_HOLDER_OBJECT)
+        .no_edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+}
+
+/// The function becomes an `object` under another package's bare calls,
+/// the nested class included.
+pub fn kotlin_function_becomes_an_object_whose_nested_class_a_bare_call_reaches() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/b/U.kt", KOTLIN_HOLDER_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_HOLDER_FUNCTION)
+        .write("src/a/N.kt", KOTLIN_HOLDER_OBJECT)
+        .no_edge_before(
+            "function b::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+        .edge_after(
+            "function b::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function b::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+}
+
+const SCALA_HOLDER_VAL: &str =
+    "package p\n\nobject V {\n  val built = {\n    class Loc\n    new Loc()\n  }\n}\n";
+const SCALA_HOLDER_DEF: &str =
+    "package p\n\nobject V {\n  def built(): Any = {\n    class Loc\n    new Loc()\n  }\n}\n";
+const SCALA_HOLDER_OBJECT: &str =
+    "package p\n\nobject V {\n  object built {\n    class Loc\n    val o = new Loc()\n  }\n}\n";
+const SCALA_HOLDER_IMPORT_USE: &str =
+    "package q\n\nimport p.V.built.Loc\n\nobject W {\n  def a(): Any = new Loc()\n}\n";
+
+/// A Scala `val` becomes an `object` of the same name at the same lines:
+/// the class its block declared keeps its node and qualified name, and an
+/// unchanged file's import of it now reaches it, as on a fresh index.
+pub fn scala_val_becomes_an_object_whose_class_an_import_names() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Scala])
+        .file("src/q/W.scala", SCALA_HOLDER_IMPORT_USE)
+        .file("src/p/V.scala", SCALA_HOLDER_VAL)
+        .write("src/p/V.scala", SCALA_HOLDER_OBJECT)
+        .no_edge_before("method W::a", "instantiates", "class V::built::Loc")
+        .edge_after("method W::a", "instantiates", "class V::built::Loc")
+}
+
+/// The reverse change: the class is the value's again, and the unchanged
+/// file's import no longer reaches it.
+pub fn scala_object_becomes_a_val_whose_class_an_import_names() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Scala])
+        .file("src/q/W.scala", SCALA_HOLDER_IMPORT_USE)
+        .file("src/p/V.scala", SCALA_HOLDER_OBJECT)
+        .write("src/p/V.scala", SCALA_HOLDER_VAL)
+        .edge_before("method W::a", "instantiates", "class V::built::Loc")
+        .no_edge_after("method W::a", "instantiates", "class V::built::Loc")
+}
+
+/// A Scala `def` becomes an `object` of the same name: the class its body
+/// declared is reached through an unchanged file's import, as on a fresh
+/// index.
+pub fn scala_def_becomes_an_object_whose_class_an_import_names() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Scala])
+        .file("src/q/W.scala", SCALA_HOLDER_IMPORT_USE)
+        .file("src/p/V.scala", SCALA_HOLDER_DEF)
+        .write("src/p/V.scala", SCALA_HOLDER_OBJECT)
+        .no_edge_before("method W::a", "instantiates", "class V::built::Loc")
+        .edge_after("method W::a", "instantiates", "class V::built::Loc")
+}
+
+const JAVA_SAMENAME_FIELD: &str = "package p;\n\npublic class F {\n    static Runnable built = () -> {\n        class L { }\n    };\n    static class built { }\n}\n";
+const JAVA_SAMENAME_METHOD: &str = "package p;\n\npublic class F {\n    static void built() {\n        class L { }\n    }\n    static class built { }\n}\n";
+const JAVA_SAMENAME_CLASS: &str = "package p;\n\npublic class F {\n    static class built {\n        class L { }\n    }\n    static int built = 0;\n}\n";
+const JAVA_SAMENAME_CLASS_BY_METHOD: &str = "package p;\n\npublic class F {\n    static class built {\n        class L { }\n    }\n    static void built() { }\n}\n";
+const JAVA_SAMENAME_IMPORT_USE: &str = "package q;\n\nimport p.F.built.L;\n\npublic class U {\n    Object use() { return new L(); }\n}\n";
+const JAVA_SAMENAME_WILDCARD_USE: &str = "package r;\n\nimport p.F.built.*;\n\npublic class X {\n    Object use() { return new L(); }\n}\n";
+
+/// A Java class moves from a field's lambda to the nested class of the same
+/// name, at the same line: its node, id and qualified name hold, and only
+/// what holds its lines changes. Unchanged files' single-type and wildcard
+/// imports of it now reach it, as on a fresh index.
+pub fn java_class_moves_from_a_field_to_its_same_named_class() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/r/X.java", JAVA_SAMENAME_WILDCARD_USE)
+        .file("src/p/F.java", JAVA_SAMENAME_FIELD)
+        .write("src/p/F.java", JAVA_SAMENAME_CLASS)
+        .no_edge_before("method q::U::use", "instantiates", "class p::F::built::L")
+        .edge_after("method q::U::use", "instantiates", "class p::F::built::L")
+        .edge_after("method r::X::use", "instantiates", "class p::F::built::L")
+}
+
+/// The reverse move: the class is the field's lambda's again, and the
+/// unchanged files' imports no longer reach it.
+pub fn java_class_moves_from_a_class_to_its_same_named_field() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/r/X.java", JAVA_SAMENAME_WILDCARD_USE)
+        .file("src/p/F.java", JAVA_SAMENAME_CLASS)
+        .write("src/p/F.java", JAVA_SAMENAME_FIELD)
+        .edge_before("method q::U::use", "instantiates", "class p::F::built::L")
+        .no_edge_after("method q::U::use", "instantiates", "class p::F::built::L")
+        .no_edge_after("method r::X::use", "instantiates", "class p::F::built::L")
+}
+
+/// A Java class moves from a method's body to the nested class of the same
+/// name, at the same line: the unchanged files' imports now reach it.
+pub fn java_class_moves_from_a_method_to_its_same_named_class() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/r/X.java", JAVA_SAMENAME_WILDCARD_USE)
+        .file("src/p/F.java", JAVA_SAMENAME_METHOD)
+        .write("src/p/F.java", JAVA_SAMENAME_CLASS_BY_METHOD)
+        .no_edge_before("method q::U::use", "instantiates", "class p::F::built::L")
+        .edge_after("method q::U::use", "instantiates", "class p::F::built::L")
+        .edge_after("method r::X::use", "instantiates", "class p::F::built::L")
+}
+
+const KOTLIN_SAMENAME_PROPERTY: &str = "package a\n\nobject Holders {\n    val built = run {\n        class Local { class Deep }\n        Local()\n    }\n    object built { }\n}\n";
+const KOTLIN_SAMENAME_FUNCTION: &str = "package a\n\nobject Holders {\n    fun built(): Any = run {\n        class Local { class Deep }\n        Local()\n    }\n    object built { }\n}\n";
+const KOTLIN_SAMENAME_OBJECT: &str = "package a\n\nobject Holders {\n    object built {\n        class Local { class Deep }\n        val o = 1\n    }\n    val built = 0\n}\n";
+const KOTLIN_SAMENAME_OBJECT_BY_FUNCTION: &str = "package a\n\nobject Holders {\n    object built {\n        class Local { class Deep }\n        val o = 1\n    }\n    fun built(): Int = 0\n}\n";
+const KOTLIN_SAMENAME_BARE_USE: &str =
+    "package a\n\nfun use(): Any = Local()\nfun use2(): Any = Deep()\n";
+const KOTLIN_SAMENAME_WILDCARD_USE: &str = "package d\n\nimport a.Holders.built.*\n\nfun use(): Any = Local()\nfun use2(): Any = Local.Deep()\n";
+
+/// A Kotlin class moves from a property's initializer to the `object` of the
+/// same name, at the same line: unchanged files' import, wildcard import and
+/// same-package bare calls now reach it and the class it nests, as on a
+/// fresh index.
+pub fn kotlin_class_moves_from_a_property_to_its_same_named_object() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/d/W.kt", KOTLIN_SAMENAME_WILDCARD_USE)
+        .file("src/a/B.kt", KOTLIN_SAMENAME_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_SAMENAME_PROPERTY)
+        .write("src/a/N.kt", KOTLIN_SAMENAME_OBJECT)
+        .no_edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function d::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function a::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function a::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+}
+
+/// The reverse move: the class is the property's again, and the unchanged
+/// files no longer reach it.
+pub fn kotlin_class_moves_from_an_object_to_its_same_named_property() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/d/W.kt", KOTLIN_SAMENAME_WILDCARD_USE)
+        .file("src/a/B.kt", KOTLIN_SAMENAME_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_SAMENAME_OBJECT)
+        .write("src/a/N.kt", KOTLIN_SAMENAME_PROPERTY)
+        .edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .no_edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .no_edge_after(
+            "function a::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+}
+
+/// A Kotlin class moves from a function's body to the `object` of the same
+/// name, at the same line: the unchanged files now reach it.
+pub fn kotlin_class_moves_from_a_function_to_its_same_named_object() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/d/W.kt", KOTLIN_SAMENAME_WILDCARD_USE)
+        .file("src/a/B.kt", KOTLIN_SAMENAME_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_SAMENAME_FUNCTION)
+        .write("src/a/N.kt", KOTLIN_SAMENAME_OBJECT_BY_FUNCTION)
+        .no_edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function a::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+}
+
+const KOTLIN_SAMENAME_VAR: &str = "package a\n\nobject Holders {\n    var built = run {\n        class Local { class Deep }\n        Local()\n    }\n    object built { }\n}\n";
+const KOTLIN_SAMENAME_OBJECT_BY_VAR: &str = "package a\n\nobject Holders {\n    object built {\n        class Local { class Deep }\n        val o = 1\n    }\n    var built = 0\n}\n";
+
+/// The same move from a `var`'s initializer: the unchanged files now reach
+/// the class.
+pub fn kotlin_class_moves_from_a_var_to_its_same_named_object() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_HOLDER_IMPORT_USE)
+        .file("src/a/B.kt", KOTLIN_SAMENAME_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_SAMENAME_VAR)
+        .write("src/a/N.kt", KOTLIN_SAMENAME_OBJECT_BY_VAR)
+        .no_edge_before(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function c::use",
+            "instantiates",
+            "class a::Holders::built::Local",
+        )
+        .edge_after(
+            "function a::use2",
+            "instantiates",
+            "class a::Holders::built::Local::Deep",
+        )
+}
+
+const KOTLIN_TOP_FACTORY: &str =
+    "package a\n\nfun built(): Any {\n    class Local\n    return Local()\n}\nclass built\n";
+const KOTLIN_TOP_CLASS: &str =
+    "package a\n\nclass built {\n    class Local\n    val o = 1\n}\nfun built(): Int = 0\n";
+const KOTLIN_TOP_IMPORT_USE: &str =
+    "package c\n\nimport a.built.Local\n\nfun use(): Any = Local()\n";
+const KOTLIN_TOP_BARE_USE: &str = "package a\n\nfun use(): Any = Local()\n";
+
+/// A Kotlin class moves from a top-level factory function's body to the
+/// class of the same name, at the same line: the unchanged files' import
+/// and same-package bare call now reach it.
+pub fn kotlin_class_moves_from_a_factory_to_its_same_named_class() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Kotlin])
+        .file("src/c/U.kt", KOTLIN_TOP_IMPORT_USE)
+        .file("src/a/B.kt", KOTLIN_TOP_BARE_USE)
+        .file("src/a/N.kt", KOTLIN_TOP_FACTORY)
+        .write("src/a/N.kt", KOTLIN_TOP_CLASS)
+        .no_edge_before("function c::use", "instantiates", "class a::built::Local")
+        .edge_after("function c::use", "instantiates", "class a::built::Local")
+        .edge_after("function a::use", "instantiates", "class a::built::Local")
+}
+
+const SCALA_SAMENAME_VAL: &str = "package p\n\nobject V {\n  val built = {\n    class Loc\n    new Loc()\n  }\n  class built\n}\n";
+const SCALA_SAMENAME_DEF: &str = "package p\n\nobject V {\n  def built(): Any = {\n    class Loc\n    new Loc()\n  }\n  class built\n}\n";
+const SCALA_SAMENAME_CLASS: &str = "package p\n\nobject V {\n  class built {\n    class Loc\n    val o = 1\n  }\n  val built = 0\n}\n";
+const SCALA_SAMENAME_CLASS_BY_DEF: &str = "package p\n\nobject V {\n  class built {\n    class Loc\n    val o = 1\n  }\n  def built(): Int = 0\n}\n";
+const SCALA_SAMENAME_BARE_USE: &str = "package p\n\nobject Y {\n  def a(): Any = new Loc()\n}\n";
+
+/// A Scala class moves from a value's block to the class of the same name,
+/// at the same line: an unchanged file's import and a same-package bare
+/// `new` now reach it, as on a fresh index.
+pub fn scala_class_moves_from_a_val_to_its_same_named_class() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Scala])
+        .file("src/q/W.scala", SCALA_HOLDER_IMPORT_USE)
+        .file("src/p/Y.scala", SCALA_SAMENAME_BARE_USE)
+        .file("src/p/V.scala", SCALA_SAMENAME_VAL)
+        .write("src/p/V.scala", SCALA_SAMENAME_CLASS)
+        .no_edge_before("method W::a", "instantiates", "class V::built::Loc")
+        .edge_after("method W::a", "instantiates", "class V::built::Loc")
+        .edge_after("method Y::a", "instantiates", "class V::built::Loc")
+}
+
+/// The reverse move: the class is the value's again, and the unchanged
+/// files no longer reach it.
+pub fn scala_class_moves_from_a_class_to_its_same_named_val() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Scala])
+        .file("src/q/W.scala", SCALA_HOLDER_IMPORT_USE)
+        .file("src/p/Y.scala", SCALA_SAMENAME_BARE_USE)
+        .file("src/p/V.scala", SCALA_SAMENAME_CLASS)
+        .write("src/p/V.scala", SCALA_SAMENAME_VAL)
+        .edge_before("method W::a", "instantiates", "class V::built::Loc")
+        .no_edge_after("method W::a", "instantiates", "class V::built::Loc")
+        .no_edge_after("method Y::a", "instantiates", "class V::built::Loc")
+}
+
+/// A Scala class moves from a `def`'s body to the class of the same name,
+/// at the same line: the unchanged files now reach it.
+pub fn scala_class_moves_from_a_def_to_its_same_named_class() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Scala])
+        .file("src/q/W.scala", SCALA_HOLDER_IMPORT_USE)
+        .file("src/p/Y.scala", SCALA_SAMENAME_BARE_USE)
+        .file("src/p/V.scala", SCALA_SAMENAME_DEF)
+        .write("src/p/V.scala", SCALA_SAMENAME_CLASS_BY_DEF)
+        .no_edge_before("method W::a", "instantiates", "class V::built::Loc")
+        .edge_after("method W::a", "instantiates", "class V::built::Loc")
+        .edge_after("method Y::a", "instantiates", "class V::built::Loc")
+}
+
+const JAVA_OWNED_IFACE: &str = "package p;\n\npublic interface F {\n    // spacer\n    interface built {\n        class L { }\n    }\n    // spacer\n}\n";
+const JAVA_OWNED_IFACE_CONSTANT_BEFORE: &str = "package p;\n\npublic interface F {\n    int built = 0;\n    interface built {\n        class L { }\n    }\n    // spacer\n}\n";
+const JAVA_OWNED_IFACE_CONSTANT_AFTER: &str = "package p;\n\npublic interface F {\n    // spacer\n    interface built {\n        class L { }\n    }\n    int built = 0;\n}\n";
+const JAVA_OWNED_IFACE_LAMBDA_BEFORE: &str = "package p;\n\npublic interface F {\n    Runnable built = () -> { };\n    interface built {\n        class L { }\n    }\n    // spacer\n}\n";
+const JAVA_OWNED_IFACE_OTHER_CONSTANT: &str = "package p;\n\npublic interface F {\n    int other = 0;\n    interface built {\n        class L { }\n    }\n}\n";
+const JAVA_OWNED_IFACE_RENAMED_CONSTANT: &str = "package p;\n\npublic interface F {\n    int built = 0;\n    interface built {\n        class L { }\n    }\n}\n";
+const JAVA_OWNED_CLASS: &str = "package p;\n\npublic class F {\n    // spacer\n    static class built {\n        static class L { }\n    }\n    // spacer\n}\n";
+const JAVA_OWNED_CLASS_FIELD_BEFORE: &str = "package p;\n\npublic class F {\n    static int built = 0;\n    static class built {\n        static class L { }\n    }\n    // spacer\n}\n";
+const JAVA_OWNED_CLASS_FIELD_AFTER: &str = "package p;\n\npublic class F {\n    // spacer\n    static class built {\n        static class L { }\n    }\n    static int built = 0;\n}\n";
+const JAVA_OWNED_CLASS_METHOD_BEFORE: &str = "package p;\n\npublic class F {\n    static int built() { return 0; }\n    static class built {\n        static class L { }\n    }\n    // spacer\n}\n";
+const JAVA_OWNED_BARE_USE: &str =
+    "package p;\n\npublic class G {\n    Object use() { return new L(); }\n}\n";
+const JAVA_OWNED_QUALIFIED_USE: &str =
+    "package p;\n\npublic class H {\n    Object use() { return new F.built.L(); }\n}\n";
+const JAVA_OWNED_FOREIGN_USE: &str =
+    "package s;\n\npublic class Z {\n    Object use() { return new L(); }\n}\n";
+
+/// `F.built.L`, nested in `F`'s type `built`, under unchanged readers: a
+/// bare `new L()` from `F`'s package and from a package with no import
+/// never reaches it; a single-type import, an on-demand import and the
+/// written-out `new F.built.L()` do. `F.java` changes from `before` to
+/// `after` with `L` at the same line, so its node and id hold.
+fn java_owned_type_case(change: Change, before: &'static str, after: &'static str) -> Case {
+    let target = "class p::F::built::L";
+    Case::new(change, &[Language::Java])
+        .file("src/p/G.java", JAVA_OWNED_BARE_USE)
+        .file("src/p/H.java", JAVA_OWNED_QUALIFIED_USE)
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/r/X.java", JAVA_SAMENAME_WILDCARD_USE)
+        .file("src/s/Z.java", JAVA_OWNED_FOREIGN_USE)
+        .file("src/p/F.java", before)
+        .write("src/p/F.java", after)
+        .no_edge_before("method p::G::use", "instantiates", target)
+        .no_edge_before("method s::Z::use", "instantiates", target)
+        .edge_throughout("method p::H::use", "instantiates", target)
+        .edge_throughout("method q::U::use", "instantiates", target)
+        .edge_throughout("method r::X::use", "instantiates", target)
+        .no_edge_after("method p::G::use", "instantiates", target)
+        .no_edge_after("method s::Z::use", "instantiates", target)
+}
+
+/// An interface constant named like the interface's nested interface
+/// appears before it: the nested interface still owns `L`, whatever is
+/// declared first under its name.
+pub fn java_constant_added_before_a_same_named_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_IFACE,
+        JAVA_OWNED_IFACE_CONSTANT_BEFORE,
+    )
+}
+
+/// The constant goes again.
+pub fn java_constant_removed_before_a_same_named_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_IFACE_CONSTANT_BEFORE,
+        JAVA_OWNED_IFACE,
+    )
+}
+
+/// The constant moves from after the nested interface to before it, every
+/// line of the nested interface held.
+pub fn java_constant_moves_before_a_same_named_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_IFACE_CONSTANT_AFTER,
+        JAVA_OWNED_IFACE_CONSTANT_BEFORE,
+    )
+}
+
+/// The constant moves back after the nested interface.
+pub fn java_constant_moves_after_a_same_named_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_IFACE_CONSTANT_BEFORE,
+        JAVA_OWNED_IFACE_CONSTANT_AFTER,
+    )
+}
+
+/// The constant that appears holds a lambda.
+pub fn java_lambda_constant_added_before_a_same_named_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_IFACE,
+        JAVA_OWNED_IFACE_LAMBDA_BEFORE,
+    )
+}
+
+/// The lambda constant goes again.
+pub fn java_lambda_constant_removed_before_a_same_named_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_IFACE_LAMBDA_BEFORE,
+        JAVA_OWNED_IFACE,
+    )
+}
+
+/// A constant before the nested interface is renamed to the interface's
+/// name.
+pub fn java_constant_renamed_like_a_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::RenameSymbol,
+        JAVA_OWNED_IFACE_OTHER_CONSTANT,
+        JAVA_OWNED_IFACE_RENAMED_CONSTANT,
+    )
+}
+
+/// The constant takes its other name back.
+pub fn java_constant_renamed_away_from_a_nested_interface() -> Case {
+    java_owned_type_case(
+        Change::RenameSymbol,
+        JAVA_OWNED_IFACE_RENAMED_CONSTANT,
+        JAVA_OWNED_IFACE_OTHER_CONSTANT,
+    )
+}
+
+/// A class's field named like the class's nested class appears before it:
+/// the nested class still owns `L`.
+pub fn java_field_added_before_a_same_named_nested_class() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_CLASS,
+        JAVA_OWNED_CLASS_FIELD_BEFORE,
+    )
+}
+
+/// The field goes again.
+pub fn java_field_removed_before_a_same_named_nested_class() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_CLASS_FIELD_BEFORE,
+        JAVA_OWNED_CLASS,
+    )
+}
+
+/// A method named like the nested class appears before it.
+pub fn java_method_added_before_a_same_named_nested_class() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_CLASS,
+        JAVA_OWNED_CLASS_METHOD_BEFORE,
+    )
+}
+
+/// The method goes again.
+pub fn java_method_removed_before_a_same_named_nested_class() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_CLASS_METHOD_BEFORE,
+        JAVA_OWNED_CLASS,
+    )
+}
+
+/// The field moves from after the nested class to before it, every line
+/// of the nested class held.
+pub fn java_field_moves_before_a_same_named_nested_class() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_CLASS_FIELD_AFTER,
+        JAVA_OWNED_CLASS_FIELD_BEFORE,
+    )
+}
+
+/// The field moves back after the nested class.
+pub fn java_field_moves_after_a_same_named_nested_class() -> Case {
+    java_owned_type_case(
+        Change::AddCompetitor,
+        JAVA_OWNED_CLASS_FIELD_BEFORE,
+        JAVA_OWNED_CLASS_FIELD_AFTER,
+    )
+}
+
+const JAVA_ENUM_BODY_CLASS: &str = "package p;\n\npublic enum F {\n    built {\n        class L { }\n    };\n    static class other { }\n}\n";
+const JAVA_ENUM_BODY_CLASS_BESIDE_NAMESAKE: &str = "package p;\n\npublic enum F {\n    built {\n        class L { }\n    };\n    static class built { }\n}\n";
+
+/// A class declared in an enum constant's body (`F.built.L`) under the
+/// unchanged readers of a nested type; a nested type of the constant's
+/// name appears in the enum, its span holding none of the class. What owns
+/// the class is still the constant whose span holds it.
+fn java_enum_constant_class_case(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/p/G.java", JAVA_OWNED_BARE_USE)
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/s/Z.java", JAVA_OWNED_FOREIGN_USE)
+        .file("src/p/F.java", before)
+        .write("src/p/F.java", after)
+        .edge_throughout("method q::U::use", "instantiates", "class p::F::built::L")
+}
+
+/// The enum gains a nested class named like the constant.
+pub fn java_enum_constant_s_class_gains_a_same_named_nested_class() -> Case {
+    java_enum_constant_class_case(JAVA_ENUM_BODY_CLASS, JAVA_ENUM_BODY_CLASS_BESIDE_NAMESAKE)
+}
+
+/// The nested class is renamed away again.
+pub fn java_enum_constant_s_class_loses_a_same_named_nested_class() -> Case {
+    java_enum_constant_class_case(JAVA_ENUM_BODY_CLASS_BESIDE_NAMESAKE, JAVA_ENUM_BODY_CLASS)
+}
+
+const JAVA_ENUM_BODY_CLASS_ALONE: &str =
+    "package p;\n\npublic enum F {\n    built {\n        class L { }\n    }, X;\n}\n";
+const JAVA_ENUM_BODY_CLASS_TYPE_ON_ITS_LINE: &str = "package p;\n\npublic enum F {\n    built {\n        class L { } }, X; interface built {\n    }\n}\n";
+const JAVA_ENUM_ONE_LINE_BODY_CLASS: &str =
+    "package p;\n\npublic enum F {\n    built { class L { } }, X;\n}\n";
+const JAVA_ENUM_ONE_LINE_BODY_CLASS_TYPE_AFTER: &str =
+    "package p;\n\npublic enum F {\n    built { class L { } }, X; interface built { }\n}\n";
+
+/// A nested interface of the constant's name opens on the class's line
+/// after it, the class keeping its line: the lines of both hold the class,
+/// its columns only the constant's.
+pub fn java_enum_constant_s_class_gains_a_same_named_type_on_its_line() -> Case {
+    java_enum_constant_class_case(
+        JAVA_ENUM_BODY_CLASS_ALONE,
+        JAVA_ENUM_BODY_CLASS_TYPE_ON_ITS_LINE,
+    )
+}
+
+/// The interface goes again.
+pub fn java_enum_constant_s_class_loses_a_same_named_type_on_its_line() -> Case {
+    java_enum_constant_class_case(
+        JAVA_ENUM_BODY_CLASS_TYPE_ON_ITS_LINE,
+        JAVA_ENUM_BODY_CLASS_ALONE,
+    )
+}
+
+/// The constant, its class and the interface all on one line.
+pub fn java_one_line_enum_constant_s_class_gains_a_same_named_type() -> Case {
+    java_enum_constant_class_case(
+        JAVA_ENUM_ONE_LINE_BODY_CLASS,
+        JAVA_ENUM_ONE_LINE_BODY_CLASS_TYPE_AFTER,
+    )
+}
+
+/// The interface goes again from the one line.
+pub fn java_one_line_enum_constant_s_class_loses_a_same_named_type() -> Case {
+    java_enum_constant_class_case(
+        JAVA_ENUM_ONE_LINE_BODY_CLASS_TYPE_AFTER,
+        JAVA_ENUM_ONE_LINE_BODY_CLASS,
+    )
+}
+
+const JAVA_FIELD_LAMBDA_CLASS: &str = "package p;\n\npublic class F {\n    static Runnable built = () -> {\n        class L { } };\n}\n";
+const JAVA_FIELD_LAMBDA_CLASS_TYPE_ON_ITS_LINE: &str = "package p;\n\npublic class F {\n    static Runnable built = () -> {\n        class L { } }; static class built {\n    }\n}\n";
+const JAVA_METHOD_CLASS: &str =
+    "package p;\n\npublic class F {\n    static void built() {\n        class L { } }\n}\n";
+const JAVA_METHOD_CLASS_TYPE_ON_ITS_LINE: &str = "package p;\n\npublic class F {\n    static void built() {\n        class L { } } static class built {\n    }\n}\n";
+
+/// A class a field's lambda or a method declares (`F.built.L`) under the
+/// unchanged readers of a nested type; a nested class of their name opens
+/// on the class's line after it. The field or the method keeps the class
+/// to itself throughout: no reader reaches it.
+fn java_local_class_beside_a_type_case(before: &'static str, after: &'static str) -> Case {
+    let target = "class p::F::built::L";
+    let mut case = Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/p/G.java", JAVA_OWNED_BARE_USE)
+        .file("src/p/H.java", JAVA_OWNED_QUALIFIED_USE)
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/r/X.java", JAVA_SAMENAME_WILDCARD_USE)
+        .file("src/s/Z.java", JAVA_OWNED_FOREIGN_USE)
+        .file("src/p/F.java", before)
+        .write("src/p/F.java", after);
+    for reader in [
+        "method p::G::use",
+        "method p::H::use",
+        "method q::U::use",
+        "method r::X::use",
+        "method s::Z::use",
+    ] {
+        case = case
+            .no_edge_before(reader, "instantiates", target)
+            .no_edge_after(reader, "instantiates", target);
+    }
+    case
+}
+
+/// A nested class of the field's name opens on the line of the class its
+/// lambda declares.
+pub fn java_field_lambda_class_gains_a_same_named_type_on_its_line() -> Case {
+    java_local_class_beside_a_type_case(
+        JAVA_FIELD_LAMBDA_CLASS,
+        JAVA_FIELD_LAMBDA_CLASS_TYPE_ON_ITS_LINE,
+    )
+}
+
+/// The nested class goes again.
+pub fn java_field_lambda_class_loses_a_same_named_type_on_its_line() -> Case {
+    java_local_class_beside_a_type_case(
+        JAVA_FIELD_LAMBDA_CLASS_TYPE_ON_ITS_LINE,
+        JAVA_FIELD_LAMBDA_CLASS,
+    )
+}
+
+/// A nested class of the method's name opens on the line of the class the
+/// method declares.
+pub fn java_method_class_gains_a_same_named_type_on_its_line() -> Case {
+    java_local_class_beside_a_type_case(JAVA_METHOD_CLASS, JAVA_METHOD_CLASS_TYPE_ON_ITS_LINE)
+}
+
+/// The nested class goes again.
+pub fn java_method_class_loses_a_same_named_type_on_its_line() -> Case {
+    java_local_class_beside_a_type_case(JAVA_METHOD_CLASS_TYPE_ON_ITS_LINE, JAVA_METHOD_CLASS)
+}
+
+const JAVA_ENUM_ONE_LINE_TYPE_CLASS: &str =
+    "package p;\n\npublic enum F {\n    built { }, X; interface built { class L { } }\n}\n";
+const JAVA_ENUM_TYPE_CLASS_ON_THE_CONSTANT_S_LINE: &str = "package p;\n\npublic enum F {\n    built {\n        }, X; interface built { class L { }\n    }\n}\n";
+const JAVA_ENUM_NESTED_CLASS_CLASS: &str =
+    "package p;\n\npublic enum F {\n    X; static class built {\n        class L { }\n    }\n}\n";
+
+/// `F.built.L` moves at its line between an enum constant's body and a
+/// nested type of the constant's name, under the unchanged readers of a
+/// nested type: its id, its key and what scopes it hold, and only whether
+/// its owner is a type changes. Nested in the type, a bare `new L()` from
+/// `F`'s package or from a package with no import does not reach it; a
+/// single-type import, an on-demand import and the written-out
+/// `new F.built.L()` reach it either way.
+fn java_class_changes_owner_case(
+    before: &'static str,
+    after: &'static str,
+    nested_after: bool,
+) -> Case {
+    let target = "class p::F::built::L";
+    let mut case = Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/p/G.java", JAVA_OWNED_BARE_USE)
+        .file("src/p/H.java", JAVA_OWNED_QUALIFIED_USE)
+        .file("src/q/U.java", JAVA_SAMENAME_IMPORT_USE)
+        .file("src/r/X.java", JAVA_SAMENAME_WILDCARD_USE)
+        .file("src/s/Z.java", JAVA_OWNED_FOREIGN_USE)
+        .file("src/p/F.java", before)
+        .write("src/p/F.java", after)
+        .edge_throughout("method p::H::use", "instantiates", target)
+        .edge_throughout("method q::U::use", "instantiates", target)
+        .edge_throughout("method r::X::use", "instantiates", target);
+    for reader in ["method p::G::use", "method s::Z::use"] {
+        case = if nested_after {
+            case.no_edge_after(reader, "instantiates", target)
+        } else {
+            case.no_edge_before(reader, "instantiates", target)
+        };
+    }
+    case
+}
+
+/// On one line, the class moves from the constant's body into the
+/// interface of its name after it.
+pub fn java_one_line_enum_constant_s_class_moves_into_a_same_named_type() -> Case {
+    java_class_changes_owner_case(
+        JAVA_ENUM_ONE_LINE_BODY_CLASS_TYPE_AFTER,
+        JAVA_ENUM_ONE_LINE_TYPE_CLASS,
+        true,
+    )
+}
+
+/// On one line, the class moves back into the constant's body.
+pub fn java_one_line_same_named_type_s_class_moves_into_the_enum_constant() -> Case {
+    java_class_changes_owner_case(
+        JAVA_ENUM_ONE_LINE_TYPE_CLASS,
+        JAVA_ENUM_ONE_LINE_BODY_CLASS_TYPE_AFTER,
+        false,
+    )
+}
+
+/// The class's line holds the end of the constant's body and the head of
+/// the interface; the class moves from the body into the interface.
+pub fn java_enum_constant_s_class_moves_into_a_same_named_type_on_its_line() -> Case {
+    java_class_changes_owner_case(
+        JAVA_ENUM_BODY_CLASS_TYPE_ON_ITS_LINE,
+        JAVA_ENUM_TYPE_CLASS_ON_THE_CONSTANT_S_LINE,
+        true,
+    )
+}
+
+/// The class moves back from the interface into the constant's body.
+pub fn java_same_named_type_s_class_moves_into_the_enum_constant_on_its_line() -> Case {
+    java_class_changes_owner_case(
+        JAVA_ENUM_TYPE_CLASS_ON_THE_CONSTANT_S_LINE,
+        JAVA_ENUM_BODY_CLASS_TYPE_ON_ITS_LINE,
+        false,
+    )
+}
+
+/// The constant whose body declares the class becomes a nested class of
+/// its name declaring it, at the class's line.
+pub fn java_enum_constant_s_class_becomes_a_same_named_nested_class_s() -> Case {
+    java_class_changes_owner_case(
+        JAVA_ENUM_BODY_CLASS_ALONE,
+        JAVA_ENUM_NESTED_CLASS_CLASS,
+        true,
+    )
+}
+
+/// The nested class becomes the constant again.
+pub fn java_same_named_nested_class_s_class_becomes_an_enum_constant_s() -> Case {
+    java_class_changes_owner_case(
+        JAVA_ENUM_NESTED_CLASS_CLASS,
+        JAVA_ENUM_BODY_CLASS_ALONE,
+        false,
+    )
+}
+
+/// Upstream #1802: a Scala `val`'s initializer call is the value's, and
+/// moves with it.
+pub fn scala_val_initializer_call_moves() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Scala])
+        .file(
+            "src/Util.scala",
+            "object Util {\n  def compute(): Int = 1\n  def other(): Int = 2\n}\n",
+        )
+        .file(
+            "src/Config.scala",
+            "class Config {\n  val eager = Util.compute()\n}\n",
+        )
+        .write(
+            "src/Config.scala",
+            "class Config {\n  val eager = Util.other()\n}\n",
+        )
+        .edge_before("field Config::eager", "calls", "method Util::compute")
+        .edge_after("field Config::eager", "calls", "method Util::other")
+        .no_edge_after("field Config::eager", "calls", "method Util::compute")
+}
+
+const JAVA_RECORD_READER: &str = "package app;\n\npublic class Reader {\n    int read(Point p) {\n        return p.y();\n    }\n}\n";
+const JAVA_RECORD_X: &str = "package app;\n\npublic record Point(int x) {}\n";
+const JAVA_RECORD_XY: &str = "package app;\n\npublic record Point(int x, int y) {}\n";
+
+/// Upstream `3a93f57a`: a record gains a component, and an unchanged file's
+/// call of its accessor through a typed receiver links it.
+pub fn java_record_component_added_reaches_typed_caller() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/app/Reader.java", JAVA_RECORD_READER)
+        .file("src/app/Point.java", JAVA_RECORD_X)
+        .write("src/app/Point.java", JAVA_RECORD_XY)
+        .edge_after("method app::Reader::read", "calls", "method app::Point::y")
+}
+
+/// The same edit, synced, then undone and synced again: the call is
+/// unresolved again, as on a fresh index.
+pub fn java_record_component_added_and_removed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/app/Reader.java", JAVA_RECORD_READER)
+        .file("src/app/Point.java", JAVA_RECORD_X)
+        .write("src/app/Point.java", JAVA_RECORD_XY)
+        .then()
+        .write("src/app/Point.java", JAVA_RECORD_X)
+        .named_after("class", "Point")
+        .named_after("method", "x")
+}
+
+/// Upstream `bc9291af`: an interface's constant is renamed; the new constant
+/// is a node, its initializer instantiates from it, and an unchanged file
+/// reads it through the interface.
+pub fn java_interface_constant_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file(
+            "src/app/Helper.java",
+            "package app;\n\npublic class Helper {\n}\n",
+        )
+        .file(
+            "src/app/Use.java",
+            "package app;\n\npublic class Use {\n    Object read() {\n        return Consts.SHARED;\n    }\n}\n",
+        )
+        .file(
+            "src/app/Consts.java",
+            "package app;\n\npublic interface Consts {\n    Helper OLD = new Helper();\n}\n",
+        )
+        .write(
+            "src/app/Consts.java",
+            "package app;\n\npublic interface Consts {\n    Helper SHARED = new Helper();\n}\n",
+        )
+        .named_after("constant", "SHARED")
+        .edge_after(
+            "constant app::Consts::SHARED",
+            "instantiates",
+            "class app::Helper",
+        )
+        .edge_throughout("method app::Use::read", "references", "interface app::Consts")
+}
+
+const JAVA_DOTTED_OUTER: &str =
+    "package p;\n\npublic class Outer {\n    public static class Inner {\n    }\n}\n";
+const JAVA_DOTTED_WRAP: &str =
+    "package p;\n\npublic class Wrap {\n    public static class Inner {\n    }\n}\n";
+
+/// Upstream #3051: a dotted Java supertype names the nested type it spells;
+/// when another file renames the type the path starts at, it names nothing,
+/// never a namesake nested elsewhere.
+pub fn java_dotted_base_renamed_in_other_file() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/p/Outer.java", JAVA_DOTTED_OUTER)
+        .file(
+            "src/p/Shell.java",
+            "package p;\n\npublic class Shell {\n    public static class Inner {\n    }\n}\n",
+        )
+        .file(
+            "src/p/Users.java",
+            "package p;\n\nclass Named extends Outer.Inner {\n}\n",
+        )
+        .write("src/p/Outer.java", JAVA_DOTTED_WRAP)
+        .edge_before("class p::Named", "extends", "class p::Outer::Inner")
+        .no_edge_after("class p::Named", "extends", "class p::Shell::Inner")
+        .no_edge_after("class p::Named", "extends", "class p::Wrap::Inner")
+}
+
+/// The same rename, synced, then undone and synced again: the parked
+/// dotted supertype names the type again.
+pub fn java_dotted_base_renamed_in_other_file_and_back() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/p/Outer.java", JAVA_DOTTED_OUTER)
+        .file(
+            "src/p/Users.java",
+            "package p;\n\nclass Named extends Outer.Inner {\n}\n",
+        )
+        .write("src/p/Outer.java", JAVA_DOTTED_WRAP)
+        .then()
+        .write("src/p/Outer.java", JAVA_DOTTED_OUTER)
+        .edge_after("class p::Named", "extends", "class p::Outer::Inner")
+}
+
+/// The nested type the path names appears in the type the path starts at,
+/// beside more than 500 parked supertypes sharing the path's last name in
+/// another file: the parked dotted supertype is retried by its whole path,
+/// however many share its tail.
+pub fn java_dotted_base_returns_beside_many_namesake_paths() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file(
+            "src/p/Outer.java",
+            "package p;\n\npublic class Outer {\n    public static class Core {\n    }\n}\n",
+        )
+        .file(
+            "src/p/Users.java",
+            "package p;\n\nclass Named extends Outer.Inner {\n}\n",
+        )
+        .file("src/q/Many.java", JAVA_MANY_DOTTED_SUPERTYPES.as_str())
+        .write("src/p/Outer.java", JAVA_DOTTED_OUTER)
+        .edge_after("class p::Named", "extends", "class p::Outer::Inner")
+}
+
+/// 501 classes extending `Zed.Inner`, which names no type.
+static JAVA_MANY_DOTTED_SUPERTYPES: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("package q;\n\n");
+    for index in 0..501 {
+        text.push_str(&format!("class C{index} extends Zed.Inner {{}}\n"));
+    }
+    text
+});
+
+/// Upstream #3051: Kotlin joins every segment of a supertype; when another
+/// file moves the nested type under a deeper path, the written path names
+/// nothing.
+pub fn kotlin_supertype_path_changes() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Kotlin])
+        .file(
+            "src/k/Outer.kt",
+            "package k\n\nopen class KOuter {\n    open class KInner\n}\n",
+        )
+        .file(
+            "src/k/Shell.kt",
+            "package k\n\nopen class KShell {\n    open class KInner\n}\n",
+        )
+        .file("src/k/Users.kt", "package k\n\nclass KNamed : KOuter.KInner()\n")
+        .write(
+            "src/k/Outer.kt",
+            "package k\n\nopen class KOuter {\n    class Wrap {\n        open class KInner\n    }\n}\n",
+        )
+        .edge_before("class k::KNamed", "extends", "class k::KOuter::KInner")
+        .no_edge_after("class k::KNamed", "extends", "class k::KShell::KInner")
+        .no_edge_after("class k::KNamed", "extends", "class k::KOuter::Wrap::KInner")
+        .no_edge_after("class k::KNamed", "extends", "class k::KOuter")
+}
+
+/// Upstream #3051: a dotted C# base type names the nested type it spells,
+/// from a type the file's namespaces reach; when another file moves that
+/// type to a namespace the file does not use, it names nothing.
+pub fn csharp_qualified_base_moves() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file(
+            "src/Outer.cs",
+            "namespace Shop\n{\n    public class Outer\n    {\n        public class Inner { }\n    }\n}\n",
+        )
+        .file(
+            "src/Other.cs",
+            "namespace Other\n{\n    public class Outer\n    {\n        public class Inner { }\n    }\n}\n",
+        )
+        .file(
+            "src/Users.cs",
+            "namespace Shop\n{\n    public class Named : Outer.Inner { }\n}\n",
+        )
+        .write(
+            "src/Outer.cs",
+            "namespace Moved\n{\n    public class Outer\n    {\n        public class Inner { }\n    }\n}\n",
+        )
+        .edge_before("class Shop::Named", "extends", "class Shop::Outer::Inner")
+        .no_edge_after("class Shop::Named", "extends", "class Other::Outer::Inner")
+        .no_edge_after("class Shop::Named", "extends", "class Moved::Outer::Inner")
+}
+
+/// Upstream #3188: what a Java type inherits goes all the way up; when the
+/// middle of an eight-level chain takes another parent, the nested type at
+/// its top is out of reach.
+pub fn java_eight_level_chain_middle_changes_parent() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/o/L0.java", "package o;\n\npublic class L0 extends L1 {\n}\n")
+        .file("src/o/L1.java", "package o;\n\npublic class L1 extends L2 {\n}\n")
+        .file("src/o/L2.java", "package o;\n\npublic class L2 extends L3 {\n}\n")
+        .file("src/o/L3.java", "package o;\n\npublic class L3 extends L4 {\n}\n")
+        .file("src/o/L4.java", "package o;\n\npublic class L4 extends L5 {\n}\n")
+        .file("src/o/L5.java", "package o;\n\npublic class L5 extends L6 {\n}\n")
+        .file("src/o/L6.java", "package o;\n\npublic class L6 extends L7 {\n}\n")
+        .file(
+            "src/o/L7.java",
+            "package o;\n\npublic class L7 implements Writer {\n}\n",
+        )
+        .file(
+            "src/o/Writer.java",
+            "package o;\n\npublic interface Writer {\n    interface Reader<V> {\n    }\n}\n",
+        )
+        .file("src/o/Other.java", "package o;\n\npublic class Other {\n}\n")
+        .file(
+            "src/o/Deep.java",
+            "package o;\n\npublic class Deep extends L0 {\n    Reader<String> far() { return null; }\n}\n",
+        )
+        .write(
+            "src/o/L3.java",
+            "package o;\n\npublic class L3 extends Other {\n}\n",
+        )
+        .edge_before("method o::Deep::far", "references", "interface o::Writer::Reader")
+        .no_edge_after("method o::Deep::far", "references", "interface o::Writer::Reader")
+}
+
+const JAVA_REACH_X_BASE: &str = "package x;\n\npublic class Base implements Writer {\n}\n";
+const JAVA_REACH_X_WRITER: &str =
+    "package x;\n\npublic interface Writer {\n    interface Reader {\n    }\n}\n";
+const JAVA_REACH_USE: &str = "package r;\n\nimport m.Mid;\n\npublic class Use extends Mid {\n    Reader read() { return null; }\n}\n";
+
+/// Upstream #3188: a supertype's name means the types its own file has in
+/// reach; when another file's import of it changes to a namesake, what the
+/// subclass in a third file inherits changes with it, though no head does.
+pub fn java_supertype_import_changes_which_namesake_is_in_reach() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/x/Base.java", JAVA_REACH_X_BASE)
+        .file("src/x/Writer.java", JAVA_REACH_X_WRITER)
+        .file("src/y/Base.java", "package y;\n\npublic class Base {\n}\n")
+        .file(
+            "src/m/Mid.java",
+            "package m;\n\nimport x.Base;\n\npublic class Mid extends Base {\n}\n",
+        )
+        .file("src/r/Use.java", JAVA_REACH_USE)
+        .write(
+            "src/m/Mid.java",
+            "package m;\n\nimport y.Base;\n\npublic class Mid extends Base {\n}\n",
+        )
+        .edge_before(
+            "method r::Use::read",
+            "references",
+            "interface x::Writer::Reader",
+        )
+        .no_edge_after(
+            "method r::Use::read",
+            "references",
+            "interface x::Writer::Reader",
+        )
+}
+
+/// The same namesake six declarations below the subclass that reads the
+/// nested type: what the subclass inherits goes, however far down the
+/// supertype's name is written.
+pub fn java_supertype_namesake_appears_in_reach_six_levels_down() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/x/Base.java", JAVA_REACH_X_BASE)
+        .file("src/x/Writer.java", JAVA_REACH_X_WRITER)
+        .file("src/m/M1.java", "package m;\n\npublic class M1 extends M2 {\n}\n")
+        .file("src/m/M2.java", "package m;\n\npublic class M2 extends M3 {\n}\n")
+        .file("src/m/M3.java", "package m;\n\npublic class M3 extends M4 {\n}\n")
+        .file("src/m/M4.java", "package m;\n\npublic class M4 extends M5 {\n}\n")
+        .file("src/m/M5.java", "package m;\n\npublic class M5 extends Base {\n}\n")
+        .file(
+            "src/r/Use.java",
+            "package r;\n\nimport m.M1;\n\npublic class Use extends M1 {\n    Reader read() { return null; }\n}\n",
+        )
+        .write("src/m/Base.java", "package m;\n\npublic class Base {\n}\n")
+        .edge_before("method r::Use::read", "references", "interface x::Writer::Reader")
+        .no_edge_after("method r::Use::read", "references", "interface x::Writer::Reader")
+}
+
+/// 501 methods returning the nested `Reader`, in a subclass of `Mid`.
+static JAVA_REACH_MANY_READERS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("package r;\n\nimport m.Mid;\n\npublic class Use extends Mid {\n");
+    for index in 0..501 {
+        text.push_str(&format!("    Reader read{index}() {{ return null; }}\n"));
+    }
+    text.push_str("}\n");
+    text
+});
+
+/// The import change with more than 500 references to the nested type in
+/// the subclass's file: every one goes with it, however many share the
+/// name.
+pub fn java_supertype_import_change_reaches_many_references_of_a_name() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/x/Base.java", JAVA_REACH_X_BASE)
+        .file("src/x/Writer.java", JAVA_REACH_X_WRITER)
+        .file("src/y/Base.java", "package y;\n\npublic class Base {\n}\n")
+        .file(
+            "src/m/Mid.java",
+            "package m;\n\nimport x.Base;\n\npublic class Mid extends Base {\n}\n",
+        )
+        .file("src/r/Use.java", JAVA_REACH_MANY_READERS.as_str())
+        .write(
+            "src/m/Mid.java",
+            "package m;\n\nimport y.Base;\n\npublic class Mid extends Base {\n}\n",
+        )
+        .edge_before(
+            "method r::Use::read500",
+            "references",
+            "interface x::Writer::Reader",
+        )
+        .no_edge_after(
+            "method r::Use::read500",
+            "references",
+            "interface x::Writer::Reader",
+        )
+}
+
+/// Upstream #3188: a namesake that appears in the supertype's own package
+/// takes the name, without a head of its own: what the subclass in a third
+/// file inherits through the other one goes.
+pub fn java_supertype_namesake_appears_in_reach() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/x/Base.java", JAVA_REACH_X_BASE)
+        .file("src/x/Writer.java", JAVA_REACH_X_WRITER)
+        .file(
+            "src/m/Mid.java",
+            "package m;\n\npublic class Mid extends Base {\n}\n",
+        )
+        .file("src/r/Use.java", JAVA_REACH_USE)
+        .write("src/m/Base.java", "package m;\n\npublic class Base {\n}\n")
+        .edge_before(
+            "method r::Use::read",
+            "references",
+            "interface x::Writer::Reader",
+        )
+        .no_edge_after(
+            "method r::Use::read",
+            "references",
+            "interface x::Writer::Reader",
+        )
+}
+
+/// `Own` nests the `Reader` an anonymous class reads; of the two `Top`s, only
+/// `a`'s extends `Own`.
+const JAVA_ANON_OWN: &str =
+    "package o;\n\npublic class Own {\n    public interface Reader {\n    }\n}\n";
+const JAVA_ANON_A_TOP: &str = "package a;\n\nimport o.Own;\n\npublic class Top extends Own {\n}\n";
+const JAVA_ANON_B_TOP: &str = "package b;\n\npublic class Top {\n}\n";
+/// `Mid` names `Top` without an import: every `Top` until its own package
+/// has one.
+const JAVA_ANON_C_MID: &str = "package c;\n\npublic class Mid extends Top {\n}\n";
+const JAVA_ANON_C_TOP: &str = "package c;\n\npublic class Top {\n}\n";
+/// An anonymous class instantiating `Mid` reads the nested `Reader`.
+const JAVA_ANON_LEAF: &str = "package g;\n\nimport c.Mid;\n\npublic class Leaf {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n";
+
+/// Upstream #3188 with an anonymous class (KEEP-RUST): a `Top` with no
+/// supertype appearing in `Mid`'s package takes the name `Mid`'s head
+/// writes, though no head changes, so the anonymous class instantiating
+/// `Mid` in a third file no longer inherits `Own`'s `Reader`.
+pub fn java_anonymous_class_loses_a_supertype_to_a_headless_namesake() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/b/Top.java", JAVA_ANON_B_TOP)
+        .file("src/c/Mid.java", JAVA_ANON_C_MID)
+        .file("src/g/Leaf.java", JAVA_ANON_LEAF)
+        .write("src/c/Top.java", JAVA_ANON_C_TOP)
+        .edge_before(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The headless `Top` of package `b` moves to `Mid`'s package by its
+/// package line alone: the file keeps its path, and `Mid`'s `Top` means it.
+pub fn java_anonymous_class_loses_a_supertype_to_a_headless_namesake_moving_package() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/b/Top.java", JAVA_ANON_B_TOP)
+        .file("src/c/Mid.java", JAVA_ANON_C_MID)
+        .file("src/g/Leaf.java", JAVA_ANON_LEAF)
+        .write("src/b/Top.java", JAVA_ANON_C_TOP)
+        .edge_before(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The other way: the headless `Top` in `Mid`'s package goes, `Mid`'s `Top`
+/// means both others again, and the anonymous class inherits `Own`'s
+/// `Reader`.
+pub fn java_anonymous_class_regains_a_supertype_when_a_headless_namesake_goes() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/b/Top.java", JAVA_ANON_B_TOP)
+        .file("src/c/Mid.java", JAVA_ANON_C_MID)
+        .file("src/c/Top.java", JAVA_ANON_C_TOP)
+        .file("src/g/Leaf.java", JAVA_ANON_LEAF)
+        .remove("src/c/Top.java")
+        .no_edge_before(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .edge_after(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The headless namesake two heads down: the anonymous class instantiates
+/// `Leaf2`, which extends `Mid`.
+pub fn java_anonymous_class_two_heads_down_loses_a_supertype_to_a_headless_namesake() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/b/Top.java", JAVA_ANON_B_TOP)
+        .file("src/c/Mid.java", JAVA_ANON_C_MID)
+        .file(
+            "src/g/Leaf2.java",
+            "package g;\n\nimport c.Mid;\n\npublic class Leaf2 extends Mid {\n}\n",
+        )
+        .file(
+            "src/h/Use.java",
+            "package h;\n\nimport g.Leaf2;\n\npublic class Use {\n    Object make() {\n        return new Leaf2() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+        )
+        .write("src/c/Top.java", JAVA_ANON_C_TOP)
+        .edge_before(
+            "method h::Use::make::<Leaf2$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method h::Use::make::<Leaf2$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// Two headless `Top`s appearing at once in the packages `Mid` imports on
+/// demand take its `Top` from the other two.
+pub fn java_anonymous_class_loses_a_supertype_to_two_headless_namesakes_on_demand() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/b/Top.java", JAVA_ANON_B_TOP)
+        .file("src/d/Dx.java", "package d;\n\npublic class Dx {\n}\n")
+        .file("src/e/Ex.java", "package e;\n\npublic class Ex {\n}\n")
+        .file(
+            "src/c/Mid.java",
+            "package c;\n\nimport d.*;\nimport e.*;\n\npublic class Mid extends Top {\n}\n",
+        )
+        .file("src/g/Leaf.java", JAVA_ANON_LEAF)
+        .write("src/d/Top.java", "package d;\n\npublic class Top {\n}\n")
+        .write("src/e/Top.java", "package e;\n\npublic class Top {\n}\n")
+        .edge_before(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The headless namesake in a file of no package that holds nothing else:
+/// `Mid`, of no package too, means it alone once it appears.
+pub fn java_anonymous_class_loses_a_supertype_to_a_headless_namesake_of_no_package() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/b/Top.java", JAVA_ANON_B_TOP)
+        .file("src/Mid.java", "public class Mid extends Top {\n}\n")
+        .file(
+            "src/Leaf.java",
+            "public class Leaf {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+        )
+        .write("src/Top.java", "public class Top {\n}\n")
+        .edge_before(
+            "method Leaf::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method Leaf::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// A headless `Top` of no package whose text block holds a line reading
+/// `package zz;`: resolution reads a file's package from its first such
+/// line outside comments, strings to their line's end included, so its
+/// namesakes see this `Top` in package `zz`, though its qualified name has
+/// no package.
+const JAVA_TEXT_BLOCK_TOP: &str =
+    "public class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n";
+/// The same `Top` once its text block no longer holds a package line.
+const JAVA_TEXT_BLOCK_TOP_PLAIN: &str =
+    "public class Top {\n    String s = \"\"\"\n        pack zz;\n        \"\"\";\n}\n";
+/// `Mid` and the anonymous class instantiating it, of no package.
+const JAVA_NO_PACKAGE_MID: &str = "public class Mid extends Top {\n}\n";
+const JAVA_NO_PACKAGE_ANON: &str = "public class Anon {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n";
+
+/// The text block's package line goes: the headless `Top` is read in no
+/// package, `Mid`'s `Top` means it alone, and the anonymous class
+/// instantiating `Mid` no longer inherits `Own`'s `Reader`. No node's
+/// name or qualified name moves.
+pub fn java_anonymous_class_loses_a_supertype_when_a_text_block_drops_a_package_line() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Anon.java", JAVA_NO_PACKAGE_ANON)
+        .write("src/n/Top.java", JAVA_TEXT_BLOCK_TOP_PLAIN)
+        .edge_before(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The other way: the text block gains the package line, the headless
+/// `Top` is read in package `zz`, `Mid`'s `Top` means both again, and the
+/// anonymous class inherits `Own`'s `Reader`.
+pub fn java_anonymous_class_regains_a_supertype_when_a_text_block_gains_a_package_line() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP_PLAIN)
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Anon.java", JAVA_NO_PACKAGE_ANON)
+        .write("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .no_edge_before(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .edge_after(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// `Mid` in package `zz` means the headless `Top` its text block puts there;
+/// once the package line goes, `Mid`'s `Top` means both, and the anonymous
+/// class inherits `Own`'s `Reader`.
+pub fn java_anonymous_class_regains_a_supertype_when_a_text_block_package_leaves_its_writer() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .file(
+            "src/zz/Mid.java",
+            "package zz;\n\npublic class Mid extends Top {\n}\n",
+        )
+        .file(
+            "src/g/Leaf.java",
+            "package g;\n\nimport zz.Mid;\n\npublic class Leaf {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+        )
+        .write("src/n/Top.java", JAVA_TEXT_BLOCK_TOP_PLAIN)
+        .no_edge_before(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .edge_after(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The headless `Top` moves to another file of no package without the text
+/// block: its simple and qualified names stay, only the package it is read
+/// in moves, from `zz` to none.
+pub fn java_anonymous_class_loses_a_supertype_when_a_text_block_namesake_moves_file() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Anon.java", JAVA_NO_PACKAGE_ANON)
+        .remove("src/n/Top.java")
+        .write("src/m/Top.java", "public class Top {\n}\n")
+        .edge_before(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// A package line resolution cannot read (`package é;`, not ASCII) leaves
+/// the text block's line to name the file's package, `zz`, while the
+/// qualified name is `é::Top`. The text block's line goes, and `Mid`, of
+/// no package, sees this `Top` in its own package.
+pub fn java_anonymous_class_loses_a_supertype_when_a_text_block_follows_an_unread_package() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file(
+            "src/n/Top.java",
+            "package \u{e9};\n\npublic class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n",
+        )
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Anon.java", JAVA_NO_PACKAGE_ANON)
+        .write(
+            "src/n/Top.java",
+            "package \u{e9};\n\npublic class Top {\n    String s = \"\"\"\n        pack zz;\n        \"\"\";\n}\n",
+        )
+        .edge_before(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// The other way: the text block after the unread `package é;` gains the
+/// package line.
+pub fn java_anonymous_class_regains_a_supertype_when_a_text_block_follows_an_unread_package() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file(
+            "src/n/Top.java",
+            "package \u{e9};\n\npublic class Top {\n    String s = \"\"\"\n        pack zz;\n        \"\"\";\n}\n",
+        )
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Anon.java", JAVA_NO_PACKAGE_ANON)
+        .write(
+            "src/n/Top.java",
+            "package \u{e9};\n\npublic class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n",
+        )
+        .no_edge_before(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .edge_after(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// A package line written with spaces (`package n . m;`), which resolution
+/// does not read either, before a text block's `package zz;`: `Mid` in
+/// package `zz` means this `Top` alone until the text block's line goes.
+pub fn java_anonymous_class_regains_a_supertype_when_a_text_block_follows_a_spaced_package() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file(
+            "src/n/Top.java",
+            "package n . m;\n\npublic class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n",
+        )
+        .file(
+            "src/zz/Mid.java",
+            "package zz;\n\npublic class Mid extends Top {\n}\n",
+        )
+        .file(
+            "src/g/Leaf.java",
+            "package g;\n\nimport zz.Mid;\n\npublic class Leaf {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+        )
+        .write(
+            "src/n/Top.java",
+            "package n . m;\n\npublic class Top {\n    String s = \"\"\"\n        pack zz;\n        \"\"\";\n}\n",
+        )
+        .no_edge_before(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .edge_after(
+            "method g::Leaf::make::<Mid$anon@7>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// A named subclass of no package reads the nested `Reader` in its own
+/// body: once the text block's package line goes, `Mid`'s `Top` means the
+/// headless one alone, and `Mid` no longer inherits it. No head and no
+/// declaration's name changes, so only the Java head lane sees it.
+pub fn java_named_subclass_loses_a_supertype_when_a_text_block_drops_a_package_line() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .file(
+            "src/Mid.java",
+            "public class Mid extends Top {\n    Reader r() { return null; }\n}\n",
+        )
+        .write("src/n/Top.java", JAVA_TEXT_BLOCK_TOP_PLAIN)
+        .edge_before("method Mid::r", "references", "interface o::Own::Reader")
+        .no_edge_after("method Mid::r", "references", "interface o::Own::Reader")
+}
+
+/// Two heads down: the anonymous class instantiates `Leaf2`, which extends
+/// `Mid`, whose `Top` narrows once the text block's package line goes.
+pub fn java_anonymous_class_two_heads_down_loses_a_supertype_when_a_text_block_drops_a_package_line()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Leaf2.java", "public class Leaf2 extends Mid {\n}\n")
+        .file(
+            "src/Use.java",
+            "public class Use {\n    Object make() {\n        return new Leaf2() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+        )
+        .write("src/n/Top.java", JAVA_TEXT_BLOCK_TOP_PLAIN)
+        .edge_before(
+            "method Use::make::<Leaf2$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method Use::make::<Leaf2$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
+/// A headless `Top` of no package appears beside the unchanged one a text
+/// block puts in package `zz`: `Mid`, of no package, now means the two
+/// read in no package, and only the unchanged file's recorded package
+/// tells that the one in `zz` was not among them before.
+pub fn java_anonymous_class_loses_a_supertype_to_a_namesake_beside_a_text_block_one() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Java])
+        .file("src/o/Own.java", JAVA_ANON_OWN)
+        .file("src/a/Top.java", JAVA_ANON_A_TOP)
+        .file("src/n/Top.java", JAVA_TEXT_BLOCK_TOP)
+        .file("src/Mid.java", JAVA_NO_PACKAGE_MID)
+        .file("src/Anon.java", JAVA_NO_PACKAGE_ANON)
+        .write("src/m/Top.java", "public class Top {\n}\n")
+        .edge_before(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+        .no_edge_after(
+            "method Anon::make::<Mid$anon@3>::r",
+            "references",
+            "interface o::Own::Reader",
+        )
+}
+
 /// Upstream #2415: in a React app, a Python call never reaches a React hook
 /// by the React resolver's rules, before or after its body changes; the
 /// app's own call still does.
@@ -801,6 +2862,107 @@ pub fn typescript_local_receiver_declared_above_repeated_calls() -> Case {
         .edge_before("function first", "calls", "method Other::run")
         .edge_after("function first", "calls", "method Service::run")
         .no_edge_after("function first", "calls", "method Other::run")
+}
+
+/// Upstream `0b194448`: a wrapper handing its call to a parameter, beside a
+/// method making the same call.
+const WRAPPER_TS: &str = "export class WrappedMapping {\n  unbind(wrapped, value: string): string {\n    return wrapped.unbind(value);\n  }\n\n  rebind(wrapped, value: string): string {\n    return wrapped.unbind(value);\n  }\n}\n";
+
+/// [`WRAPPER_TS`] with the wrapper's call made on `this`: recursion.
+const WRAPPER_THIS_TS: &str = "export class WrappedMapping {\n  unbind(wrapped, value: string): string {\n    return this.unbind(value);\n  }\n\n  rebind(wrapped, value: string): string {\n    return wrapped.unbind(value);\n  }\n}\n";
+
+/// Upstream `0b194448`: the wrapper's receiver changes from the parameter
+/// it hands its call to, which links no edge back to the wrapper, to
+/// `this`, which recurses, and the synced index is what a fresh index of
+/// that tree holds.
+pub fn wrapper_receiver_becomes_this() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/wrapped.ts", WRAPPER_TS)
+        .write("src/wrapped.ts", WRAPPER_THIS_TS)
+        .edge_throughout(
+            "method WrappedMapping::rebind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+        .edge_after(
+            "method WrappedMapping::unbind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+}
+
+/// The same edit, synced, then undone and synced again: the call on the
+/// parameter links no edge back to the wrapper, as on a fresh index.
+pub fn wrapper_receiver_becomes_this_and_back() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/wrapped.ts", WRAPPER_TS)
+        .write("src/wrapped.ts", WRAPPER_THIS_TS)
+        .then()
+        .write("src/wrapped.ts", WRAPPER_TS)
+        .edge_throughout(
+            "method WrappedMapping::rebind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+        .no_edge_after(
+            "method WrappedMapping::unbind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+}
+
+/// A class named after the wrapper's receiver, in a file of its own.
+const WRAPPED_CLASS_TS: &str =
+    "export class Wrapped {\n  unbind(value: string): string {\n    return value;\n  }\n}\n";
+
+/// Upstream `0b194448`: a class named after the wrapper's receiver appears
+/// in another file, and the wrapper's call, which linked no edge back to
+/// the wrapper, reaches that class's method, as the other method's call
+/// does, after a sync as on a fresh index.
+pub fn wrapper_call_reaches_an_added_class_named_after_its_receiver() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::TypeScript])
+        .file("src/wrapped.ts", WRAPPER_TS)
+        .write("src/impl.ts", WRAPPED_CLASS_TS)
+        .edge_before(
+            "method WrappedMapping::rebind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+        .edge_after(
+            "method WrappedMapping::unbind",
+            "calls",
+            "method Wrapped::unbind",
+        )
+        .edge_after(
+            "method WrappedMapping::rebind",
+            "calls",
+            "method Wrapped::unbind",
+        )
+}
+
+/// Upstream `0b194448`: that class leaves, and the one method of the name
+/// left to the wrapper's call is the wrapper itself: no edge, after a sync
+/// as on a fresh index, while the other method's call reaches the wrapper.
+pub fn wrapper_call_leaves_a_removed_class_named_after_its_receiver() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::TypeScript])
+        .file("src/wrapped.ts", WRAPPER_TS)
+        .file("src/impl.ts", WRAPPED_CLASS_TS)
+        .remove("src/impl.ts")
+        .edge_before(
+            "method WrappedMapping::unbind",
+            "calls",
+            "method Wrapped::unbind",
+        )
+        .edge_after(
+            "method WrappedMapping::rebind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
+        .no_edge_after(
+            "method WrappedMapping::unbind",
+            "calls",
+            "method WrappedMapping::unbind",
+        )
 }
 
 /// `util.js` with `u` on its first line and, below it, a data array: on one
@@ -1188,6 +3350,50 @@ pub fn tsx_wrapper_value_body_edit() -> Case {
         .no_edge_after("function App", "references", "function Table @src/other/Table.tsx")
 }
 
+/// A constant's non-ASCII value is edited in place. Its signature is cut at
+/// 100 UTF-16 code units, as upstream counts them: 50 CJK characters (150
+/// bytes) keep no `...`, and an emoji the cut splits is written U+FFFD. The
+/// edited file's signatures after a sync are a fresh index's.
+pub fn non_ascii_constant_value_edited() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript, Language::Go])
+        .file(
+            "src/greeting.ts",
+            "export const GREETING = \"欢迎使用代码知识图谱欢迎使用代码知识图谱欢迎使用代码知识图谱欢迎使用代码知识图谱欢迎使用代码知识图谱\";\n\nexport function greet() {\n  return GREETING;\n}\n",
+        )
+        .file(
+            "greeting/greeting.go",
+            "package greeting\n\nconst Greeting = \"欢迎使用代码知识图谱欢迎使用代码知识图谱欢迎使用代码知识图谱欢迎使用代码知识图谱欢迎使用代码知识图谱\"\n\nfunc Greet() string {\n\treturn Greeting\n}\n",
+        )
+        .write(
+            "src/greeting.ts",
+            concat!(
+                "export const GREETING = \"",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\";\n\nexport function greet() {\n  return GREETING;\n}\n",
+            ),
+        )
+        .write(
+            "greeting/greeting.go",
+            concat!(
+                "package greeting\n\nconst Greeting = \"",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}\u{1F680}",
+                "\"\n\nfunc Greet() string {\n\treturn Greeting\n}\n",
+            ),
+        )
+        .named_before("constant", "GREETING")
+        .named_after("constant", "GREETING")
+        .named_before("constant", "Greeting")
+        .named_after("constant", "Greeting")
+}
+
 /// W7-04b (upstream #2159): the edge the React resolver makes names it in
 /// `metadata.framework`, and the file's re-extraction draws it again with the
 /// name, as a fresh index does.
@@ -1272,6 +3478,91 @@ pub fn vue_template_call_reaches_an_added_composable() -> Case {
         "calls",
         "function useBar",
     )
+}
+
+const SELF_CLOSING_WIDGET_VUE: &str = "<script src=\"./legacy.js\" />\n<template><p>{{ label() }}</p></template>\n<script setup>\nfunction label() { return 'x'; }\n</script>\n";
+
+/// Upstream #3070: a Vue component's self-closing `<script src=… />` gains a
+/// body, then is self-closing again. The `<script setup>` after it is read
+/// on its own throughout, so the template's call reaches its function, and
+/// what it declares stays the component's own: another file's bare call
+/// never reaches it, though the plain script's export is reachable while it
+/// exists.
+pub fn vue_self_closing_script_gains_body() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Vue, Language::TypeScript])
+        .file(
+            "package.json",
+            "{\"name\":\"app\",\"dependencies\":{\"vue\":\"^3.5.0\"}}\n",
+        )
+        .file("src/Widget.vue", SELF_CLOSING_WIDGET_VUE)
+        .file(
+            "src/use.ts",
+            "export function run() {\n  return label() + legacy();\n}\n",
+        )
+        .write(
+            "src/Widget.vue",
+            "<script>\nexport function legacy() { return 1; }\n</script>\n<template><p>{{ label() }}</p></template>\n<script setup>\nfunction label() { return 'x'; }\n</script>\n",
+        )
+        .then()
+        .write("src/Widget.vue", SELF_CLOSING_WIDGET_VUE)
+        .edge_throughout(
+            "component src/Widget.vue::Widget",
+            "calls",
+            "function label",
+        )
+        .no_edge_after("function run", "calls", "function label")
+}
+
+/// Upstream #2989: a Svelte page's self-closing head script is removed. The
+/// module script after it was read on its own before the edit, so another
+/// file's call reaches its export, before and after.
+pub fn svelte_self_closing_script_removed() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Svelte, Language::TypeScript])
+        .file(
+            "package.json",
+            "{\"name\":\"web\",\"private\":true,\"dependencies\":{\"svelte\":\"^4\"}}\n",
+        )
+        .file(
+            "src/Head.svelte",
+            "<svelte:head>\n  <script src=\"/analytics.js\" />\n</svelte:head>\n<script context=\"module\">\n  export function helper() {\n    return 1;\n  }\n</script>\n<p>{helper()}</p>\n",
+        )
+        .file("src/use.ts", "export function run() {\n  return helper();\n}\n")
+        .write(
+            "src/Head.svelte",
+            "<script context=\"module\">\n  export function helper() {\n    return 1;\n  }\n</script>\n<p>{helper()}</p>\n",
+        )
+        .edge_throughout(
+            "function run",
+            "calls",
+            "function helper @src/Head.svelte",
+        )
+}
+
+/// Upstream #2824: a Vue `<script setup lang="ts">` becomes `lang="tsx"`
+/// and gains JSX. The interface it exports stays a node (Vue hoists the
+/// types a `<script setup>` exports), so another file's type reference
+/// keeps it, and the call in the JSX is the component's.
+pub fn vue_script_lang_ts_to_tsx() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Vue, Language::TypeScript])
+        .file(
+            "package.json",
+            "{\"name\":\"app\",\"dependencies\":{\"vue\":\"^3.5.0\"}}\n",
+        )
+        .file(
+            "src/Card.vue",
+            "<script setup lang=\"ts\">\nexport interface Props { label: string }\nconst props = defineProps<Props>();\n</script>\n<template><span>{{ props.label }}</span></template>\n",
+        )
+        .file(
+            "src/show.ts",
+            "import type { Props } from './Card.vue';\nexport function show(p: Props): string {\n  return p.label;\n}\nexport function format(n: number): string {\n  return String(n);\n}\n",
+        )
+        .write(
+            "src/Card.vue",
+            "<script setup lang=\"tsx\">\nexport interface Props { label: string }\nconst props = defineProps<Props>();\nconst el = <span>{format(1)}</span>;\n</script>\n<template><span>{{ props.label }}</span></template>\n",
+        )
+        .edge_throughout("function show", "references", "interface Props")
+        .named_after("constant", "el")
+        .edge_after("component src/Card.vue::Card", "calls", "function format")
 }
 
 /// Upstream #2177: `file.text()` on an untyped receiver is fetch's body
@@ -1735,6 +4026,686 @@ pub fn python_module_global_writer_is_deleted() -> Case {
     )
     .remove("reset.py")
     .edge_after("function cb", "references", "method Store::fetch")
+}
+
+// ----- Python module-level instances and assignments (#693, #2608) ---------
+
+/// The files a module-level instance case starts from: a base class with a
+/// `delete`, a class without one, a decoy with one, the instance's class
+/// (`scene`) in a module of its own, and the module whose `_svc` holds an
+/// instance of it and calls through it.
+fn python_instance_files(case: Case, scene: &'static str) -> Case {
+    python_instance_files_with(
+        case,
+        scene,
+        "from scene import SceneService\n\n_svc = SceneService()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+    )
+}
+
+/// [`python_instance_files`] with the instance's module `svc`.
+fn python_instance_files_with(case: Case, scene: &'static str, svc: &'static str) -> Case {
+    case.file(
+        "base.py",
+        "class Base:\n    def delete(self, obj):\n        return obj\n",
+    )
+    .file("plain.py", "class Plain:\n    pass\n")
+    .file(
+        "other.py",
+        "class Other:\n    def delete(self, obj):\n        return None\n",
+    )
+    .file("scene.py", scene)
+    .file("svc.py", svc)
+}
+
+/// The instance's module binding its class under another name.
+const ALIASED_SVC: &str = "from scene import SceneService as Svc\n\n_svc = Svc()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n";
+
+/// Upstream #2608: the instance's class gains the method in its own module,
+/// and the unchanged module's call through the instance reaches it, as a
+/// fresh index of the edit does.
+pub fn python_module_global_class_gains_method() -> Case {
+    python_instance_files(
+        Case::new(Change::BodyEdit, &[Language::Python]),
+        "class SceneService:\n    def purge(self):\n        return 1\n",
+    )
+    .write(
+        "scene.py",
+        "class SceneService:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+    )
+    .no_edge_before("function remove", "calls", "method Other::delete")
+    .edge_after("function remove", "calls", "method SceneService::delete")
+}
+
+/// Upstream #2608: the module comes to bind its instance to another class,
+/// and the call through it moves to that class's method.
+pub fn python_module_global_rebound_to_other_class() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file(
+            "a.py",
+            "class A:\n    def delete(self, obj):\n        return obj\n",
+        )
+        .file(
+            "b.py",
+            "class B:\n    def delete(self, obj):\n        return None\n",
+        )
+        .file(
+            "svc.py",
+            "from a import A\nfrom b import B\n\n_svc = A()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .write(
+            "svc.py",
+            "from a import A\nfrom b import B\n\n_svc = B()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .edge_before("function remove", "calls", "method A::delete")
+        .edge_after("function remove", "calls", "method B::delete")
+        .no_edge_after("function remove", "calls", "method A::delete")
+}
+
+/// Upstream #2608: the instance's class, in another module, comes to extend
+/// a base with the method, and the unchanged module's call through the
+/// instance reaches the base's method, as a fresh index does.
+pub fn python_module_global_base_changes() -> Case {
+    python_instance_files(
+        Case::new(Change::EditHeritage, &[Language::Python]),
+        "from plain import Plain\nfrom base import Base\n\n\nclass SceneService(Plain):\n    pass\n",
+    )
+    .write(
+        "scene.py",
+        "from plain import Plain\nfrom base import Base\n\n\nclass SceneService(Base):\n    pass\n",
+    )
+    .edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// Upstream #2608: the base of the instance's class, in a third module,
+/// comes to extend a class with the method; neither the instance's module
+/// nor its class's changes, and the call through the instance reaches the
+/// method two levels up, as a fresh index does.
+pub fn python_module_global_base_of_its_class_changes() -> Case {
+    python_instance_files(
+        Case::new(Change::EditHeritage, &[Language::Python]),
+        "from mid import Mid\n\n\nclass SceneService(Mid):\n    pass\n",
+    )
+    .file(
+        "mid.py",
+        "from plain import Plain\nfrom base import Base\n\n\nclass Mid(Plain):\n    pass\n",
+    )
+    .write(
+        "mid.py",
+        "from plain import Plain\nfrom base import Base\n\n\nclass Mid(Base):\n    pass\n",
+    )
+    .edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// [`python_module_global_base_changes`] with the instance built through
+/// an import alias (`from scene import SceneService as Svc`, `_svc =
+/// Svc()`): the call through it reaches the base's method, as a fresh index
+/// does.
+pub fn python_module_global_alias_base_changes() -> Case {
+    python_instance_files_with(
+        Case::new(Change::EditHeritage, &[Language::Python]),
+        "from plain import Plain\nfrom base import Base\n\n\nclass SceneService(Plain):\n    pass\n",
+        ALIASED_SVC,
+    )
+    .write(
+        "scene.py",
+        "from plain import Plain\nfrom base import Base\n\n\nclass SceneService(Base):\n    pass\n",
+    )
+    .edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// The same edit the other way: the class comes to extend a base without
+/// the method, and the call through the instance loses its edge.
+pub fn python_module_global_base_changes_away() -> Case {
+    python_instance_files(
+        Case::new(Change::EditHeritage, &[Language::Python]),
+        "from plain import Plain\nfrom base import Base\n\n\nclass SceneService(Base):\n    pass\n",
+    )
+    .write(
+        "scene.py",
+        "from plain import Plain\nfrom base import Base\n\n\nclass SceneService(Plain):\n    pass\n",
+    )
+    .edge_before("function remove", "calls", "method Base::delete")
+    .no_edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// Upstream #2608: the instance's class comes to set the inherited name as
+/// a class attribute, which no node records; the call through the instance
+/// is no longer the base's method's.
+pub fn python_module_global_class_gains_a_shadowing_attribute() -> Case {
+    python_instance_files(
+        Case::new(Change::BodyEdit, &[Language::Python]),
+        "from base import Base\n\n\nclass SceneService(Base):\n    pass\n",
+    )
+    .write(
+        "scene.py",
+        "from base import Base\n\n\nclass SceneService(Base):\n    delete = None\n",
+    )
+    .edge_before("function remove", "calls", "method Base::delete")
+    .no_edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// [`python_module_global_class_gains_a_shadowing_attribute`] with the
+/// instance built through an import alias: the call through it loses the
+/// base's method, as a fresh index does.
+pub fn python_module_global_alias_class_gains_a_shadowing_attribute() -> Case {
+    python_instance_files_with(
+        Case::new(Change::BodyEdit, &[Language::Python]),
+        "from base import Base\n\n\nclass SceneService(Base):\n    pass\n",
+        ALIASED_SVC,
+    )
+    .write(
+        "scene.py",
+        "from base import Base\n\n\nclass SceneService(Base):\n    delete = None\n",
+    )
+    .edge_before("function remove", "calls", "method Base::delete")
+    .no_edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// Upstream #2608 with #2291 (a): another module comes to write an instance
+/// of a second class into the global, which then types no call through it;
+/// the module's own call loses its edge.
+pub fn python_module_global_gains_an_external_instance_write() -> Case {
+    python_instance_files(
+        Case::new(Change::BodyEdit, &[Language::Python]),
+        "class SceneService:\n    def delete(self, obj):\n        return obj\n",
+    )
+    .file(
+        "reset.py",
+        "import svc\nfrom other import Other\n\n\ndef reset():\n    return Other\n",
+    )
+    .write(
+        "reset.py",
+        "import svc\nfrom other import Other\n\n\ndef reset():\n    svc._svc = Other()\n",
+    )
+    .edge_before("function remove", "calls", "method SceneService::delete")
+    .no_edge_after("function remove", "calls", "method SceneService::delete")
+}
+
+/// The same edit the other way: the second class's write goes, and the
+/// module's own call through the global reaches its class's method again.
+pub fn python_module_global_loses_an_external_instance_write() -> Case {
+    python_instance_files(
+        Case::new(Change::BodyEdit, &[Language::Python]),
+        "class SceneService:\n    def delete(self, obj):\n        return obj\n",
+    )
+    .file(
+        "reset.py",
+        "import svc\nfrom other import Other\n\n\ndef reset():\n    svc._svc = Other()\n",
+    )
+    .write(
+        "reset.py",
+        "import svc\nfrom other import Other\n\n\ndef reset():\n    return Other\n",
+    )
+    .no_edge_before("function remove", "calls", "method SceneService::delete")
+    .edge_after("function remove", "calls", "method SceneService::delete")
+}
+
+/// Upstream #693: the function a module-level assignment calls is renamed in
+/// its module, and the variable's call goes with it.
+pub fn python_assignment_initializer_callee_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Python])
+        .file("factory.py", "def make_handler():\n    return 1\n")
+        .file(
+            "mod.py",
+            "from factory import make_handler\n\nhandler = make_handler()\n",
+        )
+        .write("factory.py", "def build_handler():\n    return 1\n")
+        .edge_before("variable handler", "calls", "function make_handler")
+        .no_edge_after("variable handler", "calls", "function build_handler")
+}
+
+/// The same edit the other way: the function comes to bear the name the
+/// assignment calls, and the variable's call links it.
+pub fn python_assignment_initializer_callee_appears() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Python])
+        .file("factory.py", "def build_handler():\n    return 1\n")
+        .file(
+            "mod.py",
+            "from factory import make_handler\n\nhandler = make_handler()\n",
+        )
+        .write("factory.py", "def make_handler():\n    return 1\n")
+        .edge_after("variable handler", "calls", "function make_handler")
+}
+
+/// More unresolved `….delete` calls than one tail retries in a sync, through
+/// receivers nothing types.
+static UNTYPED_DELETE_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("def noise():\n");
+    for index in 0..501 {
+        text.push_str(&format!("    n{index}.delete({index})\n"));
+    }
+    text
+});
+
+/// Upstream #2608: the instance's class gains the method however many
+/// parked calls share its name's tail.
+pub fn python_module_global_method_added_past_tail_ceiling() -> Case {
+    python_instance_files(
+        Case::new(Change::BodyEdit, &[Language::Python]),
+        "class SceneService:\n    def purge(self):\n        return 1\n",
+    )
+    .file("noise.py", UNTYPED_DELETE_CALLS.as_str())
+    .write(
+        "scene.py",
+        "class SceneService:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+    )
+    .edge_after("function remove", "calls", "method SceneService::delete")
+}
+
+/// Upstream #2608: the instance is of a subclass another module declares,
+/// whose base, in a third module, gains the method with its head as it was;
+/// neither the instance's module nor its class's changes, and the call
+/// through the instance reaches the base's method however many parked calls
+/// share its name's tail, as a fresh index does.
+pub fn python_module_global_subclass_base_gains_method_past_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file(
+            "base.py",
+            "class Base:\n    def purge(self):\n        return 1\n",
+        )
+        .file(
+            "child.py",
+            "from base import Base\n\n\nclass Child(Base):\n    pass\n",
+        )
+        .file(
+            "svc.py",
+            "from child import Child\n\n_svc = Child()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .file("noise.py", UNTYPED_DELETE_CALLS.as_str())
+        .write(
+            "base.py",
+            "class Base:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+        )
+        .edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// The instance's module and the class's module, with two namesake bases
+/// `a.py` and `b.py` and a module `lib.py` the class's head reads its base
+/// through.
+fn python_reexported_base_files(case: Case, lib: &'static str) -> Case {
+    case.file(
+        "a.py",
+        "class Base:\n    def delete(self, obj):\n        return 1\n",
+    )
+    .file(
+        "b.py",
+        "class Base:\n    def delete(self, obj):\n        return 2\n",
+    )
+    .file("lib.py", lib)
+    .file(
+        "child.py",
+        "from lib import Base\n\n\nclass Child(Base):\n    pass\n",
+    )
+    .file(
+        "svc.py",
+        "from child import Child\n\n_svc = Child()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+    )
+}
+
+/// Upstream #2608: the module the instance's class imports its base from
+/// comes to re-export the namesake from another module; no class and no
+/// head changes, and the call through the instance moves to the new base's
+/// method, as a fresh index does.
+pub fn python_module_global_base_reexport_switches() -> Case {
+    python_reexported_base_files(
+        Case::new(Change::ReexportEdit, &[Language::Python]),
+        "from a import Base\n",
+    )
+    .write("lib.py", "from b import Base\n")
+    .edge_before("function remove", "calls", "method Base::delete @a.py")
+    .edge_after("function remove", "calls", "method Base::delete @b.py")
+    .no_edge_after("function remove", "calls", "method Base::delete @a.py")
+}
+
+/// [`python_module_global_base_reexport_switches`] through a package: its
+/// `__init__.py` comes to re-export the base from another of its modules.
+pub fn python_module_global_package_base_reexport_switches() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Python])
+        .file("pkg/__init__.py", "from .v1 import Base\n")
+        .file(
+            "pkg/v1.py",
+            "class Base:\n    def delete(self, obj):\n        return 1\n",
+        )
+        .file(
+            "pkg/v2.py",
+            "class Base:\n    def delete(self, obj):\n        return 2\n",
+        )
+        .file(
+            "child.py",
+            "from pkg import Base\n\n\nclass Child(Base):\n    pass\n",
+        )
+        .file(
+            "svc.py",
+            "from child import Child\n\n_svc = Child()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .write("pkg/__init__.py", "from .v2 import Base\n")
+        .edge_before("function remove", "calls", "method Base::delete @pkg/v1.py")
+        .edge_after("function remove", "calls", "method Base::delete @pkg/v2.py")
+        .no_edge_after("function remove", "calls", "method Base::delete @pkg/v1.py")
+}
+
+/// Upstream #2608: the instance's class names its base through an import
+/// alias (`from base import Base as B`, `class Child(B)`), and the base
+/// gains the method with its head as it was: the call through the instance
+/// reaches it however many parked calls share its name's tail, as a fresh
+/// index does.
+pub fn python_module_global_aliased_base_gains_method_past_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file(
+            "base.py",
+            "class Base:\n    def purge(self):\n        return 1\n",
+        )
+        .file(
+            "child.py",
+            "from base import Base as B\n\n\nclass Child(B):\n    pass\n",
+        )
+        .file(
+            "svc.py",
+            "from child import Child\n\n_svc = Child()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .file("noise.py", UNTYPED_DELETE_CALLS.as_str())
+        .write(
+            "base.py",
+            "class Base:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+        )
+        .edge_after("function remove", "calls", "method Base::delete")
+}
+
+/// [`python_module_global_aliased_base_gains_method_past_tail_ceiling`] with
+/// the alias in a third module (`lib.py`: `from impl import RealBase as
+/// Base`) whose name the class's head reads.
+pub fn python_module_global_reexported_base_gains_method_past_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file(
+            "impl.py",
+            "class RealBase:\n    def purge(self):\n        return 1\n",
+        )
+        .file("lib.py", "from impl import RealBase as Base\n")
+        .file(
+            "child.py",
+            "from lib import Base\n\n\nclass Child(Base):\n    pass\n",
+        )
+        .file(
+            "svc.py",
+            "from child import Child\n\n_svc = Child()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .file("noise.py", UNTYPED_DELETE_CALLS.as_str())
+        .write(
+            "impl.py",
+            "class RealBase:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+        )
+        .edge_after("function remove", "calls", "method RealBase::delete")
+}
+
+/// Upstream #2608: the package the instance's module imports its class from
+/// comes to re-export a namesake class from another of its modules (`from
+/// .scene import Service` becomes `from .other import Service`); no class
+/// changes, and the call through the instance moves to the new class's
+/// method, as a fresh index does.
+pub fn python_module_global_class_reexport_switches() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Python])
+        .file("pkg/__init__.py", "from .scene import Service\n")
+        .file(
+            "pkg/scene.py",
+            "class Service:\n    def delete(self, obj):\n        return obj\n",
+        )
+        .file(
+            "pkg/other.py",
+            "class Service:\n    def delete(self, obj):\n        return None\n",
+        )
+        .file(
+            "app.py",
+            "from pkg import Service\n\n_svc = Service()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n",
+        )
+        .write("pkg/__init__.py", "from .other import Service\n")
+        .edge_before("function remove", "calls", "method Service::delete @pkg/scene.py")
+        .edge_after("function remove", "calls", "method Service::delete @pkg/other.py")
+        .no_edge_after("function remove", "calls", "method Service::delete @pkg/scene.py")
+}
+
+/// The classes the three instances below are built from, each with the
+/// dotted base under the root `import a.b` binds, outside the project.
+const PYTHON_OUTSIDE_ROOT_BASES: [(&str, &str); 3] = [
+    (
+        "applog.py",
+        "import logging.handlers\n\n\nclass AppHandler(logging.Handler):\n    pass\n",
+    ),
+    (
+        "appmodel.py",
+        "import os.path\n\n\nclass C5(os.Model):\n    pass\n",
+    ),
+    (
+        "appdeep.py",
+        "import a.b.c\n\n\nclass D(a.b.Handler):\n    pass\n",
+    ),
+];
+
+/// The same classes extending the project's `Handler` and `Model`.
+const PYTHON_PROJECT_BASES: [(&str, &str); 3] = [
+    (
+        "applog.py",
+        "from events.handler import Handler\n\n\nclass AppHandler(Handler):\n    pass\n",
+    ),
+    (
+        "appmodel.py",
+        "from base import Model\n\n\nclass C5(Model):\n    pass\n",
+    ),
+    (
+        "appdeep.py",
+        "import events.handler\n\n\nclass D(events.handler.Handler):\n    pass\n",
+    ),
+];
+
+/// The project's namesakes of the outside bases and the module whose calls
+/// go through instances of the three classes.
+fn python_dotted_root_files(case: Case) -> Case {
+    case.file("events/__init__.py", "")
+        .file(
+            "events/handler.py",
+            "class Handler:\n    def handle(self, record):\n        return record\n",
+        )
+        .file(
+            "base.py",
+            "class Model:\n    def save(self):\n        return 1\n",
+        )
+        .file(
+            "svc.py",
+            "from applog import AppHandler\nfrom appmodel import C5\nfrom appdeep import D\n\n_h = AppHandler()\n_m = C5()\n_d = D()\n\n\ndef emit(record):\n    _h.handle(record)\n\n\ndef store():\n    _m.save()\n\n\ndef go(record):\n    _d.handle(record)\n",
+        )
+}
+
+/// Upstream #2608: the instances' classes come to name their bases under
+/// the root `import a.b` binds (`import logging.handlers`, `class
+/// AppHandler(logging.Handler)`; `import os.path`, `os.Model`; `import
+/// a.b.c`, `a.b.Handler`), outside the project, and the calls through the
+/// instances in the unchanged module lose the project namesakes' methods,
+/// as a fresh index does.
+pub fn python_module_global_dotted_base_comes_under_an_outside_root() -> Case {
+    let mut case = python_dotted_root_files(Case::new(Change::EditHeritage, &[Language::Python]));
+    for (path, source) in PYTHON_PROJECT_BASES {
+        case = case.file(path, source);
+    }
+    for (path, source) in PYTHON_OUTSIDE_ROOT_BASES {
+        case = case.write(path, source);
+    }
+    case.edge_before("function emit", "calls", "method Handler::handle")
+        .edge_before("function store", "calls", "method Model::save")
+        .edge_before("function go", "calls", "method Handler::handle")
+        .no_edge_after("function emit", "calls", "method Handler::handle")
+        .no_edge_after("function store", "calls", "method Model::save")
+        .no_edge_after("function go", "calls", "method Handler::handle")
+}
+
+/// The same edit the other way: the classes come to extend the project's
+/// classes, and the calls through the instances reach their methods.
+pub fn python_module_global_dotted_base_leaves_an_outside_root() -> Case {
+    let mut case = python_dotted_root_files(Case::new(Change::EditHeritage, &[Language::Python]));
+    for (path, source) in PYTHON_OUTSIDE_ROOT_BASES {
+        case = case.file(path, source);
+    }
+    for (path, source) in PYTHON_PROJECT_BASES {
+        case = case.write(path, source);
+    }
+    case.no_edge_before("function emit", "calls", "method Handler::handle")
+        .no_edge_before("function store", "calls", "method Model::save")
+        .no_edge_before("function go", "calls", "method Handler::handle")
+        .edge_after("function emit", "calls", "method Handler::handle")
+        .edge_after("function store", "calls", "method Model::save")
+        .edge_after("function go", "calls", "method Handler::handle")
+}
+
+/// A class on `logging.Handler` under `import logging.handlers`, which
+/// binds `logging`: the base is outside the project.
+const PYTHON_UNALIASED_ROOT_BASE: &str =
+    "import logging.handlers\n\n\nclass AppHandler(logging.Handler):\n    pass\n";
+
+/// The same class under `import logging.handlers as y`, which binds only
+/// `y`: no import binds `logging`, so the base is read by its last name and
+/// is the project's one `Handler` (Python itself finds `logging` unbound).
+const PYTHON_ALIASED_ROOT_BASE: &str =
+    "import logging.handlers as y\n\n\nclass AppHandler(logging.Handler):\n    pass\n";
+
+/// The project's `Handler` and the module whose call goes through an
+/// instance of `applog.py`'s class.
+fn python_aliased_root_files(case: Case) -> Case {
+    case.file("events/__init__.py", "")
+        .file(
+            "events/handler.py",
+            "class Handler:\n    def handle(self, record):\n        return record\n",
+        )
+        .file(
+            "svc.py",
+            "from applog import AppHandler\n\n_h = AppHandler()\n\n\ndef emit(record):\n    _h.handle(record)\n",
+        )
+}
+
+/// Upstream #2608: only the import line of the instance's class changes,
+/// gaining an alias (`import logging.handlers as y`), so it no longer binds
+/// the root of the unchanged base `logging.Handler`; the call through the
+/// instance in the unchanged module takes the project namesake's method, as
+/// a fresh index does.
+pub fn python_module_global_dotted_import_gains_an_alias() -> Case {
+    python_aliased_root_files(Case::new(Change::EditHeritage, &[Language::Python]))
+        .file("applog.py", PYTHON_UNALIASED_ROOT_BASE)
+        .write("applog.py", PYTHON_ALIASED_ROOT_BASE)
+        .no_edge_before("function emit", "calls", "method Handler::handle")
+        .edge_after("function emit", "calls", "method Handler::handle")
+}
+
+/// The same edit the other way: the import loses its alias and binds the
+/// base's root, and the call loses the namesake's method.
+pub fn python_module_global_dotted_import_loses_its_alias() -> Case {
+    python_aliased_root_files(Case::new(Change::EditHeritage, &[Language::Python]))
+        .file("applog.py", PYTHON_ALIASED_ROOT_BASE)
+        .write("applog.py", PYTHON_UNALIASED_ROOT_BASE)
+        .edge_before("function emit", "calls", "method Handler::handle")
+        .no_edge_after("function emit", "calls", "method Handler::handle")
+}
+
+/// Four classes whose bases an import outside the project binds, written
+/// where the import mapping does not read it: a comma list's later module,
+/// an import indented under `try:`, a from-import after another on the same
+/// line, a backslash continuation.
+const PYTHON_UNREAD_IMPORT_BASES: [(&str, &str); 4] = [
+    (
+        "applog.py",
+        "import os, logging.handlers\n\n\nclass AppHandler(logging.Handler):\n    pass\n",
+    ),
+    (
+        "apptry.py",
+        "try:\n    import logging.handlers\nexcept ImportError:\n    pass\n\n\nclass Tried(logging.Handler):\n    pass\n",
+    ),
+    (
+        "appjoined.py",
+        "from logging import Formatter; from logging import Handler\n\n\nclass Joined(Handler):\n    pass\n",
+    ),
+    (
+        "appcont.py",
+        "from logging import Formatter, \\\n    Handler\n\n\nclass Continued(Handler):\n    pass\n",
+    ),
+];
+
+/// The same classes extending the project's `Handler` through imports the
+/// mapping reads.
+const PYTHON_READ_IMPORT_BASES: [(&str, &str); 4] = [
+    (
+        "applog.py",
+        "from events.handler import Handler\n\n\nclass AppHandler(Handler):\n    pass\n",
+    ),
+    (
+        "apptry.py",
+        "import events.handler\n\n\nclass Tried(events.handler.Handler):\n    pass\n",
+    ),
+    (
+        "appjoined.py",
+        "from events.handler import Handler\n\n\nclass Joined(Handler):\n    pass\n",
+    ),
+    (
+        "appcont.py",
+        "from events.handler import (\n    Handler,\n)\n\n\nclass Continued(Handler):\n    pass\n",
+    ),
+];
+
+/// The project's `Handler` and the module whose calls go through instances
+/// of the four classes.
+fn python_unread_import_files(case: Case) -> Case {
+    case.file("events/__init__.py", "")
+        .file(
+            "events/handler.py",
+            "class Handler:\n    def handle(self, record):\n        return record\n",
+        )
+        .file(
+            "svc.py",
+            "from applog import AppHandler\nfrom apptry import Tried\nfrom appjoined import Joined\nfrom appcont import Continued\n\n_a = AppHandler()\n_t = Tried()\n_j = Joined()\n_c = Continued()\n\n\ndef emit(record):\n    _a.handle(record)\n\n\ndef tried(record):\n    _t.handle(record)\n\n\ndef joined(record):\n    _j.handle(record)\n\n\ndef continued(record):\n    _c.handle(record)\n",
+        )
+}
+
+const PYTHON_UNREAD_IMPORT_CALLERS: [&str; 4] = [
+    "function emit",
+    "function tried",
+    "function joined",
+    "function continued",
+];
+
+/// Upstream #2608: the instances' classes come to name bases that imports
+/// outside the project bind, written where the import mapping does not read
+/// them (`import os, logging.handlers`; `import logging.handlers` under
+/// `try:`; `from logging import Formatter; from logging import Handler`; a
+/// backslash continuation), and the calls through the instances in the
+/// unchanged module lose the project namesake's method, as a fresh index
+/// does.
+pub fn python_module_global_base_comes_under_an_unread_import() -> Case {
+    let mut case = python_unread_import_files(Case::new(Change::EditHeritage, &[Language::Python]));
+    for (path, source) in PYTHON_READ_IMPORT_BASES {
+        case = case.file(path, source);
+    }
+    for (path, source) in PYTHON_UNREAD_IMPORT_BASES {
+        case = case.write(path, source);
+    }
+    for caller in PYTHON_UNREAD_IMPORT_CALLERS {
+        case = case
+            .edge_before(caller, "calls", "method Handler::handle")
+            .no_edge_after(caller, "calls", "method Handler::handle");
+    }
+    case
+}
+
+/// The same edit the other way: the classes come to extend the project's
+/// `Handler`, and the calls through the instances reach its method.
+pub fn python_module_global_base_leaves_an_unread_import() -> Case {
+    let mut case = python_unread_import_files(Case::new(Change::EditHeritage, &[Language::Python]));
+    for (path, source) in PYTHON_UNREAD_IMPORT_BASES {
+        case = case.file(path, source);
+    }
+    for (path, source) in PYTHON_READ_IMPORT_BASES {
+        case = case.write(path, source);
+    }
+    for caller in PYTHON_UNREAD_IMPORT_CALLERS {
+        case = case
+            .no_edge_before(caller, "calls", "method Handler::handle")
+            .edge_after(caller, "calls", "method Handler::handle");
+    }
+    case
 }
 
 /// Upstream #2263: a CommonJS `require('./application')` imports that file once
@@ -2573,6 +5544,2900 @@ pub fn cpp_nested_template_member_type_moves_an_unchanged_receiver() -> Case {
         )
 }
 
+/// Upstream #2440: the alias a held type is written with is retargeted in a
+/// header, so the unchanged caller's `it->Next()` on a `std::unique_ptr<
+/// Iter>` reaches the class the alias now names, as on a fresh index.
+pub fn cpp_held_type_alias_retarget_moves_an_unchanged_receiver() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Cpp])
+        .file(
+            "db/iters.h",
+            "namespace rocksdb {\nclass IterA {\n public:\n  void Next() {}\n};\nclass IterB {\n public:\n  void Next() {}\n};\nusing Iter = IterA;\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/scan.cc",
+            "#include <memory>\n#include \"db/iters.h\"\nnamespace rocksdb {\nvoid Scan() {\n  std::unique_ptr<Iter> it;\n  it->Next();\n}\n}  // namespace rocksdb\n",
+        )
+        .write(
+            "db/iters.h",
+            "namespace rocksdb {\nclass IterA {\n public:\n  void Next() {}\n};\nclass IterB {\n public:\n  void Next() {}\n};\nusing Iter = IterB;\n}  // namespace rocksdb\n",
+        )
+        .edge_before("function rocksdb::Scan", "calls", "method rocksdb::IterA::Next")
+        .edge_after("function rocksdb::Scan", "calls", "method rocksdb::IterB::Next")
+        .no_edge_after("function rocksdb::Scan", "calls", "method rocksdb::IterA::Next")
+}
+
+/// Upstream #2440: the type a member smart pointer holds changes in the
+/// class's header, so the unchanged method's `table_->Sync()` reaches the
+/// new held class's method.
+pub fn cpp_held_type_of_a_header_member_moves_an_unchanged_receiver() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file(
+            "db/tables.h",
+            "namespace rocksdb {\nclass TableA {\n public:\n  void Sync() {}\n};\nclass TableB {\n public:\n  void Sync() {}\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/db_impl.h",
+            "#include <memory>\n#include \"db/tables.h\"\nnamespace rocksdb {\nclass DBImpl {\n public:\n  void Flush();\n private:\n  std::unique_ptr<TableA> table_;\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/db_impl.cc",
+            "#include \"db/db_impl.h\"\nnamespace rocksdb {\nvoid DBImpl::Flush() {\n  table_->Sync();\n}\n}  // namespace rocksdb\n",
+        )
+        .write(
+            "db/db_impl.h",
+            "#include <memory>\n#include \"db/tables.h\"\nnamespace rocksdb {\nclass DBImpl {\n public:\n  void Flush();\n private:\n  std::unique_ptr<TableB> table_;\n};\n}  // namespace rocksdb\n",
+        )
+        .edge_before(
+            "method rocksdb::DBImpl::Flush @db/db_impl.cc",
+            "calls",
+            "method rocksdb::TableA::Sync",
+        )
+        .edge_after(
+            "method rocksdb::DBImpl::Flush @db/db_impl.cc",
+            "calls",
+            "method rocksdb::TableB::Sync",
+        )
+        .no_edge_after(
+            "method rocksdb::DBImpl::Flush @db/db_impl.cc",
+            "calls",
+            "method rocksdb::TableA::Sync",
+        )
+}
+
+/// Upstream #2493 and #2530: a declared class that lacks the method, with
+/// every base linked, gets no edge; once its base gains the method, the
+/// unchanged caller's `flusher->Flush()` reaches the inherited one, and
+/// never the namesake its receiver's name points a guess at.
+pub fn cpp_base_gains_the_method_a_declared_receiver_calls() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file(
+            "db/base.h",
+            "namespace rocksdb {\nclass Base {\n public:\n  void Other() {}\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/derived.h",
+            "#include \"db/base.h\"\nnamespace rocksdb {\nclass Derived : public Base {};\nclass Flusher {\n public:\n  void Flush() {}\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/use.cc",
+            "#include \"db/derived.h\"\nnamespace rocksdb {\nvoid Use(Derived* flusher) {\n  flusher->Flush();\n}\n}  // namespace rocksdb\n",
+        )
+        .write(
+            "db/base.h",
+            "namespace rocksdb {\nclass Base {\n public:\n  void Flush() {}\n  void Other() {}\n};\n}  // namespace rocksdb\n",
+        )
+        .no_edge_before("function rocksdb::Use", "calls", "method rocksdb::Flusher::Flush")
+        .edge_after("function rocksdb::Use", "calls", "method rocksdb::Base::Flush")
+        .no_edge_after("function rocksdb::Use", "calls", "method rocksdb::Flusher::Flush")
+}
+
+/// Upstream #2492: an `auto` loop over a data member another header
+/// declares (not the caller's same-stem header) has the member's element
+/// type; the member's type changes there, and the unchanged method's
+/// `item->Touch()` reaches the new element class's method.
+pub fn cpp_auto_loop_member_type_moves_an_unchanged_receiver() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file(
+            "db/items.h",
+            "namespace rocksdb {\nclass ItemA {\n public:\n  void Touch() {}\n};\nclass ItemB {\n public:\n  void Touch() {}\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/holder.h",
+            "#include <vector>\n#include \"db/items.h\"\nnamespace rocksdb {\nclass Holder {\n public:\n  void Run();\n private:\n  std::vector<ItemA*> items_;\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/holder_run.cc",
+            "#include \"db/holder.h\"\nnamespace rocksdb {\nvoid Holder::Run() {\n  for (auto item : items_) item->Touch();\n}\n}  // namespace rocksdb\n",
+        )
+        .write(
+            "db/holder.h",
+            "#include <vector>\n#include \"db/items.h\"\nnamespace rocksdb {\nclass Holder {\n public:\n  void Run();\n private:\n  std::vector<ItemB*> items_;\n};\n}  // namespace rocksdb\n",
+        )
+        .edge_before(
+            "method rocksdb::Holder::Run @db/holder_run.cc",
+            "calls",
+            "method rocksdb::ItemA::Touch",
+        )
+        .edge_after(
+            "method rocksdb::Holder::Run @db/holder_run.cc",
+            "calls",
+            "method rocksdb::ItemB::Touch",
+        )
+        .no_edge_after(
+            "method rocksdb::Holder::Run @db/holder_run.cc",
+            "calls",
+            "method rocksdb::ItemA::Touch",
+        )
+}
+
+/// Upstream #2492: an `auto` loop over a call whose declaration writes its
+/// return type has that type's element; the return type changes in another
+/// header, and the unchanged caller's `item->Touch()` reaches the new
+/// element class's method.
+pub fn cpp_auto_loop_return_type_moves_an_unchanged_receiver() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file(
+            "db/items.h",
+            "namespace rocksdb {\nclass ItemA {\n public:\n  void Touch() {}\n};\nclass ItemB {\n public:\n  void Touch() {}\n};\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/source.h",
+            "#include <vector>\n#include \"db/items.h\"\nnamespace rocksdb {\ninline std::vector<ItemA*> Items() { return {}; }\n}  // namespace rocksdb\n",
+        )
+        .file(
+            "db/use.cc",
+            "#include \"db/source.h\"\nnamespace rocksdb {\nvoid Use() {\n  for (auto item : Items()) item->Touch();\n}\n}  // namespace rocksdb\n",
+        )
+        .write(
+            "db/source.h",
+            "#include <vector>\n#include \"db/items.h\"\nnamespace rocksdb {\ninline std::vector<ItemB*> Items() { return {}; }\n}  // namespace rocksdb\n",
+        )
+        .edge_before("function rocksdb::Use", "calls", "method rocksdb::ItemA::Touch")
+        .edge_after("function rocksdb::Use", "calls", "method rocksdb::ItemB::Touch")
+        .no_edge_after("function rocksdb::Use", "calls", "method rocksdb::ItemA::Touch")
+}
+
+/// Upstream #2531: a raw string in a source's same-stem header gains a
+/// declaration-like line above the class member the unchanged source calls
+/// through; that text declares nothing, so `field->Run()` stays on the
+/// member's class, as on a fresh index.
+pub fn cpp_header_raw_string_gains_a_declaration_text() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file(
+            "gen/emitter.h",
+            "namespace gen {\nclass Handler {\n public:\n  void Run() {}\n};\nclass Stub {\n public:\n  void Run() {}\n};\ninline const char* kTemplate = R\"cc(\n  int count = 0;\n)cc\";\nclass Emitter {\n public:\n  void Emit();\n private:\n  Handler* field;\n};\n}  // namespace gen\n",
+        )
+        .file(
+            "gen/emitter.cc",
+            "#include \"gen/emitter.h\"\nnamespace gen {\nvoid Emitter::Emit() {\n  field->Run();\n}\n}  // namespace gen\n",
+        )
+        .write(
+            "gen/emitter.h",
+            "namespace gen {\nclass Handler {\n public:\n  void Run() {}\n};\nclass Stub {\n public:\n  void Run() {}\n};\ninline const char* kTemplate = R\"cc(\n  Stub* field = nullptr;\n)cc\";\nclass Emitter {\n public:\n  void Emit();\n private:\n  Handler* field;\n};\n}  // namespace gen\n",
+        )
+        .edge_before(
+            "method gen::Emitter::Emit @gen/emitter.cc",
+            "calls",
+            "method gen::Handler::Run",
+        )
+        .edge_after(
+            "method gen::Emitter::Emit @gen/emitter.cc",
+            "calls",
+            "method gen::Handler::Run",
+        )
+        .no_edge_after(
+            "method gen::Emitter::Emit @gen/emitter.cc",
+            "calls",
+            "method gen::Stub::Run",
+        )
+}
+
+const CPP_OUTER_ITERATOR: &str =
+    "namespace ns {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace ns\n";
+const CPP_INNER_WALK: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nvoid Walk(Iterator* it) {\n  it->Next();\n}\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_INNER_ITERATOR: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+
+/// Upstream #2493: a header gains a class of the name an unchanged caller's
+/// parameter type writes, nearer the caller than the class it named; that
+/// class lacks the method, so the caller's `it->Next()` has no edge, as on a
+/// fresh index.
+pub fn cpp_declared_type_gains_a_nearer_class() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/inner/walk.cc", CPP_INNER_WALK)
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// Upstream #2493: the nearer class goes, and the unchanged caller's
+/// `it->Next()` reaches the outer class's method, as on a fresh index.
+pub fn cpp_declared_type_loses_a_nearer_class() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/inner/walk.cc", CPP_INNER_WALK)
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .remove("ns/inner/iter2.h")
+        .no_edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+const CPP_UNDEFINED_BASE: &str = "// B is defined elsewhere.\n";
+const CPP_DEFINED_BASE: &str = "class B {\n public:\n  void Wait() {}\n};\n";
+const CPP_DERIVED: &str =
+    "#include \"b.h\"\nclass D : public B {\n public:\n  void Stop() {}\n};\n";
+const CPP_OTHER_RUN: &str = "class Other {\n public:\n  void Run() {}\n};\n";
+const CPP_CALL_ON_DERIVED: &str =
+    "#include \"d.h\"\n#include \"other.h\"\nvoid F(D* other) {\n  other->Run();\n}\n";
+
+/// Upstream #2530: an unchanged class's base, unlinked before, is defined,
+/// so every base of the class an unchanged caller declares is known and
+/// none has the method: `other->Run()` keeps no guess by its receiver's
+/// name, as on a fresh index.
+pub fn cpp_declared_class_base_gains_its_definition() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Cpp])
+        .file("b.h", CPP_UNDEFINED_BASE)
+        .file("d.h", CPP_DERIVED)
+        .file("other.h", CPP_OTHER_RUN)
+        .file("f.cc", CPP_CALL_ON_DERIVED)
+        .write("b.h", CPP_DEFINED_BASE)
+        .edge_before("function F", "calls", "method Other::Run")
+        .no_edge_after("function F", "calls", "method Other::Run")
+}
+
+/// Upstream #2530: the base's definition goes, the base no longer is known,
+/// and the unchanged caller's `other->Run()` goes on to the guess by its
+/// receiver's name, as on a fresh index.
+pub fn cpp_declared_class_base_loses_its_definition() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Cpp])
+        .file("b.h", CPP_DEFINED_BASE)
+        .file("d.h", CPP_DERIVED)
+        .file("other.h", CPP_OTHER_RUN)
+        .file("f.cc", CPP_CALL_ON_DERIVED)
+        .write("b.h", CPP_UNDEFINED_BASE)
+        .no_edge_before("function F", "calls", "method Other::Run")
+        .edge_after("function F", "calls", "method Other::Run")
+}
+
+/// Upstream #2493: a class is added under the type name the most files of a
+/// project write, in one of the namespaces that write it; only the call
+/// whose receiver's type now names the new class (which lacks the method)
+/// loses its edge, and the other files' calls keep theirs.
+pub fn cpp_common_type_name_gains_a_namesake() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file(
+            "db/iterator.h",
+            "namespace db {\nclass Iterator {\n public:\n  void Next() {}\n  void Seek() {}\n};\n}  // namespace db\n",
+        )
+        .file(
+            "db/scan.cc",
+            "#include \"db/iterator.h\"\nnamespace db {\nvoid Scan(Iterator* it) {\n  it->Next();\n}\n}  // namespace db\n",
+        )
+        .file(
+            "db/merge.cc",
+            "#include \"db/iterator.h\"\nnamespace db {\n// Each Iterator is merged in turn.\nvoid Merge(Iterator* a, Iterator* b) {\n  a->Next();\n  b->Seek();\n}\n}  // namespace db\n",
+        )
+        .file(
+            "db/table/seek.cc",
+            "#include \"db/iterator.h\"\nnamespace db {\nnamespace table {\nvoid Seek(Iterator* iter) {\n  iter->Seek();\n}\n}  // namespace table\n}  // namespace db\n",
+        )
+        .file("util/log.cc", "// Logs each Iterator step.\nvoid Log() {}\n")
+        .write(
+            "db/table/iterator.h",
+            "namespace db {\nnamespace table {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace table\n}  // namespace db\n",
+        )
+        .edge_before("function db::table::Seek", "calls", "method db::Iterator::Seek")
+        .no_edge_after("function db::table::Seek", "calls", "method db::Iterator::Seek")
+        .edge_after("function db::Scan", "calls", "method db::Iterator::Next")
+        .edge_after("function db::Merge", "calls", "method db::Iterator::Next")
+        .edge_after("function db::Merge", "calls", "method db::Iterator::Seek")
+}
+
+/// Upstream #2493: the receiver is a member the unchanged source's same-stem
+/// header declares, and a third header gains a class of the member type's
+/// name nearer the method than the class it named; that class lacks the
+/// method, so `iter_->Next()` has no edge, as on a fresh index.
+pub fn cpp_header_member_type_gains_a_nearer_class() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file(
+            "db/iterator.h",
+            "namespace db {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace db\n",
+        )
+        .file(
+            "db/impl/db_impl.h",
+            "#include \"db/iterator.h\"\nnamespace db {\nnamespace impl {\nclass DBImpl {\n public:\n  void Step();\n private:\n  Iterator* iter_;\n};\n}  // namespace impl\n}  // namespace db\n",
+        )
+        .file(
+            "db/impl/db_impl.cc",
+            "#include \"db/impl/db_impl.h\"\nnamespace db {\nnamespace impl {\nvoid DBImpl::Step() {\n  iter_->Next();\n}\n}  // namespace impl\n}  // namespace db\n",
+        )
+        .write(
+            "db/impl/iterator.h",
+            "namespace db {\nnamespace impl {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace impl\n}  // namespace db\n",
+        )
+        .edge_before(
+            "method db::impl::DBImpl::Step @db/impl/db_impl.cc",
+            "calls",
+            "method db::Iterator::Next",
+        )
+        .no_edge_after(
+            "method db::impl::DBImpl::Step @db/impl/db_impl.cc",
+            "calls",
+            "method db::Iterator::Next",
+        )
+}
+
+/// Upstream #2492 and #2493: an `auto` loop over a member the unchanged
+/// source's same-stem header declares has the member's element type, and a
+/// third header gains a class of that type's name nearer the class than the
+/// one it named; that class lacks the method, so `item->Touch()` has no
+/// edge, as on a fresh index.
+pub fn cpp_auto_loop_element_gains_a_nearer_class() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file(
+            "db/item.h",
+            "namespace db {\nclass Item {\n public:\n  void Touch() {}\n};\n}  // namespace db\n",
+        )
+        .file(
+            "db/h/holder.h",
+            "#include <vector>\n#include \"db/item.h\"\nnamespace db {\nnamespace h {\nclass Holder {\n public:\n  void Run();\n private:\n  std::vector<Item*> items_;\n};\n}  // namespace h\n}  // namespace db\n",
+        )
+        .file(
+            "db/h/holder.cc",
+            "#include \"db/h/holder.h\"\nnamespace db {\nnamespace h {\nvoid Holder::Run() {\n  for (auto item : items_) item->Touch();\n}\n}  // namespace h\n}  // namespace db\n",
+        )
+        .write(
+            "db/h/item.h",
+            "namespace db {\nnamespace h {\nclass Item {\n public:\n  void Drop() {}\n};\n}  // namespace h\n}  // namespace db\n",
+        )
+        .edge_before(
+            "method db::h::Holder::Run @db/h/holder.cc",
+            "calls",
+            "method db::Item::Touch",
+        )
+        .no_edge_after(
+            "method db::h::Holder::Run @db/h/holder.cc",
+            "calls",
+            "method db::Item::Touch",
+        )
+}
+
+/// A walker in `ns::inner` whose body is `body`, after `extra` (declarations
+/// it reads), including the header of the outer `ns::Iterator`.
+macro_rules! cpp_inner_walk {
+    ($extra:expr, $body:expr) => {
+        concat!(
+            "#include \"ns/iter.h\"\n",
+            $extra,
+            "namespace ns {\nnamespace inner {\nvoid Walk() {\n",
+            $body,
+            "}\n}  // namespace inner\n}  // namespace ns\n"
+        )
+    };
+}
+
+/// An `auto` loop over a vector whose template argument list opens on the
+/// line above the element type and names the vector two lines below it.
+const CPP_WALK_LIST_OPENED_ABOVE: &str = cpp_inner_walk!(
+    "#include <vector>\ntemplate <typename T>\nclass PoolAlloc {};\n",
+    "  std::vector<\n      Iterator*,\n      PoolAlloc<\n          int>> its;\n  for (auto* it : its) {\n    it->Next();\n  }\n"
+);
+/// A held type alone on its line, whose comment holds a `;`.
+const CPP_WALK_HELD_ABOVE_A_COMMENT: &str = cpp_inner_walk!(
+    "#include <memory>\nstd::unique_ptr<ns::Iterator> Make();\n",
+    "  std::unique_ptr<Iterator>  // owned; never null\n      it = Make();\n  it->Next();\n"
+);
+/// A declared type alone on its line, whose comment holds a `;`.
+const CPP_WALK_DECLARED_ABOVE_A_COMMENT: &str = cpp_inner_walk!(
+    "ns::Iterator* Get();\n",
+    "  Iterator*  // borrowed; may be null\n      it = Get();\n  it->Next();\n"
+);
+/// A held type in a list over four lines, one of them a comment.
+const CPP_WALK_HELD_IN_A_LIST_WITH_A_COMMENT: &str = cpp_inner_walk!(
+    "#include <memory>\nstruct Deleter {};\n",
+    "  std::unique_ptr<\n      Iterator,\n      // the deleter\n      Deleter> it;\n  it->Next();\n"
+);
+
+/// Upstream #2493: `walk` declares its receiver's type over several lines;
+/// a header gains a class of the type's name nearer the walker than the
+/// class it named, which lacks the method, so `it->Next()` has no edge, as
+/// on a fresh index.
+fn cpp_declaration_over_lines_gains_a_nearer_class(walk: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/inner/walk.cc", walk)
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// [`cpp_declaration_over_lines_gains_a_nearer_class`] the other way: the
+/// nearer class goes, and `it->Next()` reaches the outer class's method.
+fn cpp_declaration_over_lines_loses_a_nearer_class(walk: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/inner/walk.cc", walk)
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .remove("ns/inner/iter2.h")
+        .no_edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// The element type of an `auto` loop's vector is written on the line after
+/// the one opening its template arguments, and the vector's name two lines
+/// further down.
+pub fn cpp_list_opened_above_a_declared_type_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_WALK_LIST_OPENED_ABOVE)
+}
+
+/// [`cpp_list_opened_above_a_declared_type_gains_a_nearer_class`] the other way.
+pub fn cpp_list_opened_above_a_declared_type_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_LIST_OPENED_ABOVE)
+}
+
+/// A held type is written alone on its line, before a comment holding a
+/// `;`, and the variable on the next line (upstream #2555).
+pub fn cpp_held_type_above_a_comment_with_a_semicolon_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_WALK_HELD_ABOVE_A_COMMENT)
+}
+
+/// [`cpp_held_type_above_a_comment_with_a_semicolon_gains_a_nearer_class`] the other way.
+pub fn cpp_held_type_above_a_comment_with_a_semicolon_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_HELD_ABOVE_A_COMMENT)
+}
+
+/// A declared type is written alone on its line, before a comment holding a
+/// `;`, and the variable on the next line (upstream #2555).
+pub fn cpp_declared_type_above_a_comment_with_a_semicolon_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_WALK_DECLARED_ABOVE_A_COMMENT)
+}
+
+/// [`cpp_declared_type_above_a_comment_with_a_semicolon_gains_a_nearer_class`] the other
+/// way.
+pub fn cpp_declared_type_above_a_comment_with_a_semicolon_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_DECLARED_ABOVE_A_COMMENT)
+}
+
+/// A held type's template arguments run over four lines, one of them a
+/// comment, and the variable follows the last.
+pub fn cpp_held_type_in_a_list_with_a_comment_line_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_WALK_HELD_IN_A_LIST_WITH_A_COMMENT)
+}
+
+/// [`cpp_held_type_in_a_list_with_a_comment_line_gains_a_nearer_class`] the other way.
+pub fn cpp_held_type_in_a_list_with_a_comment_line_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_HELD_IN_A_LIST_WITH_A_COMMENT)
+}
+
+/// More unresolved `….Next` calls than one tail retries in a sync (the
+/// ceiling counts every language's), through Python receivers nothing
+/// types.
+static UNTYPED_PYTHON_NEXT_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("def noise():\n");
+    for index in 0..501 {
+        text.push_str(&format!("    n{index}.Next()\n"));
+    }
+    text
+});
+
+const CPP_FOO_LACKS_NEXT: &str =
+    "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n};\n}  // namespace ns\n";
+const CPP_FOO_HAS_NEXT: &str = "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n  void Next() {}\n};\n}  // namespace ns\n";
+const CPP_OTHER_NEXT: &str =
+    "namespace ns {\nclass Other {\n public:\n  void Next() {}\n};\n}  // namespace ns\n";
+const CPP_WALK_HELD_FOO: &str = "#include <memory>\n#include \"foo.h\"\nnamespace ns {\nvoid Walk() {\n  std::unique_ptr<Foo> other;\n  other->Next();\n}\n}  // namespace ns\n";
+const CPP_WALK_LOOP_FOO: &str = "#include <vector>\n#include \"foo.h\"\nnamespace ns {\nvoid Walk(const std::vector<Foo*>& all) {\n  for (Foo* other : all) other->Next();\n}\n}  // namespace ns\n";
+const CPP_WALK_DECLARED_FOO: &str = "#include \"foo.h\"\nnamespace ns {\nvoid Walk(Foo* other) {\n  other->Next();\n}\n}  // namespace ns\n";
+
+/// Upstream #2530: an unchanged walker's receiver is typed `ns::Foo`, which
+/// lacks `Next`, so `other->Next()` waits unresolved; `foo.h` gives `Foo` a
+/// `Next`, and the call reaches it however many parked calls share the
+/// method's tail, as on a fresh index.
+fn cpp_class_gains_a_method_past_the_tail_ceiling(walk: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("foo.h", CPP_FOO_LACKS_NEXT)
+        .file("other.h", CPP_OTHER_NEXT)
+        .file("walk.cc", walk)
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .write("foo.h", CPP_FOO_HAS_NEXT)
+        .no_edge_before("function ns::Walk", "calls", "method ns::Other::Next")
+        .edge_after("function ns::Walk", "calls", "method ns::Foo::Next")
+}
+
+/// [`cpp_class_gains_a_method_past_the_tail_ceiling`] the other way: `Foo`
+/// loses `Next`, and the call has no edge (no guess at `Other::Next` by the
+/// receiver's name either), as on a fresh index.
+fn cpp_class_loses_a_method_past_the_tail_ceiling(walk: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("foo.h", CPP_FOO_HAS_NEXT)
+        .file("other.h", CPP_OTHER_NEXT)
+        .file("walk.cc", walk)
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .write("foo.h", CPP_FOO_LACKS_NEXT)
+        .edge_before("function ns::Walk", "calls", "method ns::Foo::Next")
+        .no_edge_after("function ns::Walk", "calls", "method ns::Other::Next")
+}
+
+/// The receiver is a `std::unique_ptr<Foo>`.
+pub fn cpp_held_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_method_past_the_tail_ceiling(CPP_WALK_HELD_FOO)
+}
+
+/// [`cpp_held_class_gains_a_method_past_the_tail_ceiling`] the other way.
+pub fn cpp_held_class_loses_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_HELD_FOO)
+}
+
+/// The receiver is a range-`for` loop's `Foo*` variable.
+pub fn cpp_loop_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_method_past_the_tail_ceiling(CPP_WALK_LOOP_FOO)
+}
+
+/// [`cpp_loop_class_gains_a_method_past_the_tail_ceiling`] the other way.
+pub fn cpp_loop_class_loses_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_LOOP_FOO)
+}
+
+/// The receiver is a `Foo*` parameter.
+pub fn cpp_declared_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_method_past_the_tail_ceiling(CPP_WALK_DECLARED_FOO)
+}
+
+/// [`cpp_declared_class_gains_a_method_past_the_tail_ceiling`] the other way.
+pub fn cpp_declared_class_loses_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_DECLARED_FOO)
+}
+
+/// Upstream #2530: the held class derives from `ns::Base`, which gains
+/// `Next` in its own header; neither the class's header nor the walker
+/// changes, and `other->Next()` reaches the base's method however many
+/// parked calls share the method's tail, as on a fresh index.
+pub fn cpp_base_of_a_held_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file(
+            "base.h",
+            "namespace ns {\nclass Base {\n public:\n  void Prev() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "foo.h",
+            "#include \"base.h\"\nnamespace ns {\nclass Foo : public Base {\n public:\n  void Stop() {}\n};\n}  // namespace ns\n",
+        )
+        .file("other.h", CPP_OTHER_NEXT)
+        .file("walk.cc", CPP_WALK_HELD_FOO)
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .write(
+            "base.h",
+            "namespace ns {\nclass Base {\n public:\n  void Prev() {}\n  void Next() {}\n};\n}  // namespace ns\n",
+        )
+        .no_edge_before("function ns::Walk", "calls", "method ns::Other::Next")
+        .edge_after("function ns::Walk", "calls", "method ns::Base::Next")
+}
+
+/// More unresolved calls of `method` than one tail retries in a sync, each
+/// `n{index}.{method}()` through a Python receiver nothing types.
+fn untyped_python_calls(method: &str) -> String {
+    let mut text = String::from("def noise():\n");
+    for index in 0..501 {
+        text.push_str(&format!("    n{index}.{method}()\n"));
+    }
+    text
+}
+
+static UNTYPED_PYTHON_CJK_METHOD_CALLS: LazyLock<String> =
+    LazyLock::new(|| untyped_python_calls("方法甲"));
+static UNTYPED_PYTHON_MAKE_AND_GROSSE_MAKE_CALLS: LazyLock<String> = LazyLock::new(|| {
+    untyped_python_calls("Make")
+        + &untyped_python_calls("größeMake").replace("def noise", "def more")
+});
+
+/// Upstream #2493, with names outside ASCII: an unchanged walker's
+/// parameter `迭代器` and another's call of `方法甲` read their declared
+/// `Iterator`; a nearer class of its name comes, lacking both methods, and
+/// neither call has an edge, as on a fresh index.
+pub fn cpp_receiver_and_method_named_outside_ascii_gain_a_nearer_class() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file(
+            "ns/iter.h",
+            "namespace ns {\nclass Iterator {\n public:\n  void Next() {}\n  void 方法甲() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "ns/inner/walk.cc",
+            "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nvoid Walk(Iterator* 迭代器) {\n  迭代器->Next();\n}\nvoid Step(Iterator* it) {\n  it->方法甲();\n}\n}  // namespace inner\n}  // namespace ns\n",
+        )
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_before(
+            "function ns::inner::Step",
+            "calls",
+            "method ns::Iterator::方法甲",
+        )
+        .no_edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "function ns::inner::Step",
+            "calls",
+            "method ns::Iterator::方法甲",
+        )
+}
+
+/// Upstream #2530, with names outside ASCII: `甲->方法甲()` on a `Foo*`
+/// that lacks the method waits unresolved; `Foo` gains it, and the call
+/// reaches it however many parked calls share the method's tail, as on a
+/// fresh index.
+pub fn cpp_class_gains_a_method_named_outside_ascii_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file(
+            "foo.h",
+            "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "other.h",
+            "namespace ns {\nclass Other {\n public:\n  void 方法甲() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "walk.cc",
+            "#include \"foo.h\"\nnamespace ns {\nvoid Walk(Foo* 甲) {\n  甲->方法甲();\n}\n}  // namespace ns\n",
+        )
+        .file("noise.py", UNTYPED_PYTHON_CJK_METHOD_CALLS.as_str())
+        .write(
+            "foo.h",
+            "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n  void 方法甲() {}\n};\n}  // namespace ns\n",
+        )
+        .no_edge_before("function ns::Walk", "calls", "method ns::Other::方法甲")
+        .edge_after("function ns::Walk", "calls", "method ns::Foo::方法甲")
+}
+
+/// Upstream #2530, with names outside ASCII: `GrößeFoo::Make()` and
+/// `Foo::größeMake()` wait unresolved; each class gains its static method,
+/// and each call, qualified past its class, reaches it however many parked
+/// calls share the method's tail, as on a fresh index.
+pub fn cpp_classes_gain_static_methods_named_outside_ascii_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file(
+            "foo.h",
+            "namespace ns {\nclass GrößeFoo {\n public:\n  void Prev() {}\n};\nclass Foo {\n public:\n  void größePrev() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "walk.cc",
+            "#include \"foo.h\"\nnamespace ns {\nvoid Walk() {\n  GrößeFoo::Make();\n  Foo::größeMake();\n}\n}  // namespace ns\n",
+        )
+        .file("noise.py", UNTYPED_PYTHON_MAKE_AND_GROSSE_MAKE_CALLS.as_str())
+        .write(
+            "foo.h",
+            "namespace ns {\nclass GrößeFoo {\n public:\n  void Prev() {}\n  static void Make() {}\n};\nclass Foo {\n public:\n  void größePrev() {}\n  static void größeMake() {}\n};\n}  // namespace ns\n",
+        )
+        .edge_after("function ns::Walk", "calls", "method ns::GrößeFoo::Make")
+        .edge_after("function ns::Walk", "calls", "method ns::Foo::größeMake")
+}
+
+/// Upstream #2493, with a name outside ASCII: a walker in `zzz` writes
+/// `ns::inner::GrößeIterator`, which no class is until one comes in
+/// `ns::inner`; the call reaches its method however many parked calls share
+/// the method's tail, as on a fresh index.
+pub fn cpp_qualified_type_named_outside_ascii_reaches_a_class_that_comes() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file(
+            "ns/iter.h",
+            "namespace ns {\nclass GrößeIterator {\n public:\n  void Next() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "w.cc",
+            "#include \"ns/iter.h\"\nnamespace zzz {\nvoid Walk() {\n  ns::inner::GrößeIterator* it = nullptr;\n  it->Next();\n}\n}  // namespace zzz\n",
+        )
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .write(
+            "ns/inner/iter2.h",
+            "namespace ns {\nnamespace inner {\nclass GrößeIterator {\n public:\n  void Next() {}\n};\n}  // namespace inner\n}  // namespace ns\n",
+        )
+        .edge_after(
+            "function zzz::Walk",
+            "calls",
+            "method ns::inner::GrößeIterator::Next",
+        )
+}
+
+/// Upstream #2399, with a name outside ASCII: a class's base changes, and
+/// the inherited alias of `GrößeParser::NewMsg`, whose out-of-line
+/// definition names only its class, moves, as on a fresh index.
+pub fn cpp_base_change_reaches_an_out_of_line_method_of_a_class_named_outside_ascii() -> Case {
+    const TRAITS: &str = "#include \"proto/descriptor.hpp\"\nnamespace proto {\nstruct Proto2Descriptor {\n  using Field = const FieldDescriptor*;\n};\nstruct Proto3Descriptor {\n  using Field = const OneofDescriptor*;\n};\nstruct GrößeParser : Proto2Descriptor {\n  static bool NewMsg(Field f);\n};\n}  // namespace proto\n";
+    Case::new(Change::EditHeritage, &[Language::Cpp])
+        .file("proto/descriptor.hpp", "namespace proto {\nclass FieldDescriptor {\n public:\n  bool is_repeated() const { return false; }\n};\nclass OneofDescriptor {\n public:\n  bool is_repeated() const { return false; }\n};\n}  // namespace proto\n")
+        .file("proto/traits.hpp", TRAITS)
+        .file(
+            "proto/parse.cc",
+            "#include \"proto/traits.hpp\"\nnamespace proto {\nbool GrößeParser::NewMsg(Field f) { return f->is_repeated(); }\n}  // namespace proto\n",
+        )
+        .write(
+            "proto/traits.hpp",
+            "#include \"proto/descriptor.hpp\"\nnamespace proto {\nstruct Proto2Descriptor {\n  using Field = const FieldDescriptor*;\n};\nstruct Proto3Descriptor {\n  using Field = const OneofDescriptor*;\n};\nstruct GrößeParser : Proto3Descriptor {\n  static bool NewMsg(Field f);\n};\n}  // namespace proto\n",
+        )
+        .edge_before(
+            "method proto::GrößeParser::NewMsg @proto/parse.cc",
+            "calls",
+            "method proto::FieldDescriptor::is_repeated",
+        )
+        .edge_after(
+            "method proto::GrößeParser::NewMsg @proto/parse.cc",
+            "calls",
+            "method proto::OneofDescriptor::is_repeated",
+        )
+        .no_edge_after(
+            "method proto::GrößeParser::NewMsg @proto/parse.cc",
+            "calls",
+            "method proto::FieldDescriptor::is_repeated",
+        )
+}
+
+static UNTYPED_PYTHON_FLUSH_CALLS: LazyLock<String> =
+    LazyLock::new(|| untyped_python_calls("Flush"));
+
+/// Upstream #2530, with a class name receiver inference reads from inside
+/// a word outside ASCII: its declarator pattern's `[A-Za-z_][\w:]*` has no
+/// left boundary, so `ÖGröße* f` and `é1Größe* g` declare a `Größe`, and
+/// `f->Flush()`, `g->Flush()` wait unresolved; `Größe` gains the method,
+/// and both calls reach it however many parked calls share the method's
+/// tail, as on a fresh index.
+pub fn cpp_class_read_from_inside_a_word_gains_a_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file(
+            "db/base.h",
+            "namespace ns {\nclass Größe {\n public:\n  void Other() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "db/use.cc",
+            "#include \"db/base.h\"\nnamespace ns {\nclass ÖGröße {};\nclass é1Größe {};\nvoid Use(ÖGröße* f) {\n  f->Flush();\n}\nvoid Use2(é1Größe* g) {\n  g->Flush();\n}\n}  // namespace ns\n",
+        )
+        .file("noise.py", UNTYPED_PYTHON_FLUSH_CALLS.as_str())
+        .write(
+            "db/base.h",
+            "namespace ns {\nclass Größe {\n public:\n  void Flush() {}\n  void Other() {}\n};\n}  // namespace ns\n",
+        )
+        .edge_after("function ns::Use", "calls", "method ns::Größe::Flush")
+        .edge_after("function ns::Use2", "calls", "method ns::Größe::Flush")
+}
+
+const CPP_ALIAS_USING_ITERATOR: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nusing IterPtr = Iterator*;\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_WALK_THROUGH_ALIAS_USING: &str = "#include \"ns/alias.h\"\nnamespace ns {\nnamespace inner {\nvoid Walk(IterPtr it) {\n  it->Next();\n}\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_ALIAS_TYPEDEF_ITERATOR: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\ntypedef Iterator Iter;\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_WALK_THROUGH_ALIAS_TYPEDEF: &str = "#include \"ns/alias.h\"\nnamespace ns {\nnamespace inner {\nvoid Walk(Iter* it) {\n  it->Next();\n}\n}  // namespace inner\n}  // namespace ns\n";
+
+/// Upstream #2493: an unchanged walker writes only an alias another header
+/// declares in `ns::inner` for `Iterator`; a third header gains
+/// `ns::inner::Iterator`, the class the alias's type now names, which lacks
+/// the method, so `it->Next()` has no edge, as on a fresh index.
+fn cpp_alias_of_a_declared_type_gains_a_nearer_class(
+    alias: &'static str,
+    walk: &'static str,
+) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/alias.h", alias)
+        .file("ns/inner/walk.cc", walk)
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// [`cpp_alias_of_a_declared_type_gains_a_nearer_class`] the other way: the
+/// nearer class goes, and `it->Next()` reaches the outer class's method.
+fn cpp_alias_of_a_declared_type_loses_a_nearer_class(
+    alias: &'static str,
+    walk: &'static str,
+) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/alias.h", alias)
+        .file("ns/inner/walk.cc", walk)
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .remove("ns/inner/iter2.h")
+        .no_edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// The alias is `using IterPtr = Iterator*;`.
+pub fn cpp_using_alias_of_a_declared_type_gains_a_nearer_class() -> Case {
+    cpp_alias_of_a_declared_type_gains_a_nearer_class(
+        CPP_ALIAS_USING_ITERATOR,
+        CPP_WALK_THROUGH_ALIAS_USING,
+    )
+}
+
+/// [`cpp_using_alias_of_a_declared_type_gains_a_nearer_class`] the other way.
+pub fn cpp_using_alias_of_a_declared_type_loses_a_nearer_class() -> Case {
+    cpp_alias_of_a_declared_type_loses_a_nearer_class(
+        CPP_ALIAS_USING_ITERATOR,
+        CPP_WALK_THROUGH_ALIAS_USING,
+    )
+}
+
+/// The alias is `typedef Iterator Iter;`.
+pub fn cpp_typedef_of_a_declared_type_gains_a_nearer_class() -> Case {
+    cpp_alias_of_a_declared_type_gains_a_nearer_class(
+        CPP_ALIAS_TYPEDEF_ITERATOR,
+        CPP_WALK_THROUGH_ALIAS_TYPEDEF,
+    )
+}
+
+/// [`cpp_typedef_of_a_declared_type_gains_a_nearer_class`] the other way.
+pub fn cpp_typedef_of_a_declared_type_loses_a_nearer_class() -> Case {
+    cpp_alias_of_a_declared_type_loses_a_nearer_class(
+        CPP_ALIAS_TYPEDEF_ITERATOR,
+        CPP_WALK_THROUGH_ALIAS_TYPEDEF,
+    )
+}
+
+/// A walker naming its receiver's type through a `typedef` of its own.
+const CPP_WALK_LOCAL_TYPEDEF: &str = cpp_inner_walk!(
+    "",
+    "  typedef Iterator It;\n  It* it = nullptr;\n  it->Next();\n"
+);
+/// A walker naming its receiver's type through a `using` alias of its own.
+const CPP_WALK_LOCAL_USING: &str = cpp_inner_walk!(
+    "",
+    "  using It = Iterator;\n  It* it = nullptr;\n  it->Next();\n"
+);
+
+/// Upstream #2493: the walker declares its receiver with an alias it
+/// writes itself, which the index holds no node of; the class the alias's
+/// type names moves nearer, and lacks the method.
+pub fn cpp_local_typedef_of_a_declared_type_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_WALK_LOCAL_TYPEDEF)
+}
+
+/// [`cpp_local_typedef_of_a_declared_type_gains_a_nearer_class`] the other
+/// way.
+pub fn cpp_local_typedef_of_a_declared_type_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_LOCAL_TYPEDEF)
+}
+
+/// [`cpp_local_typedef_of_a_declared_type_gains_a_nearer_class`] with
+/// `using It = Iterator;`.
+pub fn cpp_local_using_alias_of_a_declared_type_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_WALK_LOCAL_USING)
+}
+
+/// [`cpp_local_using_alias_of_a_declared_type_gains_a_nearer_class`] the
+/// other way.
+pub fn cpp_local_using_alias_of_a_declared_type_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_WALK_LOCAL_USING)
+}
+
+const CPP_GLOBAL_ITERATOR: &str = "class Iterator {\n public:\n  void Next() {}\n};\n";
+const CPP_OTHER_ITERATOR: &str =
+    "namespace other {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace other\n";
+
+/// A class comes in `path` (`contents`): `walk` (with `files`) has the
+/// edge `edge` before and not after, as on a fresh index.
+fn cpp_lookup_gains_a_class(
+    files: &[(&'static str, &'static str)],
+    path: &'static str,
+    contents: &'static str,
+    edge: (&'static str, &'static str),
+) -> Case {
+    let mut case = Case::new(Change::AddCompetitor, &[Language::Cpp]);
+    for (file, text) in files {
+        case = case.file(file, text);
+    }
+    case.write(path, contents)
+        .edge_before(edge.0, "calls", edge.1)
+        .no_edge_after(edge.0, "calls", edge.1)
+}
+
+/// [`cpp_lookup_gains_a_class`] the other way: the class goes, and the
+/// edge comes.
+fn cpp_lookup_loses_a_class(
+    files: &[(&'static str, &'static str)],
+    path: &'static str,
+    contents: &'static str,
+    edge: (&'static str, &'static str),
+) -> Case {
+    let mut case = Case::new(Change::AddCompetitor, &[Language::Cpp]);
+    for (file, text) in files {
+        case = case.file(file, text);
+    }
+    case.file(path, contents)
+        .remove(path)
+        .no_edge_before(edge.0, "calls", edge.1)
+        .edge_after(edge.0, "calls", edge.1)
+}
+
+const CPP_WALK_THROUGH_DIRECTIVES: &str = "#include \"ns/iter.h\"\nusing namespace ns;\nusing namespace ns::inner;\nvoid Walk(Iterator* it) {\n  it->Next();\n}\n";
+const CPP_WALK_THROUGH_A_DECLARATION: &str = "#include \"ns/iter.h\"\nusing namespace ns;\nusing ns::inner::Iterator;\nvoid Walk(Iterator* it) {\n  it->Next();\n}\n";
+const CPP_WALK_QUALIFIED: &str = "#include \"ns/iter.h\"\nnamespace ns {\nvoid Walk(inner::Iterator* it) {\n  it->Next();\n}\n}  // namespace ns\n";
+const CPP_GLOBAL_INNER_ITERATOR: &str =
+    "namespace inner {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace inner\n";
+const CPP_WALK_HELD_GLOBALLY: &str = "#include <memory>\n#include \"ns/iter.h\"\nvoid Walk() {\n  std::unique_ptr<Iterator> it;\n  it->Next();\n}\n";
+
+/// Upstream #2493: a global walker reads `Iterator` through the
+/// using-directives its file writes, the later first, past a global
+/// `Iterator`; the class comes in the later directive's namespace and lacks
+/// the method.
+pub fn cpp_using_directive_reaches_a_class_that_comes() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("global.h", CPP_GLOBAL_ITERATOR),
+            ("walk.cc", CPP_WALK_THROUGH_DIRECTIVES),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_using_directive_reaches_a_class_that_comes`] the other way.
+pub fn cpp_using_directive_reaches_a_class_that_goes() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("global.h", CPP_GLOBAL_ITERATOR),
+            ("walk.cc", CPP_WALK_THROUGH_DIRECTIVES),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// Upstream #2493: a global walker's using-declaration names the class
+/// that comes, ahead of its using-directive and a global `Iterator`.
+pub fn cpp_using_declaration_reaches_a_class_that_comes() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("global.h", CPP_GLOBAL_ITERATOR),
+            ("walk.cc", CPP_WALK_THROUGH_A_DECLARATION),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_using_declaration_reaches_a_class_that_comes`] the other way.
+pub fn cpp_using_declaration_reaches_a_class_that_goes() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("global.h", CPP_GLOBAL_ITERATOR),
+            ("walk.cc", CPP_WALK_THROUGH_A_DECLARATION),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// Upstream #2493: a walker in `ns` writes `inner::Iterator`, the global
+/// `inner`'s until `ns::inner::Iterator` comes.
+pub fn cpp_qualified_type_reaches_a_class_that_comes() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("inner.h", CPP_GLOBAL_INNER_ITERATOR),
+            ("ns/walk.cc", CPP_WALK_QUALIFIED),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function ns::Walk", "method inner::Iterator::Next"),
+    )
+}
+
+/// [`cpp_qualified_type_reaches_a_class_that_comes`] the other way.
+pub fn cpp_qualified_type_reaches_a_class_that_goes() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("inner.h", CPP_GLOBAL_INNER_ITERATOR),
+            ("ns/walk.cc", CPP_WALK_QUALIFIED),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function ns::Walk", "method inner::Iterator::Next"),
+    )
+}
+
+/// Upstream #2440: a global walker holds an `Iterator` no scope around it
+/// declares, the only one the file sees (`ns::Iterator`); a namesake in
+/// another namespace comes, and the held type names no class.
+pub fn cpp_only_namesake_gains_a_rival() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walk.cc", CPP_WALK_HELD_GLOBALLY),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_only_namesake_gains_a_rival`] the other way.
+pub fn cpp_only_namesake_loses_a_rival() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walk.cc", CPP_WALK_HELD_GLOBALLY),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+const CPP_WALK_HELD_PAST_A_COMMENTED_USING: &str = "#include <memory>\n#include \"ns/iter.h\"\n// using namespace ns;\nvoid Walk() {\n  std::unique_ptr<Iterator> it;\n  it->Next();\n}\n";
+
+/// [`cpp_only_namesake_gains_a_rival`], the walker's file writing a
+/// using-directive only in a comment, which no lookup reads.
+pub fn cpp_only_namesake_past_a_commented_using_gains_a_rival() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walk.cc", CPP_WALK_HELD_PAST_A_COMMENTED_USING),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+const CPP_WALK_HELD_IN_APP: &str = "#include <memory>\n#include \"ns/iter.h\"\nnamespace app {\nvoid Walk() {\n  std::unique_ptr<Iterator> it;\n  it->Next();\n}\n}  // namespace app\n";
+const CPP_GLOBAL_ITERATOR_WITHOUT_NEXT: &str = "class Iterator {\n public:\n  void Prev() {}\n};\n";
+const CPP_WALK_HELD_ABOVE_A_USING: &str = "#include <memory>\n#include \"ns/iter.h\"\nvoid Walk() {\n  std::unique_ptr<Iterator> it;\n  it->Next();\n}\nusing namespace ns;\n";
+
+/// Upstream #2440: a walker in a namespace no `Iterator` is declared in
+/// holds the only one its file sees (`ns::Iterator`); a global class of the
+/// name comes, which the lookup reaches from the global scope first, and
+/// which lacks the method.
+pub fn cpp_global_class_comes_past_a_namespace_walker() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("app/walk.cc", CPP_WALK_HELD_IN_APP),
+        ],
+        "global.h",
+        CPP_GLOBAL_ITERATOR_WITHOUT_NEXT,
+        ("function app::Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_global_class_comes_past_a_namespace_walker`] the other way.
+pub fn cpp_global_class_goes_past_a_namespace_walker() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("app/walk.cc", CPP_WALK_HELD_IN_APP),
+        ],
+        "global.h",
+        CPP_GLOBAL_ITERATOR_WITHOUT_NEXT,
+        ("function app::Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_only_namesake_gains_a_rival`], the walker's file writing a
+/// using-directive after the walker, which the walker's lookup does not
+/// read.
+pub fn cpp_only_namesake_above_a_later_using_gains_a_rival() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walk.cc", CPP_WALK_HELD_ABOVE_A_USING),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_only_namesake_above_a_later_using_gains_a_rival`] the other way.
+pub fn cpp_only_namesake_above_a_later_using_loses_a_rival() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walk.cc", CPP_WALK_HELD_ABOVE_A_USING),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function Walk", "method ns::Iterator::Next"),
+    )
+}
+
+const CPP_BASE_PLAIN: &str =
+    "namespace ns {\nclass Base {\n public:\n  void Run() {}\n};\n}  // namespace ns\n";
+const CPP_BASE_WITH_ITERATOR: &str = "namespace ns {\nclass Base {\n public:\n  void Run() {}\n  class Iterator {\n   public:\n    void Prev() {}\n  };\n};\n}  // namespace ns\n";
+const CPP_DERIVED_WALKER: &str = "#include \"ns/base.h\"\nnamespace ns {\nclass D : public Base {\n public:\n  void Walk();\n};\n}  // namespace ns\n";
+const CPP_DERIVED_WALK: &str = "#include \"ns/d.h\"\n#include \"ns/iter.h\"\nnamespace ns {\nvoid D::Walk() {\n  Iterator* it = nullptr;\n  it->Next();\n}\n}  // namespace ns\n";
+
+/// Upstream #2493: a class's scope holds its bases' members, so a nested
+/// `Iterator` the base gains is the one the derived class's method reads,
+/// and it lacks the method.
+pub fn cpp_base_gains_a_nested_class_its_derived_method_reads() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/base.h", CPP_BASE_PLAIN)
+        .file("ns/d.h", CPP_DERIVED_WALKER)
+        .file("ns/d.cc", CPP_DERIVED_WALK)
+        .write("ns/base.h", CPP_BASE_WITH_ITERATOR)
+        .edge_before(
+            "method ns::D::Walk @ns/d.cc",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "method ns::D::Walk @ns/d.cc",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// [`cpp_base_gains_a_nested_class_its_derived_method_reads`] the other
+/// way.
+pub fn cpp_base_loses_a_nested_class_its_derived_method_reads() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ns/base.h", CPP_BASE_WITH_ITERATOR)
+        .file("ns/d.h", CPP_DERIVED_WALKER)
+        .file("ns/d.cc", CPP_DERIVED_WALK)
+        .write("ns/base.h", CPP_BASE_PLAIN)
+        .no_edge_before(
+            "method ns::D::Walk @ns/d.cc",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_after(
+            "method ns::D::Walk @ns/d.cc",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+const CPP_NS_BASE_RUNS: &str =
+    "namespace ns {\nclass Base {\n public:\n  void Run() {}\n};\n}  // namespace ns\n";
+const CPP_INNER_BASE_STOPS: &str = "namespace ns {\nnamespace inner {\nclass Base {\n public:\n  void Stop() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_INNER_DERIVED: &str = "#include \"ns/base.h\"\nnamespace ns {\nnamespace inner {\nclass D : public Base {\n public:\n  void Halt() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_WALK_ON_DERIVED: &str =
+    "#include \"ns/inner/d.h\"\nvoid Walk(ns::inner::D* d) {\n  d->Run();\n}\n";
+
+/// Upstream #2493 and #2530: an unchanged class's base clause writes
+/// `Base`, `ns::Base` until a nearer `ns::inner::Base` comes; the class
+/// then derives from that one, which lacks the method, and the walker's
+/// `d->Run()` through the class has no edge, as on a fresh index.
+pub fn cpp_derived_class_base_moves_to_a_class_that_comes() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/base.h", CPP_NS_BASE_RUNS),
+            ("ns/inner/d.h", CPP_INNER_DERIVED),
+            ("walk.cc", CPP_WALK_ON_DERIVED),
+        ],
+        "ns/inner/base.h",
+        CPP_INNER_BASE_STOPS,
+        ("function Walk", "method ns::Base::Run"),
+    )
+}
+
+/// [`cpp_derived_class_base_moves_to_a_class_that_comes`] the other way.
+pub fn cpp_derived_class_base_moves_back_when_the_class_goes() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/base.h", CPP_NS_BASE_RUNS),
+            ("ns/inner/d.h", CPP_INNER_DERIVED),
+            ("walk.cc", CPP_WALK_ON_DERIVED),
+        ],
+        "ns/inner/base.h",
+        CPP_INNER_BASE_STOPS,
+        ("function Walk", "method ns::Base::Run"),
+    )
+}
+
+const CPP_ITERATOR_WITH_CONSTRUCTOR: &str = "namespace ns {\nclass Iterator {\n public:\n  Iterator(int n) {}\n  void Next() {}\n};\n}  // namespace ns\n";
+const CPP_GLOBAL_CONSTRUCTION: &str =
+    "#include \"ns/iter.h\"\nvoid Walk() {\n  Iterator it(1);\n}\n";
+
+/// A global walker constructs an `Iterator` two namespaces declare, neither
+/// around it, so neither is the owner; one goes, and the construction
+/// reaches the other's constructor, as on a fresh index.
+pub fn cpp_construction_loses_a_rival_owner() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTOR)
+        .file("other/iter.h", CPP_OTHER_ITERATOR)
+        .file("walk.cc", CPP_GLOBAL_CONSTRUCTION)
+        .remove("other/iter.h")
+        .no_edge_before("function Walk", "calls", "method ns::Iterator::Iterator")
+        .edge_after("function Walk", "calls", "method ns::Iterator::Iterator")
+}
+
+/// [`cpp_construction_loses_a_rival_owner`] the other way.
+pub fn cpp_construction_gains_a_rival_owner() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTOR)
+        .file("walk.cc", CPP_GLOBAL_CONSTRUCTION)
+        .write("other/iter.h", CPP_OTHER_ITERATOR)
+        .edge_before("function Walk", "calls", "method ns::Iterator::Iterator")
+        .no_edge_after("function Walk", "calls", "method ns::Iterator::Iterator")
+}
+
+const CPP_WALKER_WITH_A_SIBLING_LOCAL: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nclass Walker {\n public:\n  void Hold() { Iterator* it = nullptr; (void)it; }\n  void Walk() { it->Next(); }\n};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_WALKER_HEADER_WITH_A_LATER_LOCAL: &str = "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nclass Walker {\n public:\n  void Walk();\n  void Hold() { Iterator* it = nullptr; (void)it; }\n};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_WALKER_SOURCE: &str = "#include \"ns/inner/walker.h\"\nnamespace ns { namespace inner { void Walker::Walk() { it->Next(); } } }\n";
+
+/// Upstream #2399 (`isCppCallersDeclaration`): receiver inference takes a
+/// declaration in a class body of the caller's class as the receiver's,
+/// even one in another of its methods; a nearer class of the name comes.
+pub fn cpp_sibling_method_local_gains_a_nearer_class() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/inner/walker.cc", CPP_WALKER_WITH_A_SIBLING_LOCAL),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        (
+            "method ns::inner::Walker::Walk",
+            "method ns::Iterator::Next",
+        ),
+    )
+}
+
+/// [`cpp_sibling_method_local_gains_a_nearer_class`] the other way.
+pub fn cpp_sibling_method_local_loses_a_nearer_class() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/inner/walker.cc", CPP_WALKER_WITH_A_SIBLING_LOCAL),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        (
+            "method ns::inner::Walker::Walk",
+            "method ns::Iterator::Next",
+        ),
+    )
+}
+
+/// [`cpp_sibling_method_local_gains_a_nearer_class`] through the class's
+/// same-stem header, which receiver inference reads whole: the declaration
+/// sits on a later line than the call.
+pub fn cpp_header_sibling_method_local_gains_a_nearer_class() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/inner/walker.h", CPP_WALKER_HEADER_WITH_A_LATER_LOCAL),
+            ("ns/inner/walker.cc", CPP_WALKER_SOURCE),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        (
+            "method ns::inner::Walker::Walk",
+            "method ns::Iterator::Next",
+        ),
+    )
+}
+
+/// [`cpp_header_sibling_method_local_gains_a_nearer_class`] the other way.
+pub fn cpp_header_sibling_method_local_loses_a_nearer_class() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/inner/walker.h", CPP_WALKER_HEADER_WITH_A_LATER_LOCAL),
+            ("ns/inner/walker.cc", CPP_WALKER_SOURCE),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        (
+            "method ns::inner::Walker::Walk",
+            "method ns::Iterator::Next",
+        ),
+    )
+}
+
+const CPP_WALK_HELD_GLOBALLY_QUALIFIED: &str = "#include <memory>\n#include \"ns/iter.h\"\nnamespace ns {\nvoid Walk() {\n  std::unique_ptr<::Iterator> it;\n  it->Next();\n}\n}  // namespace ns\n";
+
+/// Upstream #2440: a walker in `ns` holds `::Iterator`, which no global
+/// class declares, so the lookup takes the only class of the name the file
+/// sees, `ns::Iterator`; a namesake comes in another namespace, which the
+/// walker's file never names, and the held type names no class.
+pub fn cpp_global_qualified_held_type_gains_a_rival() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/walk.cc", CPP_WALK_HELD_GLOBALLY_QUALIFIED),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function ns::Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_global_qualified_held_type_gains_a_rival`] the other way.
+pub fn cpp_global_qualified_held_type_loses_a_rival() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/walk.cc", CPP_WALK_HELD_GLOBALLY_QUALIFIED),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        ("function ns::Walk", "method ns::Iterator::Next"),
+    )
+}
+
+const CPP_NAMESPACE_ALIAS_OF_INNER: &str =
+    "namespace ns {\nnamespace inner {}\n}  // namespace ns\nnamespace ni = ns::inner;\n";
+const CPP_WALK_HELD_THROUGH_A_PROJECT_ALIAS: &str = "#include <memory>\n#include \"ns/iter.h\"\n#include \"ni.h\"\nnamespace ns {\nvoid Walk() {\n  std::unique_ptr<ni::Iterator> it;\n  it->Next();\n}\n}  // namespace ns\n";
+const CPP_INNER_ITERATOR_WITH_NEXT: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+
+/// Upstream #2493 (W4-CPP-07): a walker in `ns` holds `ni::Iterator`, `ni`
+/// a namespace alias another header writes for `ns::inner`; the class comes
+/// there, and the walker's file names neither it nor its namespace. The
+/// held type then names it, and `it->Next()` reaches its method.
+pub fn cpp_project_namespace_alias_reaches_a_class_that_comes() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ni.h", CPP_NAMESPACE_ALIAS_OF_INNER)
+        .file("ns/walk.cc", CPP_WALK_HELD_THROUGH_A_PROJECT_ALIAS)
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
+        .edge_after(
+            "function ns::Walk",
+            "calls",
+            "method ns::inner::Iterator::Next",
+        )
+}
+
+/// [`cpp_project_namespace_alias_reaches_a_class_that_comes`] the other way.
+pub fn cpp_project_namespace_alias_reaches_a_class_that_goes() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ni.h", CPP_NAMESPACE_ALIAS_OF_INNER)
+        .file("ns/walk.cc", CPP_WALK_HELD_THROUGH_A_PROJECT_ALIAS)
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
+        .remove("ns/inner/iter2.h")
+        .edge_before(
+            "function ns::Walk",
+            "calls",
+            "method ns::inner::Iterator::Next",
+        )
+}
+
+const CPP_GLOBAL_WALK_HELD_THROUGH_A_PROJECT_ALIAS: &str = "#include <memory>\n#include \"ns/iter.h\"\nvoid Walk() {\n  std::unique_ptr<ni::Iterator> it;\n  it->Next();\n}\n";
+
+/// [`cpp_project_namespace_alias_reaches_a_class_that_comes`] from a global
+/// walker: no scope around it is in `ns`, and neither its file nor a header
+/// it includes writes the class's namespace or the alias, only
+/// `ni::Iterator`.
+pub fn cpp_global_walker_through_a_project_namespace_alias_reaches_a_class_that_comes() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ni.h", CPP_NAMESPACE_ALIAS_OF_INNER)
+        .file("walk.cc", CPP_GLOBAL_WALK_HELD_THROUGH_A_PROJECT_ALIAS)
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
+        .edge_after("function Walk", "calls", "method ns::inner::Iterator::Next")
+}
+
+/// [`cpp_global_walker_through_a_project_namespace_alias_reaches_a_class_that_comes`]
+/// the other way.
+pub fn cpp_global_walker_through_a_project_namespace_alias_reaches_a_class_that_goes() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", CPP_OUTER_ITERATOR)
+        .file("ni.h", CPP_NAMESPACE_ALIAS_OF_INNER)
+        .file("walk.cc", CPP_GLOBAL_WALK_HELD_THROUGH_A_PROJECT_ALIAS)
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
+        .remove("ns/inner/iter2.h")
+        .edge_before("function Walk", "calls", "method ns::inner::Iterator::Next")
+}
+
+const CPP_A_ITERATOR_WITH_CONSTRUCTOR: &str =
+    "namespace a {\nclass Iterator {\n public:\n  Iterator(int n) {}\n};\n}  // namespace a\n";
+const CPP_OTHER_ITERATOR_WITH_CONSTRUCTOR: &str = "namespace other {\nclass Iterator {\n public:\n  Iterator(int n) {}\n};\n}  // namespace other\n";
+const CPP_NS_ITERATOR_ENUM: &str =
+    "namespace ns {\nenum Iterator { kFirst };\n}  // namespace ns\n";
+const CPP_CONSTRUCTION_PAST_AN_ENUM: &str = "#include \"a/iter.h\"\n#include \"ns/kind.h\"\nnamespace ns {\nvoid Walk() {\n  Iterator it(1);\n}\n}  // namespace ns\n";
+
+/// A walker in `ns`, where an enum takes the name, constructs an
+/// `Iterator`: the owner is the only class of the name, `a::Iterator`,
+/// until another namespace's comes, and then neither, as neither is around
+/// the walker.
+pub fn cpp_construction_past_an_enum_namesake_gains_a_rival_owner() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("a/iter.h", CPP_A_ITERATOR_WITH_CONSTRUCTOR)
+        .file("ns/kind.h", CPP_NS_ITERATOR_ENUM)
+        .file("ns/walk.cc", CPP_CONSTRUCTION_PAST_AN_ENUM)
+        .write("other/iter.h", CPP_OTHER_ITERATOR_WITH_CONSTRUCTOR)
+        .edge_before("function ns::Walk", "calls", "method a::Iterator::Iterator")
+        .no_edge_after("function ns::Walk", "calls", "method a::Iterator::Iterator")
+}
+
+/// [`cpp_construction_past_an_enum_namesake_gains_a_rival_owner`] the other
+/// way.
+pub fn cpp_construction_past_an_enum_namesake_loses_a_rival_owner() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("a/iter.h", CPP_A_ITERATOR_WITH_CONSTRUCTOR)
+        .file("ns/kind.h", CPP_NS_ITERATOR_ENUM)
+        .file("ns/walk.cc", CPP_CONSTRUCTION_PAST_AN_ENUM)
+        .file("other/iter.h", CPP_OTHER_ITERATOR_WITH_CONSTRUCTOR)
+        .remove("other/iter.h")
+        .no_edge_before("function ns::Walk", "calls", "method a::Iterator::Iterator")
+        .edge_after("function ns::Walk", "calls", "method a::Iterator::Iterator")
+}
+
+const CPP_GLOBAL_WALKER_HOLDING_A_MEMBER: &str = "#include <memory>\n#include \"ns/iter.h\"\nclass Walker {\n public:\n  void Walk();\n private:\n  std::unique_ptr<Iterator> it_;\n};\n";
+const CPP_GLOBAL_WALKER_SOURCE: &str =
+    "#include \"walker.h\"\nvoid Walker::Walk() {\n  it_->Next();\n}\n";
+
+/// [`cpp_only_namesake_gains_a_rival`], the held type a data member's of a
+/// global class, declared in the walker's same-stem header: the method's
+/// own lines never write the type.
+pub fn cpp_only_namesake_of_a_global_class_member_gains_a_rival() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walker.h", CPP_GLOBAL_WALKER_HOLDING_A_MEMBER),
+            ("walker.cc", CPP_GLOBAL_WALKER_SOURCE),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        (
+            "method Walker::Walk @walker.cc",
+            "method ns::Iterator::Next",
+        ),
+    )
+}
+
+/// [`cpp_only_namesake_of_a_global_class_member_gains_a_rival`] the other
+/// way.
+pub fn cpp_only_namesake_of_a_global_class_member_loses_a_rival() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("walker.h", CPP_GLOBAL_WALKER_HOLDING_A_MEMBER),
+            ("walker.cc", CPP_GLOBAL_WALKER_SOURCE),
+        ],
+        "other/iter.h",
+        CPP_OTHER_ITERATOR,
+        (
+            "method Walker::Walk @walker.cc",
+            "method ns::Iterator::Next",
+        ),
+    )
+}
+
+const CPP_ALIAS_OF_AN_INNER_ALIAS: &str = "#include \"ns/inner/alias.h\"\nnamespace ns {\nusing Ptr = inner::IterPtr;\n}  // namespace ns\n";
+const CPP_WALK_THROUGH_AN_ALIAS_OF_AN_ALIAS: &str = "#include \"ns/ptr.h\"\nnamespace ns {\nvoid Walk(Ptr it) {\n  it->Next();\n}\n}  // namespace ns\n";
+
+/// [`cpp_using_alias_of_a_declared_type_gains_a_nearer_class`], the walker
+/// in `ns` naming an alias of that alias another header writes: the
+/// walker's file names neither the class nor its namespace.
+pub fn cpp_alias_of_an_alias_of_a_declared_type_gains_a_nearer_class() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/inner/alias.h", CPP_ALIAS_USING_ITERATOR),
+            ("ns/ptr.h", CPP_ALIAS_OF_AN_INNER_ALIAS),
+            ("ns/walk.cc", CPP_WALK_THROUGH_AN_ALIAS_OF_AN_ALIAS),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function ns::Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// [`cpp_alias_of_an_alias_of_a_declared_type_gains_a_nearer_class`] the
+/// other way.
+pub fn cpp_alias_of_an_alias_of_a_declared_type_loses_a_nearer_class() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_OUTER_ITERATOR),
+            ("ns/inner/alias.h", CPP_ALIAS_USING_ITERATOR),
+            ("ns/ptr.h", CPP_ALIAS_OF_AN_INNER_ALIAS),
+            ("ns/walk.cc", CPP_WALK_THROUGH_AN_ALIAS_OF_AN_ALIAS),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function ns::Walk", "method ns::Iterator::Next"),
+    )
+}
+
+/// A walker in `ns::inner` whose function is `function` itself, with
+/// `ns/iter.h` and `extra` included.
+macro_rules! cpp_inner_function {
+    ($extra:expr, $function:expr) => {
+        concat!(
+            "#include \"ns/iter.h\"\n",
+            $extra,
+            "namespace ns {\nnamespace inner {\n",
+            $function,
+            "}  // namespace inner\n}  // namespace ns\n"
+        )
+    };
+}
+
+/// A receiver whose type is written on a line that also writes `auto`: only
+/// the variable right after `auto` takes its type from an initializer; a
+/// lambda's parameter, a parameter of a function whose return type is
+/// `auto` or trails, and a declaration after another on the line are
+/// declared types, which the class lookup reads.
+const CPP_AUTO_LINE_LAMBDA_PARAMETER: &str = cpp_inner_walk!(
+    "",
+    "  auto f = [](Iterator* it) { it->Next(); };\n  f(nullptr);\n"
+);
+const CPP_AUTO_LINE_LAMBDA_REFERENCE_PARAMETER: &str =
+    cpp_inner_walk!("", "  auto f = [&](Iterator& it) { return it.Next(); };\n");
+const CPP_AUTO_LINE_COMPARATOR_PARAMETERS: &str = cpp_inner_walk!(
+    "",
+    "  auto less = [](Iterator* a, Iterator* b) { return a->Next() < b->Next(); };\n"
+);
+const CPP_AUTO_LINE_FUNCTION_PARAMETER: &str = cpp_inner_function!(
+    "",
+    "int Walk(Iterator* it) { auto n = it->Next(); return n; }\n"
+);
+const CPP_AUTO_LINE_SECOND_DECLARATION: &str =
+    cpp_inner_walk!("", "  auto n = 0; Iterator* it = nullptr; it->Next();\n");
+const CPP_AUTO_LINE_TYPED_LOOP: &str = cpp_inner_function!(
+    "#include <vector>\n",
+    "void Walk(std::vector<Iterator*>& its) {\n  auto n = 0; for (Iterator* it : its) it->Next();\n}\n"
+);
+const CPP_AUTO_RETURN_PARAMETER: &str = cpp_inner_function!(
+    "",
+    "auto Walk(Iterator* it) {\n  int n = 0;\n  it->Next();\n  return n;\n}\n"
+);
+const CPP_TRAILING_RETURN_PARAMETER: &str = cpp_inner_function!(
+    "",
+    "auto Walk(Iterator* it) -> int {\n  int n = 0;\n  it->Next();\n  return n;\n}\n"
+);
+const CPP_AUTO_LINE_LAMBDA_CALL_BELOW: &str = cpp_inner_walk!(
+    "",
+    "  auto check = [&](Iterator* iterator) {\n    int n = 0;\n    iterator->Next();\n    return n;\n  };\n  check(nullptr);\n"
+);
+
+/// A one-line lambda's parameter on an `auto` line.
+pub fn cpp_auto_line_lambda_parameter_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_LAMBDA_PARAMETER)
+}
+
+/// [`cpp_auto_line_lambda_parameter_gains_a_nearer_class`] the other way.
+pub fn cpp_auto_line_lambda_parameter_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_LAMBDA_PARAMETER)
+}
+
+/// A lambda's reference parameter on an `auto` line.
+pub fn cpp_auto_line_lambda_reference_parameter_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_LAMBDA_REFERENCE_PARAMETER)
+}
+
+/// [`cpp_auto_line_lambda_reference_parameter_gains_a_nearer_class`] the
+/// other way.
+pub fn cpp_auto_line_lambda_reference_parameter_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_LAMBDA_REFERENCE_PARAMETER)
+}
+
+/// A comparator lambda's two parameters on an `auto` line.
+pub fn cpp_auto_line_comparator_parameters_gain_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_COMPARATOR_PARAMETERS)
+}
+
+/// [`cpp_auto_line_comparator_parameters_gain_a_nearer_class`] the other
+/// way.
+pub fn cpp_auto_line_comparator_parameters_lose_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_COMPARATOR_PARAMETERS)
+}
+
+/// A one-line function's parameter, its body declaring an `auto` local.
+pub fn cpp_auto_line_function_parameter_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_FUNCTION_PARAMETER)
+}
+
+/// [`cpp_auto_line_function_parameter_gains_a_nearer_class`] the other way.
+pub fn cpp_auto_line_function_parameter_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_FUNCTION_PARAMETER)
+}
+
+/// A declaration after an `auto` local's on its line.
+pub fn cpp_auto_line_second_declaration_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_SECOND_DECLARATION)
+}
+
+/// [`cpp_auto_line_second_declaration_gains_a_nearer_class`] the other way.
+pub fn cpp_auto_line_second_declaration_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_SECOND_DECLARATION)
+}
+
+/// A range-`for` writing its variable's type after an `auto` local's
+/// declaration on its line.
+pub fn cpp_auto_line_typed_loop_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_TYPED_LOOP)
+}
+
+/// [`cpp_auto_line_typed_loop_gains_a_nearer_class`] the other way.
+pub fn cpp_auto_line_typed_loop_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_TYPED_LOOP)
+}
+
+/// A parameter of a function whose return type is `auto`, called two lines
+/// below.
+pub fn cpp_auto_return_parameter_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_RETURN_PARAMETER)
+}
+
+/// [`cpp_auto_return_parameter_gains_a_nearer_class`] the other way.
+pub fn cpp_auto_return_parameter_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_RETURN_PARAMETER)
+}
+
+/// A parameter of a function with a trailing return type.
+pub fn cpp_trailing_return_parameter_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_TRAILING_RETURN_PARAMETER)
+}
+
+/// [`cpp_trailing_return_parameter_gains_a_nearer_class`] the other way.
+pub fn cpp_trailing_return_parameter_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_TRAILING_RETURN_PARAMETER)
+}
+
+/// A lambda's parameter on an `auto` line, called two lines below (as in
+/// rocksdb's `auto check = [&](Iterator* iterator) {`).
+pub fn cpp_auto_line_lambda_called_below_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_AUTO_LINE_LAMBDA_CALL_BELOW)
+}
+
+/// [`cpp_auto_line_lambda_called_below_gains_a_nearer_class`] the other
+/// way.
+pub fn cpp_auto_line_lambda_called_below_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_AUTO_LINE_LAMBDA_CALL_BELOW)
+}
+
+const CPP_DECLTYPE_AUTO_LINE_LAMBDA_PARAMETER: &str = cpp_inner_walk!(
+    "",
+    "  decltype(auto) f = [](Iterator* it) { it->Next(); };\n"
+);
+
+/// A lambda's parameter on a line whose `auto` names no variable next to
+/// it (`decltype(auto)`).
+pub fn cpp_decltype_auto_line_lambda_parameter_gains_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_gains_a_nearer_class(CPP_DECLTYPE_AUTO_LINE_LAMBDA_PARAMETER)
+}
+
+/// [`cpp_decltype_auto_line_lambda_parameter_gains_a_nearer_class`] the
+/// other way.
+pub fn cpp_decltype_auto_line_lambda_parameter_loses_a_nearer_class() -> Case {
+    cpp_declaration_over_lines_loses_a_nearer_class(CPP_DECLTYPE_AUTO_LINE_LAMBDA_PARAMETER)
+}
+
+const CPP_WALK_AUTO_LINE_LAMBDA_FOO: &str = "#include \"foo.h\"\nnamespace ns {\nvoid Walk() {\n  auto f = [](Foo* other) { other->Next(); };\n  f(nullptr);\n}\n}  // namespace ns\n";
+const CPP_WALK_AUTO_RETURN_FOO: &str = "#include \"foo.h\"\nnamespace ns {\nauto Walk(Foo* other) {\n  int n = 0;\n  other->Next();\n  return n;\n}\n}  // namespace ns\n";
+const CPP_WALK_AUTO_LINE_LAMBDA_CALLED_BELOW_FOO: &str = "#include \"foo.h\"\nnamespace ns {\nvoid Walk() {\n  auto check = [&](Foo* other) {\n    int n = 0;\n    other->Next();\n    return n;\n  };\n  check(nullptr);\n}\n}  // namespace ns\n";
+
+/// The receiver is a one-line lambda's `Foo*` parameter on an `auto` line.
+pub fn cpp_auto_line_lambda_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_LINE_LAMBDA_FOO)
+}
+
+/// [`cpp_auto_line_lambda_class_gains_a_method_past_the_tail_ceiling`] the
+/// other way.
+pub fn cpp_auto_line_lambda_class_loses_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_LINE_LAMBDA_FOO)
+}
+
+/// The receiver is a `Foo*` parameter of a function whose return type is
+/// `auto`.
+pub fn cpp_auto_return_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_RETURN_FOO)
+}
+
+/// [`cpp_auto_return_class_gains_a_method_past_the_tail_ceiling`] the other
+/// way.
+pub fn cpp_auto_return_class_loses_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_RETURN_FOO)
+}
+
+/// The receiver is a lambda's `Foo*` parameter on an `auto` line, called
+/// two lines below.
+pub fn cpp_auto_line_lambda_called_below_class_gains_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_LINE_LAMBDA_CALLED_BELOW_FOO)
+}
+
+/// [`cpp_auto_line_lambda_called_below_class_gains_a_method_past_the_tail_ceiling`]
+/// the other way.
+pub fn cpp_auto_line_lambda_called_below_class_loses_a_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_method_past_the_tail_ceiling(CPP_WALK_AUTO_LINE_LAMBDA_CALLED_BELOW_FOO)
+}
+
+const CPP_INNER_HOLDER: &str = "namespace ns {\nnamespace inner {\nclass Holder {};\n}  // namespace inner\n}  // namespace ns\n";
+
+/// A global walker past `using` (a using-directive or a using-declaration
+/// of `ns::inner`'s `Iterator`) holding a comment, which the resolver reads
+/// as white space: the global `Iterator` answers until `ns::inner` gains
+/// one.
+macro_rules! cpp_walk_past_a_using {
+    ($using:expr) => {
+        concat!(
+            "#include \"glob.h\"\n#include \"ns/holder.h\"\n",
+            $using,
+            "void Walk(Iterator* it) {\n  it->Next();\n}\n"
+        )
+    };
+}
+
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // walkers\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_BLOCK_COMMENT: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner /* walkers */;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_AFTER_USING: &str =
+    cpp_walk_past_a_using!("using /* c */ namespace ns::inner;\n");
+const CPP_WALK_PAST_A_DECLARATION_WITH_A_BLOCK_COMMENT: &str =
+    cpp_walk_past_a_using!("using ns::inner::Iterator /* walkers */;\n");
+const CPP_WALK_PAST_A_DECLARATION_WITH_A_LINE_COMMENT: &str =
+    cpp_walk_past_a_using!("using ns::inner::Iterator  // walkers\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_IN_ITS_PATH: &str =
+    cpp_walk_past_a_using!("using namespace ns:: /* c */ inner;\n");
+
+/// A class comes into `ns::inner`, which `walk` uses past a comment: the
+/// global walker's `it->Next()` stops reaching the global class's method,
+/// as on a fresh index.
+fn cpp_commented_using_gains_a_class(walk: &'static str) -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("glob.h", CPP_GLOBAL_ITERATOR),
+            ("ns/holder.h", CPP_INNER_HOLDER),
+            ("walk.cc", walk),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function Walk", "method Iterator::Next"),
+    )
+}
+
+/// [`cpp_commented_using_gains_a_class`] the other way.
+fn cpp_commented_using_loses_a_class(walk: &'static str) -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("glob.h", CPP_GLOBAL_ITERATOR),
+            ("ns/holder.h", CPP_INNER_HOLDER),
+            ("walk.cc", walk),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR,
+        ("function Walk", "method Iterator::Next"),
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment.
+pub fn cpp_directive_past_a_line_comment_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT)
+}
+
+/// [`cpp_directive_past_a_line_comment_gains_a_class`] the other way.
+pub fn cpp_directive_past_a_line_comment_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT)
+}
+
+/// A using-directive whose `;` comes past a block comment.
+pub fn cpp_directive_past_a_block_comment_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_BLOCK_COMMENT)
+}
+
+/// [`cpp_directive_past_a_block_comment_gains_a_class`] the other way.
+pub fn cpp_directive_past_a_block_comment_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_BLOCK_COMMENT)
+}
+
+/// A using-directive with a block comment after `using`.
+pub fn cpp_directive_commented_after_using_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_AFTER_USING)
+}
+
+/// [`cpp_directive_commented_after_using_gains_a_class`] the other way.
+pub fn cpp_directive_commented_after_using_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_AFTER_USING)
+}
+
+/// A using-declaration whose `;` comes past a block comment.
+pub fn cpp_using_declaration_past_a_block_comment_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DECLARATION_WITH_A_BLOCK_COMMENT)
+}
+
+/// [`cpp_using_declaration_past_a_block_comment_gains_a_class`] the other
+/// way.
+pub fn cpp_using_declaration_past_a_block_comment_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DECLARATION_WITH_A_BLOCK_COMMENT)
+}
+
+/// A using-declaration whose `;` comes past a line comment.
+pub fn cpp_using_declaration_past_a_line_comment_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DECLARATION_WITH_A_LINE_COMMENT)
+}
+
+/// [`cpp_using_declaration_past_a_line_comment_gains_a_class`] the other
+/// way.
+pub fn cpp_using_declaration_past_a_line_comment_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DECLARATION_WITH_A_LINE_COMMENT)
+}
+
+/// A using-directive with a block comment inside its path.
+pub fn cpp_directive_commented_in_its_path_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_IN_ITS_PATH)
+}
+
+/// [`cpp_directive_commented_in_its_path_gains_a_class`] the other way.
+pub fn cpp_directive_commented_in_its_path_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_COMMENTED_IN_ITS_PATH)
+}
+
+// The resolver reads a file's usings from its text with the comments
+// blanked and the literals kept (`strip_comments_for_regex`): a using a
+// string or a raw string holds is one it reads, as is one past a `'"'`,
+// whose `"` opens a literal to the line's end for it.
+const CPP_WALK_PAST_A_DIRECTIVE_IN_A_STRING: &str =
+    cpp_walk_past_a_using!("static const char* kU = \"using namespace ns::inner;\";\n");
+const CPP_WALK_PAST_A_DIRECTIVE_IN_A_RAW_STRING: &str =
+    cpp_walk_past_a_using!("static const char* kR = R\"(using namespace ns::inner;)\";\n");
+const CPP_WALK_PAST_A_DIRECTIVE_IN_A_RAW_STRING_OVER_LINES: &str = cpp_walk_past_a_using!(
+    "static const char* kSnippet = R\"cpp(\nusing namespace ns::inner;\n)cpp\";\n"
+);
+const CPP_WALK_PAST_A_DIRECTIVE_AFTER_A_QUOTE_CHARACTER: &str =
+    cpp_walk_past_a_using!("static const char kQ = '\"';  // using namespace ns::inner;\n");
+
+/// A using-directive a string literal holds.
+pub fn cpp_directive_in_a_string_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_IN_A_STRING)
+}
+
+/// [`cpp_directive_in_a_string_gains_a_class`] the other way.
+pub fn cpp_directive_in_a_string_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_IN_A_STRING)
+}
+
+/// A using-directive a raw string literal holds on its line.
+pub fn cpp_directive_in_a_raw_string_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_IN_A_RAW_STRING)
+}
+
+/// [`cpp_directive_in_a_raw_string_gains_a_class`] the other way.
+pub fn cpp_directive_in_a_raw_string_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_IN_A_RAW_STRING)
+}
+
+/// A using-directive on a line of its own inside a raw string literal over
+/// lines.
+pub fn cpp_directive_in_a_raw_string_over_lines_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_IN_A_RAW_STRING_OVER_LINES)
+}
+
+/// [`cpp_directive_in_a_raw_string_over_lines_gains_a_class`] the other
+/// way.
+pub fn cpp_directive_in_a_raw_string_over_lines_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_IN_A_RAW_STRING_OVER_LINES)
+}
+
+/// A using-directive in a line comment past a `'"'` character literal.
+pub fn cpp_directive_after_a_quote_character_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_AFTER_A_QUOTE_CHARACTER)
+}
+
+/// [`cpp_directive_after_a_quote_character_gains_a_class`] the other way.
+pub fn cpp_directive_after_a_quote_character_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_AFTER_A_QUOTE_CHARACTER)
+}
+
+// A line comment between a using's last name and its `;` is white space to
+// the resolver whatever it ends in: trailing blanks, the `\r` of a CRLF
+// line, a character outside ASCII (`strip_comments_for_regex` blanks every
+// character of it).
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_SPACE: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // walkers \n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_TAB: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // walkers\t\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_AN_EMPTY_LINE_COMMENT_AND_A_SPACE: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner // \n;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_TWO_LINE_COMMENTS_ENDING_IN_A_SPACE: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner // a\n// b \n;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_IN_CHINESE: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // 内部命名空间\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_AN_ACCENT: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // café\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_AN_EMOJI: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // ok 👍\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_NO_BREAK_SPACE: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // walkers\u{a0}\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_IN_CHINESE_THEN_ASCII: &str =
+    cpp_walk_past_a_using!("using namespace ns::inner  // 内部 walkers\n    ;\n");
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_CRLF: &str = "#include \"glob.h\"\r\n#include \"ns/holder.h\"\r\nusing namespace ns::inner  // walkers\r\n    ;\r\nvoid Walk(Iterator* it) {\r\n  it->Next();\r\n}\r\n";
+const CPP_WALK_PAST_A_DIRECTIVE_CRLF: &str = "#include \"glob.h\"\r\n#include \"ns/holder.h\"\r\nusing namespace ns::inner;\r\nvoid Walk(Iterator* it) {\r\n  it->Next();\r\n}\r\n";
+const CPP_WALK_PAST_A_DIRECTIVE_WITH_A_BLOCK_COMMENT_CRLF: &str = "#include \"glob.h\"\r\n#include \"ns/holder.h\"\r\nusing namespace ns::inner /* c */;\r\nvoid Walk(Iterator* it) {\r\n  it->Next();\r\n}\r\n";
+const CPP_WALK_PAST_A_DECLARATION_WITH_A_LINE_COMMENT_CRLF: &str = "#include \"glob.h\"\r\n#include \"ns/holder.h\"\r\nusing ns::inner::Iterator  // walkers\r\n    ;\r\nvoid Walk(Iterator* it) {\r\n  it->Next();\r\n}\r\n";
+const CPP_WALK_THROUGH_A_NAMESPACE_ALIAS_WITH_A_LINE_COMMENT_ENDING_IN_A_SPACE: &str = "#include \"glob.h\"\n#include \"ns/holder.h\"\nnamespace ni = ns::inner // c \n;\nvoid Walk(ni::Iterator* it) {\n  it->Next();\n}\n";
+const CPP_WALK_THROUGH_A_NAMESPACE_ALIAS_WITH_A_LINE_COMMENT_CRLF: &str = "#include \"glob.h\"\r\n#include \"ns/holder.h\"\r\nnamespace ni = ns::inner // c\r\n;\r\nvoid Walk(ni::Iterator* it) {\r\n  it->Next();\r\n}\r\n";
+
+/// A using-directive whose `;` comes past a line comment ending in a space.
+pub fn cpp_directive_past_a_line_comment_ending_in_a_space_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_SPACE,
+    )
+}
+
+/// [`cpp_directive_past_a_line_comment_ending_in_a_space_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_past_a_line_comment_ending_in_a_space_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_SPACE,
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment ending in a tab.
+pub fn cpp_directive_past_a_line_comment_ending_in_a_tab_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_TAB)
+}
+
+/// [`cpp_directive_past_a_line_comment_ending_in_a_tab_gains_a_class`] the
+/// other way.
+pub fn cpp_directive_past_a_line_comment_ending_in_a_tab_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_TAB)
+}
+
+/// A using-directive whose `;` comes past an empty line comment and a
+/// space.
+pub fn cpp_directive_past_an_empty_line_comment_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_AN_EMPTY_LINE_COMMENT_AND_A_SPACE,
+    )
+}
+
+/// [`cpp_directive_past_an_empty_line_comment_gains_a_class`] the other
+/// way.
+pub fn cpp_directive_past_an_empty_line_comment_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_AN_EMPTY_LINE_COMMENT_AND_A_SPACE,
+    )
+}
+
+/// A using-directive whose `;` comes past two line comments, the second
+/// ending in a space.
+pub fn cpp_directive_past_two_line_comments_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_TWO_LINE_COMMENTS_ENDING_IN_A_SPACE,
+    )
+}
+
+/// [`cpp_directive_past_two_line_comments_gains_a_class`] the other way.
+pub fn cpp_directive_past_two_line_comments_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_TWO_LINE_COMMENTS_ENDING_IN_A_SPACE,
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment in Chinese.
+pub fn cpp_directive_past_a_line_comment_in_chinese_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_IN_CHINESE)
+}
+
+/// [`cpp_directive_past_a_line_comment_in_chinese_gains_a_class`] the other
+/// way.
+pub fn cpp_directive_past_a_line_comment_in_chinese_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_IN_CHINESE)
+}
+
+/// A using-directive whose `;` comes past a line comment ending in an
+/// accented letter.
+pub fn cpp_directive_past_a_line_comment_ending_in_an_accent_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_AN_ACCENT,
+    )
+}
+
+/// [`cpp_directive_past_a_line_comment_ending_in_an_accent_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_past_a_line_comment_ending_in_an_accent_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_AN_ACCENT,
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment ending in an
+/// emoji.
+pub fn cpp_directive_past_a_line_comment_ending_in_an_emoji_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_AN_EMOJI,
+    )
+}
+
+/// [`cpp_directive_past_a_line_comment_ending_in_an_emoji_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_past_a_line_comment_ending_in_an_emoji_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_AN_EMOJI,
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment ending in a
+/// no-break space.
+pub fn cpp_directive_past_a_line_comment_ending_in_a_no_break_space_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_NO_BREAK_SPACE,
+    )
+}
+
+/// [`cpp_directive_past_a_line_comment_ending_in_a_no_break_space_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_past_a_line_comment_ending_in_a_no_break_space_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_ENDING_IN_A_NO_BREAK_SPACE,
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment in Chinese that
+/// ends in ASCII.
+pub fn cpp_directive_past_a_line_comment_in_chinese_then_ascii_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_IN_CHINESE_THEN_ASCII,
+    )
+}
+
+/// [`cpp_directive_past_a_line_comment_in_chinese_then_ascii_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_past_a_line_comment_in_chinese_then_ascii_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(
+        CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_IN_CHINESE_THEN_ASCII,
+    )
+}
+
+/// A using-directive whose `;` comes past a line comment, in a file whose
+/// lines end in CRLF.
+pub fn cpp_directive_past_a_line_comment_in_a_crlf_file_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_CRLF)
+}
+
+/// [`cpp_directive_past_a_line_comment_in_a_crlf_file_gains_a_class`] the
+/// other way.
+pub fn cpp_directive_past_a_line_comment_in_a_crlf_file_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_LINE_COMMENT_CRLF)
+}
+
+/// A using-directive in a file whose lines end in CRLF.
+pub fn cpp_directive_in_a_crlf_file_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_CRLF)
+}
+
+/// [`cpp_directive_in_a_crlf_file_gains_a_class`] the other way.
+pub fn cpp_directive_in_a_crlf_file_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_CRLF)
+}
+
+/// A using-directive whose `;` comes past a block comment, in a file whose
+/// lines end in CRLF.
+pub fn cpp_directive_past_a_block_comment_in_a_crlf_file_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_BLOCK_COMMENT_CRLF)
+}
+
+/// [`cpp_directive_past_a_block_comment_in_a_crlf_file_gains_a_class`] the
+/// other way.
+pub fn cpp_directive_past_a_block_comment_in_a_crlf_file_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DIRECTIVE_WITH_A_BLOCK_COMMENT_CRLF)
+}
+
+/// A using-declaration whose `;` comes past a line comment, in a file whose
+/// lines end in CRLF.
+pub fn cpp_using_declaration_past_a_line_comment_in_a_crlf_file_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_DECLARATION_WITH_A_LINE_COMMENT_CRLF)
+}
+
+/// [`cpp_using_declaration_past_a_line_comment_in_a_crlf_file_gains_a_class`]
+/// the other way.
+pub fn cpp_using_declaration_past_a_line_comment_in_a_crlf_file_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_DECLARATION_WITH_A_LINE_COMMENT_CRLF)
+}
+
+/// A class comes into `ns::inner` while `walk` writes `ni::Iterator` under
+/// a namespace alias `ni` of it whose `;` comes past a line comment: no
+/// call reaches a method either way, as on a fresh index.
+fn cpp_class_comes_past_a_commented_namespace_alias(walk: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("glob.h", CPP_GLOBAL_ITERATOR)
+        .file("ns/holder.h", CPP_INNER_HOLDER)
+        .file("walk.cc", walk)
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .no_edge_after("function Walk", "calls", "method Iterator::Next")
+}
+
+/// [`cpp_class_comes_past_a_commented_namespace_alias`] the other way.
+fn cpp_class_goes_past_a_commented_namespace_alias(walk: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("glob.h", CPP_GLOBAL_ITERATOR)
+        .file("ns/holder.h", CPP_INNER_HOLDER)
+        .file("walk.cc", walk)
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .remove("ns/inner/iter2.h")
+        .no_edge_after("function Walk", "calls", "method Iterator::Next")
+}
+
+/// A namespace alias whose `;` comes past a line comment ending in a space.
+pub fn cpp_namespace_alias_past_a_line_comment_ending_in_a_space_gains_a_class() -> Case {
+    cpp_class_comes_past_a_commented_namespace_alias(
+        CPP_WALK_THROUGH_A_NAMESPACE_ALIAS_WITH_A_LINE_COMMENT_ENDING_IN_A_SPACE,
+    )
+}
+
+/// [`cpp_namespace_alias_past_a_line_comment_ending_in_a_space_gains_a_class`]
+/// the other way.
+pub fn cpp_namespace_alias_past_a_line_comment_ending_in_a_space_loses_a_class() -> Case {
+    cpp_class_goes_past_a_commented_namespace_alias(
+        CPP_WALK_THROUGH_A_NAMESPACE_ALIAS_WITH_A_LINE_COMMENT_ENDING_IN_A_SPACE,
+    )
+}
+
+/// A namespace alias whose `;` comes past a line comment, in a file whose
+/// lines end in CRLF.
+pub fn cpp_namespace_alias_past_a_line_comment_in_a_crlf_file_gains_a_class() -> Case {
+    cpp_class_comes_past_a_commented_namespace_alias(
+        CPP_WALK_THROUGH_A_NAMESPACE_ALIAS_WITH_A_LINE_COMMENT_CRLF,
+    )
+}
+
+/// [`cpp_namespace_alias_past_a_line_comment_in_a_crlf_file_gains_a_class`]
+/// the other way.
+pub fn cpp_namespace_alias_past_a_line_comment_in_a_crlf_file_loses_a_class() -> Case {
+    cpp_class_goes_past_a_commented_namespace_alias(
+        CPP_WALK_THROUGH_A_NAMESPACE_ALIAS_WITH_A_LINE_COMMENT_CRLF,
+    )
+}
+
+// The resolver's using pattern reads `\s` as Unicode white space: a no-break
+// space, an ideographic space or a vertical tab between a using's words is
+// white space to it.
+macro_rules! cpp_walk_past_a_spaced_using {
+    ($space:literal) => {
+        [
+            cpp_walk_past_a_using!(concat!("using", $space, "namespace ns::inner;\n")),
+            cpp_walk_past_a_using!(concat!("using namespace", $space, "ns::inner;\n")),
+            cpp_walk_past_a_using!(concat!(
+                "using namespace ns",
+                $space,
+                "::",
+                $space,
+                "inner;\n"
+            )),
+            cpp_walk_past_a_using!(concat!("using namespace ns::inner", $space, ";\n")),
+        ]
+    };
+}
+const CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE: [&str; 4] =
+    cpp_walk_past_a_spaced_using!("\u{a0}");
+const CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE: [&str; 4] =
+    cpp_walk_past_a_spaced_using!("\u{3000}");
+const CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB: [&str; 4] =
+    cpp_walk_past_a_spaced_using!("\u{b}");
+
+/// A using-directive with a no-break space after `using`.
+pub fn cpp_directive_spaced_by_a_no_break_space_after_using_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[0])
+}
+
+/// [`cpp_directive_spaced_by_a_no_break_space_after_using_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_no_break_space_after_using_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[0])
+}
+
+/// A using-directive with a no-break space after `namespace`.
+pub fn cpp_directive_spaced_by_a_no_break_space_after_namespace_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[1])
+}
+
+/// [`cpp_directive_spaced_by_a_no_break_space_after_namespace_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_no_break_space_after_namespace_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[1])
+}
+
+/// A using-directive with no-break spaces around its path's `::`.
+pub fn cpp_directive_spaced_by_a_no_break_space_around_its_scope_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[2])
+}
+
+/// [`cpp_directive_spaced_by_a_no_break_space_around_its_scope_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_no_break_space_around_its_scope_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[2])
+}
+
+/// A using-directive with a no-break space before its `;`.
+pub fn cpp_directive_spaced_by_a_no_break_space_before_its_end_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[3])
+}
+
+/// [`cpp_directive_spaced_by_a_no_break_space_before_its_end_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_no_break_space_before_its_end_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_NO_BREAK_SPACE[3])
+}
+
+/// A using-directive with an ideographic space after `using`.
+pub fn cpp_directive_spaced_by_an_ideographic_space_after_using_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[0])
+}
+
+/// [`cpp_directive_spaced_by_an_ideographic_space_after_using_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_an_ideographic_space_after_using_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[0])
+}
+
+/// A using-directive with an ideographic space after `namespace`.
+pub fn cpp_directive_spaced_by_an_ideographic_space_after_namespace_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[1])
+}
+
+/// [`cpp_directive_spaced_by_an_ideographic_space_after_namespace_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_an_ideographic_space_after_namespace_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[1])
+}
+
+/// A using-directive with ideographic spaces around its path's `::`.
+pub fn cpp_directive_spaced_by_an_ideographic_space_around_its_scope_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[2])
+}
+
+/// [`cpp_directive_spaced_by_an_ideographic_space_around_its_scope_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_an_ideographic_space_around_its_scope_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[2])
+}
+
+/// A using-directive with an ideographic space before its `;`.
+pub fn cpp_directive_spaced_by_an_ideographic_space_before_its_end_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[3])
+}
+
+/// [`cpp_directive_spaced_by_an_ideographic_space_before_its_end_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_an_ideographic_space_before_its_end_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_AN_IDEOGRAPHIC_SPACE[3])
+}
+
+/// A using-directive with a vertical tab after `using`.
+pub fn cpp_directive_spaced_by_a_vertical_tab_after_using_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[0])
+}
+
+/// [`cpp_directive_spaced_by_a_vertical_tab_after_using_gains_a_class`] the
+/// other way.
+pub fn cpp_directive_spaced_by_a_vertical_tab_after_using_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[0])
+}
+
+/// A using-directive with a vertical tab after `namespace`.
+pub fn cpp_directive_spaced_by_a_vertical_tab_after_namespace_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[1])
+}
+
+/// [`cpp_directive_spaced_by_a_vertical_tab_after_namespace_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_vertical_tab_after_namespace_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[1])
+}
+
+/// A using-directive with vertical tabs around its path's `::`.
+pub fn cpp_directive_spaced_by_a_vertical_tab_around_its_scope_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[2])
+}
+
+/// [`cpp_directive_spaced_by_a_vertical_tab_around_its_scope_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_vertical_tab_around_its_scope_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[2])
+}
+
+/// A using-directive with a vertical tab before its `;`.
+pub fn cpp_directive_spaced_by_a_vertical_tab_before_its_end_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[3])
+}
+
+/// [`cpp_directive_spaced_by_a_vertical_tab_before_its_end_gains_a_class`]
+/// the other way.
+pub fn cpp_directive_spaced_by_a_vertical_tab_before_its_end_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALKS_PAST_A_USING_SPACED_BY_A_VERTICAL_TAB[3])
+}
+
+// Receiver inference reads a line's block comments before its line
+// comment (`cpp_code_of`): past a `//* … */` the rest of the line is code to
+// it, a declaration included.
+const CPP_WALK_PAST_A_LINE_COMMENT_OPENING_A_BLOCK_ONE: &str = "#include \"glob.h\"\n#include \"ns/holder.h\"\nusing namespace ns::inner;\nvoid Walk() {\n  int n = 0; //* old */ Iterator* it = nullptr;\n  it->Next();\n  (void)n;\n}\n";
+// Its declarator pattern reads a type's qualifiers only written with no
+// white space around their `::`s: `other:: Iterator` is `Iterator` to it.
+const CPP_WALK_THROUGH_A_SPACED_QUALIFIER: &str = "#include \"glob.h\"\n#include \"ns/holder.h\"\nusing namespace ns::inner;\nvoid Walk() {\n  other:: Iterator* it = nullptr;\n  it->Next();\n}\n";
+
+/// A declaration past a `//* … */` on its line, which receiver inference
+/// reads as code, of a receiver whose type's lookup finds the class that
+/// comes.
+pub fn cpp_declaration_past_a_line_comment_opening_a_block_one_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_PAST_A_LINE_COMMENT_OPENING_A_BLOCK_ONE)
+}
+
+/// [`cpp_declaration_past_a_line_comment_opening_a_block_one_gains_a_class`]
+/// the other way.
+pub fn cpp_declaration_past_a_line_comment_opening_a_block_one_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_PAST_A_LINE_COMMENT_OPENING_A_BLOCK_ONE)
+}
+
+/// A declaration whose type's qualifier white space parts from its `::`,
+/// which receiver inference reads as the type's name alone, looked up
+/// through a using-directive to the class that comes.
+pub fn cpp_declaration_through_a_spaced_qualifier_gains_a_class() -> Case {
+    cpp_commented_using_gains_a_class(CPP_WALK_THROUGH_A_SPACED_QUALIFIER)
+}
+
+/// [`cpp_declaration_through_a_spaced_qualifier_gains_a_class`] the other
+/// way.
+pub fn cpp_declaration_through_a_spaced_qualifier_loses_a_class() -> Case {
+    cpp_commented_using_loses_a_class(CPP_WALK_THROUGH_A_SPACED_QUALIFIER)
+}
+
+/// More unresolved `….Iterator` calls than one tail retries in a sync (the
+/// ceiling counts every language's), through Python receivers nothing
+/// types.
+static UNTYPED_PYTHON_ITERATOR_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("def noise():\n");
+    for index in 0..600 {
+        text.push_str(&format!("    n{index}.Iterator()\n"));
+    }
+    text
+});
+
+/// A header that is none of the walker's texts names `ns::inner` `ni`.
+const CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS: &str = "namespace ns {\nnamespace inner {\nclass Holder {};\n}  // namespace inner\n}  // namespace ns\nnamespace ni = ns::inner;\n";
+// `cpp_class_written` reads a globally qualified base through a namespace
+// alias of its first segment as it reads one written without the `::`.
+const CPP_DERIVED_THROUGH_A_GLOBAL_NAMESPACE_ALIAS: &str = "#include \"glob.h\"\n#include \"aliases.h\"\nclass D : public ::ni::Iterator {};\nvoid Walk(D* d) {\n  d->Next();\n}\n";
+// The same with white space past the alias's `::`, which leaves the base's
+// reference name a tail no retry reads.
+const CPP_DERIVED_THROUGH_A_SPACED_GLOBAL_NAMESPACE_ALIAS: &str = "#include \"glob.h\"\n#include \"aliases.h\"\nclass D : public ::ni:: Iterator {};\nvoid Walk(D* d) {\n  d->Next();\n}\n";
+// The walker's own alias, which only its file's usings read (the project's
+// table reads an alias written on one line).
+const CPP_DERIVED_THROUGH_ITS_OWN_GLOBAL_NAMESPACE_ALIAS: &str = "#include \"glob.h\"\n#include \"aliases.h\"\nnamespace ni =\n    ns::inner;\nclass D : public ::ni::Iterator {};\nvoid Walk(D* d) {\n  d->Next();\n}\n";
+
+/// A class comes into `ns::inner`, which an unchanged class's base names
+/// globally through a namespace alias `ni` (`aliases`' or the walker's):
+/// the base reaches it however many parked references share its tail, as
+/// on a fresh index, and no guess at the global `Iterator` (or its `Next`)
+/// is made before or after.
+fn cpp_base_through_a_global_namespace_alias_gains_a_class(
+    aliases: &'static str,
+    derived: &'static str,
+) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("glob.h", CPP_GLOBAL_ITERATOR)
+        .file("aliases.h", aliases)
+        .file("walk.cc", derived)
+        .file("noise.py", UNTYPED_PYTHON_ITERATOR_CALLS.as_str())
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .no_edge_before("class D", "extends", "class Iterator")
+        .no_edge_before("function Walk", "calls", "method Iterator::Next")
+        .edge_after("class D", "extends", "class ns::inner::Iterator")
+        .no_edge_after("class D", "extends", "class Iterator")
+        .no_edge_after("function Walk", "calls", "method Iterator::Next")
+}
+
+/// [`cpp_base_through_a_global_namespace_alias_gains_a_class`] the other
+/// way: the class goes, and the base is unresolved again.
+fn cpp_base_through_a_global_namespace_alias_loses_a_class(
+    aliases: &'static str,
+    derived: &'static str,
+) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("glob.h", CPP_GLOBAL_ITERATOR)
+        .file("aliases.h", aliases)
+        .file("walk.cc", derived)
+        .file("noise.py", UNTYPED_PYTHON_ITERATOR_CALLS.as_str())
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR)
+        .remove("ns/inner/iter2.h")
+        .edge_before("class D", "extends", "class ns::inner::Iterator")
+        .no_edge_before("function Walk", "calls", "method Iterator::Next")
+        .no_edge_after("class D", "extends", "class Iterator")
+        .no_edge_after("function Walk", "calls", "method Iterator::Next")
+}
+
+/// A base written `::ni::Iterator`.
+pub fn cpp_base_through_a_global_namespace_alias_gains_a_class_past_the_tail_ceiling() -> Case {
+    cpp_base_through_a_global_namespace_alias_gains_a_class(
+        CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS,
+        CPP_DERIVED_THROUGH_A_GLOBAL_NAMESPACE_ALIAS,
+    )
+}
+
+/// [`cpp_base_through_a_global_namespace_alias_gains_a_class_past_the_tail_ceiling`]
+/// the other way.
+pub fn cpp_base_through_a_global_namespace_alias_loses_a_class_past_the_tail_ceiling() -> Case {
+    cpp_base_through_a_global_namespace_alias_loses_a_class(
+        CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS,
+        CPP_DERIVED_THROUGH_A_GLOBAL_NAMESPACE_ALIAS,
+    )
+}
+
+// A backslash ending a line inside a string literal splices the next line
+// into the literal (`"a\` + `//"`), whose `//` then opens no comment: the
+// qualified call past the literal is code to the extractor.
+const CPP_QUALIFIED_CALL_PAST_A_SPLICED_STRING: &str = "#include \"glob.h\"\n#include \"ns/holder.h\"\nusing namespace ns::inner;\nvoid Walk() {\n  const char* t = \"a\\\n//\"; Iterator::Next();\n  (void)t;\n}\n";
+const CPP_INNER_ITERATOR_WITH_A_STATIC_NEXT: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  static void Next() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+
+/// A class with a static `Next` comes into `ns::inner`, which the walker
+/// uses: its `Iterator::Next()` past a string literal a backslash splices
+/// over two lines reaches the method however many parked calls share its
+/// tail, as on a fresh index.
+pub fn cpp_qualified_call_past_a_spliced_string_gains_a_class_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("glob.h", CPP_GLOBAL_ITERATOR_WITHOUT_NEXT)
+        .file("ns/holder.h", CPP_INNER_HOLDER)
+        .file("walk.cc", CPP_QUALIFIED_CALL_PAST_A_SPLICED_STRING)
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_A_STATIC_NEXT)
+        .edge_after("function Walk", "calls", "method ns::inner::Iterator::Next")
+}
+
+/// [`cpp_qualified_call_past_a_spliced_string_gains_a_class_past_the_tail_ceiling`]
+/// the other way.
+pub fn cpp_qualified_call_past_a_spliced_string_loses_a_class_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("glob.h", CPP_GLOBAL_ITERATOR_WITHOUT_NEXT)
+        .file("ns/holder.h", CPP_INNER_HOLDER)
+        .file("walk.cc", CPP_QUALIFIED_CALL_PAST_A_SPLICED_STRING)
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_A_STATIC_NEXT)
+        .remove("ns/inner/iter2.h")
+        .edge_before("function Walk", "calls", "method ns::inner::Iterator::Next")
+}
+
+/// A base written `::ni::Iterator` through the walker's own alias,
+/// written over two lines.
+pub fn cpp_base_through_its_own_global_namespace_alias_gains_a_class_past_the_tail_ceiling() -> Case
+{
+    cpp_base_through_a_global_namespace_alias_gains_a_class(
+        CPP_INNER_HOLDER,
+        CPP_DERIVED_THROUGH_ITS_OWN_GLOBAL_NAMESPACE_ALIAS,
+    )
+}
+
+/// [`cpp_base_through_its_own_global_namespace_alias_gains_a_class_past_the_tail_ceiling`]
+/// the other way.
+pub fn cpp_base_through_its_own_global_namespace_alias_loses_a_class_past_the_tail_ceiling() -> Case
+{
+    cpp_base_through_a_global_namespace_alias_loses_a_class(
+        CPP_INNER_HOLDER,
+        CPP_DERIVED_THROUGH_ITS_OWN_GLOBAL_NAMESPACE_ALIAS,
+    )
+}
+
+/// A base written `::ni:: Iterator`.
+pub fn cpp_base_through_a_spaced_global_namespace_alias_gains_a_class_past_the_tail_ceiling() -> Case
+{
+    cpp_base_through_a_global_namespace_alias_gains_a_class(
+        CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS,
+        CPP_DERIVED_THROUGH_A_SPACED_GLOBAL_NAMESPACE_ALIAS,
+    )
+}
+
+/// [`cpp_base_through_a_spaced_global_namespace_alias_gains_a_class_past_the_tail_ceiling`]
+/// the other way.
+pub fn cpp_base_through_a_spaced_global_namespace_alias_loses_a_class_past_the_tail_ceiling() -> Case
+{
+    cpp_base_through_a_global_namespace_alias_loses_a_class(
+        CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS,
+        CPP_DERIVED_THROUGH_A_SPACED_GLOBAL_NAMESPACE_ALIAS,
+    )
+}
+
+/// More unresolved `….Iterator` and `….Next` calls than one tail retries in
+/// a sync (the ceiling counts every language's), through Python receivers
+/// nothing types.
+static UNTYPED_PYTHON_ITERATOR_AND_NEXT_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("def noise():\n");
+    for index in 0..600 {
+        text.push_str(&format!("    o{index}.Iterator()\n    p{index}.Next()\n"));
+    }
+    text
+});
+
+// Receiver inference reads a declaration whose type a line above opens with
+// the lines it began on (`cpp_declaration_begun_above`): the held type's
+// qualifier ends the line above, its name starts the next.
+const CPP_LOCAL_HELD_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"\n#include \"aliases.h\"\n#include <memory>\nvoid Walk() {\n  std::unique_ptr<ns::inner::\n      Iterator> it;\n  it->Next();\n}\n";
+// The same through the namespace alias, written globally.
+const CPP_LOCAL_HELD_THROUGH_A_GLOBAL_ALIAS_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"\n#include \"aliases.h\"\n#include <memory>\nvoid Walk() {\n  std::unique_ptr<::ni::\n      Iterator> it;\n  it->Next();\n}\n";
+// The same past a line comment and a blank line.
+const CPP_LOCAL_HELD_PAST_A_COMMENT_AND_A_BLANK_LINE: &str = "#include \"glob.h\"\n#include \"aliases.h\"\n#include <memory>\nvoid Walk() {\n  std::shared_ptr<const ns::inner::  // the held class\n\n      Iterator> it;\n  it->Next();\n}\n";
+// A parameter's held type, the second parameter's.
+const CPP_PARAMETER_HELD_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"\n#include \"aliases.h\"\n#include <memory>\nvoid Walk(int n, std::unique_ptr<ns::inner::\n                     Iterator> it) {\n  it->Next();\n}\n";
+// A class member's held type, read by its inline method.
+const CPP_MEMBER_HELD_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"\n#include \"aliases.h\"\n#include <memory>\nstruct Box {\n  std::unique_ptr<ns::inner::\n      Iterator> it;\n  void Walk() { it->Next(); }\n};\n";
+// An `auto` range-`for` over a name whose held element type is written so.
+const CPP_LOOP_OVER_ELEMENTS_HELD_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"\n#include \"aliases.h\"\n#include <memory>\n#include <vector>\nvoid Walk() {\n  std::vector<std::unique_ptr<ns::inner::\n      Iterator>> v;\n  for (auto& it : v) {\n    it->Next();\n  }\n}\n";
+// A base whose qualifier ends its line.
+const CPP_BASE_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"\n#include \"aliases.h\"\nclass D : public ns::inner::\n    Iterator {};\nvoid Walk(D* d) {\n  d->Next();\n}\n";
+// An alias whose type's qualifier ends its line.
+const CPP_USING_ALIAS_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"\n#include \"aliases.h\"\nusing It = ns::inner::\n    Iterator;\nvoid Walk() {\n  It* it = nullptr;\n  it->Next();\n}\n";
+// A typedef whose type's qualifier ends its line, its alias named apart
+// from the `using` walker's.
+const CPP_TYPEDEF_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"\n#include \"aliases.h\"\ntypedef ns::inner::\n    Iterator Td;\nvoid Walk() {\n  Td* it = nullptr;\n  it->Next();\n}\n";
+
+/// The walkers of [`cpp_qualifiers_past_a_line_break_gain_a_class`], one
+/// shape a file: the file, its text, the node its call is made from, and
+/// whether that call reached the global `Iterator`'s `Next` before the class
+/// came. A local's held type (also through `::ni::`, and past a line comment
+/// and a blank line), a parameter's (the second one's) and a class member's
+/// (read by its inline method) are read only by joining the lines; an
+/// `auto` range-`for`'s element held by the range's declaration, a base
+/// clause, and a `using` and a `typedef` alias are guards, read without it.
+const CPP_QUALIFIERS_PAST_A_LINE_BREAK: [(&str, &str, &str, bool); 9] = [
+    (
+        "walk_local.cc",
+        CPP_LOCAL_HELD_PAST_A_LINE_BREAK,
+        "function Walk @walk_local.cc",
+        false,
+    ),
+    (
+        "walk_local_global.cc",
+        CPP_LOCAL_HELD_THROUGH_A_GLOBAL_ALIAS_PAST_A_LINE_BREAK,
+        "function Walk @walk_local_global.cc",
+        false,
+    ),
+    (
+        "walk_local_comment.cc",
+        CPP_LOCAL_HELD_PAST_A_COMMENT_AND_A_BLANK_LINE,
+        "function Walk @walk_local_comment.cc",
+        false,
+    ),
+    (
+        "walk_parameter.cc",
+        CPP_PARAMETER_HELD_PAST_A_LINE_BREAK,
+        "function Walk @walk_parameter.cc",
+        false,
+    ),
+    (
+        "walk_member.cc",
+        CPP_MEMBER_HELD_PAST_A_LINE_BREAK,
+        "method Box::Walk @walk_member.cc",
+        false,
+    ),
+    (
+        "walk_loop.cc",
+        CPP_LOOP_OVER_ELEMENTS_HELD_PAST_A_LINE_BREAK,
+        "function Walk @walk_loop.cc",
+        false,
+    ),
+    (
+        "walk_base.cc",
+        CPP_BASE_PAST_A_LINE_BREAK,
+        "function Walk @walk_base.cc",
+        false,
+    ),
+    (
+        "walk_using.cc",
+        CPP_USING_ALIAS_PAST_A_LINE_BREAK,
+        "function Walk @walk_using.cc",
+        true,
+    ),
+    (
+        "walk_typedef.cc",
+        CPP_TYPEDEF_PAST_A_LINE_BREAK,
+        "function Walk @walk_typedef.cc",
+        true,
+    ),
+];
+
+/// The files every case of [`CPP_QUALIFIERS_PAST_A_LINE_BREAK`] starts
+/// from: the global `Iterator`, the inner holder with its namespace alias,
+/// the walkers, and more parked `….Iterator` and `….Next` calls than one
+/// sync retries by a tail.
+fn cpp_qualifiers_past_a_line_break_before() -> Case {
+    let mut case = Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("glob.h", CPP_GLOBAL_ITERATOR)
+        .file("aliases.h", CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS);
+    for (path, walker, _, _) in CPP_QUALIFIERS_PAST_A_LINE_BREAK {
+        case = case.file(path, walker);
+    }
+    case.file("noise.py", UNTYPED_PYTHON_ITERATOR_AND_NEXT_CALLS.as_str())
+}
+
+/// A class with a `Next` comes into `ns::inner`, which the unchanged
+/// walkers' types name over a line break: each call reaches its method
+/// however many parked references share the class's and the method's
+/// tails, as on a fresh index, and the global `Iterator`'s `Next` no more
+/// (the aliases' calls reached it before). The base clause comes to name
+/// the class.
+///
+/// With the declared-type lane no longer joining a declaration begun on a
+/// line above, the five walkers read only by joining keep no call of the
+/// class's `Next` in either synced index, as each did in a tree of its own,
+/// and the guards stay as they were.
+pub fn cpp_qualifiers_past_a_line_break_gain_a_class() -> Case {
+    let mut case = cpp_qualifiers_past_a_line_break_before()
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
+        .edge_after("class D", "extends", "class ns::inner::Iterator");
+    for (_, _, caller, global) in CPP_QUALIFIERS_PAST_A_LINE_BREAK {
+        case = case
+            .edge_after(caller, "calls", "method ns::inner::Iterator::Next")
+            .no_edge_after(caller, "calls", "method Iterator::Next");
+        case = if global {
+            case.edge_before(caller, "calls", "method Iterator::Next")
+        } else {
+            case.no_edge_before(caller, "calls", "method Iterator::Next")
+        };
+    }
+    case
+}
+
+/// [`cpp_qualifiers_past_a_line_break_gain_a_class`] the other way: the
+/// class goes, and each call reaches what it reached before.
+pub fn cpp_qualifiers_past_a_line_break_lose_a_class() -> Case {
+    let mut case = cpp_qualifiers_past_a_line_break_before()
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
+        .remove("ns/inner/iter2.h")
+        .edge_before("class D", "extends", "class ns::inner::Iterator");
+    for (_, _, caller, global) in CPP_QUALIFIERS_PAST_A_LINE_BREAK {
+        case = case
+            .edge_before(caller, "calls", "method ns::inner::Iterator::Next")
+            .no_edge_before(caller, "calls", "method Iterator::Next");
+        case = if global {
+            case.edge_after(caller, "calls", "method Iterator::Next")
+        } else {
+            case.no_edge_after(caller, "calls", "method Iterator::Next")
+        };
+    }
+    case
+}
+
+const CPP_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Next() {}\n};\n}  // namespace ns\n";
+const CPP_INNER_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_ALIAS_IN_ANOTHER_NAMESPACE: &str = "#include \"ns/iter.h\"\nusing namespace ns;\nnamespace other {\nusing It = Iterator;\n}  // namespace other\n";
+const CPP_CONSTRUCTION_THROUGH_AN_ALIAS: &str = "#include \"other/alias.h\"\nnamespace zzz {\nvoid Make() {\n  other::It x(1);\n  (void)x;\n}\n}  // namespace zzz\n";
+
+/// A construction through an alias whose type no scope around the alias
+/// holds a class of: the owner is the only class of the name, until another
+/// namespace's comes, and then neither, as neither is around the alias.
+pub fn cpp_construction_through_an_alias_gains_a_rival_owner() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTORS),
+            ("other/alias.h", CPP_ALIAS_IN_ANOTHER_NAMESPACE),
+            ("walk.cc", CPP_CONSTRUCTION_THROUGH_AN_ALIAS),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR_WITH_CONSTRUCTORS,
+        ("function zzz::Make", "method ns::Iterator::Iterator"),
+    )
+}
+
+/// [`cpp_construction_through_an_alias_gains_a_rival_owner`] the other way.
+pub fn cpp_construction_through_an_alias_loses_a_rival_owner() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTORS),
+            ("other/alias.h", CPP_ALIAS_IN_ANOTHER_NAMESPACE),
+            ("walk.cc", CPP_CONSTRUCTION_THROUGH_AN_ALIAS),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR_WITH_CONSTRUCTORS,
+        ("function zzz::Make", "method ns::Iterator::Iterator"),
+    )
+}
+
+const CPP_TYPEDEF_OF_TWO_DECLARATORS_IN_ANOTHER_NAMESPACE: &str = "#include \"ns/iter.h\"\nusing namespace ns;\nnamespace other {\ntypedef Iterator It, *ItPtr;\n}  // namespace other\n";
+
+/// [`cpp_construction_through_an_alias_gains_a_rival_owner`] through a
+/// typedef whose alias is its first declarator of two: the resolver reads
+/// the first declarator's type.
+pub fn cpp_construction_through_a_typedef_of_two_declarators_gains_a_rival_owner() -> Case {
+    cpp_lookup_gains_a_class(
+        &[
+            ("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTORS),
+            (
+                "other/alias.h",
+                CPP_TYPEDEF_OF_TWO_DECLARATORS_IN_ANOTHER_NAMESPACE,
+            ),
+            ("walk.cc", CPP_CONSTRUCTION_THROUGH_AN_ALIAS),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR_WITH_CONSTRUCTORS,
+        ("function zzz::Make", "method ns::Iterator::Iterator"),
+    )
+}
+
+/// [`cpp_construction_through_a_typedef_of_two_declarators_gains_a_rival_owner`]
+/// the other way.
+pub fn cpp_construction_through_a_typedef_of_two_declarators_loses_a_rival_owner() -> Case {
+    cpp_lookup_loses_a_class(
+        &[
+            ("ns/iter.h", CPP_ITERATOR_WITH_CONSTRUCTORS),
+            (
+                "other/alias.h",
+                CPP_TYPEDEF_OF_TWO_DECLARATORS_IN_ANOTHER_NAMESPACE,
+            ),
+            ("walk.cc", CPP_CONSTRUCTION_THROUGH_AN_ALIAS),
+        ],
+        "ns/inner/iter2.h",
+        CPP_INNER_ITERATOR_WITH_CONSTRUCTORS,
+        ("function zzz::Make", "method ns::Iterator::Iterator"),
+    )
+}
+
+/// More unresolved `….Make` calls than one tail retries in a sync, through
+/// Python receivers nothing types.
+static UNTYPED_PYTHON_MAKE_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("def noise():\n");
+    for index in 0..501 {
+        text.push_str(&format!("    n{index}.Make()\n"));
+    }
+    text
+});
+const CPP_INNER_ITERATOR_WITH_MAKE: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  static void Make() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_INNER_HOLDER_FOR_MAKE: &str = "namespace ns {\nnamespace inner {\nclass Holder {};\n}  // namespace inner\n}  // namespace ns\n";
+const CPP_WALK_QUALIFIED_MAKE: &str = "#include \"ns/holder.h\"\nnamespace ns {\nvoid Walk() {\n  inner::Iterator::Make();\n}\n}  // namespace ns\n";
+
+/// A class comes with a member a name qualified past it reaches, a call
+/// waiting unresolved until then, while more calls share the member's name
+/// than the sync retries by its tail: the call reaches the member, as on a
+/// fresh index.
+pub fn cpp_name_qualified_past_a_class_that_comes_reaches_its_member() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("ns/holder.h", CPP_INNER_HOLDER_FOR_MAKE)
+        .file("walk.cc", CPP_WALK_QUALIFIED_MAKE)
+        .file("noise.py", UNTYPED_PYTHON_MAKE_CALLS.as_str())
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_MAKE)
+        .edge_after(
+            "function ns::Walk",
+            "calls",
+            "method ns::inner::Iterator::Make",
+        )
+}
+
+/// [`cpp_name_qualified_past_a_class_that_comes_reaches_its_member`] the
+/// other way.
+pub fn cpp_name_qualified_past_a_class_that_goes_loses_its_member() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+        .file("ns/holder.h", CPP_INNER_HOLDER_FOR_MAKE)
+        .file("walk.cc", CPP_WALK_QUALIFIED_MAKE)
+        .file("noise.py", UNTYPED_PYTHON_MAKE_CALLS.as_str())
+        .file("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_MAKE)
+        .remove("ns/inner/iter2.h")
+        .edge_before(
+            "function ns::Walk",
+            "calls",
+            "method ns::inner::Iterator::Make",
+        )
+}
+
+const CPP_FOO_LACKS_MAKE: &str =
+    "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n};\n}  // namespace ns\n";
+const CPP_FOO_HAS_MAKE: &str = "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n  static void Make() {}\n};\n}  // namespace ns\n";
+const CPP_WALK_FOO_MAKE: &str =
+    "#include \"foo.h\"\nnamespace ns {\nvoid Walk() {\n  Foo::Make();\n}\n}  // namespace ns\n";
+const CPP_WALK_FOO_MAKE_POINTER: &str = "#include \"foo.h\"\nnamespace ns {\nvoid Walk() {\n  auto f = &Foo::Make;\n  f();\n}\n}  // namespace ns\n";
+
+/// `ns::Foo` gains `static void Make()` while `walk`'s name qualified past
+/// the class waits unresolved, past more calls sharing the method's name
+/// than the sync retries by its tail: the call reaches the method, as on a
+/// fresh index.
+fn cpp_class_gains_a_member_a_qualified_name_reaches(walk: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("foo.h", CPP_FOO_LACKS_MAKE)
+        .file("walk.cc", walk)
+        .file("noise.py", UNTYPED_PYTHON_MAKE_CALLS.as_str())
+        .write("foo.h", CPP_FOO_HAS_MAKE)
+        .edge_after("function ns::Walk", "calls", "method ns::Foo::Make")
+}
+
+/// [`cpp_class_gains_a_member_a_qualified_name_reaches`] the other way.
+fn cpp_class_loses_a_member_a_qualified_name_reached(walk: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("foo.h", CPP_FOO_HAS_MAKE)
+        .file("walk.cc", walk)
+        .file("noise.py", UNTYPED_PYTHON_MAKE_CALLS.as_str())
+        .write("foo.h", CPP_FOO_LACKS_MAKE)
+        .edge_before("function ns::Walk", "calls", "method ns::Foo::Make")
+}
+
+/// A call `Foo::Make()` past a class that gains the static method.
+pub fn cpp_class_gains_a_static_method_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_member_a_qualified_name_reaches(CPP_WALK_FOO_MAKE)
+}
+
+/// [`cpp_class_gains_a_static_method_past_the_tail_ceiling`] the other way.
+pub fn cpp_class_loses_a_static_method_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_member_a_qualified_name_reached(CPP_WALK_FOO_MAKE)
+}
+
+/// A pointer to the method (`&Foo::Make`) called through a local.
+pub fn cpp_class_gains_a_method_its_pointer_names_past_the_tail_ceiling() -> Case {
+    cpp_class_gains_a_member_a_qualified_name_reaches(CPP_WALK_FOO_MAKE_POINTER)
+}
+
+/// [`cpp_class_gains_a_method_its_pointer_names_past_the_tail_ceiling`] the
+/// other way.
+pub fn cpp_class_loses_a_method_its_pointer_names_past_the_tail_ceiling() -> Case {
+    cpp_class_loses_a_member_a_qualified_name_reached(CPP_WALK_FOO_MAKE_POINTER)
+}
+
+/// More classes than one SQLite expression may test a reference's name
+/// against (its depth limit is 1000), all in one header.
+static CPP_MANY_CLASSES: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("namespace ns {\n");
+    for index in 0..1100 {
+        text.push_str(&format!(
+            "class C{index} {{\n public:\n  void Run() {{}}\n}};\n"
+        ));
+    }
+    text.push_str("}  // namespace ns\n");
+    text
+});
+const CPP_OTHER_C5: &str =
+    "namespace other {\nclass C5 {\n public:\n  static void Make() {}\n};\n}  // namespace other\n";
+const CPP_WALK_THROUGH_OTHER_C5: &str = "#include \"other/cs.h\"\nnamespace zzz {\nvoid Walk() {\n  other::C5::Make();\n}\n}  // namespace zzz\n";
+
+/// A header brings 1,100 classes at once while an unchanged file names one
+/// of their names as a qualifier: the sync reads that file's references
+/// through every name and converges.
+pub fn cpp_many_classes_come_at_once_past_a_qualified_namesake() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("other/cs.h", CPP_OTHER_C5)
+        .file("walk.cc", CPP_WALK_THROUGH_OTHER_C5)
+        .write("ns/many.h", CPP_MANY_CLASSES.as_str())
+        .edge_before("function zzz::Walk", "calls", "method other::C5::Make")
+        .edge_after("function zzz::Walk", "calls", "method other::C5::Make")
+}
+
 /// Upstream #2176 (W4-CPP-07): a namespace alias another header writes
 /// moves, so the unchanged caller's `py::print("hi")` reaches the other
 /// namespace's `print`.
@@ -3005,6 +8870,182 @@ pub fn kotlin_when_guard_keeps_the_class_around_it() -> Case {
         )
         .edge_before("function app::use", "calls", "method app::Dialect::after")
         .edge_after("function app::use", "calls", "method app::Dialect::after")
+}
+
+/// The text of `kotlin_file_ends_in_an_annotation_without_a_newline`'s
+/// `Tools.kt` before its edit, and of
+/// `kotlin_file_ending_in_an_annotation_is_restored`'s after its last one.
+const KOTLIN_TOOLS: &str = "package app\n\nfun size(): Int = 3\nval limit = 3\n";
+
+/// `KOTLIN_TOOLS` with an annotation after its property and no newline
+/// after that: tree-sitter-kotlin-ng 1.1.0's scanner never returns on it.
+const KOTLIN_TOOLS_ENDING_IN_AN_ANNOTATION: &str =
+    "package app\n\nfun size(): Int = 3\nval limit = 3\n@Suppress";
+
+/// A Kotlin file edited to end in an annotation after a property, with no
+/// newline after it, as a half-typed annotation leaves it, syncs, and the
+/// index is what a fresh index of that tree holds: the call into the file
+/// stays.
+pub fn kotlin_file_ends_in_an_annotation_without_a_newline() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/app/Tools.kt", KOTLIN_TOOLS)
+        .file(
+            "src/app/Report.kt",
+            "package app\n\nfun report() = size()\n",
+        )
+        .write("src/app/Tools.kt", KOTLIN_TOOLS_ENDING_IN_AN_ANNOTATION)
+        .edge_throughout("function app::report", "calls", "function app::size")
+}
+
+/// The same edit, synced, then undone and synced again: the index is what
+/// a fresh index of the restored tree holds, so the sync of the annotated
+/// text leaves nothing behind.
+pub fn kotlin_file_ending_in_an_annotation_is_restored() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/app/Tools.kt", KOTLIN_TOOLS)
+        .file(
+            "src/app/Report.kt",
+            "package app\n\nfun report() = size()\n",
+        )
+        .write("src/app/Tools.kt", KOTLIN_TOOLS_ENDING_IN_AN_ANNOTATION)
+        .then()
+        .write("src/app/Tools.kt", KOTLIN_TOOLS)
+        .edge_throughout("function app::report", "calls", "function app::size")
+}
+
+/// Two Kotlin type bodies each written on one line, which
+/// tree-sitter-kotlin-ng 1.1.0 reads only after the pre-parse ends their
+/// last member with `;`.
+const KOTLIN_LEDGER_ONE_LINE: &str =
+    "package p\n\nclass Ledger { fun post() {} }\nclass Feed { fun refresh() {} }\n";
+
+/// [`KOTLIN_LEDGER_ONE_LINE`]'s bodies over several lines.
+const KOTLIN_LEDGER_SPLIT: &str =
+    "package p\n\nclass Ledger {\n    fun post() {}\n}\nclass Feed {\n    fun refresh() {}\n}\n";
+
+/// The unchanged file calling into [`KOTLIN_LEDGER_ONE_LINE`]'s types.
+const KOTLIN_LEDGER_USE: &str =
+    "package p\n\nfun use(l: Ledger, f: Feed) {\n    l.post()\n    f.refresh()\n}\n";
+
+/// One-line type bodies split over several lines: the unchanged file's
+/// calls reach the same methods, as on a fresh index.
+pub fn kotlin_one_line_body_split() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/p/Ledger.kt", KOTLIN_LEDGER_ONE_LINE)
+        .file("src/p/Use.kt", KOTLIN_LEDGER_USE)
+        .write("src/p/Ledger.kt", KOTLIN_LEDGER_SPLIT)
+        .edge_before("function p::use", "calls", "method p::Ledger::post")
+        .edge_before("function p::use", "calls", "method p::Feed::refresh")
+        .edge_after("function p::use", "calls", "method p::Ledger::post")
+        .edge_after("function p::use", "calls", "method p::Feed::refresh")
+}
+
+/// Type bodies over several lines joined onto one line each.
+pub fn kotlin_one_line_body_joined() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/p/Ledger.kt", KOTLIN_LEDGER_SPLIT)
+        .file("src/p/Use.kt", KOTLIN_LEDGER_USE)
+        .write("src/p/Ledger.kt", KOTLIN_LEDGER_ONE_LINE)
+        .edge_before("function p::use", "calls", "method p::Ledger::post")
+        .edge_before("function p::use", "calls", "method p::Feed::refresh")
+        .edge_after("function p::use", "calls", "method p::Ledger::post")
+        .edge_after("function p::use", "calls", "method p::Feed::refresh")
+}
+
+/// One-line type bodies split over several lines, then joined back, each
+/// step synced.
+pub fn kotlin_one_line_body_split_and_joined() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/p/Ledger.kt", KOTLIN_LEDGER_ONE_LINE)
+        .file("src/p/Use.kt", KOTLIN_LEDGER_USE)
+        .write("src/p/Ledger.kt", KOTLIN_LEDGER_SPLIT)
+        .then()
+        .write("src/p/Ledger.kt", KOTLIN_LEDGER_ONE_LINE)
+        .edge_throughout("function p::use", "calls", "method p::Ledger::post")
+        .edge_throughout("function p::use", "calls", "method p::Feed::refresh")
+}
+
+/// A Kotlin enum whose entries' bodies are written on one line, two in a
+/// row, then a class: tree-sitter-kotlin-ng 1.1.0 reads them only after the
+/// pre-parse ends each body's last member with `;`.
+const KOTLIN_ENTRIES_ONE_LINE: &str = "package p\n\nenum class Op {\n    PLUS { override fun apply(a: Int) = a },\n    MINUS { override fun apply(a: Int) = -a };\n    abstract fun apply(a: Int): Int\n}\nclass After { fun keep() {} }\n";
+
+/// [`KOTLIN_ENTRIES_ONE_LINE`]'s entry bodies over several lines.
+const KOTLIN_ENTRIES_SPLIT: &str = "package p\n\nenum class Op {\n    PLUS {\n        override fun apply(a: Int) = a\n    },\n    MINUS {\n        override fun apply(a: Int) = -a\n    };\n    abstract fun apply(a: Int): Int\n}\nclass After { fun keep() {} }\n";
+
+/// The unchanged file calling into the class after the enum.
+const KOTLIN_ENTRIES_USE: &str = "package p\n\nfun use(a: After) {\n    a.keep()\n}\n";
+
+/// One-line enum entry bodies split over several lines, then joined back,
+/// each step synced: the unchanged file's call reaches the class after the
+/// enum throughout, as on a fresh index.
+pub fn kotlin_one_line_enum_entry_bodies_split_and_joined() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/p/Op.kt", KOTLIN_ENTRIES_ONE_LINE)
+        .file("src/p/Use.kt", KOTLIN_ENTRIES_USE)
+        .write("src/p/Op.kt", KOTLIN_ENTRIES_SPLIT)
+        .then()
+        .write("src/p/Op.kt", KOTLIN_ENTRIES_ONE_LINE)
+        .edge_throughout("function p::use", "calls", "method p::After::keep")
+}
+
+/// A Kotlin view model whose property is initialized as written.
+const KOTLIN_STATE_INITIALIZED: &str = "package p\n\nfun first(): Int = 1\n\nfun second(): Int = 2\n\nclass Vm {\n    val state: Number = first()\n}\n";
+
+/// [`KOTLIN_STATE_INITIALIZED`] with an explicit backing field calling the
+/// other function, which tree-sitter-kotlin-ng 1.1.0 reads only after the
+/// pre-parse blanks `field`.
+const KOTLIN_STATE_BACKING_FIELD: &str = "package p\n\nfun first(): Int = 1\n\nfun second(): Int = 2\n\nclass Vm {\n    val state: Number\n        field: Int = second()\n}\n";
+
+/// A property's initializer becomes an explicit backing field: its call
+/// moves to the backing field's.
+pub fn kotlin_property_initializer_becomes_a_backing_field() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/p/Vm.kt", KOTLIN_STATE_INITIALIZED)
+        .write("src/p/Vm.kt", KOTLIN_STATE_BACKING_FIELD)
+        .edge_before("field p::Vm::state", "calls", "function p::first")
+        .edge_after("field p::Vm::state", "calls", "function p::second")
+        .no_edge_after("field p::Vm::state", "calls", "function p::first")
+}
+
+/// The reverse edit.
+pub fn kotlin_backing_field_becomes_a_property_initializer() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/p/Vm.kt", KOTLIN_STATE_BACKING_FIELD)
+        .write("src/p/Vm.kt", KOTLIN_STATE_INITIALIZED)
+        .edge_before("field p::Vm::state", "calls", "function p::second")
+        .no_edge_before("field p::Vm::state", "calls", "function p::first")
+        .edge_after("field p::Vm::state", "calls", "function p::first")
+}
+
+/// A Kotlin class whose property's annotation takes a plain string.
+const KOTLIN_CONFIG_PLAIN: &str = "package app\n\nclass Config {\n    @Value(\"show-sql\")\n    var showSql: Boolean = false\n\n    fun after(): Int = 1\n}\n";
+
+/// [`KOTLIN_CONFIG_PLAIN`] with a multi-dollar string whose `${…}` is text,
+/// which tree-sitter-kotlin-ng 1.1.0 reads only once the pre-parse blanks the
+/// prefix and the literal template's `$`.
+const KOTLIN_CONFIG_MULTI_DOLLAR: &str = "package app\n\nclass Config {\n    @Value($$\"${spring.exposed.show-sql:false}\")\n    var showSql: Boolean = false\n\n    fun after(): Int = 1\n}\n";
+
+/// The unchanged file calling into the Config class.
+const KOTLIN_CONFIG_USE: &str = "package app\n\nfun use(config: Config): Int = config.after()\n";
+
+/// A plain string becomes a multi-dollar string with a literal `${…}`: the
+/// class stays, and the unchanged file's call reaches its method.
+pub fn kotlin_multi_dollar_literal_template_appears() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/app/Config.kt", KOTLIN_CONFIG_PLAIN)
+        .file("src/app/Use.kt", KOTLIN_CONFIG_USE)
+        .write("src/app/Config.kt", KOTLIN_CONFIG_MULTI_DOLLAR)
+        .edge_throughout("function app::use", "calls", "method app::Config::after")
+}
+
+/// The reverse edit.
+pub fn kotlin_multi_dollar_literal_template_goes() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file("src/app/Config.kt", KOTLIN_CONFIG_MULTI_DOLLAR)
+        .file("src/app/Use.kt", KOTLIN_CONFIG_USE)
+        .write("src/app/Config.kt", KOTLIN_CONFIG_PLAIN)
+        .edge_throughout("function app::use", "calls", "method app::Config::after")
 }
 
 /// Upstream #2206: a lambda runs on the receiver its function's last
@@ -4420,6 +10461,195 @@ pub fn swift_typed_property_follows_an_inherited_declaration() -> Case {
         )
 }
 
+/// Upstream #3213: a type's supertypes are its own header's. A nested type's
+/// conformance changing leaves an unchanged call on the outer type reaching
+/// no extension member, before and after.
+pub fn swift_nested_type_conformance_change_gives_the_outer_type_no_member() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Swift])
+        .file(
+            "App/Card.swift",
+            "extension View {\n    func cardStyle() -> Int { 1 }\n}\n",
+        )
+        .file(
+            "App/Home.swift",
+            "struct Home {\n    struct Row: View {\n    }\n}\n",
+        )
+        .file(
+            "App/Main.swift",
+            "func makeHome() -> Int {\n    return Home().cardStyle()\n}\n",
+        )
+        .write(
+            "App/Home.swift",
+            "struct Home {\n    struct Row: Shape {\n    }\n}\n",
+        )
+        .no_edge_before("function makeHome", "calls", "method View::cardStyle")
+        .no_edge_after("function makeHome", "calls", "method View::cardStyle")
+}
+
+/// Upstream #3213, the other direction: a nested type that comes to conform
+/// gives the outer type nothing.
+pub fn swift_nested_type_gains_a_conformance_the_outer_type_does_not_take() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Swift])
+        .file(
+            "App/Card.swift",
+            "extension View {\n    func cardStyle() -> Int { 1 }\n}\n",
+        )
+        .file(
+            "App/Home.swift",
+            "struct Home {\n    struct Row: Shape {\n    }\n}\n",
+        )
+        .file(
+            "App/Main.swift",
+            "func makeHome() -> Int {\n    return Home().cardStyle()\n}\n",
+        )
+        .write(
+            "App/Home.swift",
+            "struct Home {\n    struct Row: View {\n    }\n}\n",
+        )
+        .no_edge_before("function makeHome", "calls", "method View::cardStyle")
+        .no_edge_after("function makeHome", "calls", "method View::cardStyle")
+}
+
+/// Upstream #3213: a nested class that comes to inherit from `Base` does not
+/// make `Base`'s nested `State` the bare `State` an extension of the outer
+/// type, in another file, names.
+pub fn swift_nested_class_gains_a_superclass_the_outer_types_extension_does_not_see() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Swift])
+        .file(
+            "Sources/App/Base.swift",
+            "class Base {\n    enum State { case idle }\n}\nclass Other {\n}\n",
+        )
+        .file(
+            "Sources/App/Screen.swift",
+            "struct Screen {\n    class Helper: Other {}\n}\n",
+        )
+        .file(
+            "Sources/App/Screen+State.swift",
+            "extension Screen {\n    func reset(_ state: State) {}\n}\n",
+        )
+        .write(
+            "Sources/App/Screen.swift",
+            "struct Screen {\n    class Helper: Base {}\n}\n",
+        )
+        .no_edge_before("method Screen::reset", "references", "enum Base::State")
+        .no_edge_after("method Screen::reset", "references", "enum Base::State")
+}
+
+/// The same edit undone: the extension sees no `State` either way.
+pub fn swift_nested_class_loses_a_superclass_the_outer_types_extension_never_saw() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Swift])
+        .file(
+            "Sources/App/Base.swift",
+            "class Base {\n    enum State { case idle }\n}\nclass Other {\n}\n",
+        )
+        .file(
+            "Sources/App/Screen.swift",
+            "struct Screen {\n    class Helper: Base {}\n}\n",
+        )
+        .file(
+            "Sources/App/Screen+State.swift",
+            "extension Screen {\n    func reset(_ state: State) {}\n}\n",
+        )
+        .write(
+            "Sources/App/Screen.swift",
+            "struct Screen {\n    class Helper: Other {}\n}\n",
+        )
+        .no_edge_before("method Screen::reset", "references", "enum Base::State")
+        .no_edge_after("method Screen::reset", "references", "enum Base::State")
+}
+
+/// Upstream #3186: an unchanged trailing closure follows the overload that
+/// takes a function when two overloads trade their parameter types in
+/// another file.
+pub fn swift_closure_call_follows_overloads_trading_a_function_parameter() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Swift])
+        .file(
+            "Sources/App/Box.swift",
+            "final class Box {\n    func apply(_ value: Int) {}\n    func apply(_ body: () -> Void) {}\n}\n",
+        )
+        .file(
+            "Sources/App/Use.swift",
+            "final class Use {\n    func run(box: Box) {\n        box.apply { }\n    }\n}\n",
+        )
+        .write(
+            "Sources/App/Box.swift",
+            "final class Box {\n    func apply(_ value: () -> Void) {}\n    func apply(_ body: Int) {}\n}\n",
+        )
+        .edge_before(
+            "method Use::run",
+            "calls",
+            "method Box::apply @Sources/App/Box.swift:3",
+        )
+        .edge_after(
+            "method Use::run",
+            "calls",
+            "method Box::apply @Sources/App/Box.swift:2",
+        )
+        .no_edge_after(
+            "method Use::run",
+            "calls",
+            "method Box::apply @Sources/App/Box.swift:3",
+        )
+}
+
+/// The same trade undone: an unchanged value argument follows the overload
+/// that takes a value.
+pub fn swift_value_call_follows_overloads_trading_a_function_parameter() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Swift])
+        .file(
+            "Sources/App/Box.swift",
+            "final class Box {\n    func apply(_ value: () -> Void) {}\n    func apply(_ body: Int) {}\n}\n",
+        )
+        .file(
+            "Sources/App/Use.swift",
+            "final class Use {\n    func run(box: Box) {\n        box.apply(1)\n    }\n}\n",
+        )
+        .write(
+            "Sources/App/Box.swift",
+            "final class Box {\n    func apply(_ value: Int) {}\n    func apply(_ body: () -> Void) {}\n}\n",
+        )
+        .edge_before(
+            "method Use::run",
+            "calls",
+            "method Box::apply @Sources/App/Box.swift:3",
+        )
+        .edge_after(
+            "method Use::run",
+            "calls",
+            "method Box::apply @Sources/App/Box.swift:2",
+        )
+        .no_edge_after(
+            "method Use::run",
+            "calls",
+            "method Box::apply @Sources/App/Box.swift:3",
+        )
+}
+
+/// Upstream #2689: a local declared through `try!` keeps its constructed
+/// type when another file's type comes to declare a method of the name the
+/// unchanged call writes.
+pub fn swift_try_initialized_local_keeps_its_type_beside_a_new_namesake() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Swift])
+        .file(
+            "Sources/App/Decoys.swift",
+            "final class Archive {\n}\n",
+        )
+        .file(
+            "Sources/App/Types.swift",
+            "final class Storage {\n    init(path: String) throws {}\n    func store(_ v: Int) {}\n}\n",
+        )
+        .file(
+            "Sources/App/Screen.swift",
+            "final class Screen {\n    func a() { let x = try! Storage(path: \"x\"); x.store(1) }\n}\n",
+        )
+        .write(
+            "Sources/App/Decoys.swift",
+            "final class Archive {\n    func store(_ v: Int) {}\n}\n",
+        )
+        .edge_throughout("method Screen::a", "calls", "method Storage::store")
+        .no_edge_after("method Screen::a", "calls", "method Archive::store")
+}
+
 /// Upstream #2323 (W4-GO-01): a method a receiver's type promotes from a
 /// type it embeds follows the embedding, changed in another file of the
 /// package.
@@ -4723,6 +10953,223 @@ pub fn go_defined_type_reaches_a_type_its_package_gains() -> Case {
         )
 }
 
+/// Upstream #2655: a struct references the type its field is declared
+/// with, so the reference moves with a field retyped to another type of
+/// the package.
+pub fn go_struct_field_reference_follows_a_field_type_change() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.24\n")
+        .file(
+            "store/types.go",
+            "package store\n\ntype Index struct{}\n\ntype Cache struct{}\n",
+        )
+        .file(
+            "store/store.go",
+            "package store\n\ntype Store struct {\n\tidx *Index\n}\n",
+        )
+        .write(
+            "store/store.go",
+            "package store\n\ntype Store struct {\n\tidx *Cache\n}\n",
+        )
+        .edge_before("struct Store", "references", "struct Index")
+        .edge_after("struct Store", "references", "struct Cache")
+        .no_edge_after("struct Store", "references", "struct Index")
+}
+
+/// Upstream #2655: a field's type declared in a file of the package that
+/// appears after the index is the one the struct references, never another
+/// package's namesake.
+pub fn go_struct_field_reaches_a_type_its_package_gains() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.24\n")
+        .file("alpha/names.go", "package alpha\n\ntype Index struct{}\n")
+        .file(
+            "store/store.go",
+            "package store\n\ntype Store struct {\n\tidx *Index\n}\n",
+        )
+        .write("store/index.go", "package store\n\ntype Index struct{}\n")
+        .edge_after("struct Store", "references", "struct Index @store/index.go")
+        .no_edge_after("struct Store", "references", "struct Index @alpha/names.go")
+}
+
+/// Upstream #3043: another package's call through a variable reaches it
+/// while its name is exported, and none once a rename unexports it.
+pub fn go_package_variable_call_unlinks_once_its_name_is_unexported() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.21\n")
+        .file(
+            "a/a.go",
+            "package a\n\nvar Hook = func() int { return 1 }\n",
+        )
+        .file(
+            "b/b.go",
+            "package b\n\nimport \"example.com/app/a\"\n\nfunc Use() int {\n\treturn a.Hook() + a.hOOK()\n}\n",
+        )
+        .write(
+            "a/a.go",
+            "package a\n\nvar hOOK = func() int { return 1 }\n",
+        )
+        .edge_before("function Use", "calls", "variable Hook")
+        .no_edge_after("function Use", "calls", "variable hOOK")
+}
+
+/// Upstream #2678: a blank line inserted between a doc comment and its
+/// declaration leaves the declaration undocumented, as a fresh index reads
+/// it, and the call into it keeps its target.
+pub fn go_doc_comment_detached_by_a_blank_line() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.21\n")
+        .file(
+            "shapes/area.go",
+            "package shapes\n\n// Area is documented right above.\nfunc Area() int { return 0 }\n",
+        )
+        .file(
+            "shapes/use.go",
+            "package shapes\n\nfunc Use() int { return Area() }\n",
+        )
+        .write(
+            "shapes/area.go",
+            "package shapes\n\n// Area is documented right above.\n\nfunc Area() int { return 0 }\n",
+        )
+        .edge_after("function Use", "calls", "function Area")
+}
+
+const GO_PRINTERS: &str = "package etcdutl\n\ntype printer interface {\n\tPrint()\n}\n\ntype simplePrinter struct{}\n\nfunc (s *simplePrinter) Print() {}\n\ntype jsonPrinter struct{}\n\nfunc (j *jsonPrinter) Print() {}\n";
+
+/// Upstream #2667: a call through a package-level variable another file of
+/// the package declares follows the variable retyped there.
+pub fn go_package_value_call_follows_a_retyped_variable_in_another_file() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("etcdutl/printer.go", GO_PRINTERS)
+        .file(
+            "etcdutl/vars.go",
+            "package etcdutl\n\nvar display printer = &simplePrinter{}\n",
+        )
+        .file(
+            "etcdutl/show.go",
+            "package etcdutl\n\nfunc show() {\n\tdisplay.Print()\n}\n",
+        )
+        .write(
+            "etcdutl/vars.go",
+            "package etcdutl\n\nvar display = &jsonPrinter{}\n",
+        )
+        .edge_before("function show", "calls", "method printer::Print")
+        .edge_after("function show", "calls", "method jsonPrinter::Print")
+        .no_edge_after("function show", "calls", "method printer::Print")
+}
+
+/// Upstream #2667: a package-level variable that leaves its package, or
+/// comes to be declared as a type from outside the project, types no call
+/// through it any more.
+pub fn go_package_value_call_unlinks_once_the_variable_leaves() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("etcdutl/printer.go", GO_PRINTERS)
+        .file(
+            "etcdutl/vars.go",
+            "package etcdutl\n\nimport \"log\"\n\nvar display printer = &simplePrinter{}\n\nvar other *log.Logger\n",
+        )
+        .file(
+            "etcdutl/show.go",
+            "package etcdutl\n\nfunc show() {\n\tdisplay.Print()\n}\n",
+        )
+        .write(
+            "etcdutl/vars.go",
+            "package etcdutl\n\nimport \"log\"\n\nvar display *log.Logger\n\nvar other printer = &simplePrinter{}\n",
+        )
+        .edge_before("function show", "calls", "method printer::Print")
+        .no_edge_after("function show", "calls", "method printer::Print")
+}
+
+/// 501 untyped `n.Print()` calls, past the tail ceiling of a sync's name
+/// lane.
+static UNTYPED_PRINT_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("package noise\n\nfunc noise() {\n");
+    for index in 0..501 {
+        text.push_str(&format!("\tn{index}.Print()\n"));
+    }
+    text.push_str("}\n");
+    text
+});
+
+/// Upstream #2667: a parked call through a package-level variable settles
+/// once another file of the package declares the variable's type, however
+/// many parked calls share the tail.
+pub fn go_package_value_call_settles_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("etcdutl/printer.go", GO_PRINTERS)
+        .file(
+            "etcdutl/vars.go",
+            "package etcdutl\n\nimport \"log\"\n\nvar display *log.Logger\n",
+        )
+        .file(
+            "etcdutl/show.go",
+            "package etcdutl\n\nfunc show() {\n\tdisplay.Print()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_PRINT_CALLS.as_str())
+        .write(
+            "etcdutl/vars.go",
+            "package etcdutl\n\nvar display printer = &simplePrinter{}\n",
+        )
+        .no_edge_before("function show", "calls", "method printer::Print")
+        .edge_after("function show", "calls", "method printer::Print")
+}
+
+const GO_PROJECT_ERRORS: &str = "package errors\n\ntype Error struct{ Code string }\n\nfunc New(msg string) *Error { return &Error{Code: msg} }\n";
+
+/// Upstream `16f2d357`: a call through an import of a project package named
+/// like a standard-library one links once the package appears.
+pub fn go_stdlib_named_project_package_appears() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file(
+            "svc/create.go",
+            "package svc\n\nimport \"example.com/app/lib/errors\"\n\nfunc Create() error {\n\treturn errors.New(\"x\")\n}\n",
+        )
+        .write("lib/errors/errors.go", GO_PROJECT_ERRORS)
+        .edge_after("function Create", "calls", "function New")
+}
+
+/// Upstream `16f2d357`: a call through an import of a project package named
+/// like a standard-library one unlinks once the package leaves.
+pub fn go_stdlib_named_project_package_leaves() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("lib/errors/errors.go", GO_PROJECT_ERRORS)
+        .file(
+            "svc/create.go",
+            "package svc\n\nimport \"example.com/app/lib/errors\"\n\nfunc Create() error {\n\treturn errors.New(\"x\")\n}\n",
+        )
+        .remove("lib/errors/errors.go")
+        .edge_before("function Create", "calls", "function New")
+}
+
+/// Upstream `16f2d357`: a file that comes to import the standard library's
+/// `errors` in place of the project's drops the call into the project
+/// package, and the project's other importers keep theirs.
+pub fn go_stdlib_named_import_switches_to_the_standard_library() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("lib/errors/errors.go", GO_PROJECT_ERRORS)
+        .file(
+            "svc/create.go",
+            "package svc\n\nimport \"example.com/app/lib/errors\"\n\nfunc Create() error {\n\treturn errors.New(\"x\")\n}\n",
+        )
+        .file(
+            "svc/other.go",
+            "package svc\n\nimport \"example.com/app/lib/errors\"\n\nfunc Other() error {\n\treturn errors.New(\"y\")\n}\n",
+        )
+        .write(
+            "svc/create.go",
+            "package svc\n\nimport \"errors\"\n\nfunc Create() error {\n\treturn errors.New(\"x\")\n}\n",
+        )
+        .edge_before("function Create", "calls", "function New")
+        .no_edge_after("function Create", "calls", "function New")
+        .edge_after("function Other", "calls", "function New")
+}
+
 /// Upstream #2233 (W4-GO-02): a name written through a package from
 /// outside the project's modules never reaches a namesake that appears.
 pub fn go_external_qualified_reference_never_reaches_a_namesake_that_appears() -> Case {
@@ -4797,6 +11244,991 @@ pub fn go_type_position_reaches_a_type_its_package_gains() -> Case {
             "references",
             "method treeIndex::keyIndex",
         )
+}
+
+/// 501 untyped calls `n{i}.{method}()` in a package of their own, past the
+/// tail ceiling of a sync's name lane.
+fn go_untyped_calls(method: &str) -> String {
+    let mut text = String::from("package noise\n\nfunc noise() {\n");
+    for index in 0..501 {
+        text.push_str(&format!("\tn{index}.{method}()\n"));
+    }
+    text.push_str("}\n");
+    text
+}
+
+static UNTYPED_IS_AUTHENTICATED_CALLS: LazyLock<String> =
+    LazyLock::new(|| go_untyped_calls("IsAuthenticated"));
+
+static UNTYPED_FETCH_CALLS: LazyLock<String> = LazyLock::new(|| go_untyped_calls("Fetch"));
+
+const GO_GUARD: &str =
+    "package a\n\ntype Guard struct{}\n\nfunc (g *Guard) IsAuthenticated() bool { return true }\n";
+
+const GO_SECURITY_CHECK: &str = "package svc\n\nfunc NewSecurityContext() {}\n\nfunc Check() bool {\n\tcontext := NewSecurityContext()\n\treturn context.IsAuthenticated()\n}\n";
+
+/// Upstream #2489: a call through a local named like a standard-library
+/// package, whose value no type the scope reader reads, waits for a method
+/// no other type of the project declares; it settles once the other type's
+/// namesake is renamed, however many parked calls share the tail.
+pub fn go_stdlib_named_local_call_settles_once_a_namesake_is_renamed_past_the_tail_ceiling() -> Case
+{
+    Case::new(Change::RenameSymbol, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("a/guard.go", GO_GUARD)
+        .file(
+            "b/other.go",
+            "package b\n\ntype Other struct{}\n\nfunc (o *Other) IsAuthenticated() bool { return false }\n",
+        )
+        .file("svc/svc.go", GO_SECURITY_CHECK)
+        .file("noise/noise.go", UNTYPED_IS_AUTHENTICATED_CALLS.as_str())
+        .write(
+            "b/other.go",
+            "package b\n\ntype Other struct{}\n\nfunc (o *Other) isAuthenticated() bool { return false }\n",
+        )
+        .no_edge_before("function Check", "calls", "method Guard::IsAuthenticated")
+        .edge_after("function Check", "calls", "method Guard::IsAuthenticated")
+}
+
+/// Upstream #2489: the same call drops the method once another type comes
+/// to declare a namesake, however many parked calls share the tail.
+pub fn go_stdlib_named_local_call_drops_its_method_once_a_namesake_appears_past_the_tail_ceiling()
+-> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("a/guard.go", GO_GUARD)
+        .file(
+            "b/other.go",
+            "package b\n\ntype Other struct{}\n\nfunc (o *Other) isAuthenticated() bool { return false }\n",
+        )
+        .file("svc/svc.go", GO_SECURITY_CHECK)
+        .file("noise/noise.go", UNTYPED_IS_AUTHENTICATED_CALLS.as_str())
+        .write(
+            "b/other.go",
+            "package b\n\ntype Other struct{}\n\nfunc (o *Other) IsAuthenticated() bool { return false }\n",
+        )
+        .edge_before("function Check", "calls", "method Guard::IsAuthenticated")
+        .no_edge_after("function Check", "calls", "method Guard::IsAuthenticated")
+}
+
+/// Upstream #2489: a call through such a local whose value a function of
+/// its own package hands out waits for the one method of the name there; it
+/// settles once the package's other namesake is renamed, however many parked
+/// calls share the tail.
+pub fn go_stdlib_named_local_call_settles_on_its_packages_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("a/guard.go", GO_GUARD)
+        .file(
+            "svc/session.go",
+            "package svc\n\ntype session struct{}\n\nfunc (s *session) IsAuthenticated() bool { return true }\n\ntype token struct{}\n\nfunc (t *token) IsAuthenticated() bool { return false }\n",
+        )
+        .file("svc/svc.go", GO_SECURITY_CHECK)
+        .file("noise/noise.go", UNTYPED_IS_AUTHENTICATED_CALLS.as_str())
+        .write(
+            "svc/session.go",
+            "package svc\n\ntype session struct{}\n\nfunc (s *session) IsAuthenticated() bool { return true }\n\ntype token struct{}\n\nfunc (t *token) isAuthenticated() bool { return false }\n",
+        )
+        .no_edge_before("function Check", "calls", "method session::IsAuthenticated")
+        .edge_after("function Check", "calls", "method session::IsAuthenticated")
+        .no_edge_after("function Check", "calls", "method Guard::IsAuthenticated")
+}
+
+const GO_REMOTE_FETCH: &str =
+    "package remote\n\ntype Remote struct{}\n\nfunc (r *Remote) Fetch() {}\n";
+
+/// A call through a parameter declared with a type of its package reaches
+/// the method another file of the package gives the type, however many
+/// parked calls share the tail.
+pub fn go_typed_receiver_reaches_a_method_its_type_gains_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file("h/store.go", "package h\n\ntype Store struct{}\n")
+        .file(
+            "h/handler.go",
+            "package h\n\nfunc Handle(s *Store) {\n\ts.Fetch()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .no_edge_before("function Handle", "calls", "method Remote::Fetch")
+        .edge_after("function Handle", "calls", "method Store::Fetch")
+        .no_edge_after("function Handle", "calls", "method Remote::Fetch")
+}
+
+/// The same call drops the method once the type's file renames it, however
+/// many parked calls share the tail.
+pub fn go_typed_receiver_drops_a_method_its_type_loses_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file("h/store.go", "package h\n\ntype Store struct{}\n")
+        .file("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .file(
+            "h/handler.go",
+            "package h\n\nfunc Handle(s *Store) {\n\ts.Fetch()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) fetch() {}\n")
+        .edge_before("function Handle", "calls", "method Store::Fetch")
+        .no_edge_after("function Handle", "calls", "method Remote::Fetch")
+}
+
+/// A call through a receiver no declaration types, named after a type of
+/// the project, reaches the method that type gains, however many parked
+/// calls share the tail.
+pub fn go_receiver_named_after_its_type_reaches_a_method_the_type_gains_past_the_tail_ceiling()
+-> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file("h/store.go", "package h\n\ntype Store struct{}\n")
+        .file(
+            "h/use.go",
+            "package h\n\nfunc Use() {\n\tstore.Fetch()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .no_edge_before("function Use", "calls", "method Remote::Fetch")
+        .edge_after("function Use", "calls", "method Store::Fetch")
+}
+
+/// A call on what a function of the package returns reaches the method the
+/// result's type gains, however many parked calls share the tail. The
+/// function's name shares no word with the type's.
+pub fn go_call_result_receiver_reaches_a_method_its_type_gains_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file(
+            "h/store.go",
+            "package h\n\ntype Store struct{}\n\nfunc openDB() *Store { return nil }\n",
+        )
+        .file(
+            "h/use.go",
+            "package h\n\nfunc Use() {\n\topenDB().Fetch()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .no_edge_before("function Use", "calls", "method Remote::Fetch")
+        .edge_after("function Use", "calls", "method Store::Fetch")
+}
+
+/// Upstream #2667: a call through a package-level variable another file
+/// declares with a type reaches the method the type gains, however many
+/// parked calls share the tail.
+pub fn go_package_value_call_reaches_a_method_its_type_gains_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file("h/store.go", "package h\n\ntype Store struct{}\n")
+        .file("h/vars.go", "package h\n\nvar st *Store\n")
+        .file("h/use.go", "package h\n\nfunc Use() {\n\tst.Fetch()\n}\n")
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .no_edge_before("function Use", "calls", "method Remote::Fetch")
+        .edge_after("function Use", "calls", "method Store::Fetch")
+}
+
+/// A call through a receiver whose type embeds, two levels down, a type
+/// that gains the method reaches the promoted method, however many parked
+/// calls share the tail.
+pub fn go_embedding_receiver_reaches_a_method_an_embedded_type_gains_past_the_tail_ceiling() -> Case
+{
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file(
+            "h/store.go",
+            "package h\n\ntype Store struct{}\n\ntype Mid struct {\n\t*Store\n}\n\ntype Outer struct {\n\tMid\n}\n",
+        )
+        .file(
+            "h/use.go",
+            "package h\n\nfunc (o *Outer) Run() {\n\to.Fetch()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .no_edge_before("method Outer::Run", "calls", "method Remote::Fetch")
+        .edge_after("method Outer::Run", "calls", "method Store::Fetch")
+}
+
+/// Upstream #2361: a call through a field another file declares with a type
+/// reaches the method the type gains, however many parked calls share the
+/// tail.
+pub fn go_field_chain_reaches_a_method_the_fields_type_gains_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("remote/remote.go", GO_REMOTE_FETCH)
+        .file(
+            "h/store.go",
+            "package h\n\ntype Store struct{}\n\ntype Server struct {\n\tdb *Store\n}\n",
+        )
+        .file(
+            "h/use.go",
+            "package h\n\nfunc (s *Server) Run() {\n\ts.db.Fetch()\n}\n",
+        )
+        .file("noise/noise.go", UNTYPED_FETCH_CALLS.as_str())
+        .write("h/fetch.go", "package h\n\nfunc (s *Store) Fetch() {}\n")
+        .no_edge_before("method Server::Run", "calls", "method Remote::Fetch")
+        .edge_after("method Server::Run", "calls", "method Store::Fetch")
+}
+
+const GO_GLOBAL_LOGGER: &str =
+    "package global\n\ntype Logger struct{}\n\nfunc (l *Logger) Info(msg string) {}\n";
+
+const GO_STOP_LOGGING: &str = "package cmd\n\nimport \"example.com/app/global\"\n\nfunc stop() {\n\tlog := global.GetSlogger()\n\tlog.Info(\"stopped\")\n}\n";
+
+/// A call through a local named like a standard-library package drops its
+/// package's method once the function its value comes from, in another
+/// file, is declared to return a type from outside the project.
+pub fn go_stdlib_named_local_call_drops_its_method_once_its_source_returns_an_outside_type() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file(
+            "global/get.go",
+            "package global\n\nfunc GetSlogger() *Logger { return nil }\n",
+        )
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write(
+            "global/get.go",
+            "package global\n\nimport \"go.uber.org/zap\"\n\nfunc GetSlogger() *zap.SugaredLogger { return nil }\n",
+        )
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same call reaches its package's method once that function is
+/// declared to return the project's type in place of an outside one.
+pub fn go_stdlib_named_local_call_reaches_its_method_once_its_source_returns_a_project_type() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file(
+            "global/get.go",
+            "package global\n\nimport \"go.uber.org/zap\"\n\nfunc GetSlogger() *zap.SugaredLogger { return nil }\n",
+        )
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write(
+            "global/get.go",
+            "package global\n\nfunc GetSlogger() *Logger { return nil }\n",
+        )
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+const GO_STOP_LOGGING_VAR: &str = "package cmd\n\nimport \"example.com/app/global\"\n\nfunc stop() {\n\tvar log = global.GetSlogger()\n\tlog.Info(\"stopped\")\n}\n";
+
+const GO_STOP_LOGGING_VAR_GROUP: &str = "package cmd\n\nimport \"example.com/app/global\"\n\nfunc stop() {\n\tvar (\n\t\tlog = global.GetSlogger()\n\t)\n\tlog.Info(\"stopped\")\n}\n";
+
+/// A local named like a standard-library package declared by a `var` spec
+/// drops the project's one method of the name once the function its value
+/// comes from, in another file, is declared to return a type from outside
+/// the project.
+pub fn go_stdlib_named_var_call_drops_its_method_once_its_source_returns_an_outside_type() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file(
+            "global/get.go",
+            "package global\n\nfunc GetSlogger() *Logger { return nil }\n",
+        )
+        .file("cmd/web.go", GO_STOP_LOGGING_VAR)
+        .write(
+            "global/get.go",
+            "package global\n\nimport \"go.uber.org/zap\"\n\nfunc GetSlogger() *zap.SugaredLogger { return nil }\n",
+        )
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local in a `var ( … )` group, whose spec line has no `var`,
+/// reaches the method once that function is declared to return the
+/// project's type in place of an outside one.
+pub fn go_stdlib_named_var_group_call_reaches_its_method_once_its_source_returns_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file(
+            "global/get.go",
+            "package global\n\nimport \"go.uber.org/zap\"\n\nfunc GetSlogger() *zap.SugaredLogger { return nil }\n",
+        )
+        .file("cmd/web.go", GO_STOP_LOGGING_VAR_GROUP)
+        .write(
+            "global/get.go",
+            "package global\n\nfunc GetSlogger() *Logger { return nil }\n",
+        )
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same call drops its method once the function is declared to
+/// return an alias, in another file of its package, of a type from outside
+/// the project: the result names no outside package itself.
+pub fn go_stdlib_named_local_call_drops_its_method_once_its_source_returns_an_outside_alias() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file(
+            "global/alias.go",
+            "package global\n\nimport \"go.uber.org/zap\"\n\ntype ZapLogger = zap.Logger\n",
+        )
+        .file(
+            "global/get.go",
+            "package global\n\nfunc GetSlogger() *Logger { return nil }\n",
+        )
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write(
+            "global/get.go",
+            "package global\n\nfunc GetSlogger() *ZapLogger { return nil }\n",
+        )
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same call reaches its package's method once the file declaring the
+/// function, whose result was a type from outside the project, is removed.
+pub fn go_stdlib_named_local_call_reaches_its_method_once_its_outside_source_is_removed() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file(
+            "global/get.go",
+            "package global\n\nimport \"go.uber.org/zap\"\n\nfunc GetSlogger() *zap.SugaredLogger { return nil }\n",
+        )
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .remove("global/get.go")
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// A package-level variable declared through `v2.`, which first names only
+/// the standard library's `"math/rand/v2"`, then also the project's
+/// `site/v2` once its file imports it too: the package can no longer be
+/// told, so the calls another file of the package makes through the
+/// variable are no longer read as an outside type's.
+pub fn go_package_value_call_follows_a_second_import_of_its_qualifier() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file(
+            "site/v2/types.go",
+            "package v2\n\ntype Op struct{}\n\nfunc (o *Op) Run() {}\n",
+        )
+        .file(
+            "watch/vals.go",
+            "package watch\n\nimport \"math/rand/v2\"\n\nvar op *v2.Op\n\nfunc pick() int { return rand.IntN(2) }\n",
+        )
+        .file("watch/use.go", "package watch\n\nfunc use() {\n\top.Run()\n}\n")
+        .write(
+            "watch/vals.go",
+            "package watch\n\nimport (\n\t\"math/rand/v2\"\n\n\t\"example.com/app/site/v2\"\n)\n\nvar op *v2.Op\n\nfunc pick() int { return rand.IntN(2) }\n",
+        )
+}
+
+const GO_GET_SLOGGER_PROJECT: &str = "package global\n\nfunc GetSlogger() *Logger { return nil }\n";
+
+const GO_GET_SLOGGER_OUTSIDE: &str = "package global\n\nimport \"go.uber.org/zap\"\n\nfunc GetSlogger() *zap.SugaredLogger { return nil }\n";
+
+/// gofmt keeps a short function literal's body on one line: the local is
+/// bound after another `:=` of the line.
+const GO_STOP_LOGGING_ONE_LINE: &str = "package cmd\n\nimport \"example.com/app/global\"\n\nfunc stop() {\n\tcleanup := func() { log := global.GetSlogger(); log.Info(\"stopped\") }\n\tcleanup()\n}\n";
+
+/// The same, after an assignment's `=`.
+const GO_STOP_LOGGING_ASSIGNED: &str = "package cmd\n\nimport \"example.com/app/global\"\n\ntype Server struct {\n\tOnStop func()\n}\n\nfunc wire(srv *Server) {\n\tsrv.OnStop = func() { log := global.GetSlogger(); log.Info(\"stop\") }\n}\n";
+
+/// The same, by a `var` spec in a package-level variable's function
+/// literal.
+const GO_STOP_LOGGING_PACKAGE_VAR: &str = "package cmd\n\nimport \"example.com/app/global\"\n\nvar hook = func() { var log = global.GetSlogger(); log.Info(\"hook\") }\n";
+
+/// A local named like a standard-library package bound on a line that
+/// writes another `:=` before it drops its package's method once the
+/// function its value comes from is declared to return a type from outside
+/// the project.
+pub fn go_stdlib_named_local_after_another_binding_of_its_line_drops_its_method_once_its_source_returns_an_outside_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_PROJECT)
+        .file("cmd/web.go", GO_STOP_LOGGING_ONE_LINE)
+        .write("global/get.go", GO_GET_SLOGGER_OUTSIDE)
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once that function is declared to
+/// return the project's type in place of an outside one.
+pub fn go_stdlib_named_local_after_another_binding_of_its_line_reaches_its_method_once_its_source_returns_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_OUTSIDE)
+        .file("cmd/web.go", GO_STOP_LOGGING_ONE_LINE)
+        .write("global/get.go", GO_GET_SLOGGER_PROJECT)
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// A local bound in a function literal assigned to a field, on one line,
+/// drops its method once its source returns a type from outside the
+/// project.
+pub fn go_stdlib_named_local_after_an_assignment_of_its_line_drops_its_method_once_its_source_returns_an_outside_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_PROJECT)
+        .file("cmd/web.go", GO_STOP_LOGGING_ASSIGNED)
+        .write("global/get.go", GO_GET_SLOGGER_OUTSIDE)
+        .edge_before("function wire", "calls", "method Logger::Info")
+        .no_edge_after("function wire", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once its source returns the
+/// project's type.
+pub fn go_stdlib_named_local_after_an_assignment_of_its_line_reaches_its_method_once_its_source_returns_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_OUTSIDE)
+        .file("cmd/web.go", GO_STOP_LOGGING_ASSIGNED)
+        .write("global/get.go", GO_GET_SLOGGER_PROJECT)
+        .no_edge_before("function wire", "calls", "method Logger::Info")
+        .edge_after("function wire", "calls", "method Logger::Info")
+}
+
+/// A local declared by a `var` spec in a package-level variable's function
+/// literal, on the variable's line, drops the project's one method of the
+/// name once its source returns a type from outside the project.
+pub fn go_stdlib_named_var_in_a_package_variables_literal_drops_its_method_once_its_source_returns_an_outside_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_PROJECT)
+        .file("cmd/web.go", GO_STOP_LOGGING_PACKAGE_VAR)
+        .write("global/get.go", GO_GET_SLOGGER_OUTSIDE)
+        .edge_before("variable hook", "calls", "method Logger::Info")
+        .no_edge_after("variable hook", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once its source returns the
+/// project's type.
+pub fn go_stdlib_named_var_in_a_package_variables_literal_reaches_its_method_once_its_source_returns_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_OUTSIDE)
+        .file("cmd/web.go", GO_STOP_LOGGING_PACKAGE_VAR)
+        .write("global/get.go", GO_GET_SLOGGER_PROJECT)
+        .no_edge_before("variable hook", "calls", "method Logger::Info")
+        .edge_after("variable hook", "calls", "method Logger::Info")
+}
+
+/// The project's `site/v2` with `Op::Run` and a `Job` with `Start`, and
+/// packages `a` and `b`, which no caller imports, declaring `Op::Run` and
+/// `Job::Start`/`Job::Stop`.
+const GO_SITE_V2_JOB: &str = "package v2\n\ntype Op struct{}\n\nfunc (o *Op) Run() {}\n\ntype Job struct{}\n\nfunc (j *Job) Start() {}\n\nfunc NewOp() *Op { return &Op{} }\n";
+
+const GO_SITE_V2_JOB_STOP: &str = "package v2\n\ntype Op struct{}\n\nfunc (o *Op) Run() {}\n\ntype Job struct{}\n\nfunc (j *Job) Start() {}\n\nfunc (j *Job) Stop() {}\n\nfunc NewOp() *Op { return &Op{} }\n";
+
+const GO_NAMESAKE_OP: &str = "package a\n\ntype Op struct{}\n\nfunc (o *Op) Run() {}\n";
+
+const GO_NAMESAKE_JOB: &str =
+    "package b\n\ntype Job struct{}\n\nfunc (j *Job) Start() {}\n\nfunc (j *Job) Stop() {}\n";
+
+/// Calls through `v2.`, which the standard library's `"math/rand/v2"`
+/// (package `rand`) and the project's `site/v2` are both listed under.
+const GO_SHARED_V2_CALLS: &str = "package w\n\nimport (\n\t\"math/rand/v2\"\n\n\t\"example.com/app/site/v2\"\n)\n\nvar Default *v2.Op\n\nfunc run(op *v2.Op, j *v2.Job) {\n\top.Run()\n\tj.Start()\n\tj.Stop()\n\t_ = rand.IntN(2)\n}\n\nfunc shapes(context *v2.Op, x any) {\n\tDefault.Run()\n\tcontext.Run()\n\tx.(*v2.Op).Run()\n\to := x.(*v2.Op)\n\to.Run()\n\tlog := v2.NewOp()\n\tlog.Run()\n}\n";
+
+/// The same calls with `site/v2` imported alone.
+const GO_SITE_V2_CALLS: &str = "package w\n\nimport \"example.com/app/site/v2\"\n\nvar Default *v2.Op\n\nfunc run(op *v2.Op, j *v2.Job) {\n\top.Run()\n\tj.Start()\n\tj.Stop()\n}\n\nfunc shapes(context *v2.Op, x any) {\n\tDefault.Run()\n\tcontext.Run()\n\tx.(*v2.Op).Run()\n\to := x.(*v2.Op)\n\to.Run()\n\tlog := v2.NewOp()\n\tlog.Run()\n}\n";
+
+/// A receiver declared through a name an unaliased standard-library import
+/// shares with the project's `site/v2` reaches the method `site/v2`'s type
+/// gains, never the namesake another package declares.
+pub fn go_receiver_through_a_shared_import_name_reaches_a_method_its_type_gains() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("site/v2/types.go", GO_SITE_V2_JOB)
+        .file("a/a.go", GO_NAMESAKE_OP)
+        .file("b/b.go", GO_NAMESAKE_JOB)
+        .file("w/w.go", GO_SHARED_V2_CALLS)
+        .write("site/v2/types.go", GO_SITE_V2_JOB_STOP)
+        .edge_before("function run", "calls", "method Op::Run @site/v2/types.go")
+        .no_edge_before("function run", "calls", "method Job::Stop @b/b.go")
+        .no_edge_before("function run", "calls", "method Op::Run @a/a.go")
+        .edge_after(
+            "function run",
+            "calls",
+            "method Job::Stop @site/v2/types.go",
+        )
+        .no_edge_after("function run", "calls", "method Job::Stop @b/b.go")
+}
+
+/// The same receiver drops the method once `site/v2`'s type no longer
+/// declares it, and does not fall back to the namesake.
+pub fn go_receiver_through_a_shared_import_name_drops_a_method_its_type_loses() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("site/v2/types.go", GO_SITE_V2_JOB_STOP)
+        .file("a/a.go", GO_NAMESAKE_OP)
+        .file("b/b.go", GO_NAMESAKE_JOB)
+        .file("w/w.go", GO_SHARED_V2_CALLS)
+        .write("site/v2/types.go", GO_SITE_V2_JOB)
+        .edge_before(
+            "function run",
+            "calls",
+            "method Job::Stop @site/v2/types.go",
+        )
+        .no_edge_after("function run", "calls", "method Job::Stop @b/b.go")
+}
+
+/// A file importing `site/v2` alone that comes to import `"math/rand/v2"`
+/// too keeps every call on `site/v2`'s methods.
+pub fn go_calls_keep_the_project_package_once_a_standard_import_shares_its_name() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("site/v2/types.go", GO_SITE_V2_JOB)
+        .file("a/a.go", GO_NAMESAKE_OP)
+        .file("b/b.go", GO_NAMESAKE_JOB)
+        .file("w/w.go", GO_SITE_V2_CALLS)
+        .write("w/w.go", GO_SHARED_V2_CALLS)
+        .edge_before("function run", "calls", "method Op::Run @site/v2/types.go")
+        .edge_before(
+            "function shapes",
+            "calls",
+            "method Op::Run @site/v2/types.go",
+        )
+        .edge_after("function run", "calls", "method Op::Run @site/v2/types.go")
+        .edge_after(
+            "function run",
+            "calls",
+            "method Job::Start @site/v2/types.go",
+        )
+        .edge_after(
+            "function shapes",
+            "calls",
+            "method Op::Run @site/v2/types.go",
+        )
+        .edge_after(
+            "function shapes",
+            "calls",
+            "function NewOp @site/v2/types.go",
+        )
+        .no_edge_after("function run", "calls", "method Op::Run @a/a.go")
+        .no_edge_after("function run", "calls", "method Job::Stop @b/b.go")
+}
+
+/// The reverse: the standard library's import leaves, and every call stays
+/// on `site/v2`'s methods.
+pub fn go_calls_keep_the_project_package_once_a_standard_import_sharing_its_name_leaves() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("site/v2/types.go", GO_SITE_V2_JOB)
+        .file("a/a.go", GO_NAMESAKE_OP)
+        .file("b/b.go", GO_NAMESAKE_JOB)
+        .file("w/w.go", GO_SHARED_V2_CALLS)
+        .write("w/w.go", GO_SITE_V2_CALLS)
+        .edge_before("function run", "calls", "method Op::Run @site/v2/types.go")
+        .edge_before(
+            "function shapes",
+            "calls",
+            "function NewOp @site/v2/types.go",
+        )
+        .no_edge_before("function run", "calls", "method Op::Run @a/a.go")
+        .edge_after("function run", "calls", "method Op::Run @site/v2/types.go")
+        .edge_after(
+            "function shapes",
+            "calls",
+            "method Op::Run @site/v2/types.go",
+        )
+}
+
+/// `GetSlogger` returns the alias `ZapLogger`, declared in another file of
+/// its package; the alias names `zap.SugaredLogger`, a type with no method,
+/// whose name no type with `Info` has.
+const GO_GET_ZAP_LOGGER: &str = "package global\n\nfunc GetSlogger() *ZapLogger { return nil }\n";
+
+const GO_ZAP_ALIAS_PROJECT: &str =
+    "package global\n\nimport \"example.com/app/zap\"\n\ntype ZapLogger = zap.SugaredLogger\n";
+
+const GO_ZAP_ALIAS_OUTSIDE: &str =
+    "package global\n\nimport \"go.uber.org/zap\"\n\ntype ZapLogger = zap.SugaredLogger\n";
+
+const GO_ZAP_LOGGER_STRUCT: &str = "package global\n\ntype ZapLogger struct{}\n";
+
+/// The project's own package `zap`, whose `SugaredLogger` has no method.
+const GO_PROJECT_ZAP: &str = "package zap\n\ntype SugaredLogger struct{}\n";
+
+/// A local named like a standard-library package drops its package's method
+/// once the alias its source returns, in a third file, comes to name a type
+/// from outside the project: only the alias's file changes.
+pub fn go_stdlib_named_local_call_drops_its_method_once_its_sources_alias_names_an_outside_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("zap/zap.go", GO_PROJECT_ZAP)
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_ZAP_LOGGER)
+        .file("global/alias.go", GO_ZAP_ALIAS_PROJECT)
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once the alias comes to name the
+/// project's type in place of an outside one.
+pub fn go_stdlib_named_local_call_reaches_its_method_once_its_sources_alias_names_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("zap/zap.go", GO_PROJECT_ZAP)
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_ZAP_LOGGER)
+        .file("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write("global/alias.go", GO_ZAP_ALIAS_PROJECT)
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once the alias of an outside type
+/// becomes a struct of the project.
+pub fn go_stdlib_named_local_call_reaches_its_method_once_its_sources_alias_becomes_a_struct()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_ZAP_LOGGER)
+        .file("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write("global/alias.go", GO_ZAP_LOGGER_STRUCT)
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The alias, a project type's, comes to name another project package's
+/// type: the local keeps its package's method.
+pub fn go_stdlib_named_local_call_keeps_its_method_once_its_sources_alias_names_another_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("zap/zap.go", GO_PROJECT_ZAP)
+        .file("zap2/zap.go", "package zap2\n\ntype SugaredLogger struct{}\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_ZAP_LOGGER)
+        .file("global/alias.go", GO_ZAP_ALIAS_PROJECT)
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write(
+            "global/alias.go",
+            "package global\n\nimport \"example.com/app/zap2\"\n\ntype ZapLogger = zap2.SugaredLogger\n",
+        )
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local drops the method once the struct its source returns
+/// becomes an alias of an outside type.
+pub fn go_stdlib_named_local_call_drops_its_method_once_its_sources_struct_becomes_an_outside_alias()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_ZAP_LOGGER)
+        .file("global/alias.go", GO_ZAP_LOGGER_STRUCT)
+        .file("cmd/web.go", GO_STOP_LOGGING)
+        .write("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// An index root whose `max_file_size` keeps [`GO_PB_TYPES_BIG`] out.
+const GO_PB_SIZE_LIMIT: &str = "[app]\nname = \"matrix\"\n\n[indexing]\nmax_file_size = 400\n";
+
+const GO_PB_TYPES: &str = "package pb\n\ntype Request struct{ Name string }\n";
+
+/// [`GO_PB_TYPES`] past [`GO_PB_SIZE_LIMIT`]'s 400 bytes.
+const GO_PB_TYPES_BIG: &str = "package pb\n\n// Code generated by protoc-gen-go from the service's messages.\n// Code generated by protoc-gen-go from the service's messages.\n// Code generated by protoc-gen-go from the service's messages.\n// Code generated by protoc-gen-go from the service's messages.\n// Code generated by protoc-gen-go from the service's messages.\n// Code generated by protoc-gen-go from the service's messages.\n// Code generated by protoc-gen-go from the service's messages.\n// Code generated by protoc-gen-go from the service's messages.\ntype Request struct{ Name string }\n";
+
+/// `Validate`, declared on `Request` beside its generated file.
+const GO_PB_EXT: &str = "package pb\n\nfunc (r *Request) Validate() error { return nil }\n";
+
+/// Another package's `Request`, with `Validate`.
+const GO_OTHER_REQUEST: &str =
+    "package other\n\ntype Request struct{}\n\nfunc (r *Request) Validate() error { return nil }\n";
+
+/// A call and a method value through a parameter typed `pb.Request`, and a
+/// call through a composite literal's local.
+const GO_SVC_REQUESTS: &str = "package svc\n\nimport \"example.com/app/pb\"\n\nfunc h(req *pb.Request) error {\n\tf := req.Validate\n\t_ = f\n\treturn req.Validate()\n}\n\nfunc lit() error {\n\treq := &pb.Request{}\n\treturn req.Validate()\n}\n";
+
+/// A receiver typed through a project package keeps the method another file
+/// of the package declares on it once the type's own file grows past
+/// `max_file_size` and leaves the index.
+pub fn go_receiver_keeps_its_packages_method_once_its_type_file_grows_past_the_size_limit() -> Case
+{
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file(".codegraph/config.toml", GO_PB_SIZE_LIMIT)
+        .file("pb/types.pb.go", GO_PB_TYPES)
+        .file("pb/ext.go", GO_PB_EXT)
+        .file("other/req.go", GO_OTHER_REQUEST)
+        .file("svc/h.go", GO_SVC_REQUESTS)
+        .write("pb/types.pb.go", GO_PB_TYPES_BIG)
+        .edge_before("function h", "calls", "method Request::Validate @pb/ext.go")
+        .edge_after("function h", "calls", "method Request::Validate @pb/ext.go")
+        .edge_after(
+            "function h",
+            "references",
+            "method Request::Validate @pb/ext.go",
+        )
+        .edge_after(
+            "function lit",
+            "calls",
+            "method Request::Validate @pb/ext.go",
+        )
+        .no_edge_after(
+            "function h",
+            "calls",
+            "method Request::Validate @other/req.go",
+        )
+}
+
+/// The same receiver keeps the method once the type's file shrinks back
+/// under the limit.
+pub fn go_receiver_keeps_its_packages_method_once_its_type_file_shrinks_under_the_size_limit()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file(".codegraph/config.toml", GO_PB_SIZE_LIMIT)
+        .file("pb/types.pb.go", GO_PB_TYPES_BIG)
+        .file("pb/ext.go", GO_PB_EXT)
+        .file("other/req.go", GO_OTHER_REQUEST)
+        .file("svc/h.go", GO_SVC_REQUESTS)
+        .write("pb/types.pb.go", GO_PB_TYPES)
+        .edge_before("function h", "calls", "method Request::Validate @pb/ext.go")
+        .edge_before(
+            "function h",
+            "references",
+            "method Request::Validate @pb/ext.go",
+        )
+        .edge_before(
+            "function lit",
+            "calls",
+            "method Request::Validate @pb/ext.go",
+        )
+        .edge_after("function h", "calls", "method Request::Validate @pb/ext.go")
+        .edge_after(
+            "function lit",
+            "calls",
+            "method Request::Validate @pb/ext.go",
+        )
+}
+
+/// A receiver whose type's file the index does not hold reaches the method
+/// once a file of its package declares it on the type.
+pub fn go_receiver_of_an_unindexed_type_reaches_a_method_its_package_gains() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file(".codegraph/config.toml", GO_PB_SIZE_LIMIT)
+        .file("pb/types.pb.go", GO_PB_TYPES_BIG)
+        .file("other/req.go", GO_OTHER_REQUEST)
+        .file("svc/h.go", GO_SVC_REQUESTS)
+        .write("pb/ext.go", GO_PB_EXT)
+        .no_edge_before("function h", "calls", "method Request::Validate")
+        .no_edge_before("function lit", "calls", "method Request::Validate")
+        .edge_after("function h", "calls", "method Request::Validate @pb/ext.go")
+        .edge_after(
+            "function h",
+            "references",
+            "method Request::Validate @pb/ext.go",
+        )
+        .edge_after(
+            "function lit",
+            "calls",
+            "method Request::Validate @pb/ext.go",
+        )
+}
+
+/// The same receiver drops the method once the file declaring it goes,
+/// and reaches no other package's of the name.
+pub fn go_receiver_of_an_unindexed_type_drops_a_method_its_package_loses() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file(".codegraph/config.toml", GO_PB_SIZE_LIMIT)
+        .file("pb/types.pb.go", GO_PB_TYPES_BIG)
+        .file("pb/ext.go", GO_PB_EXT)
+        .file("other/req.go", GO_OTHER_REQUEST)
+        .file("svc/h.go", GO_SVC_REQUESTS)
+        .remove("pb/ext.go")
+        .edge_before("function h", "calls", "method Request::Validate @pb/ext.go")
+        .edge_before(
+            "function lit",
+            "calls",
+            "method Request::Validate @pb/ext.go",
+        )
+        .no_edge_after("function h", "calls", "method Request::Validate")
+        .no_edge_after("function h", "references", "method Request::Validate")
+        .no_edge_after("function lit", "calls", "method Request::Validate")
+}
+
+/// `GetSlogger` returns `ZapLogger`, which its file reads bare through a
+/// dot import of the package declaring it.
+const GO_GET_DOT_ZAP_LOGGER: &str = "package cmd2\n\nimport . \"example.com/app/global\"\n\nfunc GetSlogger() *ZapLogger { return nil }\n";
+
+/// [`GO_GET_DOT_ZAP_LOGGER`] dot-importing `global2` in place of `global`.
+const GO_GET_DOT2_ZAP_LOGGER: &str = "package cmd2\n\nimport . \"example.com/app/global2\"\n\nfunc GetSlogger() *ZapLogger { return nil }\n";
+
+/// `global2`'s `ZapLogger`, a struct of the project.
+const GO_GLOBAL2_ZAP_LOGGER: &str = "package global2\n\ntype ZapLogger struct{}\n";
+
+const GO_CMD2_LOGGER: &str =
+    "package cmd2\n\ntype Logger struct{}\n\nfunc (l *Logger) Info(msg string) {}\n";
+
+const GO_STOP_LOGGING_CMD2: &str = "package cmd\n\nimport \"example.com/app/cmd2\"\n\nfunc stop() {\n\tlog := cmd2.GetSlogger()\n\tlog.Info(\"stopped\")\n}\n";
+
+/// A local named like a standard-library package drops its source's
+/// package's method once the alias the source returns, declared in a
+/// package the source's file dot-imports, comes to name a type from
+/// outside the project: only the alias's file changes.
+pub fn go_stdlib_named_local_call_drops_its_method_once_its_sources_dot_imported_alias_names_an_outside_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("zap/zap.go", GO_PROJECT_ZAP)
+        .file("global/alias.go", GO_ZAP_ALIAS_PROJECT)
+        .file("cmd2/get.go", GO_GET_DOT_ZAP_LOGGER)
+        .file("cmd2/logger.go", GO_CMD2_LOGGER)
+        .file("cmd/web.go", GO_STOP_LOGGING_CMD2)
+        .write("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once the dot-imported alias comes to
+/// name the project's type in place of an outside one.
+pub fn go_stdlib_named_local_call_reaches_its_method_once_its_sources_dot_imported_alias_names_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("zap/zap.go", GO_PROJECT_ZAP)
+        .file("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .file("cmd2/get.go", GO_GET_DOT_ZAP_LOGGER)
+        .file("cmd2/logger.go", GO_CMD2_LOGGER)
+        .file("cmd/web.go", GO_STOP_LOGGING_CMD2)
+        .write("global/alias.go", GO_ZAP_ALIAS_PROJECT)
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once the dot-imported alias of an
+/// outside type becomes a struct of the project.
+pub fn go_stdlib_named_local_call_reaches_its_method_once_its_sources_dot_imported_alias_becomes_a_struct()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .file("cmd2/get.go", GO_GET_DOT_ZAP_LOGGER)
+        .file("cmd2/logger.go", GO_CMD2_LOGGER)
+        .file("cmd/web.go", GO_STOP_LOGGING_CMD2)
+        .write("global/alias.go", GO_ZAP_LOGGER_STRUCT)
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local drops the method once the dot-imported struct its source
+/// returns becomes an alias of an outside type.
+pub fn go_stdlib_named_local_call_drops_its_method_once_its_sources_dot_imported_struct_becomes_an_outside_alias()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/alias.go", GO_ZAP_LOGGER_STRUCT)
+        .file("cmd2/get.go", GO_GET_DOT_ZAP_LOGGER)
+        .file("cmd2/logger.go", GO_CMD2_LOGGER)
+        .file("cmd/web.go", GO_STOP_LOGGING_CMD2)
+        .write("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once its source's file dot-imports a
+/// package whose `ZapLogger` is a struct in place of one whose `ZapLogger`
+/// is an alias of an outside type: only the source's file changes, its
+/// result written the same.
+pub fn go_stdlib_named_local_call_reaches_its_method_once_its_sources_dot_import_moves_to_a_struct()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .file("global2/logger.go", GO_GLOBAL2_ZAP_LOGGER)
+        .file("cmd2/get.go", GO_GET_DOT_ZAP_LOGGER)
+        .file("cmd2/logger.go", GO_CMD2_LOGGER)
+        .file("cmd/web.go", GO_STOP_LOGGING_CMD2)
+        .write("cmd2/get.go", GO_GET_DOT2_ZAP_LOGGER)
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local drops the method once its source's file dot-imports the
+/// package of the outside alias in place of the struct's.
+pub fn go_stdlib_named_local_call_drops_its_method_once_its_sources_dot_import_moves_to_an_outside_alias()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/alias.go", GO_ZAP_ALIAS_OUTSIDE)
+        .file("global2/logger.go", GO_GLOBAL2_ZAP_LOGGER)
+        .file("cmd2/get.go", GO_GET_DOT2_ZAP_LOGGER)
+        .file("cmd2/logger.go", GO_CMD2_LOGGER)
+        .file("cmd/web.go", GO_STOP_LOGGING_CMD2)
+        .write("cmd2/get.go", GO_GET_DOT_ZAP_LOGGER)
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+const GO_GET_SLOGGER_NON_ASCII_PROJECT: &str =
+    "package global\n\nfunc GetSloggerÜ() *Logger { return nil }\n";
+
+const GO_GET_SLOGGER_NON_ASCII_OUTSIDE: &str = "package global\n\nimport \"go.uber.org/zap\"\n\nfunc GetSloggerÜ() *zap.SugaredLogger { return nil }\n";
+
+/// A local bound on a line of several statements from a function whose
+/// name holds a letter outside ASCII after its first.
+const GO_STOP_LOGGING_NON_ASCII: &str = "package cmd\n\nimport \"example.com/app/global\"\n\nfunc stop() {\n\ta, b := 1, 2; _ = a + b; log := global.GetSloggerÜ(); log.Info(\"stopped\")\n}\n";
+
+/// A local named like a standard-library package, bound from a function
+/// whose name holds a letter outside ASCII, drops its package's method once
+/// that function is declared to return a type from outside the project.
+pub fn go_stdlib_named_local_from_a_non_ascii_function_drops_its_method_once_its_source_returns_an_outside_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_NON_ASCII_PROJECT)
+        .file("cmd/web.go", GO_STOP_LOGGING_NON_ASCII)
+        .write("global/get.go", GO_GET_SLOGGER_NON_ASCII_OUTSIDE)
+        .edge_before("function stop", "calls", "method Logger::Info")
+        .no_edge_after("function stop", "calls", "method Logger::Info")
+}
+
+/// The same local reaches the method once the function is declared to
+/// return the project's type in place of an outside one.
+pub fn go_stdlib_named_local_from_a_non_ascii_function_reaches_its_method_once_its_source_returns_a_project_type()
+-> Case {
+    Case::new(Change::BodyEdit, &[Language::Go])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("global/logger.go", GO_GLOBAL_LOGGER)
+        .file("global/get.go", GO_GET_SLOGGER_NON_ASCII_OUTSIDE)
+        .file("cmd/web.go", GO_STOP_LOGGING_NON_ASCII)
+        .write("global/get.go", GO_GET_SLOGGER_NON_ASCII_PROJECT)
+        .no_edge_before("function stop", "calls", "method Logger::Info")
+        .edge_after("function stop", "calls", "method Logger::Info")
 }
 
 /// Upstream #2150 (W4-SW-04): a message to `self` reaches the sender's
@@ -5625,7 +13057,7 @@ pub fn pascal_call_in_another_case_reaches_a_function_that_appears() -> Case {
             "Prices.pas",
             "unit Prices;\ninterface\nimplementation\nfunction FormatPrice(Amount: Integer): Integer;\nbegin\n  Result := Amount;\nend;\nend.\n",
         )
-        .edge_after("file:View.pas", "calls", "function FormatPrice")
+        .edge_after("function Render", "calls", "function FormatPrice")
 }
 
 /// The same call leaves `FormatPrice` once a method named `formatPrice`
@@ -6551,8 +13983,8 @@ pub fn pascal_class_function_call_follows_a_base_change_in_another_file() -> Cas
             "User.pas",
             "unit User;\ninterface\nuses Base, Other;\ntype\n  TUser = class(TOther)\n  end;\nimplementation\nend.\n",
         )
-        .edge_before("file:Service.pas", "calls", "method TBase::Make")
-        .edge_after("file:Service.pas", "calls", "method TOther::Make")
+        .edge_before("function Run", "calls", "method TBase::Make")
+        .edge_after("function Run", "calls", "method TOther::Make")
 }
 
 /// Not through the walk: a TS call of a static method through an imported
@@ -6581,6 +14013,2720 @@ pub fn typescript_static_call_through_an_imported_subclass_reads_no_head() -> Ca
             "import { Base } from './base';\nimport { Other } from './other';\n\nexport class User extends Other {}\n",
         )
         .edge_throughout("function make", "instantiates", "class User")
+}
+
+// ----- a call on the caller's own class and what it inherits (upstream `25776014`) -----
+//
+// A bare Java or Scala call and a `self.`/`this.`/`super.` call reach the
+// caller's own class's member, then what it inherits through its resolved
+// `extends` and `implements` edges, before the ranking: a supertype edge
+// changed in another file moves the call in an unchanged one.
+
+const ENCLOSING_PY_FIRST: &str =
+    "class First:\n    def describe(self):\n        return \"first\"\n";
+const ENCLOSING_PY_SECOND: &str =
+    "class Second:\n    def describe(self):\n        return \"second\"\n";
+const ENCLOSING_PY_USER: &str = "from pkg.mid import Mid\n\n\nclass User(Mid):\n    def show(self):\n        return self.describe()\n\n\nclass Sib:\n    def describe(self):\n        return \"sib\"\n";
+
+/// A Python middle class's base changed in its own file moves `self.`
+/// calls of a class below it, in an unchanged file, to the new base's
+/// method, past a nearer sibling's.
+pub fn python_base_class_changes_enclosing_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_FIRST)
+        .file("pkg/second.py", ENCLOSING_PY_SECOND)
+        .file(
+            "pkg/mid.py",
+            "from pkg.first import First\nfrom pkg.second import Second\n\n\nclass Mid(First):\n    pass\n",
+        )
+        .file("pkg/user.py", ENCLOSING_PY_USER)
+        .write(
+            "pkg/mid.py",
+            "from pkg.first import First\nfrom pkg.second import Second\n\n\nclass Mid(Second):\n    pass\n",
+        )
+        .edge_before("method User::show", "calls", "method First::describe")
+        .edge_after("method User::show", "calls", "method Second::describe")
+}
+
+/// The other direction: a middle class that gains a base gives the call
+/// below it the base's method, where the ranking had guessed the nearer
+/// sibling's.
+pub fn python_base_class_gained_moves_enclosing_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_FIRST)
+        .file(
+            "pkg/mid.py",
+            "from pkg.first import First\n\n\nclass Mid:\n    pass\n",
+        )
+        .file("pkg/user.py", ENCLOSING_PY_USER)
+        .write(
+            "pkg/mid.py",
+            "from pkg.first import First\n\n\nclass Mid(First):\n    pass\n",
+        )
+        .edge_before("method User::show", "calls", "method Sib::describe")
+        .edge_after("method User::show", "calls", "method First::describe")
+}
+
+/// A head that reads the same, `class Mid(First)`, whose import now binds
+/// `First` to another module's class moves the call below it to that
+/// class's method.
+pub fn python_base_import_change_moves_enclosing_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/a.py", ENCLOSING_PY_FIRST)
+        .file("pkg/b.py", ENCLOSING_PY_FIRST)
+        .file(
+            "pkg/mid.py",
+            "from pkg.a import First\n\n\nclass Mid(First):\n    pass\n",
+        )
+        .file("pkg/user.py", ENCLOSING_PY_USER)
+        .write(
+            "pkg/mid.py",
+            "from pkg.b import First\n\n\nclass Mid(First):\n    pass\n",
+        )
+        .edge_before(
+            "method User::show",
+            "calls",
+            "method First::describe @pkg/a.py",
+        )
+        .edge_after(
+            "method User::show",
+            "calls",
+            "method First::describe @pkg/b.py",
+        )
+}
+
+const ENCLOSING_JAVA_A: &str = "package p;\n\ninterface AOrBuilder { String describe(); }\n";
+const ENCLOSING_JAVA_B: &str = "package p;\n\ninterface BOrBuilder { String describe(); }\n";
+/// Same-named nested `Builder`s, each implementing its own interface: the
+/// Java scope keeps every one's `describe` for a bare call in any of them.
+const ENCLOSING_JAVA_MSG: &str = "package p;\n\nclass A {\n  static class Builder implements AOrBuilder {\n    public String describe() { return \"a\"; }\n  }\n}\nclass B {\n  static class Builder implements BOrBuilder {\n    public String describe() { return \"b\"; }\n  }\n}\nclass C {\n  static abstract class Builder implements COrBuilder {\n    String show() { return describe(); }\n  }\n}\n";
+
+/// A Java bare call in a nested `Builder` reaches what its own head's
+/// interface extends: that interface's `extends` changed in its own file
+/// moves the call in an unchanged file, past the other `Builder`s'.
+pub fn java_extends_changes_enclosing_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/p/AOrBuilder.java", ENCLOSING_JAVA_A)
+        .file("src/p/BOrBuilder.java", ENCLOSING_JAVA_B)
+        .file(
+            "src/p/COrBuilder.java",
+            "package p;\n\ninterface COrBuilder extends AOrBuilder {}\n",
+        )
+        .file("src/p/Msg.java", ENCLOSING_JAVA_MSG)
+        .write(
+            "src/p/COrBuilder.java",
+            "package p;\n\ninterface COrBuilder extends BOrBuilder {}\n",
+        )
+        .edge_before(
+            "method p::C::Builder::show",
+            "calls",
+            "method p::AOrBuilder::describe",
+        )
+        .edge_after(
+            "method p::C::Builder::show",
+            "calls",
+            "method p::BOrBuilder::describe",
+        )
+}
+
+/// The other direction: the interface gains its `extends`, and the call the
+/// ranking had guessed reaches the interface's method.
+pub fn java_extends_gained_moves_enclosing_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Java])
+        .file("src/p/AOrBuilder.java", ENCLOSING_JAVA_A)
+        .file("src/p/BOrBuilder.java", ENCLOSING_JAVA_B)
+        .file(
+            "src/p/COrBuilder.java",
+            "package p;\n\ninterface COrBuilder {}\n",
+        )
+        .file("src/p/Msg.java", ENCLOSING_JAVA_MSG)
+        .write(
+            "src/p/COrBuilder.java",
+            "package p;\n\ninterface COrBuilder extends AOrBuilder {}\n",
+        )
+        .no_edge_before(
+            "method p::C::Builder::show",
+            "calls",
+            "method p::AOrBuilder::describe",
+        )
+        .edge_after(
+            "method p::C::Builder::show",
+            "calls",
+            "method p::AOrBuilder::describe",
+        )
+}
+
+/// `pkg/user.py` with 510 generated classes declaring `render` after the
+/// caller's: the ranking declines the name past its 500-candidate ceiling.
+static ENCLOSING_PY_CROWDED_USER: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from(
+        "from pkg.mid import Mid\n\n\nclass User(Mid):\n    def show(self):\n        return self.render()\n\n\n",
+    );
+    for i in 0..510 {
+        text.push_str(&format!(
+            "class Gen{i}:\n    def render(self):\n        return {i}\n\n\n"
+        ));
+    }
+    text
+});
+
+const ENCLOSING_PY_RENDER_BASE: &str =
+    "class First:\n    def render(self):\n        return \"first\"\n";
+
+/// Past the ceiling the call stays unresolved until a middle class gains a
+/// base declaring the member: the unresolved call, in an unchanged file
+/// with more than 500 namesakes, is retried and reaches it.
+pub fn python_enclosing_call_past_the_ceiling_follows_a_gained_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_RENDER_BASE)
+        .file(
+            "pkg/mid.py",
+            "from pkg.first import First\n\n\nclass Mid:\n    pass\n",
+        )
+        .file("pkg/user.py", ENCLOSING_PY_CROWDED_USER.as_str())
+        .write(
+            "pkg/mid.py",
+            "from pkg.first import First\n\n\nclass Mid(First):\n    pass\n",
+        )
+        .no_edge_before("method User::show", "calls", "method First::render")
+        .edge_after("method User::show", "calls", "method First::render")
+}
+
+/// The other direction: the base removed, the call past the ceiling is
+/// unresolved again.
+pub fn python_enclosing_call_past_the_ceiling_loses_a_removed_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_RENDER_BASE)
+        .file(
+            "pkg/mid.py",
+            "from pkg.first import First\n\n\nclass Mid(First):\n    pass\n",
+        )
+        .file("pkg/user.py", ENCLOSING_PY_CROWDED_USER.as_str())
+        .write(
+            "pkg/mid.py",
+            "from pkg.first import First\n\n\nclass Mid:\n    pass\n",
+        )
+        .edge_before("method User::show", "calls", "method First::render")
+        .no_edge_after("method User::show", "calls", "method First::render")
+}
+
+/// `calls` classes `U{file}User{i}` below `Mid` whose `show` calls
+/// `self.render()`, then 510 classes `G{file}Gen{i}` declaring `render`:
+/// each call is past the ranking's 500-candidate ceiling.
+fn crowded_enclosing_callers(file: usize, calls: usize) -> String {
+    let mut text = String::from("from pkg.mid import Mid\n\n\n");
+    for i in 0..calls {
+        text.push_str(&format!(
+            "class U{file}User{i}(Mid):\n    def show(self):\n        return self.render()\n\n\n"
+        ));
+    }
+    for i in 0..510 {
+        text.push_str(&format!(
+            "class G{file}Gen{i}:\n    def render(self):\n        return {i}\n\n\n"
+        ));
+    }
+    text
+}
+
+/// 600 calls in one file: more than the 500 a shared tail lookup returns.
+static ENCLOSING_PY_600_CALLERS: LazyLock<String> =
+    LazyLock::new(|| crowded_enclosing_callers(0, 600));
+/// 1,100 calls in one file: more than a file is retried at site by site.
+static ENCLOSING_PY_1100_CALLERS: LazyLock<String> =
+    LazyLock::new(|| crowded_enclosing_callers(0, 1100));
+/// 300 calls in each of two files: 600 under one name between them.
+static ENCLOSING_PY_300_CALLERS: LazyLock<[String; 2]> = LazyLock::new(|| {
+    [
+        crowded_enclosing_callers(0, 300),
+        crowded_enclosing_callers(1, 300),
+    ]
+});
+
+const ENCLOSING_PY_MID_PLAIN: &str = "from pkg.first import First\n\n\nclass Mid:\n    pass\n";
+const ENCLOSING_PY_MID_ON_FIRST: &str =
+    "from pkg.first import First\n\n\nclass Mid(First):\n    pass\n";
+
+/// `Mid` gains `First` as its base (`gained`) or loses it, with the
+/// crowded `callers` files unchanged: every one of their calls reaches
+/// `First::render`, or none does, as a fresh index has it. `ends` names the
+/// first and last caller.
+fn many_parked_enclosing_calls(
+    callers: &[(&'static str, &'static str)],
+    gained: bool,
+    ends: [&'static str; 2],
+) -> Case {
+    let (before, after) = if gained {
+        (ENCLOSING_PY_MID_PLAIN, ENCLOSING_PY_MID_ON_FIRST)
+    } else {
+        (ENCLOSING_PY_MID_ON_FIRST, ENCLOSING_PY_MID_PLAIN)
+    };
+    let mut case = Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_RENDER_BASE)
+        .file("pkg/mid.py", before);
+    for &(path, text) in callers {
+        case = case.file(path, text);
+    }
+    case = case.write("pkg/mid.py", after);
+    for caller in ends {
+        case = if gained {
+            case.no_edge_before(caller, "calls", "method First::render")
+                .edge_after(caller, "calls", "method First::render")
+        } else {
+            case.edge_before(caller, "calls", "method First::render")
+                .no_edge_after(caller, "calls", "method First::render")
+        };
+    }
+    case
+}
+
+/// 600 calls of one name parked past the ceiling in one unchanged file all
+/// reach the base a middle class gains: more than a tail lookup's 500.
+pub fn python_enclosing_calls_past_the_tail_ceiling_follow_a_gained_base() -> Case {
+    many_parked_enclosing_calls(
+        &[("pkg/user.py", ENCLOSING_PY_600_CALLERS.as_str())],
+        true,
+        ["method U0User0::show", "method U0User599::show"],
+    )
+}
+
+/// The other direction: the base removed, all 600 calls lose its method.
+pub fn python_enclosing_calls_past_the_tail_ceiling_lose_a_removed_base() -> Case {
+    many_parked_enclosing_calls(
+        &[("pkg/user.py", ENCLOSING_PY_600_CALLERS.as_str())],
+        false,
+        ["method U0User0::show", "method U0User599::show"],
+    )
+}
+
+/// 1,100 such calls in one file, past the number of sites a file is
+/// retried at before it is re-resolved whole.
+pub fn python_enclosing_calls_past_the_site_limit_follow_a_gained_base() -> Case {
+    many_parked_enclosing_calls(
+        &[("pkg/user.py", ENCLOSING_PY_1100_CALLERS.as_str())],
+        true,
+        ["method U0User0::show", "method U0User1099::show"],
+    )
+}
+
+/// The other direction for 1,100 calls in one file.
+pub fn python_enclosing_calls_past_the_site_limit_lose_a_removed_base() -> Case {
+    many_parked_enclosing_calls(
+        &[("pkg/user.py", ENCLOSING_PY_1100_CALLERS.as_str())],
+        false,
+        ["method U0User0::show", "method U0User1099::show"],
+    )
+}
+
+/// 300 such calls in each of two unchanged files: 600 under one name
+/// between them, though neither file holds 500.
+pub fn python_enclosing_calls_in_two_files_follow_a_gained_base() -> Case {
+    many_parked_enclosing_calls(
+        &[
+            ("pkg/user0.py", ENCLOSING_PY_300_CALLERS[0].as_str()),
+            ("pkg/user1.py", ENCLOSING_PY_300_CALLERS[1].as_str()),
+        ],
+        true,
+        ["method U0User0::show", "method U1User299::show"],
+    )
+}
+
+/// The other direction for the two files.
+pub fn python_enclosing_calls_in_two_files_lose_a_removed_base() -> Case {
+    many_parked_enclosing_calls(
+        &[
+            ("pkg/user0.py", ENCLOSING_PY_300_CALLERS[0].as_str()),
+            ("pkg/user1.py", ENCLOSING_PY_300_CALLERS[1].as_str()),
+        ],
+        false,
+        ["method U0User0::show", "method U1User299::show"],
+    )
+}
+
+/// Forty comment lines, each starting with `prefix`: they put a caller's
+/// own member far above the call, so the ranking prefers a nearer sibling.
+fn enclosing_filler(prefix: &str) -> String {
+    (0..40).map(|i| format!("{prefix} filler {i}\n")).collect()
+}
+
+/// A nested Scala class's bare `render()`, its outer class declaring the
+/// member far above and a sibling right below; the nested class extends
+/// `Missing`, which declares no `render` and extends nothing.
+static ENCLOSING_SCALA_OUTER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "class Outer {{\n  def render(): String = \"outer\"\n{}  class Kid extends Missing {{\n    def show(): String = render()\n  }}\n}}\nclass Sib {{\n  def render(): String = \"sib\"\n}}\n",
+        enclosing_filler("  //")
+    )
+});
+const ENCLOSING_SCALA_MISSING: &str = "class Missing {\n  def other(): String = \"m\"\n}\n";
+
+/// A supertype a nested class names comes into the index in another file:
+/// though it declares nothing the call names, the bare call now walks past
+/// it to the outer class's member, as a fresh index has it.
+pub fn scala_supertype_added_moves_a_nested_bare_call_to_the_outer_class() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Scala])
+        .file("Outer.scala", ENCLOSING_SCALA_OUTER.as_str())
+        .write("Missing.scala", ENCLOSING_SCALA_MISSING)
+        .edge_before("method Outer::Kid::show", "calls", "method Sib::render")
+        .edge_after("method Outer::Kid::show", "calls", "method Outer::render")
+}
+
+/// The other direction: the supertype leaves the index, and the bare call
+/// stops at the nested class again, keeping the ranking's answer.
+pub fn scala_supertype_removed_leaves_a_nested_bare_call_to_the_ranking() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Scala])
+        .file("Outer.scala", ENCLOSING_SCALA_OUTER.as_str())
+        .file("Missing.scala", ENCLOSING_SCALA_MISSING)
+        .remove("Missing.scala")
+        .edge_before("method Outer::Kid::show", "calls", "method Outer::render")
+        .edge_after("method Outer::Kid::show", "calls", "method Sib::render")
+}
+
+/// The Java shape of the two above, a nested class and an anonymous one:
+/// a second `Outer`, nested in `Sib` and nearer the calls, keeps a
+/// candidate the Java scope admits, so the walk decides the calls.
+static ENCLOSING_JAVA_OUTER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "package p;\n\nclass Outer {{\n  String render() {{ return \"outer\"; }}\n{}  class Kid extends Missing {{\n    String show() {{ return render(); }}\n  }}\n  Object make() {{\n    return new Listener() {{\n      public String show() {{ return render(); }}\n    }};\n  }}\n}}\nclass Sib {{\n  static class Outer {{\n    String render() {{ return \"sib\"; }}\n  }}\n}}\n",
+        enclosing_filler("  //")
+    )
+});
+const ENCLOSING_JAVA_MISSING: &str =
+    "package p;\n\nclass Missing {\n  String other() { return \"m\"; }\n}\n";
+const ENCLOSING_JAVA_LISTENER: &str = "package p;\n\ninterface Listener {\n  String show();\n}\n";
+
+/// A nested class's supertype and an anonymous class's interface come into
+/// the index: both bare calls walk past them to the outer class's member.
+pub fn java_supertypes_added_move_nested_bare_calls_to_the_outer_class() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Java])
+        .file("src/p/Outer.java", ENCLOSING_JAVA_OUTER.as_str())
+        .write("src/p/Missing.java", ENCLOSING_JAVA_MISSING)
+        .write("src/p/Listener.java", ENCLOSING_JAVA_LISTENER)
+        .edge_before(
+            "method p::Outer::Kid::show",
+            "calls",
+            "method p::Sib::Outer::render",
+        )
+        .edge_after(
+            "method p::Outer::Kid::show",
+            "calls",
+            "method p::Outer::render",
+        )
+        .edge_after(
+            "method p::Outer::make::<Listener$anon@49>::show",
+            "calls",
+            "method p::Outer::render",
+        )
+}
+
+/// The other direction for Java: both supertypes leave the index.
+pub fn java_supertypes_removed_leave_nested_bare_calls_to_the_ranking() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Java])
+        .file("src/p/Outer.java", ENCLOSING_JAVA_OUTER.as_str())
+        .file("src/p/Missing.java", ENCLOSING_JAVA_MISSING)
+        .file("src/p/Listener.java", ENCLOSING_JAVA_LISTENER)
+        .remove("src/p/Missing.java")
+        .remove("src/p/Listener.java")
+        .edge_before(
+            "method p::Outer::Kid::show",
+            "calls",
+            "method p::Outer::render",
+        )
+        .edge_after(
+            "method p::Outer::Kid::show",
+            "calls",
+            "method p::Sib::Outer::render",
+        )
+}
+
+const ENCLOSING_PY_Q: &str = "class Q:\n    def other(self):\n        return \"q\"\n";
+const ENCLOSING_PY_P: &str =
+    "from pkg.q import Q\n\n\nclass P(Q):\n    def m(self):\n        return \"p\"\n";
+/// `class Z(Q, P)` with `class P(Q)`: no consistent method resolution order
+/// once `Q` is in the index, so `self.m()` keeps the ranking's answer, the
+/// nearer sibling's; without `Q` it is `P`'s.
+static ENCLOSING_PY_Z: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "from pkg.p import P\nfrom pkg.q import Q\n\n\nclass Z(Q, P):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+});
+
+/// A base that declares nothing the call names comes into the index and
+/// leaves its subclass's bases with no consistent order: the `self.` call
+/// in an unchanged file goes back to the ranking, as a fresh index has it.
+pub fn python_base_added_breaks_the_mro_of_a_self_call() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Python])
+        .file("pkg/p.py", ENCLOSING_PY_P)
+        .file("pkg/z.py", ENCLOSING_PY_Z.as_str())
+        .write("pkg/q.py", ENCLOSING_PY_Q)
+        .edge_before("method Z::run", "calls", "method P::m")
+        .edge_after("method Z::run", "calls", "method Sib::m")
+}
+
+/// The other direction: that base leaves, the order is `Z, P` again, and
+/// the call reaches `P::m`.
+pub fn python_base_removed_restores_the_mro_of_a_self_call() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Python])
+        .file("pkg/p.py", ENCLOSING_PY_P)
+        .file("pkg/z.py", ENCLOSING_PY_Z.as_str())
+        .file("pkg/q.py", ENCLOSING_PY_Q)
+        .remove("pkg/q.py")
+        .edge_before("method Z::run", "calls", "method Sib::m")
+        .edge_after("method Z::run", "calls", "method P::m")
+}
+
+/// 1,024 global TypeScript interfaces, each declaring `render`.
+static ENCLOSING_TS_FACES: LazyLock<String> = LazyLock::new(|| {
+    (0..1024)
+        .map(|i| format!("interface Face{i} {{\n  render(): string;\n}}\n"))
+        .collect()
+});
+/// A global class extending `Base` and implementing the 1,024 interfaces,
+/// whose `this.render()` the walk answers with the first interface's
+/// declaration while its supertypes fit the walk's budget.
+static ENCLOSING_TS_WIDE: LazyLock<String> = LazyLock::new(|| {
+    let faces: Vec<String> = (0..1024).map(|i| format!("Face{i}")).collect();
+    format!(
+        "class Wide extends Base implements {} {{\n  show() {{\n    return this.render();\n  }}\n}}\n",
+        faces.join(", ")
+    )
+});
+const ENCLOSING_TS_BASE: &str = "class Base {\n  other() {\n    return \"b\";\n  }\n}\n";
+
+/// A base class that declares nothing the call names comes into the index
+/// and takes the class's supertypes past the walk's budget: the `this.`
+/// call in an unchanged file goes back to the ranking, as a fresh index has
+/// it.
+pub fn typescript_base_added_takes_a_this_call_past_the_walks_budget() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("src/faces.ts", ENCLOSING_TS_FACES.as_str())
+        .file("src/wide.ts", ENCLOSING_TS_WIDE.as_str())
+        .write("src/base.ts", ENCLOSING_TS_BASE)
+        .edge_before("method Wide::show", "calls", "method Face0::render")
+        .no_edge_after("method Wide::show", "calls", "method Face0::render")
+}
+
+/// The other direction: the base leaves, and the walk answers again.
+pub fn typescript_base_removed_brings_a_this_call_back_within_the_walks_budget() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::TypeScript])
+        .file("src/faces.ts", ENCLOSING_TS_FACES.as_str())
+        .file("src/wide.ts", ENCLOSING_TS_WIDE.as_str())
+        .file("src/base.ts", ENCLOSING_TS_BASE)
+        .remove("src/base.ts")
+        .no_edge_before("method Wide::show", "calls", "method Face0::render")
+        .edge_after("method Wide::show", "calls", "method Face0::render")
+}
+
+const ENCLOSING_TS_RENDERER: &str = "export interface Renderer {\n  render: () => string;\n}\n";
+const ENCLOSING_TS_MID_PLAIN: &str = "import { Renderer } from \"./renderer\";\n\nexport class Mid {\n  other() {\n    return \"m\";\n  }\n}\n";
+const ENCLOSING_TS_MID_IMPLEMENTS: &str = "import { Renderer } from \"./renderer\";\n\nexport class Mid implements Renderer {\n  other() {\n    return \"m\";\n  }\n}\n";
+/// `User extends Mid`, its `this.render()` far above a sibling's `render`.
+static ENCLOSING_TS_USER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "import {{ Mid }} from \"./mid\";\n\nexport class User extends Mid {{\n  show() {{\n    return this.render();\n  }}\n}}\n{}\nclass Sib {{\n  render() {{\n    return \"sib\";\n  }}\n}}\n",
+        enclosing_filler("//")
+    )
+});
+/// The same through a name the import binds `Mid` to: no head names `Mid`.
+static ENCLOSING_TS_ALIASED_USER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "import {{ Mid as Base }} from \"./mid\";\n\nexport class User extends Base {{\n  show() {{\n    return this.render();\n  }}\n}}\n{}\nclass Sib {{\n  render() {{\n    return \"sib\";\n  }}\n}}\n",
+        enclosing_filler("//")
+    )
+});
+
+/// A middle class gains an interface whose `render` is a property, not a
+/// method: the `this.` call below it takes the property, as a fresh index
+/// has it.
+pub fn typescript_property_member_gained_through_implements() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("src/renderer.ts", ENCLOSING_TS_RENDERER)
+        .file("src/mid.ts", ENCLOSING_TS_MID_PLAIN)
+        .file("src/user.ts", ENCLOSING_TS_USER.as_str())
+        .write("src/mid.ts", ENCLOSING_TS_MID_IMPLEMENTS)
+        .edge_before("method User::show", "calls", "method Sib::render")
+        .edge_after("method User::show", "calls", "property Renderer::render")
+}
+
+/// The other direction: the middle class drops the interface.
+pub fn typescript_property_member_lost_through_implements() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("src/renderer.ts", ENCLOSING_TS_RENDERER)
+        .file("src/mid.ts", ENCLOSING_TS_MID_IMPLEMENTS)
+        .file("src/user.ts", ENCLOSING_TS_USER.as_str())
+        .write("src/mid.ts", ENCLOSING_TS_MID_PLAIN)
+        .edge_before("method User::show", "calls", "property Renderer::render")
+        .edge_after("method User::show", "calls", "method Sib::render")
+}
+
+/// The property gained through a base the subclass's head names by an
+/// import alias: the edges to members named like the property re-resolve.
+pub fn typescript_property_member_gained_through_an_aliased_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("src/renderer.ts", ENCLOSING_TS_RENDERER)
+        .file("src/mid.ts", ENCLOSING_TS_MID_PLAIN)
+        .file("src/user.ts", ENCLOSING_TS_ALIASED_USER.as_str())
+        .write("src/mid.ts", ENCLOSING_TS_MID_IMPLEMENTS)
+        .edge_before("method User::show", "calls", "method Sib::render")
+        .edge_after("method User::show", "calls", "property Renderer::render")
+}
+
+/// The other direction through the alias.
+pub fn typescript_property_member_lost_through_an_aliased_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("src/renderer.ts", ENCLOSING_TS_RENDERER)
+        .file("src/mid.ts", ENCLOSING_TS_MID_IMPLEMENTS)
+        .file("src/user.ts", ENCLOSING_TS_ALIASED_USER.as_str())
+        .write("src/mid.ts", ENCLOSING_TS_MID_PLAIN)
+        .edge_before("method User::show", "calls", "property Renderer::render")
+        .edge_after("method User::show", "calls", "method Sib::render")
+}
+
+const ENCLOSING_PY_FORM_BASE: &str = "class First:\n    class Form:\n        pass\n";
+/// `User(Base)`, `Base` the name its import binds `Mid` to, builds
+/// `self.Form()`; a sibling declares a nearer `Form`.
+const ENCLOSING_PY_ALIASED_USER: &str = "from pkg.mid import Mid as Base\n\n\nclass User(Base):\n    def show(self):\n        return self.Form()\n\n\nclass Sib:\n    class Form:\n        pass\n";
+
+/// A middle class gains a base whose `Form` is a nested class: the `self.`
+/// call of a class whose head names the middle class by an import alias
+/// instantiates it, as a fresh index has it.
+pub fn python_nested_class_member_gained_through_an_aliased_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_FORM_BASE)
+        .file("pkg/mid.py", ENCLOSING_PY_MID_PLAIN)
+        .file("pkg/user.py", ENCLOSING_PY_ALIASED_USER)
+        .write("pkg/mid.py", ENCLOSING_PY_MID_ON_FIRST)
+        .edge_before("method User::show", "instantiates", "class Sib::Form")
+        .edge_after("method User::show", "instantiates", "class First::Form")
+}
+
+/// The other direction: the middle class loses that base.
+pub fn python_nested_class_member_lost_through_an_aliased_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_FORM_BASE)
+        .file("pkg/mid.py", ENCLOSING_PY_MID_ON_FIRST)
+        .file("pkg/user.py", ENCLOSING_PY_ALIASED_USER)
+        .write("pkg/mid.py", ENCLOSING_PY_MID_PLAIN)
+        .edge_before("method User::show", "instantiates", "class First::Form")
+        .edge_after("method User::show", "instantiates", "class Sib::Form")
+}
+
+/// `pkg/user.py` as above, `User`'s head naming `Mid` by the name its
+/// import binds it to: no head names `Mid`.
+static ENCLOSING_PY_CROWDED_ALIASED_USER: LazyLock<String> = LazyLock::new(|| {
+    ENCLOSING_PY_CROWDED_USER.replacen(
+        "from pkg.mid import Mid\n\n\nclass User(Mid):",
+        "from pkg.mid import Mid as Base\n\n\nclass User(Base):",
+        1,
+    )
+});
+
+/// Past the ceiling, through an aliased base: the parked call named like
+/// the gained base's member is retried and reaches it.
+pub fn python_enclosing_call_past_the_ceiling_follows_a_base_gained_through_an_alias() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_RENDER_BASE)
+        .file("pkg/mid.py", ENCLOSING_PY_MID_PLAIN)
+        .file("pkg/user.py", ENCLOSING_PY_CROWDED_ALIASED_USER.as_str())
+        .write("pkg/mid.py", ENCLOSING_PY_MID_ON_FIRST)
+        .no_edge_before("method User::show", "calls", "method First::render")
+        .edge_after("method User::show", "calls", "method First::render")
+}
+
+/// The other direction through the alias.
+pub fn python_enclosing_call_past_the_ceiling_loses_a_base_removed_through_an_alias() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/first.py", ENCLOSING_PY_RENDER_BASE)
+        .file("pkg/mid.py", ENCLOSING_PY_MID_ON_FIRST)
+        .file("pkg/user.py", ENCLOSING_PY_CROWDED_ALIASED_USER.as_str())
+        .write("pkg/mid.py", ENCLOSING_PY_MID_PLAIN)
+        .edge_before("method User::show", "calls", "method First::render")
+        .no_edge_after("method User::show", "calls", "method First::render")
+}
+
+/// 600 callers as above whose heads name `Mid` by an import alias.
+static ENCLOSING_PY_600_ALIASED_CALLERS: LazyLock<String> = LazyLock::new(|| {
+    crowded_enclosing_callers(0, 600)
+        .replacen(
+            "from pkg.mid import Mid\n",
+            "from pkg.mid import Mid as Base\n",
+            1,
+        )
+        .replace("(Mid):\n", "(Base):\n")
+});
+
+/// 600 parked calls of one name below a base named by an import alias all
+/// reach the base the middle class gains: more than a tail lookup's 500.
+pub fn python_enclosing_calls_past_the_tail_ceiling_follow_a_base_gained_through_an_alias() -> Case
+{
+    many_parked_enclosing_calls(
+        &[("pkg/user.py", ENCLOSING_PY_600_ALIASED_CALLERS.as_str())],
+        true,
+        ["method U0User0::show", "method U0User599::show"],
+    )
+}
+
+/// The other direction: the base removed, all 600 calls lose its method.
+pub fn python_enclosing_calls_past_the_tail_ceiling_lose_a_base_removed_through_an_alias() -> Case {
+    many_parked_enclosing_calls(
+        &[("pkg/user.py", ENCLOSING_PY_600_ALIASED_CALLERS.as_str())],
+        false,
+        ["method U0User0::show", "method U0User599::show"],
+    )
+}
+
+const ENCLOSING_PY_DEEP_Y: &str = "class Y:\n    def m(self):\n        return \"y\"\n";
+const ENCLOSING_PY_DEEP_D5_ON_Y: &str = "from pkg.y import Y\n\n\nclass D5(Y):\n    pass\n";
+const ENCLOSING_PY_DEEP_D5_PLAIN: &str = "from pkg.y import Y\n\n\nclass D5:\n    pass\n";
+const ENCLOSING_PY_DEEP_R: &str = "from pkg.d5 import D5\n\n\nclass R(D5):\n    pass\n";
+const ENCLOSING_PY_DEEP_Q: &str = "from pkg.r import R\n\n\nclass Q(R):\n    pass\n";
+const ENCLOSING_PY_DEEP_P: &str = "from pkg.q import Q\n\n\nclass P(Q):\n    pass\n";
+const ENCLOSING_PY_DEEP_B: &str =
+    "from pkg.p import P\n\n\nclass B(P):\n    def m(self):\n        return \"b\"\n";
+const ENCLOSING_PY_DEEP_A: &str = "from pkg.y import Y\n\n\nclass A(Y):\n    pass\n";
+/// `S(A, B)`, its `self.m()` far above a sibling's `m`.
+static ENCLOSING_PY_DEEP_S: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "from pkg.a import A\nfrom pkg.b import B\n\n\nclass S(A, B):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+});
+
+/// The files of `S(A, B)`, `A(Y)`, `B(P)`, `P(Q)`, `Q(R)`, `R(D5)`, `D5` as
+/// `d5` writes it; `B` and `Y` declare `m`. `D5` is five levels above `S`,
+/// the last level a Python walk reads.
+fn deep_python_order(d5: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/y.py", ENCLOSING_PY_DEEP_Y)
+        .file("pkg/d5.py", d5)
+        .file("pkg/r.py", ENCLOSING_PY_DEEP_R)
+        .file("pkg/q.py", ENCLOSING_PY_DEEP_Q)
+        .file("pkg/p.py", ENCLOSING_PY_DEEP_P)
+        .file("pkg/b.py", ENCLOSING_PY_DEEP_B)
+        .file("pkg/a.py", ENCLOSING_PY_DEEP_A)
+        .file("pkg/s.py", ENCLOSING_PY_DEEP_S.as_str())
+}
+
+/// The class five levels above `S` drops its base: the walk now reads all
+/// of `S`'s hierarchy, `S A Y B P Q R D5`, and `self.m()` is `Y.m`, as Python
+/// has it; with that base `D5 < Y` lay past the walk and the call kept the
+/// ranking's answer.
+pub fn python_self_call_ordered_once_a_base_past_the_walks_levels_goes() -> Case {
+    deep_python_order(ENCLOSING_PY_DEEP_D5_ON_Y)
+        .write("pkg/d5.py", ENCLOSING_PY_DEEP_D5_PLAIN)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Y::m")
+}
+
+/// The other direction: that class gains a base, and the call goes back to
+/// the ranking.
+pub fn python_self_call_back_to_the_ranking_once_a_base_past_the_walks_levels_comes() -> Case {
+    deep_python_order(ENCLOSING_PY_DEEP_D5_PLAIN)
+        .write("pkg/d5.py", ENCLOSING_PY_DEEP_D5_ON_Y)
+        .edge_before("method S::run", "calls", "method Y::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+const ENCLOSING_PY_ORDER_X: &str = "class X:\n    def other(self):\n        return \"x\"\n";
+const ENCLOSING_PY_ORDER_Y: &str = "class Y:\n    def other2(self):\n        return \"y\"\n";
+const ENCLOSING_PY_ORDER_A: &str = "from pkg.x import X\nfrom pkg.y import Y\n\n\nclass A(X, Y):\n    def m(self):\n        return \"a\"\n";
+const ENCLOSING_PY_ORDER_B_ON_Y: &str =
+    "from pkg.x import X\nfrom pkg.y import Y\n\n\nclass B(Y):\n    pass\n";
+const ENCLOSING_PY_ORDER_B_ON_YX: &str =
+    "from pkg.x import X\nfrom pkg.y import Y\n\n\nclass B(Y, X):\n    pass\n";
+
+/// `Z(A, …)` naming `B` as `import` and `base` write it, its `self.m()` far
+/// above a sibling's `m`; `A(X, Y)` declares `m`.
+fn enclosing_py_order_z(import: &str, base: &str) -> String {
+    format!(
+        "from pkg.a import A\n{import}\n\n\nclass Z(A, {base}):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+}
+static ENCLOSING_PY_ORDER_Z_ALIASED: LazyLock<String> =
+    LazyLock::new(|| enclosing_py_order_z("from pkg.b import B as BB", "BB"));
+static ENCLOSING_PY_ORDER_Z_PLAIN: LazyLock<String> =
+    LazyLock::new(|| enclosing_py_order_z("from pkg.b import B", "B"));
+
+/// `Z(A, B)`'s files, `Z` as `z` writes it, `B` as `b` does.
+fn enclosing_py_order(z: &'static str, b: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/x.py", ENCLOSING_PY_ORDER_X)
+        .file("pkg/y.py", ENCLOSING_PY_ORDER_Y)
+        .file("pkg/a.py", ENCLOSING_PY_ORDER_A)
+        .file("pkg/b.py", b)
+        .file("pkg/z.py", z)
+}
+
+/// `B(Y)` becomes `B(Y, X)`: `Z(A, B)` with `A(X, Y)` has no consistent
+/// order then, though nothing `B` reaches declares `m`, and `Z`'s
+/// `self.m()` goes back to the ranking. `Z` names `B` through an import
+/// alias, which no row links to `B`.
+pub fn python_self_call_below_an_aliased_base_whose_head_breaks_the_order() -> Case {
+    enclosing_py_order(
+        ENCLOSING_PY_ORDER_Z_ALIASED.as_str(),
+        ENCLOSING_PY_ORDER_B_ON_Y,
+    )
+    .write("pkg/b.py", ENCLOSING_PY_ORDER_B_ON_YX)
+    .edge_before("method Z::run", "calls", "method A::m")
+    .edge_after("method Z::run", "calls", "method Sib::m")
+}
+
+/// The other direction: the order comes back, and the call reaches `A.m`.
+pub fn python_self_call_below_an_aliased_base_whose_head_restores_the_order() -> Case {
+    enclosing_py_order(
+        ENCLOSING_PY_ORDER_Z_ALIASED.as_str(),
+        ENCLOSING_PY_ORDER_B_ON_YX,
+    )
+    .write("pkg/b.py", ENCLOSING_PY_ORDER_B_ON_Y)
+    .edge_before("method Z::run", "calls", "method Sib::m")
+    .edge_after("method Z::run", "calls", "method A::m")
+}
+
+/// The same with `Z` naming `B` itself.
+pub fn python_self_call_below_a_plain_base_whose_head_breaks_the_order() -> Case {
+    enclosing_py_order(
+        ENCLOSING_PY_ORDER_Z_PLAIN.as_str(),
+        ENCLOSING_PY_ORDER_B_ON_Y,
+    )
+    .write("pkg/b.py", ENCLOSING_PY_ORDER_B_ON_YX)
+    .edge_before("method Z::run", "calls", "method A::m")
+    .edge_after("method Z::run", "calls", "method Sib::m")
+}
+
+/// The other direction with `Z` naming `B` itself.
+pub fn python_self_call_below_a_plain_base_whose_head_restores_the_order() -> Case {
+    enclosing_py_order(
+        ENCLOSING_PY_ORDER_Z_PLAIN.as_str(),
+        ENCLOSING_PY_ORDER_B_ON_YX,
+    )
+    .write("pkg/b.py", ENCLOSING_PY_ORDER_B_ON_Y)
+    .edge_before("method Z::run", "calls", "method Sib::m")
+    .edge_after("method Z::run", "calls", "method A::m")
+}
+
+const ENCLOSING_PY_ORDER_Q: &str = "class Q:\n    def other(self):\n        return \"q\"\n";
+const ENCLOSING_PY_ALIASED_P: &str =
+    "from pkg.q import Q as Base\n\n\nclass P(Base):\n    def m(self):\n        return \"p\"\n";
+/// `Z(Q, P)` naming `Q` through an import alias, `P(Q)` too.
+static ENCLOSING_PY_ALIASED_ZQ: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "from pkg.p import P\nfrom pkg.q import Q as QQ\n\n\nclass Z(QQ, P):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+});
+
+/// `Q` leaves the index: `Z(Q, P)` with `P(Q)`, which had no consistent
+/// order, is `Z, P` again, and `self.m()` reaches `P.m`. Both heads name
+/// `Q` through import aliases.
+pub fn python_self_call_regains_its_order_when_an_aliased_base_is_removed() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Python])
+        .file("pkg/p.py", ENCLOSING_PY_ALIASED_P)
+        .file("pkg/z.py", ENCLOSING_PY_ALIASED_ZQ.as_str())
+        .file("pkg/q.py", ENCLOSING_PY_ORDER_Q)
+        .remove("pkg/q.py")
+        .edge_before("method Z::run", "calls", "method Sib::m")
+        .edge_after("method Z::run", "calls", "method P::m")
+}
+
+/// 1,023 global TypeScript interfaces, each declaring `render`.
+static ENCLOSING_TS_FACES_1023: LazyLock<String> = LazyLock::new(|| {
+    (0..1023)
+        .map(|i| format!("interface Face{i} {{\n  render(): string;\n}}\n"))
+        .collect()
+});
+/// `Wide extends Root implements Face0..Face1022`, `Root` the name its
+/// import binds `Mid` to: with `Mid`, 1,024 supertypes, the walk's budget.
+static ENCLOSING_TS_WIDE_ALIASED: LazyLock<String> = LazyLock::new(|| {
+    let faces: Vec<String> = (0..1023).map(|i| format!("Face{i}")).collect();
+    format!(
+        "import {{ Mid as Root }} from \"./mid\";\n\nexport class Wide extends Root implements {} {{\n  show() {{\n    return this.render();\n  }}\n}}\n",
+        faces.join(", ")
+    )
+});
+const ENCLOSING_TS_EXTRA: &str = "export class Extra {\n  other2() {\n    return \"e\";\n  }\n}\n";
+const ENCLOSING_TS_WIDE_MID_PLAIN: &str = "import { Extra } from \"./extra\";\n\nexport class Mid {\n  other() {\n    return \"m\";\n  }\n}\n";
+const ENCLOSING_TS_WIDE_MID_EXTRA: &str = "import { Extra } from \"./extra\";\n\nexport class Mid extends Extra {\n  other() {\n    return \"m\";\n  }\n}\n";
+
+/// `Wide`'s files, `Mid` as `mid` writes it.
+fn enclosing_ts_wide_aliased(mid: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("src/faces.ts", ENCLOSING_TS_FACES_1023.as_str())
+        .file("src/extra.ts", ENCLOSING_TS_EXTRA)
+        .file("src/mid.ts", mid)
+        .file("src/wide.ts", ENCLOSING_TS_WIDE_ALIASED.as_str())
+}
+
+/// `Mid` gains a base that declares nothing the call names and takes
+/// `Wide`, whose head names `Mid` through an import alias, past the walk's
+/// budget: its `this.render()` goes back to the ranking.
+pub fn typescript_this_call_below_an_aliased_base_goes_past_the_walks_budget() -> Case {
+    enclosing_ts_wide_aliased(ENCLOSING_TS_WIDE_MID_PLAIN)
+        .write("src/mid.ts", ENCLOSING_TS_WIDE_MID_EXTRA)
+        .edge_before("method Wide::show", "calls", "method Face0::render")
+        .no_edge_after("method Wide::show", "calls", "method Face0::render")
+}
+
+/// The other direction: `Mid` loses that base, and the walk answers again.
+pub fn typescript_this_call_below_an_aliased_base_comes_back_within_the_walks_budget() -> Case {
+    enclosing_ts_wide_aliased(ENCLOSING_TS_WIDE_MID_EXTRA)
+        .write("src/mid.ts", ENCLOSING_TS_WIDE_MID_PLAIN)
+        .no_edge_before("method Wide::show", "calls", "method Face0::render")
+        .edge_after("method Wide::show", "calls", "method Face0::render")
+}
+
+const ENCLOSING_JAVA_TOKEN: &str =
+    "package app;\n\npublic class Token<T> {\n    public Object type() { return null; }\n}\n";
+const ENCLOSING_JAVA_TOKEN_RENAMED: &str = "package app;\n\npublic class TokenRenamed<T> {\n    public Object type() { return null; }\n}\n";
+/// An anonymous class instantiating `Token` makes a bare `helper()` call:
+/// `Use`'s member far above, and a `Use` nested in `Sib` the Java scope
+/// admits too.
+static ENCLOSING_JAVA_TOKEN_USE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "package app;\n\npublic class Use {{\n    void helper() {{ }}\n{}    Object make() {{\n        return new Token<String>() {{\n            void m() {{\n                helper();\n            }}\n        }};\n    }}\n}}\nclass Sib {{\n    static class Use {{\n        void helper() {{ }}\n    }}\n}}\n",
+        enclosing_filler("    //")
+    )
+});
+
+/// The type an anonymous class instantiates is renamed: the anonymous class
+/// has no resolved supertype then, its bare call stops there and keeps the
+/// ranking's answer, as a fresh index has it.
+pub fn java_anonymous_class_bare_call_stops_once_its_supertype_is_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/app/Token.java", ENCLOSING_JAVA_TOKEN)
+        .file("src/app/Use.java", ENCLOSING_JAVA_TOKEN_USE.as_str())
+        .write("src/app/Token.java", ENCLOSING_JAVA_TOKEN_RENAMED)
+        .edge_before(
+            "method app::Use::make::<Token$anon@46>::m",
+            "calls",
+            "method app::Use::helper",
+        )
+        .edge_after(
+            "method app::Use::make::<Token$anon@46>::m",
+            "calls",
+            "method app::Sib::Use::helper",
+        )
+}
+
+/// The other direction: the type gets its name back, and the bare call
+/// walks past it to the outer class's member.
+pub fn java_anonymous_class_bare_call_walks_on_once_its_supertype_is_named_again() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Java])
+        .file("src/app/Token.java", ENCLOSING_JAVA_TOKEN_RENAMED)
+        .file("src/app/Use.java", ENCLOSING_JAVA_TOKEN_USE.as_str())
+        .write("src/app/Token.java", ENCLOSING_JAVA_TOKEN)
+        .edge_before(
+            "method app::Use::make::<Token$anon@46>::m",
+            "calls",
+            "method app::Sib::Use::helper",
+        )
+        .edge_after(
+            "method app::Use::make::<Token$anon@46>::m",
+            "calls",
+            "method app::Use::helper",
+        )
+}
+
+const ENCLOSING_PY_REEXPORT_X: &str = "class X:\n    def other(self):\n        return \"x\"\n";
+const ENCLOSING_PY_REEXPORT_W: &str = "class W:\n    def m(self):\n        return \"w\"\n";
+const ENCLOSING_PY_REEXPORT_A: &str = "class Base:\n    pass\n";
+const ENCLOSING_PY_REEXPORT_B: &str = "from pkg.x import X\n\n\nclass Base(X):\n    pass\n";
+const ENCLOSING_PY_REEXPORT_FROM_A: &str = "from pkg.a import Base\n";
+const ENCLOSING_PY_REEXPORT_FROM_B: &str = "from pkg.b import Base\n";
+const ENCLOSING_PY_REEXPORT_USER: &str = "from pkg import Base\n\n\nclass User(Base):\n    pass\n";
+/// `Kid(X, W, User)`, its `self.m()` far above a sibling's `m`: with `User`
+/// on `a.Base` the order is `Kid X W User Base` and the call is `W.m`; on
+/// `b.Base(X)` it has no consistent order.
+static ENCLOSING_PY_REEXPORT_KID: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "from pkg.user import User\nfrom pkg.w import W\nfrom pkg.x import X\n\n\nclass Kid(X, W, User):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+});
+
+/// The package's files, its `__init__.py` as `init` writes it.
+fn enclosing_py_reexport(init: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Python])
+        .file("pkg/x.py", ENCLOSING_PY_REEXPORT_X)
+        .file("pkg/w.py", ENCLOSING_PY_REEXPORT_W)
+        .file("pkg/a.py", ENCLOSING_PY_REEXPORT_A)
+        .file("pkg/b.py", ENCLOSING_PY_REEXPORT_B)
+        .file("pkg/__init__.py", init)
+        .file("pkg/user.py", ENCLOSING_PY_REEXPORT_USER)
+        .file("pkg/kid.py", ENCLOSING_PY_REEXPORT_KID.as_str())
+}
+
+/// The package re-exports another `Base`: `User`'s head reads the same,
+/// but its edge now leads to `b.Base(X)`, and `Kid(X, W, User)` below it has
+/// no consistent order, so its `self.m()` goes back to the ranking.
+pub fn python_self_call_loses_its_order_when_a_reexport_moves_a_base() -> Case {
+    enclosing_py_reexport(ENCLOSING_PY_REEXPORT_FROM_A)
+        .write("pkg/__init__.py", ENCLOSING_PY_REEXPORT_FROM_B)
+        .edge_before("method Kid::run", "calls", "method W::m")
+        .edge_after("method Kid::run", "calls", "method Sib::m")
+}
+
+/// The other direction: the re-export goes back, and the call reaches
+/// `W.m`.
+pub fn python_self_call_regains_its_order_when_a_reexport_moves_a_base_back() -> Case {
+    enclosing_py_reexport(ENCLOSING_PY_REEXPORT_FROM_B)
+        .write("pkg/__init__.py", ENCLOSING_PY_REEXPORT_FROM_A)
+        .edge_before("method Kid::run", "calls", "method Sib::m")
+        .edge_after("method Kid::run", "calls", "method W::m")
+}
+
+const ENCLOSING_PY_REEXPORT_OTHER_USER_ON_P: &str =
+    "class P:\n    pass\n\n\nclass Q:\n    pass\n\n\nclass User(P):\n    pass\n";
+const ENCLOSING_PY_REEXPORT_OTHER_USER_ON_Q: &str =
+    "class P:\n    pass\n\n\nclass Q:\n    pass\n\n\nclass User(Q):\n    pass\n";
+
+/// [`enclosing_py_reexport`] with another `User`, in `pkg/other/user.py`,
+/// over `P`.
+fn enclosing_py_reexport_beside_a_namesake(init: &'static str) -> Case {
+    enclosing_py_reexport(init).file("pkg/other/user.py", ENCLOSING_PY_REEXPORT_OTHER_USER_ON_P)
+}
+
+/// The re-export of [`python_self_call_loses_its_order_when_a_reexport_moves_a_base`]
+/// in the sync where the other `User`'s head names `Q` instead: that `User`
+/// is a seed by its name, and the unchanged `User`, whose edge moves, still
+/// has the walks below it read, so `Kid`'s order goes.
+pub fn python_self_call_loses_its_order_when_a_reexport_moves_a_base_beside_a_seed_of_the_same_name()
+-> Case {
+    enclosing_py_reexport_beside_a_namesake(ENCLOSING_PY_REEXPORT_FROM_A)
+        .write("pkg/__init__.py", ENCLOSING_PY_REEXPORT_FROM_B)
+        .write("pkg/other/user.py", ENCLOSING_PY_REEXPORT_OTHER_USER_ON_Q)
+        .edge_before("method Kid::run", "calls", "method W::m")
+        .edge_after("method Kid::run", "calls", "method Sib::m")
+}
+
+/// The other direction beside the same seed: the call reaches `W.m` again.
+pub fn python_self_call_regains_its_order_when_a_reexport_moves_a_base_back_beside_a_seed_of_the_same_name()
+-> Case {
+    enclosing_py_reexport_beside_a_namesake(ENCLOSING_PY_REEXPORT_FROM_B)
+        .write("pkg/__init__.py", ENCLOSING_PY_REEXPORT_FROM_A)
+        .write("pkg/other/user.py", ENCLOSING_PY_REEXPORT_OTHER_USER_ON_Q)
+        .edge_before("method Kid::run", "calls", "method Sib::m")
+        .edge_after("method Kid::run", "calls", "method W::m")
+}
+
+const ENCLOSING_PY_DEEP_E: &str = "class E:\n    def other(self):\n        return \"e\"\n";
+const ENCLOSING_PY_DEEP_D5_ON_E: &str = "from pkg.e import E\n\n\nclass D5(E):\n    pass\n";
+const ENCLOSING_PY_DEEP_D5_OFF_E: &str = "from pkg.e import E\n\n\nclass D5:\n    pass\n";
+
+/// [`deep_python_order`] with `pkg/e.py`: `E` declares nothing the call
+/// names, so no name a seed's supertypes declare reaches the call.
+fn deep_python_order_below_e(d5: &'static str) -> Case {
+    deep_python_order(d5).file("pkg/e.py", ENCLOSING_PY_DEEP_E)
+}
+
+/// The class five levels above `S` drops a base that declares nothing the
+/// call names: the walk reads all of `S`'s hierarchy again, and
+/// `self.m()` is `Y.m`, five levels below the class whose edges moved.
+pub fn python_self_call_ordered_once_a_bare_base_past_the_walks_levels_goes() -> Case {
+    deep_python_order_below_e(ENCLOSING_PY_DEEP_D5_ON_E)
+        .write("pkg/d5.py", ENCLOSING_PY_DEEP_D5_OFF_E)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Y::m")
+}
+
+/// The other direction: that class gains the base, and the call goes back
+/// to the ranking.
+pub fn python_self_call_back_to_the_ranking_once_a_bare_base_past_the_walks_levels_comes() -> Case {
+    deep_python_order_below_e(ENCLOSING_PY_DEEP_D5_OFF_E)
+        .write("pkg/d5.py", ENCLOSING_PY_DEEP_D5_ON_E)
+        .edge_before("method S::run", "calls", "method Y::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+const ENCLOSING_PY_DEEP_F: &str = "class F:\n    def other2(self):\n        return \"f\"\n";
+const ENCLOSING_PY_DEEP_D5_ON_F: &str = "from pkg.f import F\n\n\nclass D5(F):\n    pass\n";
+const ENCLOSING_PY_DEEP_D5_ON_D6: &str = "from pkg.d6 import D6\n\n\nclass D5(D6):\n    pass\n";
+const ENCLOSING_PY_DEEP_D6: &str = "class D6:\n    pass\n";
+const ENCLOSING_PY_DEEP_D6_RENAMED: &str = "class D6x:\n    pass\n";
+const ENCLOSING_PY_DEEP_D6_ON_E: &str = "from pkg.e import E\n\n\nclass D6(E):\n    pass\n";
+const ENCLOSING_PY_DEEP_D6_ON_EF: &str =
+    "from pkg.e import E\nfrom pkg.f import F\n\n\nclass D6(E, F):\n    pass\n";
+const ENCLOSING_PY_DEEP_D6_ON_FE: &str =
+    "from pkg.e import E\nfrom pkg.f import F\n\n\nclass D6(F, E):\n    pass\n";
+
+/// [`deep_python_order`] with `D5(D6)` and `D6` six levels above `S` as
+/// `d6` writes it; `E` and `F` declare nothing the call names.
+fn deep_python_order_below_d6(d6: &'static str) -> Case {
+    deep_python_order(ENCLOSING_PY_DEEP_D5_ON_D6)
+        .file("pkg/d6.py", d6)
+        .file("pkg/e.py", ENCLOSING_PY_DEEP_E)
+        .file("pkg/f.py", ENCLOSING_PY_DEEP_F)
+}
+
+/// The class six levels above `S` is renamed: `D5`'s base no longer
+/// resolves, the walk reads all of `S`'s hierarchy, and `self.m()` is `Y.m`,
+/// five levels below the class whose edge went.
+pub fn python_self_call_ordered_once_the_class_past_the_walks_levels_is_renamed() -> Case {
+    deep_python_order_below_d6(ENCLOSING_PY_DEEP_D6)
+        .write("pkg/d6.py", ENCLOSING_PY_DEEP_D6_RENAMED)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Y::m")
+}
+
+/// The other direction: the class gets its name back, `D5 < D6` lies past
+/// the walk again, and the call goes back to the ranking.
+pub fn python_self_call_back_to_the_ranking_once_the_class_past_the_walks_levels_is_named_again()
+-> Case {
+    deep_python_order_below_d6(ENCLOSING_PY_DEEP_D6_RENAMED)
+        .write("pkg/d6.py", ENCLOSING_PY_DEEP_D6)
+        .edge_before("method S::run", "calls", "method Y::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+/// The class six levels above `S` gains a base: `D5` has one either way, so
+/// the call keeps the ranking's answer.
+pub fn python_self_call_keeps_the_ranking_when_the_class_past_the_walks_levels_gains_a_base() -> Case
+{
+    deep_python_order_below_d6(ENCLOSING_PY_DEEP_D6)
+        .write("pkg/d6.py", ENCLOSING_PY_DEEP_D6_ON_E)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+/// The other direction: it loses the base.
+pub fn python_self_call_keeps_the_ranking_when_the_class_past_the_walks_levels_loses_its_base()
+-> Case {
+    deep_python_order_below_d6(ENCLOSING_PY_DEEP_D6_ON_E)
+        .write("pkg/d6.py", ENCLOSING_PY_DEEP_D6)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+/// The class six levels above `S` lists its bases the other way round.
+pub fn python_self_call_keeps_the_ranking_when_the_class_past_the_walks_levels_swaps_its_bases()
+-> Case {
+    deep_python_order_below_d6(ENCLOSING_PY_DEEP_D6_ON_EF)
+        .write("pkg/d6.py", ENCLOSING_PY_DEEP_D6_ON_FE)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+/// The other direction: back to the first order.
+pub fn python_self_call_keeps_the_ranking_when_the_class_past_the_walks_levels_swaps_its_bases_back()
+-> Case {
+    deep_python_order_below_d6(ENCLOSING_PY_DEEP_D6_ON_FE)
+        .write("pkg/d6.py", ENCLOSING_PY_DEEP_D6_ON_EF)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+/// The class five levels above `S` names another bare base: it has a base
+/// either way, so the call keeps the ranking's answer.
+pub fn python_self_call_keeps_the_ranking_when_the_walks_last_level_names_another_base() -> Case {
+    deep_python_order_below_e(ENCLOSING_PY_DEEP_D5_ON_E)
+        .file("pkg/f.py", ENCLOSING_PY_DEEP_F)
+        .write("pkg/d5.py", ENCLOSING_PY_DEEP_D5_ON_F)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+/// The other direction: back to the first base.
+pub fn python_self_call_keeps_the_ranking_when_the_walks_last_level_names_its_first_base_again()
+-> Case {
+    deep_python_order_below_e(ENCLOSING_PY_DEEP_D5_ON_F)
+        .file("pkg/f.py", ENCLOSING_PY_DEEP_F)
+        .write("pkg/d5.py", ENCLOSING_PY_DEEP_D5_ON_E)
+        .edge_before("method S::run", "calls", "method Sib::m")
+        .edge_after("method S::run", "calls", "method Sib::m")
+}
+
+const ENCLOSING_PY_LAST_U: &str = "class U:\n    def m(self):\n        return \"u\"\n";
+const ENCLOSING_PY_LAST_V: &str = "class V:\n    def m(self):\n        return \"v\"\n";
+const ENCLOSING_PY_LAST_R_UV: &str = "from pkg.u import U as First\nfrom pkg.v import V as Second\n\n\nclass R(First, Second):\n    pass\n";
+const ENCLOSING_PY_LAST_R_VU: &str = "from pkg.v import V as First\nfrom pkg.u import U as Second\n\n\nclass R(First, Second):\n    pass\n";
+const ENCLOSING_PY_LAST_R_HEAD_UV: &str =
+    "from pkg.u import U\nfrom pkg.v import V\n\n\nclass R(U, V):\n    pass\n";
+const ENCLOSING_PY_LAST_R_HEAD_VU: &str =
+    "from pkg.u import U\nfrom pkg.v import V\n\n\nclass R(V, U):\n    pass\n";
+const ENCLOSING_PY_LAST_Q: &str = "from pkg.r import R\n\n\nclass Q(R):\n    pass\n";
+const ENCLOSING_PY_LAST_P: &str = "from pkg.q import Q\n\n\nclass P(Q):\n    pass\n";
+const ENCLOSING_PY_LAST_A: &str = "from pkg.p import P\n\n\nclass A(P):\n    pass\n";
+static ENCLOSING_PY_LAST_S: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "from pkg.a import A\n\n\nclass S(A):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+});
+
+/// `S(A)`, `A(P)`, `P(Q)`, `Q(R)`, `R` as `r` writes it over `U` and `V`,
+/// both declaring `m`, five levels above `S`.
+fn python_order_at_the_walks_last_level(r: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/u.py", ENCLOSING_PY_LAST_U)
+        .file("pkg/v.py", ENCLOSING_PY_LAST_V)
+        .file("pkg/r.py", r)
+        .file("pkg/q.py", ENCLOSING_PY_LAST_Q)
+        .file("pkg/p.py", ENCLOSING_PY_LAST_P)
+        .file("pkg/a.py", ENCLOSING_PY_LAST_A)
+        .file("pkg/s.py", ENCLOSING_PY_LAST_S.as_str())
+}
+
+/// `R`'s file swaps the classes its two import aliases name: its head reads
+/// the same and its bases are the same two classes, in the other order, so
+/// `self.m()` four levels below takes `V.m`.
+pub fn python_self_call_follows_two_aliases_swapped_at_the_walks_last_level() -> Case {
+    python_order_at_the_walks_last_level(ENCLOSING_PY_LAST_R_UV)
+        .write("pkg/r.py", ENCLOSING_PY_LAST_R_VU)
+        .edge_before("method S::run", "calls", "method U::m")
+        .edge_after("method S::run", "calls", "method V::m")
+}
+
+/// The other direction: the aliases swap back.
+pub fn python_self_call_follows_two_aliases_swapped_back_at_the_walks_last_level() -> Case {
+    python_order_at_the_walks_last_level(ENCLOSING_PY_LAST_R_VU)
+        .write("pkg/r.py", ENCLOSING_PY_LAST_R_UV)
+        .edge_before("method S::run", "calls", "method V::m")
+        .edge_after("method S::run", "calls", "method U::m")
+}
+
+/// `R`'s head lists its bases the other way round.
+pub fn python_self_call_follows_a_head_reordered_at_the_walks_last_level() -> Case {
+    python_order_at_the_walks_last_level(ENCLOSING_PY_LAST_R_HEAD_UV)
+        .write("pkg/r.py", ENCLOSING_PY_LAST_R_HEAD_VU)
+        .edge_before("method S::run", "calls", "method U::m")
+        .edge_after("method S::run", "calls", "method V::m")
+}
+
+const ENCLOSING_SWAP_PY_X: &str = "class X:\n    def m(self):\n        return \"x\"\n";
+const ENCLOSING_SWAP_PY_Y: &str = "class Y:\n    def m(self):\n        return \"y\"\n";
+const ENCLOSING_SWAP_PY_Z_XY: &str = "from pkg.x import X as First\nfrom pkg.y import Y as Second\n\n\nclass Z(First, Second):\n    pass\n";
+const ENCLOSING_SWAP_PY_Z_YX: &str = "from pkg.y import Y as First\nfrom pkg.x import X as Second\n\n\nclass Z(First, Second):\n    pass\n";
+const ENCLOSING_SWAP_PY_Z_HEAD_XY: &str =
+    "from pkg.x import X\nfrom pkg.y import Y\n\n\nclass Z(X, Y):\n    pass\n";
+const ENCLOSING_SWAP_PY_Z_HEAD_YX: &str =
+    "from pkg.x import X\nfrom pkg.y import Y\n\n\nclass Z(Y, X):\n    pass\n";
+/// `W(Z)`, its `self.m()` far above a sibling's `m`.
+static ENCLOSING_SWAP_PY_W: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "from pkg.z import Z\n\n\nclass W(Z):\n    def run(self):\n        return self.m()\n\n\n{}\nclass Sib:\n    def m(self):\n        return \"sib\"\n",
+        enclosing_filler("#")
+    )
+});
+
+/// `W(Z)` below `Z` as `z` writes it over `X` and `Y`, both declaring `m`.
+fn python_swapped_bases(z: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/__init__.py", "")
+        .file("pkg/x.py", ENCLOSING_SWAP_PY_X)
+        .file("pkg/y.py", ENCLOSING_SWAP_PY_Y)
+        .file("pkg/z.py", z)
+        .file("pkg/w.py", ENCLOSING_SWAP_PY_W.as_str())
+}
+
+/// `Z`'s file swaps the classes its two import aliases name: its head and
+/// the set of its bases read as before, only their order moves, and
+/// `self.m()` in `W(Z)` takes `Y.m`.
+pub fn python_self_call_follows_two_aliases_swapped_in_the_bases_file() -> Case {
+    python_swapped_bases(ENCLOSING_SWAP_PY_Z_XY)
+        .write("pkg/z.py", ENCLOSING_SWAP_PY_Z_YX)
+        .edge_before("method W::run", "calls", "method X::m")
+        .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction: the aliases swap back.
+pub fn python_self_call_follows_two_aliases_swapped_back_in_the_bases_file() -> Case {
+    python_swapped_bases(ENCLOSING_SWAP_PY_Z_YX)
+        .write("pkg/z.py", ENCLOSING_SWAP_PY_Z_XY)
+        .edge_before("method W::run", "calls", "method Y::m")
+        .edge_after("method W::run", "calls", "method X::m")
+}
+
+/// `Z`'s head itself lists its bases the other way round.
+pub fn python_self_call_follows_a_bases_head_reordered() -> Case {
+    python_swapped_bases(ENCLOSING_SWAP_PY_Z_HEAD_XY)
+        .write("pkg/z.py", ENCLOSING_SWAP_PY_Z_HEAD_YX)
+        .edge_before("method W::run", "calls", "method X::m")
+        .edge_after("method W::run", "calls", "method Y::m")
+}
+
+const ENCLOSING_SWAP_TS_X: &str = "export interface X {\n  m(): string;\n}\n";
+const ENCLOSING_SWAP_TS_Y: &str = "export interface Y {\n  m(): string;\n}\n";
+const ENCLOSING_SWAP_TS_Z_XY: &str = "import { X as First } from \"./x\";\nimport { Y as Second } from \"./y\";\n\nexport interface Z extends First, Second {}\n";
+const ENCLOSING_SWAP_TS_Z_YX: &str = "import { Y as First } from \"./y\";\nimport { X as Second } from \"./x\";\n\nexport interface Z extends First, Second {}\n";
+/// `W implements Z`, its `this.m()` far above a sibling's `m`.
+static ENCLOSING_SWAP_TS_W: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "import {{ Z }} from \"./z\";\n\nexport class W implements Z {{\n  run() {{\n    return this.m();\n  }}\n}}\n{}\nclass Sib {{\n  m() {{\n    return \"sib\";\n  }}\n}}\n",
+        enclosing_filler("//")
+    )
+});
+/// `W extends Z`, as above.
+static ENCLOSING_SWAP_TS_W_EXTENDS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "import {{ Z }} from \"./z\";\n\nexport class W extends Z {{\n  run() {{\n    return this.m();\n  }}\n}}\n{}\nclass Sib {{\n  m() {{\n    return \"sib\";\n  }}\n}}\n",
+        enclosing_filler("//")
+    )
+});
+
+/// `W implements Z` below `Z` as `z` writes it over `X` and `Y`, both
+/// declaring `m`.
+fn typescript_swapped_bases(z: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/x.ts", ENCLOSING_SWAP_TS_X)
+        .file("src/y.ts", ENCLOSING_SWAP_TS_Y)
+        .file("src/z.ts", z)
+        .file("src/w.ts", ENCLOSING_SWAP_TS_W.as_str())
+}
+
+/// The TS form: `Z`'s file swaps what `First` and `Second` import, and
+/// `this.m()` in `W implements Z` takes `Y.m`.
+pub fn typescript_this_call_follows_two_aliases_swapped_in_the_bases_file() -> Case {
+    typescript_swapped_bases(ENCLOSING_SWAP_TS_Z_XY)
+        .write("src/z.ts", ENCLOSING_SWAP_TS_Z_YX)
+        .edge_before("method W::run", "calls", "method X::m")
+        .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction: the aliases swap back.
+pub fn typescript_this_call_follows_two_aliases_swapped_back_in_the_bases_file() -> Case {
+    typescript_swapped_bases(ENCLOSING_SWAP_TS_Z_YX)
+        .write("src/z.ts", ENCLOSING_SWAP_TS_Z_XY)
+        .edge_before("method W::run", "calls", "method Y::m")
+        .edge_after("method W::run", "calls", "method X::m")
+}
+
+const ENCLOSING_SWAP_TS_NAMES_XY: &str =
+    "export { X as First } from \"./x\";\nexport { Y as Second } from \"./y\";\n";
+const ENCLOSING_SWAP_TS_NAMES_YX: &str =
+    "export { Y as First } from \"./y\";\nexport { X as Second } from \"./x\";\n";
+const ENCLOSING_SWAP_TS_Z_BARREL: &str =
+    "import { First, Second } from \"./names\";\n\nexport interface Z extends First, Second {}\n";
+const ENCLOSING_SWAP_TS_Z_BARREL_CLASS: &str =
+    "import { First, Second } from \"./names\";\n\nexport class Z implements First, Second {}\n";
+
+/// `Z` in an unchanged file names `First` and `Second` through a barrel as
+/// `names` writes it, `z` its head; `W` below it as `w` writes it.
+fn typescript_barrel_swapped_bases(names: &'static str, z: &'static str, w: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/x.ts", ENCLOSING_SWAP_TS_X)
+        .file("src/y.ts", ENCLOSING_SWAP_TS_Y)
+        .file("src/names.ts", names)
+        .file("src/z.ts", z)
+        .file("src/w.ts", w)
+}
+
+/// A barrel swaps the two names an unchanged interface extends: the
+/// importer is re-resolved whole, its type's supertypes are the same two
+/// interfaces, in the other order, and `this.m()` in `W implements Z`, in
+/// another unchanged file, takes `Y.m`.
+pub fn typescript_this_call_follows_a_barrel_swapping_the_names_an_interface_extends() -> Case {
+    typescript_barrel_swapped_bases(
+        ENCLOSING_SWAP_TS_NAMES_XY,
+        ENCLOSING_SWAP_TS_Z_BARREL,
+        ENCLOSING_SWAP_TS_W.as_str(),
+    )
+    .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_YX)
+    .edge_before("method W::run", "calls", "method X::m")
+    .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction: the barrel swaps them back.
+pub fn typescript_this_call_follows_a_barrel_swapping_back_the_names_an_interface_extends() -> Case
+{
+    typescript_barrel_swapped_bases(
+        ENCLOSING_SWAP_TS_NAMES_YX,
+        ENCLOSING_SWAP_TS_Z_BARREL,
+        ENCLOSING_SWAP_TS_W.as_str(),
+    )
+    .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_XY)
+    .edge_before("method W::run", "calls", "method Y::m")
+    .edge_after("method W::run", "calls", "method X::m")
+}
+
+/// The same swap below a class implementing both names, `W extends Z`.
+pub fn typescript_this_call_follows_a_barrel_swapping_the_names_a_class_implements() -> Case {
+    typescript_barrel_swapped_bases(
+        ENCLOSING_SWAP_TS_NAMES_XY,
+        ENCLOSING_SWAP_TS_Z_BARREL_CLASS,
+        ENCLOSING_SWAP_TS_W_EXTENDS.as_str(),
+    )
+    .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_YX)
+    .edge_before("method W::run", "calls", "method X::m")
+    .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction.
+pub fn typescript_this_call_follows_a_barrel_swapping_back_the_names_a_class_implements() -> Case {
+    typescript_barrel_swapped_bases(
+        ENCLOSING_SWAP_TS_NAMES_YX,
+        ENCLOSING_SWAP_TS_Z_BARREL_CLASS,
+        ENCLOSING_SWAP_TS_W_EXTENDS.as_str(),
+    )
+    .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_XY)
+    .edge_before("method W::run", "calls", "method Y::m")
+    .edge_after("method W::run", "calls", "method X::m")
+}
+
+const ENCLOSING_SWAP_TS_X_EDITED: &str = "export interface X {\n  m(): string;\n}\n// edited\n";
+const ENCLOSING_SWAP_TS_Y_EDITED: &str = "export interface Y {\n  m(): string;\n}\n// edited\n";
+
+/// The barrel swap of [`typescript_this_call_follows_a_barrel_swapping_the_names_an_interface_extends`]
+/// in the sync that also edits `Y`'s file: `Z`'s edge to `Y`, at the second
+/// name's site, went with `Y`'s old node, and still counts at its site.
+pub fn typescript_this_call_follows_a_barrel_swapping_the_names_with_the_second_targets_file_edited()
+-> Case {
+    typescript_barrel_swapped_bases(
+        ENCLOSING_SWAP_TS_NAMES_XY,
+        ENCLOSING_SWAP_TS_Z_BARREL,
+        ENCLOSING_SWAP_TS_W.as_str(),
+    )
+    .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_YX)
+    .write("src/y.ts", ENCLOSING_SWAP_TS_Y_EDITED)
+    .edge_before("method W::run", "calls", "method X::m")
+    .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction, editing `X`'s file, then at the second name's site.
+pub fn typescript_this_call_follows_a_barrel_swapping_back_the_names_with_the_second_targets_file_edited()
+-> Case {
+    typescript_barrel_swapped_bases(
+        ENCLOSING_SWAP_TS_NAMES_YX,
+        ENCLOSING_SWAP_TS_Z_BARREL,
+        ENCLOSING_SWAP_TS_W.as_str(),
+    )
+    .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_XY)
+    .write("src/x.ts", ENCLOSING_SWAP_TS_X_EDITED)
+    .edge_before("method W::run", "calls", "method Y::m")
+    .edge_after("method W::run", "calls", "method X::m")
+}
+
+const ENCLOSING_KEPT_TS_XB: &str = "export interface XB {\n  n: () => string;\n}\n";
+const ENCLOSING_KEPT_TS_X: &str =
+    "import { XB } from \"./xb\";\n\nexport interface X extends XB {}\n";
+const ENCLOSING_KEPT_TS_X_EDITED: &str =
+    "import { XB } from \"./xb\";\n\nexport interface X extends XB {}\n// edited\n";
+const ENCLOSING_KEPT_TS_Y: &str = "export interface Y {\n  m(): string;\n}\n";
+const ENCLOSING_KEPT_TS_Y_EDITED: &str = "export interface Y {\n  m(): string;\n}\n// edited\n";
+const ENCLOSING_KEPT_TS_NAMES_X: &str = "export { X as First } from \"./x\";\n";
+const ENCLOSING_KEPT_TS_NAMES_Y: &str = "export { Y as First } from \"./y\";\n";
+const ENCLOSING_KEPT_TS_Z: &str =
+    "import { First } from \"./names\";\n\nexport interface Z extends First {}\n";
+/// `W implements Z`, its `this.n()` far above a sibling's `n`.
+static ENCLOSING_KEPT_TS_W: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "import {{ Z }} from \"./z\";\n\nexport class W implements Z {{\n  run() {{\n    return this.n();\n  }}\n}}\n{}\nclass Sib {{\n  n() {{\n    return \"sib\";\n  }}\n}}\n",
+        enclosing_filler("//")
+    )
+});
+
+/// `Z` names `First` through a barrel as `names` writes it; `X extends XB`,
+/// `XB` declaring the property `n`, `Y` declaring nothing of the name.
+fn typescript_barrel_moving_a_changed_files_name(names: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/xb.ts", ENCLOSING_KEPT_TS_XB)
+        .file("src/x.ts", ENCLOSING_KEPT_TS_X)
+        .file("src/y.ts", ENCLOSING_KEPT_TS_Y)
+        .file("src/names.ts", names)
+        .file("src/z.ts", ENCLOSING_KEPT_TS_Z)
+        .file("src/w.ts", ENCLOSING_KEPT_TS_W.as_str())
+}
+
+/// A barrel's `First` moves from `X` to `Y` in the sync that also edits both
+/// files: `Z`'s edge into `X` led into a changed file whose type is still
+/// there, and the re-resolved reference at that site now leads to `Y`, so
+/// `this.n()` in `W implements Z` no longer reaches `XB`'s property.
+pub fn typescript_this_call_follows_a_barrel_moving_a_name_whose_files_also_changed() -> Case {
+    typescript_barrel_moving_a_changed_files_name(ENCLOSING_KEPT_TS_NAMES_X)
+        .write("src/names.ts", ENCLOSING_KEPT_TS_NAMES_Y)
+        .write("src/x.ts", ENCLOSING_KEPT_TS_X_EDITED)
+        .write("src/y.ts", ENCLOSING_KEPT_TS_Y_EDITED)
+        .edge_before("method W::run", "calls", "property XB::n")
+}
+
+/// The other direction: `First` moves back to `X` with both files edited,
+/// and the call reaches `XB`'s property again.
+pub fn typescript_this_call_follows_a_barrel_moving_back_a_name_whose_files_also_changed() -> Case {
+    typescript_barrel_moving_a_changed_files_name(ENCLOSING_KEPT_TS_NAMES_Y)
+        .write("src/names.ts", ENCLOSING_KEPT_TS_NAMES_X)
+        .write("src/x.ts", ENCLOSING_KEPT_TS_X_EDITED)
+        .write("src/y.ts", ENCLOSING_KEPT_TS_Y_EDITED)
+        .edge_after("method W::run", "calls", "property XB::n")
+}
+
+const ENCLOSING_SEEDED_TS_P: &str = "export interface P {\n  p(): string;\n}\n";
+const ENCLOSING_SEEDED_TS_Q: &str = "export interface Q {\n  q(): string;\n}\n";
+const ENCLOSING_SEEDED_TS_Z_ON_P: &str =
+    "import { P } from \"./p\";\nimport { Q } from \"./q\";\n\nexport interface Z extends P {}\n";
+const ENCLOSING_SEEDED_TS_Z_ON_Q: &str =
+    "import { P } from \"./p\";\nimport { Q } from \"./q\";\n\nexport interface Z extends Q {}\n";
+
+/// `Z` in an unchanged file names its bases through a barrel as `names`
+/// writes it, `z` its head, with `W implements Z` below it; another `Z`, in
+/// `src/other/z.ts`, extends `P`.
+fn typescript_barrel_beside_a_namesake(names: &'static str, z: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/x.ts", ENCLOSING_SWAP_TS_X)
+        .file("src/y.ts", ENCLOSING_SWAP_TS_Y)
+        .file("src/names.ts", names)
+        .file("src/z.ts", z)
+        .file("src/w.ts", ENCLOSING_SWAP_TS_W.as_str())
+        .file("src/other/p.ts", ENCLOSING_SEEDED_TS_P)
+        .file("src/other/q.ts", ENCLOSING_SEEDED_TS_Q)
+        .file("src/other/z.ts", ENCLOSING_SEEDED_TS_Z_ON_P)
+}
+
+/// A barrel's `First` moves from `X` to `Y` with no other change: the
+/// unchanged `Z`'s edge moves, and `this.m()` in `W implements Z` takes
+/// `Y.m`.
+pub fn typescript_this_call_follows_a_barrel_moving_the_name_an_interface_extends() -> Case {
+    typescript_barrel_beside_a_namesake(ENCLOSING_KEPT_TS_NAMES_X, ENCLOSING_KEPT_TS_Z)
+        .write("src/names.ts", ENCLOSING_KEPT_TS_NAMES_Y)
+        .edge_before("method W::run", "calls", "method X::m")
+        .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The same move in the sync where the other `Z`'s head names `Q` instead:
+/// that `Z` is a seed by its name, and the unchanged `Z`, whose edge moves,
+/// still has the walks below it read, so the call takes `Y.m`.
+pub fn typescript_this_call_follows_a_barrel_moving_a_name_beside_a_seed_of_the_same_name() -> Case
+{
+    typescript_barrel_beside_a_namesake(ENCLOSING_KEPT_TS_NAMES_X, ENCLOSING_KEPT_TS_Z)
+        .write("src/names.ts", ENCLOSING_KEPT_TS_NAMES_Y)
+        .write("src/other/z.ts", ENCLOSING_SEEDED_TS_Z_ON_Q)
+        .edge_before("method W::run", "calls", "method X::m")
+        .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction: `First` moves back to `X` beside the same seed.
+pub fn typescript_this_call_follows_a_barrel_moving_back_a_name_beside_a_seed_of_the_same_name()
+-> Case {
+    typescript_barrel_beside_a_namesake(ENCLOSING_KEPT_TS_NAMES_Y, ENCLOSING_KEPT_TS_Z)
+        .write("src/names.ts", ENCLOSING_KEPT_TS_NAMES_X)
+        .write("src/other/z.ts", ENCLOSING_SEEDED_TS_Z_ON_Q)
+        .edge_before("method W::run", "calls", "method Y::m")
+        .edge_after("method W::run", "calls", "method X::m")
+}
+
+/// The order-only form beside the same seed: the barrel swaps the two names
+/// the unchanged `Z` extends, and the call takes `Y.m`.
+pub fn typescript_this_call_follows_a_barrel_swapping_the_names_beside_a_seed_of_the_same_name()
+-> Case {
+    typescript_barrel_beside_a_namesake(ENCLOSING_SWAP_TS_NAMES_XY, ENCLOSING_SWAP_TS_Z_BARREL)
+        .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_YX)
+        .write("src/other/z.ts", ENCLOSING_SEEDED_TS_Z_ON_Q)
+        .edge_before("method W::run", "calls", "method X::m")
+        .edge_after("method W::run", "calls", "method Y::m")
+}
+
+/// The other direction: the barrel swaps the names back beside the seed.
+pub fn typescript_this_call_follows_a_barrel_swapping_back_the_names_beside_a_seed_of_the_same_name()
+-> Case {
+    typescript_barrel_beside_a_namesake(ENCLOSING_SWAP_TS_NAMES_YX, ENCLOSING_SWAP_TS_Z_BARREL)
+        .write("src/names.ts", ENCLOSING_SWAP_TS_NAMES_XY)
+        .write("src/other/z.ts", ENCLOSING_SEEDED_TS_Z_ON_Q)
+        .edge_before("method W::run", "calls", "method Y::m")
+        .edge_after("method W::run", "calls", "method X::m")
+}
+
+// ----- the TypeScript and JavaScript type hierarchy (upstream #2726, #2648) -----
+//
+// An interface's `extends` is an edge, a JavaScript class's `extends` too, and
+// a TS/JS class head is read past its type parameters. A head changed in one
+// file moves a call in an unchanged file: through the `extends` edges, and
+// through the `class_heads` lane's rows for a call through a class name.
+
+const TS_SHAPES: &str = "export interface Shape {\n  area(): number;\n}\n";
+const TS_SQUARE_PLAIN: &str =
+    "import { Shape } from './shapes';\nexport interface Mid {\n  side: number;\n}\n";
+const TS_SQUARE_EXTENDS: &str =
+    "import { Shape } from './shapes';\nexport interface Mid extends Shape {\n  side: number;\n}\n";
+const TS_SQUARE_USE: &str = "import { Mid } from './square';\ninterface Square extends Mid {}\nexport function measure(s: Square): number {\n  return s.area();\n}\n";
+
+/// An interface in another file gains `extends Shape`: `s.area()` on a value
+/// of an interface over it, in an unchanged file, links the method `Shape`
+/// declares.
+pub fn typescript_interface_gains_an_extends_moves_a_typed_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shapes.ts", TS_SHAPES)
+        .file("src/square.ts", TS_SQUARE_PLAIN)
+        .file("src/use.ts", TS_SQUARE_USE)
+        .write("src/square.ts", TS_SQUARE_EXTENDS)
+        .no_edge_before("function measure", "calls", "method Shape::area")
+        .edge_after("function measure", "calls", "method Shape::area")
+}
+
+/// The reverse: the interface loses its `extends`, and the call its target.
+pub fn typescript_interface_loses_its_extends_drops_a_typed_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shapes.ts", TS_SHAPES)
+        .file("src/square.ts", TS_SQUARE_EXTENDS)
+        .file("src/use.ts", TS_SQUARE_USE)
+        .write("src/square.ts", TS_SQUARE_PLAIN)
+        .edge_before("function measure", "calls", "method Shape::area")
+        .no_edge_after("function measure", "calls", "method Shape::area")
+}
+
+const TS_TYPED_X: &str = "export interface X {\n  m(): string;\n}\n";
+const TS_TYPED_Y: &str = "export interface Y {\n  m(): string;\n}\n";
+const TS_TYPED_Z_XY: &str = "import { X as First } from \"./x\";\nimport { Y as Second } from \"./y\";\n\nexport interface Z extends First, Second {}\n";
+const TS_TYPED_Z_YX: &str = "import { Y as First } from \"./y\";\nimport { X as Second } from \"./x\";\n\nexport interface Z extends First, Second {}\n";
+const TS_TYPED_USE: &str = "import { Z } from \"./z\";\ninterface Local extends Z {}\nexport function use(s: Local): string {\n  return s.m();\n}\n";
+
+/// `s.m()` on a value of an interface over `Z`, `Z` as `z` writes it over
+/// `X` and `Y`, both declaring `m`.
+fn typescript_typed_call_over_swapped_bases(z: &'static str) -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/x.ts", TS_TYPED_X)
+        .file("src/y.ts", TS_TYPED_Y)
+        .file("src/z.ts", z)
+        .file("src/use.ts", TS_TYPED_USE)
+}
+
+/// `Z`'s file swaps the interfaces its two import aliases name: its head and
+/// the set of its supertypes read as before, in the other order, and the
+/// typed call, which climbs the edges in that order, takes `Y.m`.
+pub fn typescript_typed_call_follows_two_aliases_swapped_in_the_bases_file() -> Case {
+    typescript_typed_call_over_swapped_bases(TS_TYPED_Z_XY)
+        .write("src/z.ts", TS_TYPED_Z_YX)
+        .edge_before("function use", "calls", "method X::m")
+        .edge_after("function use", "calls", "method Y::m")
+}
+
+/// The other direction: the aliases swap back.
+pub fn typescript_typed_call_follows_two_aliases_swapped_back_in_the_bases_file() -> Case {
+    typescript_typed_call_over_swapped_bases(TS_TYPED_Z_YX)
+        .write("src/z.ts", TS_TYPED_Z_XY)
+        .edge_before("function use", "calls", "method Y::m")
+        .edge_after("function use", "calls", "method X::m")
+}
+
+/// 501 parked calls of `area` through receivers named after nothing, so the
+/// shared tail retry skips that tail.
+static AREA_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("export function noise(): void {\n");
+    for index in 0..501 {
+        text.push_str(&format!("  missing{index}.area();\n"));
+    }
+    text.push_str("}\n");
+    text
+});
+
+/// The same past the tail ceiling: the interface gaining its `extends`
+/// brings `s.area()` to `Shape`'s method, however many parked calls share
+/// the `area` tail.
+pub fn typescript_interface_gains_an_extends_moves_a_typed_call_past_the_tail_ceiling() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shapes.ts", TS_SHAPES)
+        .file("src/square.ts", TS_SQUARE_PLAIN)
+        .file("src/use.ts", TS_SQUARE_USE)
+        .file("noise/noise.ts", AREA_CALLS.as_str())
+        .write("src/square.ts", TS_SQUARE_EXTENDS)
+        .edge_after("function measure", "calls", "method Shape::area")
+}
+
+/// A script's class head whose type parameters run over lines changes its
+/// base: `User.create()` in an unchanged file walks to the new base's static
+/// method, never the constraint's.
+pub fn typescript_generic_class_head_changes_its_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file(
+            "src/base.ts",
+            "class Base {\n  static create(): number {\n    return 1;\n  }\n}\nclass Real {\n  static create(): number {\n    return 2;\n  }\n}\nclass Other {\n  static create(): number {\n    return 3;\n  }\n}\n",
+        )
+        .file("src/user.ts", "class User<\n  T extends Base\n>\n  extends Real {}\n")
+        .file(
+            "src/service.ts",
+            "function make(): number {\n  return User.create();\n}\n",
+        )
+        .write("src/user.ts", "class User<\n  T extends Base\n>\n  extends Other {}\n")
+        .edge_before("function make", "calls", "method Real::create")
+        .edge_after("function make", "calls", "method Other::create")
+}
+
+/// A JavaScript class's base renamed in its own file: the unchanged
+/// subclass's `extends` and the override pairing its method leave it, as a
+/// fresh index of the renamed tree has them.
+pub fn javascript_subclass_base_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base.js", "class P {\n  go() {}\n}\n")
+        .file("src/child.js", "class Q extends P {\n  go() {}\n}\n")
+        .write("src/base.js", "class P2 {\n  go() {}\n}\n")
+        .edge_before("class Q", "extends", "class P")
+        .edge_before("method P::go", "calls", "method Q::go")
+        .no_edge_after("class Q", "extends", "class P2")
+        .no_edge_after("method P2::go", "calls", "method Q::go")
+}
+
+/// `implements Store<string>` names `Store` (upstream `8f8f04b7`): the
+/// interface's module appearing links the unchanged class to it, and the
+/// override pairing to its method.
+pub fn typescript_parameterized_implements_of_an_added_file() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/map.ts",
+            "import { Store } from './store';\nexport class MapStore implements Store<string> {\n  save(entity: string): void {}\n}\n",
+        )
+        .write(
+            "src/store.ts",
+            "export interface Store<T> {\n  save(entity: T): void;\n}\n",
+        )
+        .edge_after("class MapStore", "implements", "interface Store")
+        .edge_after("method Store::save", "calls", "method MapStore::save")
+}
+
+/// An abstract class gains an abstract method: the override pairing reaches
+/// the subclass's implementation in an unchanged file.
+pub fn typescript_abstract_method_added() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/api.ts",
+            "export abstract class Api {\n  ping(): number {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/impl.ts",
+            "import { Api } from './api';\nexport class Impl extends Api {\n  send(): void {}\n  ping(): number {\n    return 2;\n  }\n}\n",
+        )
+        .write(
+            "src/api.ts",
+            "export abstract class Api {\n  abstract send(): void;\n  ping(): number {\n    return 1;\n  }\n}\n",
+        )
+        .edge_before("method Api::ping", "calls", "method Impl::ping")
+        .edge_after("method Api::send", "calls", "method Impl::send")
+}
+
+/// A JavaScript base gains a static namesake of its instance method in its
+/// own file: each pairs with the unchanged subclass's method of its own
+/// kind, as a fresh index has them (upstream #2761).
+pub fn javascript_base_gains_a_static_namesake() -> Case {
+    Case::new(Change::BodyEdit, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base.js", "export class Base {\n  run() {}\n}\n")
+        .file(
+            "src/derived.js",
+            "import { Base } from './base';\nexport class Derived extends Base {\n  static run() {}\n  run() {}\n}\n",
+        )
+        .write(
+            "src/base.js",
+            "export class Base {\n  run() {}\n  static run() {}\n}\n",
+        )
+        .edge_before(
+            "method Base::run @src/base.js:2",
+            "calls",
+            "method Derived::run @src/derived.js:4",
+        )
+        .no_edge_before(
+            "method Base::run @src/base.js:2",
+            "calls",
+            "method Derived::run @src/derived.js:3",
+        )
+        .edge_after(
+            "method Base::run @src/base.js:3",
+            "calls",
+            "method Derived::run @src/derived.js:3",
+        )
+        .no_edge_after(
+            "method Base::run @src/base.js:3",
+            "calls",
+            "method Derived::run @src/derived.js:4",
+        )
+}
+
+/// A JavaScript base's method becomes static in its own file: the unchanged
+/// subclass's instance override leaves it, and the subclass's static
+/// `super.make()` reaches it, as a fresh index has them (upstream #2761,
+/// #2497).
+pub fn javascript_member_becomes_static() -> Case {
+    Case::new(Change::BodyEdit, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base.js", "export class Base {\n  make() {}\n}\n")
+        .file(
+            "src/derived.js",
+            "import { Base } from './base';\nexport class Derived extends Base {\n  make() {}\n  static build() {\n    return super.make();\n  }\n}\n",
+        )
+        .write("src/base.js", "export class Base {\n  static make() {}\n}\n")
+        .edge_before("method Base::make", "calls", "method Derived::make")
+        .no_edge_before("method Derived::build", "calls", "method Base::make")
+        .no_edge_after("method Base::make", "calls", "method Derived::make")
+        .edge_after("method Derived::build", "calls", "method Base::make")
+}
+
+/// A middle JavaScript class gains an override of what an unchanged leaf's
+/// `super.run()` reached in the base: the call moves to the nearer
+/// ancestor, as a fresh index has it (upstream #2497).
+pub fn javascript_middle_class_gains_the_method_a_super_call_names() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base.js", "export class Base {\n  run() {\n    return 1;\n  }\n}\n")
+        .file(
+            "src/mid.js",
+            "import { Base } from './base';\nexport class Mid extends Base {}\n",
+        )
+        .file(
+            "src/leaf.js",
+            "import { Mid } from './mid';\nexport class Leaf extends Mid {\n  run() {\n    return super.run();\n  }\n}\n",
+        )
+        .write(
+            "src/mid.js",
+            "import { Base } from './base';\nexport class Mid extends Base {\n  run() {\n    return 2;\n  }\n}\n",
+        )
+        .edge_before("method Leaf::run", "calls", "method Base::run")
+        .edge_after("method Leaf::run", "calls", "method Mid::run")
+        .no_edge_after("method Leaf::run", "calls", "method Base::run")
+}
+
+const JS_SUPER_BASE: &str = "export class Base {\n  run() {\n    return 1;\n  }\n}\n";
+const JS_SUPER_LEAF: &str = "import { Mid } from './mid';\nexport class Leaf extends Mid {\n  run() {\n    return super.run();\n  }\n}\n";
+
+/// A middle JavaScript class's import moves its parent to another module:
+/// an unchanged leaf's `super.run()` follows it there, as a fresh index has
+/// it (upstream #2497).
+pub fn javascript_middle_class_import_moves_a_super_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base-a.js", JS_SUPER_BASE)
+        .file("src/base-b.js", JS_SUPER_BASE)
+        .file(
+            "src/mid.js",
+            "import { Base } from './base-a';\nexport class Mid extends Base {}\n",
+        )
+        .file("src/leaf.js", JS_SUPER_LEAF)
+        .write(
+            "src/mid.js",
+            "import { Base } from './base-b';\nexport class Mid extends Base {}\n",
+        )
+        .edge_before(
+            "method Leaf::run",
+            "calls",
+            "method Base::run @src/base-a.js",
+        )
+        .edge_after(
+            "method Leaf::run",
+            "calls",
+            "method Base::run @src/base-b.js",
+        )
+}
+
+/// A middle JavaScript class's parent is renamed in its file, so the
+/// middle class extends nothing the project declares: an unchanged leaf's
+/// `super.run()` links nothing, as a fresh index has it (upstream #2497).
+pub fn javascript_middle_class_loses_its_parent_drops_a_super_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base.js", JS_SUPER_BASE)
+        .file(
+            "src/mid.js",
+            "import { Base } from './base';\nexport class Mid extends Base {}\n",
+        )
+        .file("src/leaf.js", JS_SUPER_LEAF)
+        .write(
+            "src/mid.js",
+            "import { Base } from './base';\nexport class Mid extends HTMLElement {}\n",
+        )
+        .edge_before("method Leaf::run", "calls", "method Base::run")
+        .no_edge_after("method Leaf::run", "calls", "method Base::run")
+}
+
+/// The method an unchanged leaf's `super.run()` reached two classes up
+/// becomes static in its file, which neither the leaf nor its own parent's
+/// file is: the instance call links nothing, as a fresh index has it
+/// (upstream #2497, #2761).
+pub fn javascript_grandparent_method_becomes_static_drops_a_super_call() -> Case {
+    Case::new(Change::BodyEdit, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/base.js", JS_SUPER_BASE)
+        .file(
+            "src/mid.js",
+            "import { Base } from './base';\nexport class Mid extends Base {}\n",
+        )
+        .file("src/leaf.js", JS_SUPER_LEAF)
+        .write(
+            "src/base.js",
+            "export class Base {\n  static run() {\n    return 1;\n  }\n}\n",
+        )
+        .edge_before("method Leaf::run", "calls", "method Base::run")
+        .no_edge_after("method Leaf::run", "calls", "method Base::run")
+}
+
+/// A TypeScript class expression renamed in its own file: the class, its
+/// `extends` and its member's `super` call follow the new name, and an
+/// unchanged file's `new` of the new name still reaches nothing, as a
+/// fresh index has them (upstream #2499).
+pub fn typescript_class_expression_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/base.ts",
+            "export class Base {\n  run(): number {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/panel.ts",
+            "import { Base } from './base';\nexport const Panel = class PanelImpl extends Base {\n  go(): number {\n    return super.run();\n  }\n};\n",
+        )
+        .file(
+            "src/use.ts",
+            "export function make(): unknown {\n  return new PanelView();\n}\n",
+        )
+        .write(
+            "src/panel.ts",
+            "import { Base } from './base';\nexport const Panel = class PanelView extends Base {\n  go(): number {\n    return super.run();\n  }\n};\n",
+        )
+        .edge_before("class Panel::PanelImpl", "extends", "class Base")
+        .edge_before("method Panel::PanelImpl::go", "calls", "method Base::run")
+        .edge_after("class Panel::PanelView", "extends", "class Base")
+        .edge_after("method Panel::PanelView::go", "calls", "method Base::run")
+        .no_edge_after("function make", "instantiates", "class Panel::PanelView")
+}
+
+const TS_SHIM_DECLARED: &str =
+    "export class HTMLElement {\n  appendChild(child: unknown) {\n    return child;\n  }\n}\n";
+const TS_SHIM_EXPRESSION: &str = "export const HTMLElement = class HTMLElement {\n  appendChild(child: unknown) {\n    return child;\n  }\n};\n";
+const TS_SHIM_USE: &str = "import { HTMLElement } from './shim';\nexport function make(): unknown {\n  return new HTMLElement();\n}\n";
+
+/// A TypeScript class declaration becomes a class expression on the same
+/// line, so its node keeps its id: an unchanged importer's `new`, written
+/// outside the expression, leaves the class, as a fresh index has it
+/// (upstream #2499).
+pub fn typescript_class_becomes_a_class_expression() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shim.ts", TS_SHIM_DECLARED)
+        .file("src/use.ts", TS_SHIM_USE)
+        .write("src/shim.ts", TS_SHIM_EXPRESSION)
+        .edge_before("function make", "instantiates", "class HTMLElement")
+        .no_edge_after(
+            "function make",
+            "instantiates",
+            "class HTMLElement::HTMLElement",
+        )
+}
+
+/// A TypeScript class expression becomes a declaration: an unchanged
+/// importer's `new` reaches the class, as a fresh index has it (upstream
+/// #2499).
+pub fn typescript_class_expression_becomes_a_class() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shim.ts", TS_SHIM_EXPRESSION)
+        .file("src/use.ts", TS_SHIM_USE)
+        .write("src/shim.ts", TS_SHIM_DECLARED)
+        .no_edge_before(
+            "function make",
+            "instantiates",
+            "class HTMLElement::HTMLElement",
+        )
+        .edge_after("function make", "instantiates", "class HTMLElement")
+}
+
+/// A JavaScript module's exported class expression stops being what the
+/// module exports, on the same lines: an unchanged importer's `new` and
+/// static call leave it, as a fresh index has them (upstream #2499).
+pub fn javascript_commonjs_class_expression_stops_being_exported() -> Case {
+    Case::new(Change::BodyEdit, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/router.js",
+            "module.exports = class Router {\n  static make() {\n    return 1;\n  }\n};\n",
+        )
+        .file(
+            "src/app.js",
+            "const Router = require('./router.js');\nexports.start = function start() {\n  Router.make();\n  return new Router();\n};\n",
+        )
+        .write(
+            "src/router.js",
+            "module.export2 = class Router {\n  static make() {\n    return 1;\n  }\n};\n",
+        )
+        .edge_before("function start", "calls", "method Router::make")
+        .edge_before("function start", "instantiates", "class Router")
+        .no_edge_after("function start", "calls", "method Router::make")
+        .no_edge_after("function start", "instantiates", "class Router")
+}
+
+/// A `.tsx` base gains a method an unchanged `.ts` subclass overrides: the
+/// override edge appears, as a fresh index has it (upstream #2828).
+pub fn tsx_base_method_added() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Tsx, Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/BaseEmail.tsx",
+            "export class BaseEmail {\n  subject() {\n    return \"\";\n  }\n  render() {\n    return <p />;\n  }\n}\n",
+        )
+        .file(
+            "src/WelcomeEmail.ts",
+            "import { BaseEmail } from './BaseEmail';\nexport class WelcomeEmail extends BaseEmail {\n  subject() {\n    return \"Welcome\";\n  }\n  preview() {\n    return \"Hi\";\n  }\n}\n",
+        )
+        .write(
+            "src/BaseEmail.tsx",
+            "export class BaseEmail {\n  subject() {\n    return \"\";\n  }\n  preview() {\n    return \"\";\n  }\n  render() {\n    return <p />;\n  }\n}\n",
+        )
+        .edge_before("method BaseEmail::subject", "calls", "method WelcomeEmail::subject")
+        .edge_after("method BaseEmail::preview", "calls", "method WelcomeEmail::preview")
+}
+
+// A middle type's head reads the same, but its import binds the supertype it
+// names to another module: the edge moves, and a typed call in an unchanged
+// file that climbs it moves with it.
+
+const TS_SHAPE_IFACE: &str = "export interface Shape {\n  area(): number;\n}\n";
+const TS_SHAPE_IFACE_NO_AREA: &str = "export interface Shape {\n  side: number;\n}\n";
+const TS_MID_IFACE_A: &str =
+    "import { Shape } from './shape-a';\nexport interface Mid extends Shape {}\n";
+const TS_MID_IFACE_B: &str =
+    "import { Shape } from './shape-b';\nexport interface Mid extends Shape {}\n";
+const TS_USE_SQUARE_IFACE: &str = "import { Mid } from './square';\ninterface Square extends Mid {}\nexport function use(s: Square): number {\n  return s.area();\n}\n";
+
+/// The middle interface's import moves from `./shape-a` to `./shape-b`.
+pub fn typescript_middle_interface_import_moves_a_typed_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file("src/square.ts", TS_MID_IFACE_A)
+        .file("src/use.ts", TS_USE_SQUARE_IFACE)
+        .write("src/square.ts", TS_MID_IFACE_B)
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+/// The same through classes: the middle class's base moves to the other
+/// module's `Shape`.
+pub fn typescript_middle_class_import_moves_a_typed_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/shape-a.ts",
+            "export class Shape {\n  area(): number {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/shape-b.ts",
+            "export class Shape {\n  area(): number {\n    return 2;\n  }\n}\n",
+        )
+        .file(
+            "src/square.ts",
+            "import { Shape } from './shape-a';\nexport class Mid extends Shape {}\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { Mid } from './square';\nclass Square extends Mid {}\nexport function use(s: Square): number {\n  return s.area();\n}\n",
+        )
+        .write(
+            "src/square.ts",
+            "import { Shape } from './shape-b';\nexport class Mid extends Shape {}\n",
+        )
+        .edge_before("function use", "calls", "method Shape::area @src/shape-a.ts")
+        .edge_after("function use", "calls", "method Shape::area @src/shape-b.ts")
+        .no_edge_after("function use", "calls", "method Shape::area @src/shape-a.ts")
+}
+
+/// The same with an interface between the call's type and the middle one,
+/// in a third unchanged file.
+pub fn typescript_middle_interface_import_moves_a_typed_call_two_levels_down() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file("src/square.ts", TS_MID_IFACE_A)
+        .file(
+            "src/top.ts",
+            "import { Mid } from './square';\nexport interface Top extends Mid {}\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { Top } from './top';\ninterface Square extends Top {}\nexport function use(s: Square): number {\n  return s.area();\n}\n",
+        )
+        .write("src/square.ts", TS_MID_IFACE_B)
+        .edge_before("function use", "calls", "method Shape::area @src/shape-a.ts")
+        .edge_after("function use", "calls", "method Shape::area @src/shape-b.ts")
+}
+
+/// The middle interface's import goes: the bare `Shape` its module doesn't
+/// import names nothing, and the call loses its target.
+pub fn typescript_middle_interface_import_removed_drops_a_typed_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/square.ts", TS_MID_IFACE_A)
+        .file("src/use.ts", TS_USE_SQUARE_IFACE)
+        .write("src/square.ts", "export interface Mid extends Shape {}\n")
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+/// A class's `implements` moves to the other module's interface: its head
+/// writes no `extends`, so only the edge says where the call climbs.
+pub fn typescript_middle_class_implements_import_moves_a_typed_call() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file(
+            "src/square.ts",
+            "import { Shape } from './shape-a';\nexport class Mid implements Shape {}\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { Mid } from './square';\nclass Square extends Mid {}\nexport function use(s: Square): number {\n  return s.area();\n}\n",
+        )
+        .write(
+            "src/square.ts",
+            "import { Shape } from './shape-b';\nexport class Mid implements Shape {}\n",
+        )
+        .edge_before("function use", "calls", "method Shape::area @src/shape-a.ts")
+        .edge_after("function use", "calls", "method Shape::area @src/shape-b.ts")
+}
+
+/// The middle interface's import moves to the module whose `Shape` declares
+/// `area`: the parked `s.area()` links it, however many parked calls share
+/// the `area` tail.
+pub fn typescript_middle_interface_import_moves_a_typed_call_past_the_tail_ceiling() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE_NO_AREA)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file("src/square.ts", TS_MID_IFACE_A)
+        .file("src/use.ts", TS_USE_SQUARE_IFACE)
+        .file("noise/noise.ts", AREA_CALLS.as_str())
+        .write("src/square.ts", TS_MID_IFACE_B)
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+}
+
+// A middle type's import names a barrel, and the barrel's re-export moves:
+// the middle type's file is unchanged, its `extends` edge moves with the
+// barrel, and a typed call in another unchanged file that climbs it moves
+// with it.
+
+const TS_SHAPE_CLASS_A: &str = "export class Shape {\n  area(): number {\n    return 1;\n  }\n}\n";
+const TS_SHAPE_CLASS_B: &str = "export class Shape {\n  area(): number {\n    return 2;\n  }\n}\n";
+const TS_MID_IFACE_VIA_INDEX: &str =
+    "import { Shape } from './index';\nexport interface Mid extends Shape {}\n";
+
+/// The barrel `./index` re-exports `Shape` from `./shape-b` instead of
+/// `./shape-a`; the middle class extends what it imports from the barrel.
+pub fn typescript_middle_class_barrel_moves_a_typed_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_CLASS_A)
+        .file("src/shape-b.ts", TS_SHAPE_CLASS_B)
+        .file("src/index.ts", "export { Shape } from './shape-a';\n")
+        .file(
+            "src/square.ts",
+            "import { Shape } from './index';\nexport class Mid extends Shape {}\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { Mid } from './square';\nclass Square extends Mid {}\nexport function use(s: Square): number {\n  return s.area();\n}\n",
+        )
+        .write("src/index.ts", "export { Shape } from './shape-b';\n")
+        .edge_before("function use", "calls", "method Shape::area @src/shape-a.ts")
+        .edge_after("function use", "calls", "method Shape::area @src/shape-b.ts")
+        .no_edge_after("function use", "calls", "method Shape::area @src/shape-a.ts")
+}
+
+/// The same through interfaces.
+pub fn typescript_middle_interface_barrel_moves_a_typed_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file("src/index.ts", "export { Shape } from './shape-a';\n")
+        .file("src/square.ts", TS_MID_IFACE_VIA_INDEX)
+        .file("src/use.ts", TS_USE_SQUARE_IFACE)
+        .write("src/index.ts", "export { Shape } from './shape-b';\n")
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+/// The same through an `export *` barrel.
+pub fn typescript_middle_interface_star_barrel_moves_a_typed_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file("src/index.ts", "export * from './shape-a';\n")
+        .file("src/square.ts", TS_MID_IFACE_VIA_INDEX)
+        .file("src/use.ts", TS_USE_SQUARE_IFACE)
+        .write("src/index.ts", "export * from './shape-b';\n")
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+/// The same two barrels up: `./index` forwards `./inner`, whose re-export
+/// moves; neither the middle type's file nor `./index` changes.
+pub fn typescript_middle_class_barrel_two_levels_up_moves_a_typed_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_CLASS_A)
+        .file("src/shape-b.ts", TS_SHAPE_CLASS_B)
+        .file("src/inner.ts", "export { Shape } from './shape-a';\n")
+        .file("src/index.ts", "export * from './inner';\n")
+        .file(
+            "src/square.ts",
+            "import { Shape } from './index';\nexport class Mid extends Shape {}\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { Mid } from './square';\nclass Square extends Mid {}\nexport function use(s: Square): number {\n  return s.area();\n}\n",
+        )
+        .write("src/inner.ts", "export { Shape } from './shape-b';\n")
+        .edge_before("function use", "calls", "method Shape::area @src/shape-a.ts")
+        .edge_after("function use", "calls", "method Shape::area @src/shape-b.ts")
+        .no_edge_after("function use", "calls", "method Shape::area @src/shape-a.ts")
+}
+
+// A file appears that gives a middle type's import another answer: a barrel
+// for an import that failed, or a module ahead of the folder the import
+// named. The middle type's file is unchanged, its `extends` edge moves to
+// what the new file forwards, and a typed call in another unchanged file
+// that climbs it moves with it.
+
+const TS_MID_CLASS_VIA_INDEX: &str =
+    "import { Shape } from './index';\nexport class Mid extends Shape {}\n";
+const TS_USE_SQUARE_CLASS: &str = "import { Mid } from './square';\nclass Square extends Mid {}\nexport function use(s: Square): number {\n  return s.area();\n}\n";
+
+/// `./index` does not exist, so the middle class's `Shape` is read by its
+/// name; the barrel appears and forwards `./shape-b`'s.
+pub fn typescript_middle_class_barrel_appears_and_moves_a_typed_call() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_CLASS_A)
+        .file("src/shape-b.ts", TS_SHAPE_CLASS_B)
+        .file("src/square.ts", TS_MID_CLASS_VIA_INDEX)
+        .file("src/use.ts", TS_USE_SQUARE_CLASS)
+        .write("src/index.ts", "export { Shape } from './shape-b';\n")
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+/// The same through interfaces.
+pub fn typescript_middle_interface_barrel_appears_and_moves_a_typed_call() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_IFACE)
+        .file("src/shape-b.ts", TS_SHAPE_IFACE)
+        .file("src/square.ts", TS_MID_IFACE_VIA_INDEX)
+        .file("src/use.ts", TS_USE_SQUARE_IFACE)
+        .write("src/index.ts", "export { Shape } from './shape-b';\n")
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+/// The same in JavaScript, the call on a value of the class.
+pub fn javascript_middle_class_barrel_appears_and_moves_a_call() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file(
+            "src/shape-a.js",
+            "export class Shape {\n  area() {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/shape-b.js",
+            "export class Shape {\n  area() {\n    return 2;\n  }\n}\n",
+        )
+        .file(
+            "src/square.js",
+            "import { Shape } from './index';\nexport class Mid extends Shape {}\n",
+        )
+        .file(
+            "src/use.js",
+            "import { Mid } from './square';\nclass Square extends Mid {}\nexport function use() {\n  const s = new Square();\n  return s.area();\n}\n",
+        )
+        .write("src/index.js", "export { Shape } from './shape-b';\n")
+        .edge_before("function use", "calls", "method Shape::area @src/shape-a.js")
+        .edge_after("function use", "calls", "method Shape::area @src/shape-b.js")
+        .no_edge_after("function use", "calls", "method Shape::area @src/shape-a.js")
+}
+
+/// `./lib` named the folder `src/lib/index.ts`, which forwards
+/// `./shape-a`'s `Shape`; `src/lib.ts` appears, comes ahead of it and
+/// forwards `./shape-b`'s.
+pub fn typescript_middle_class_module_ahead_of_its_folder_moves_a_typed_call() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/shape-a.ts", TS_SHAPE_CLASS_A)
+        .file("src/shape-b.ts", TS_SHAPE_CLASS_B)
+        .file("src/lib/index.ts", "export { Shape } from '../shape-a';\n")
+        .file(
+            "src/square.ts",
+            "import { Shape } from './lib';\nexport class Mid extends Shape {}\n",
+        )
+        .file("src/use.ts", TS_USE_SQUARE_CLASS)
+        .write("src/lib.ts", "export { Shape } from './shape-b';\n")
+        .edge_before(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+        .edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-b.ts",
+        )
+        .no_edge_after(
+            "function use",
+            "calls",
+            "method Shape::area @src/shape-a.ts",
+        )
+}
+
+const JS_ZETA_RENDER: &str = "export class Zeta {\n  render() {\n    return 2;\n  }\n}\n";
+const JS_WIDGET_OVER_ZETA: &str =
+    "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n";
+const JS_CALL_ON_IMPORTED_VALUE: &str =
+    "import { w } from './m';\nexport function go() {\n  w.render();\n}\n";
+
+/// `w.render()` on a value `w` another module makes (`new Widget()`, a
+/// name that module neither imports nor declares): that module gains a
+/// function `Widget`, and the unchanged call keeps the import of `w`, as
+/// a fresh index of the edited tree has it.
+pub fn javascript_imported_value_file_declares_its_type_as_a_function() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.js", JS_ZETA_RENDER)
+        .file("src/a.js", JS_WIDGET_OVER_ZETA)
+        .file("src/m.js", "export const w = new Widget();\n")
+        .file("src/c.js", JS_CALL_ON_IMPORTED_VALUE)
+        .write(
+            "src/m.js",
+            "function Widget() {}\nexport const w = new Widget();\n",
+        )
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same with the function exported.
+pub fn javascript_imported_value_file_exports_its_type_as_a_function() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.js", JS_ZETA_RENDER)
+        .file("src/a.js", JS_WIDGET_OVER_ZETA)
+        .file("src/m.js", "export const w = new Widget();\n")
+        .file("src/c.js", JS_CALL_ON_IMPORTED_VALUE)
+        .write(
+            "src/m.js",
+            "export function Widget() {}\nexport const w = new Widget();\n",
+        )
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// `w.render()` on a value `w` another module makes from a `Widget` it
+/// imports from `./w`, which does not exist: `src/w.js` appears and
+/// forwards `./a`'s `Widget`, a class over `Zeta`, and the unchanged call
+/// ends as a fresh index of the edited tree has it.
+pub fn javascript_imported_value_file_type_import_answered_by_a_new_barrel() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.js", JS_ZETA_RENDER)
+        .file("src/a.js", JS_WIDGET_OVER_ZETA)
+        .file(
+            "src/m.js",
+            "import { Widget } from './w';\nexport const w = new Widget();\n",
+        )
+        .file("src/c.js", JS_CALL_ON_IMPORTED_VALUE)
+        .write("src/w.js", "export { Widget } from './a';\n")
+        .edge_before("function go", "calls", "constant w")
+        .no_edge_before("function go", "calls", "method Zeta::render")
+}
+
+const JS_ALPHA_RENDER: &str = "export class Alpha {\n  render() {\n    return 1;\n  }\n}\n";
+const JS_WIDGET_OVER_ALPHA: &str =
+    "import { Alpha } from './alpha';\nexport class Widget extends Alpha {}\n";
+const JS_CALL_FILE_WIDGET_OVER_ZETA: &str = "import { w } from './m';\nimport { Zeta } from './zeta';\nexport class Widget extends Zeta {}\nexport function go() {\n  w.render();\n}\n";
+
+/// `w.render()` on a value `w` another module makes from a `Widget` it
+/// imports from `./w`, which does not exist, in a file that declares its
+/// own `Widget` over `Zeta`: `src/w.js` appears and forwards the call
+/// file's `Widget` to that module, and the unchanged call keeps the import
+/// of `w`, as a fresh index of the edited tree has it.
+pub fn javascript_imported_value_type_import_answered_by_the_call_file() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.js", JS_ZETA_RENDER)
+        .file("src/alpha.js", JS_ALPHA_RENDER)
+        .file("src/a.js", JS_WIDGET_OVER_ALPHA)
+        .file("src/c.js", JS_CALL_FILE_WIDGET_OVER_ZETA)
+        .file(
+            "src/m.js",
+            "import { Widget } from './w';\nexport const w = new Widget();\n",
+        )
+        .write("src/w.js", "export { Widget } from './c';\n")
+        .edge_before("function go", "calls", "constant w")
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same through a folder: `./lib` named `src/lib/index.js`, which
+/// forwards `./a`'s `Widget`; `src/lib.js` appears, comes ahead of it and
+/// forwards the call file's.
+pub fn javascript_imported_value_type_module_ahead_of_its_folder_names_the_call_file() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::JavaScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.js", JS_ZETA_RENDER)
+        .file("src/alpha.js", JS_ALPHA_RENDER)
+        .file("src/a.js", JS_WIDGET_OVER_ALPHA)
+        .file("src/c.js", JS_CALL_FILE_WIDGET_OVER_ZETA)
+        .file("src/lib/index.js", "export { Widget } from '../a';\n")
+        .file(
+            "src/m.js",
+            "import { Widget } from './lib';\nexport const w = new Widget();\n",
+        )
+        .write("src/lib.js", "export { Widget } from './c';\n")
+        .edge_before("function go", "calls", "constant w")
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// `w.render()` on what a TypeScript function `make` resolves to, awaited
+/// in JavaScript (`./factory.ts`, imported with its extension), typed
+/// `Promise<Widget>` by the `Widget` that module imports: its import moves
+/// from `./a`'s `Widget` over `Zeta` to `./b`'s over `Alpha`, and the
+/// unchanged call reaches neither base, as a fresh index of the edited tree
+/// has it: a name the unchanged file uses now means another definition.
+pub fn javascript_awaited_value_type_import_moves() -> Case {
+    Case::new(
+        Change::ReexportEdit,
+        &[Language::JavaScript, Language::TypeScript],
+    )
+    .file("package.json", "{\"name\":\"app\"}\n")
+    .file("src/zeta.js", JS_ZETA_RENDER)
+    .file("src/alpha.js", JS_ALPHA_RENDER)
+    .file("src/a.js", JS_WIDGET_OVER_ZETA)
+    .file("src/b.js", JS_WIDGET_OVER_ALPHA)
+    .file(
+        "src/factory.ts",
+        "import { Widget } from './a';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n",
+    )
+    .file(
+        "src/c.js",
+        "import { make } from './factory.ts';\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n",
+    )
+    .write(
+        "src/factory.ts",
+        "import { Widget } from './b';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n",
+    )
+    .edge_before("function go", "calls", "function make")
+    .no_edge_before("function go", "calls", "method Zeta::render")
+    .edge_after("function go", "calls", "function make")
+    .no_edge_after("function go", "calls", "method Alpha::render")
+    .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+const TS_ZETA_RENDER: &str = "export class Zeta {\n  render() {\n    return 2;\n  }\n}\n";
+const TS_ALPHA_RENDER: &str = "export class Alpha {\n  render() {\n    return 1;\n  }\n}\n";
+const TS_WIDGET_OVER_ZETA: &str =
+    "import { Zeta } from './zeta';\nexport class Widget extends Zeta {}\n";
+const TS_WIDGET_OVER_ALPHA: &str =
+    "import { Alpha } from './alpha';\nexport class Widget extends Alpha {}\n";
+const TS_CALL_ON_IMPORTED_VALUE: &str =
+    "import { w } from './m';\nexport function go() {\n  w.render();\n}\n";
+const TS_VALUE_OF_W: &str = "import { Widget } from './w';\nexport const w = new Widget();\n";
+
+/// `w.render()` on a value `w` another TypeScript module makes from a
+/// `Widget` it imports from `./w`, which does not exist, with `./a`'s
+/// `Widget` over `Zeta` and `./b`'s over `Alpha`: `src/w.ts` appears and
+/// forwards `./a`'s, and the unchanged call keeps the import of `w`, as a
+/// fresh index of the edited tree has it.
+pub fn typescript_imported_value_file_type_import_answered_by_a_new_barrel() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/m.ts", TS_VALUE_OF_W)
+        .file("src/c.ts", TS_CALL_ON_IMPORTED_VALUE)
+        .write("src/w.ts", "export { Widget } from './a';\n")
+        .edge_before("function go", "calls", "constant w")
+        .no_edge_before("function go", "calls", "method Alpha::render")
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same through a folder: `./lib` named `src/lib/index.ts`, which
+/// forwards `./a`'s `Widget`; `src/lib.ts` appears, comes ahead of it and
+/// forwards `./b`'s.
+pub fn typescript_imported_value_type_module_ahead_of_its_folder_names_another_class() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/lib/index.ts", "export { Widget } from '../a';\n")
+        .file(
+            "src/m.ts",
+            "import { Widget } from './lib';\nexport const w = new Widget();\n",
+        )
+        .file("src/c.ts", TS_CALL_ON_IMPORTED_VALUE)
+        .write("src/lib.ts", "export { Widget } from './b';\n")
+        .edge_before("function go", "calls", "constant w")
+        .no_edge_before("function go", "calls", "method Zeta::render")
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Alpha::render")
+}
+
+/// `w.render()` on a value `w` another TypeScript module makes from a
+/// `Widget` it imports from `./w`, which does not exist, in a file that
+/// declares its own `Widget` over `Zeta`: `src/w.ts` appears and forwards
+/// the call file's `Widget` to that module, and the unchanged call keeps
+/// the import of `w`, as a fresh index of the edited tree has it.
+pub fn typescript_imported_value_type_import_answered_by_the_call_file() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file(
+            "src/c.ts",
+            "import { w } from './m';\nimport { Zeta } from './zeta';\nexport class Widget extends Zeta {}\nexport function go() {\n  w.render();\n}\n",
+        )
+        .file("src/m.ts", TS_VALUE_OF_W)
+        .write("src/w.ts", "export { Widget } from './c';\n")
+        .edge_before("function go", "calls", "constant w")
+        .no_edge_before("function go", "calls", "method Alpha::render")
+        .edge_after("function go", "calls", "constant w")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// `typescript_imported_value_file_type_import_answered_by_a_new_barrel`
+/// with the call in a `.tsx` file.
+pub fn tsx_imported_value_file_type_import_answered_by_a_new_barrel() -> Case {
+    Case::new(
+        Change::AddImportTarget,
+        &[Language::Tsx, Language::TypeScript],
+    )
+    .file("package.json", "{\"name\":\"app\"}\n")
+    .file("src/zeta.ts", TS_ZETA_RENDER)
+    .file("src/alpha.ts", TS_ALPHA_RENDER)
+    .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+    .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+    .file("src/m.ts", TS_VALUE_OF_W)
+    .file("src/c.tsx", TS_CALL_ON_IMPORTED_VALUE)
+    .write("src/w.ts", "export { Widget } from './a';\n")
+    .edge_before("function go", "calls", "constant w")
+    .edge_after("function go", "calls", "constant w")
+    .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+const TS_AWAIT_MAKE: &str = "import { make } from './factory';\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n";
+
+/// `w.render()` on what a TypeScript function `make` resolves to, typed
+/// `Promise<Widget>` by the `Widget` its module imports: the import moves
+/// from `./a`'s `Widget` over `Zeta` to `./b`'s over `Alpha`, the
+/// annotation unchanged, and the unchanged call reaches neither base, as a
+/// fresh index of the edited tree has it.
+pub fn typescript_awaited_value_type_import_moves() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file(
+            "src/factory.ts",
+            "import { Widget } from './a';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n",
+        )
+        .file("src/c.ts", TS_AWAIT_MAKE)
+        .write(
+            "src/factory.ts",
+            "import { Widget } from './b';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n",
+        )
+        .edge_before("function go", "calls", "function make")
+        .no_edge_before("function go", "calls", "method Zeta::render")
+        .edge_after("function go", "calls", "function make")
+        .no_edge_after("function go", "calls", "method Alpha::render")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same with `make`'s module importing `Widget` through a barrel
+/// `./lib`, which moves from `./a` to `./b`.
+pub fn typescript_awaited_value_type_barrel_moves() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/lib.ts", "export { Widget } from './a';\n")
+        .file(
+            "src/factory.ts",
+            "import { Widget } from './lib';\nexport async function make(): Promise<Widget> {\n  return new Widget();\n}\n",
+        )
+        .file("src/c.ts", TS_AWAIT_MAKE)
+        .write("src/lib.ts", "export { Widget } from './b';\n")
+        .edge_before("function go", "calls", "function make")
+        .no_edge_before("function go", "calls", "method Zeta::render")
+        .edge_after("function go", "calls", "function make")
+        .no_edge_after("function go", "calls", "method Alpha::render")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+const TS_AWAIT_OWN_MAKE_OF_W: &str = "import { Widget } from './w';\nasync function make(): Promise<Widget> {\n  return new Widget();\n}\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n";
+
+/// `w.render()` on what a TypeScript function `make` of the call's own file
+/// resolves to, typed `Promise<Widget>` by the `Widget` that file imports
+/// from the barrel `./w`: the barrel moves from `./a`'s `Widget` over
+/// `Zeta` to `./b`'s over `Alpha`, and the unchanged call follows to
+/// `Alpha::render`, as a fresh index of the edited tree has it.
+pub fn typescript_same_file_factory_awaited_value_follows_its_barrel() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/w.ts", "export { Widget } from './a';\n")
+        .file("src/c.ts", TS_AWAIT_OWN_MAKE_OF_W)
+        .write("src/w.ts", "export { Widget } from './b';\n")
+        .edge_before("function go", "calls", "function make")
+        .edge_before("function go", "calls", "method Zeta::render")
+        .no_edge_before("function go", "calls", "method Alpha::render")
+        .edge_after("function go", "calls", "function make")
+        .edge_after("function go", "calls", "method Alpha::render")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same with no `./w` at first, so `Widget` names no class and the
+/// call reaches no `render`: `src/w.ts` appears and forwards `./b`'s
+/// `Widget`, and the unchanged call reaches `Alpha::render`.
+pub fn typescript_same_file_factory_awaited_value_type_import_answered_by_a_new_barrel() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/c.ts", TS_AWAIT_OWN_MAKE_OF_W)
+        .write("src/w.ts", "export { Widget } from './b';\n")
+        .edge_before("function go", "calls", "function make")
+        .no_edge_before("function go", "calls", "method Zeta::render")
+        .no_edge_before("function go", "calls", "method Alpha::render")
+        .edge_after("function go", "calls", "function make")
+        .edge_after("function go", "calls", "method Alpha::render")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same through a folder: `./lib` named `src/lib/index.ts`, which
+/// forwards `./a`'s `Widget`; `src/lib.ts` appears, comes ahead of it and
+/// forwards `./b`'s.
+pub fn typescript_same_file_factory_awaited_value_type_module_ahead_of_its_folder() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/lib/index.ts", "export { Widget } from '../a';\n")
+        .file(
+            "src/c.ts",
+            "import { Widget } from './lib';\nasync function make(): Promise<Widget> {\n  return new Widget();\n}\nexport async function go() {\n  const w = await make();\n  w.render();\n}\n",
+        )
+        .write("src/lib.ts", "export { Widget } from './b';\n")
+        .edge_before("function go", "calls", "method Zeta::render")
+        .no_edge_before("function go", "calls", "method Alpha::render")
+        .edge_after("function go", "calls", "method Alpha::render")
+        .no_edge_after("function go", "calls", "method Zeta::render")
+}
+
+/// The same with the barrel fixed: the `Widget` it forwards, `./a`'s,
+/// changes its base from `Zeta` to `Alpha`, and the unchanged call follows
+/// to `Alpha::render`.
+pub fn typescript_same_file_factory_awaited_value_type_changes_its_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"app\"}\n")
+        .file("src/zeta.ts", TS_ZETA_RENDER)
+        .file("src/alpha.ts", TS_ALPHA_RENDER)
+        .file("src/a.ts", TS_WIDGET_OVER_ZETA)
+        .file("src/b.ts", TS_WIDGET_OVER_ALPHA)
+        .file("src/w.ts", "export { Widget } from './a';\n")
+        .file("src/c.ts", TS_AWAIT_OWN_MAKE_OF_W)
+        .write("src/a.ts", TS_WIDGET_OVER_ALPHA)
+        .edge_before("function go", "calls", "method Zeta::render")
+        .no_edge_before("function go", "calls", "method Alpha::render")
+        .edge_after("function go", "calls", "method Alpha::render")
+        .no_edge_after("function go", "calls", "method Zeta::render")
 }
 
 const PY_BASE: &str = "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n";
@@ -6668,6 +16814,212 @@ pub fn python_inherited_classmethod_follows_a_base_two_levels_above_the_changed_
         )
         .edge_before("function make", "calls", "method Base::create")
         .edge_after("function make", "calls", "method Other::create")
+}
+
+// ----- a Python base list read whole ------------------------------------------
+//
+// A Python class's bases are read from its `class` line to the `)` closing
+// the list, past a PEP 695 type parameter list, without their type arguments
+// (upstream `27c904b0`, `bea5e205`, `cd04b21a`), and a base a class's factory
+// builds gives the factory's class and argument (`e043efbc`). The
+// `class_heads` rows record what that reading gives, so a change of either
+// kind, in the subclass's own head or in its base's, moves a class-name call
+// in an unchanged file as a fresh index does.
+
+const PY_ROOTS: &str = "class Mixin:\n    pass\n\n\nclass Base:\n    @classmethod\n    def create(cls):\n        return cls()\n\n\nclass Other:\n    @classmethod\n    def create(cls):\n        return cls()\n";
+const PY_CHILD_SERVICE: &str =
+    "from pkg.child import Child\n\n\ndef make():\n    return Child.create()\n";
+const PY_CHILD_OF_MID: &str = "from pkg.mid import Mid\n\n\nclass Child(Mid):\n    pass\n";
+
+/// The second line of a wrapped base list changes in the subclass's head.
+pub fn python_multiline_base_second_line_changes() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file(
+            "pkg/child.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Child(\n    Mixin,\n    Base,\n):\n    pass\n",
+        )
+        .file("pkg/service.py", PY_CHILD_SERVICE)
+        .write(
+            "pkg/child.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Child(\n    Mixin,\n    Other,\n):\n    pass\n",
+        )
+        .edge_before("function make", "calls", "method Base::create")
+        .edge_after("function make", "calls", "method Other::create")
+}
+
+/// The same in a base's head: the subclass and the call are unchanged.
+pub fn python_multiline_base_of_a_base_second_line_changes() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file(
+            "pkg/mid.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Mid(\n    Mixin,\n    Base,\n):\n    pass\n",
+        )
+        .file("pkg/child.py", PY_CHILD_OF_MID)
+        .file("pkg/service.py", PY_CHILD_SERVICE)
+        .write(
+            "pkg/mid.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Mid(\n    Mixin,\n    Other,\n):\n    pass\n",
+        )
+        .edge_before("function make", "calls", "method Base::create")
+        .edge_after("function make", "calls", "method Other::create")
+}
+
+/// A PEP 695 type parameter list changes, a constraint tuple naming the old
+/// base, while the base list after it moves to another base: the
+/// constraint is no base.
+pub fn python_pep695_params_change() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file(
+            "pkg/child.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Child[T](Mixin, Base):\n    pass\n",
+        )
+        .file("pkg/service.py", PY_CHILD_SERVICE)
+        .write(
+            "pkg/child.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Child[K, V: (Base, int)](\n    Mixin,\n    Other,\n):\n    pass\n",
+        )
+        .edge_before("function make", "calls", "method Base::create")
+        .edge_after("function make", "calls", "method Other::create")
+        .no_edge_after("function make", "calls", "method Base::create")
+}
+
+/// The same in a base's head.
+pub fn python_pep695_params_of_a_base_change() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file(
+            "pkg/mid.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Mid[T](Mixin, Base):\n    pass\n",
+        )
+        .file("pkg/child.py", PY_CHILD_OF_MID)
+        .file("pkg/service.py", PY_CHILD_SERVICE)
+        .write(
+            "pkg/mid.py",
+            "from pkg.roots import Base, Mixin, Other\n\n\nclass Mid[K, V: (Base, int)](Mixin, Other):\n    pass\n",
+        )
+        .edge_before("function make", "calls", "method Base::create")
+        .edge_after("function make", "calls", "method Other::create")
+        .no_edge_after("function make", "calls", "method Base::create")
+}
+
+const PY_MODELS: &str = "class User:\n    @classmethod\n    def save(cls):\n        return 1\n\n\nclass Account:\n    @classmethod\n    def save(cls):\n        return 2\n";
+const PY_CHILD_SAVE_SERVICE: &str = "from pkg.child import Child\n\n\ndef make():\n    return Child.create()\n\n\ndef keep():\n    return Child.save()\n";
+
+/// Only a base's type argument changes in the subclass's head: the class's
+/// supertypes are the same, and neither type argument's method is the
+/// class's.
+pub fn python_type_argument_only_changes() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file("pkg/models.py", PY_MODELS)
+        .file(
+            "pkg/child.py",
+            "from pkg.roots import Base\nfrom pkg.models import Account, User\n\n\nclass Child(Base[User]):\n    pass\n",
+        )
+        .file("pkg/service.py", PY_CHILD_SAVE_SERVICE)
+        .write(
+            "pkg/child.py",
+            "from pkg.roots import Base\nfrom pkg.models import Account, User\n\n\nclass Child(Base[Account]):\n    pass\n",
+        )
+        .edge_throughout("function make", "calls", "method Base::create")
+        .no_edge_before("function keep", "calls", "method User::save")
+        .no_edge_after("function keep", "calls", "method Account::save")
+}
+
+/// The same in a base's head.
+pub fn python_type_argument_of_a_base_only_changes() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file("pkg/models.py", PY_MODELS)
+        .file(
+            "pkg/mid.py",
+            "from pkg.roots import Base\nfrom pkg.models import Account, User\n\n\nclass Mid(Base[User]):\n    pass\n",
+        )
+        .file("pkg/child.py", PY_CHILD_OF_MID)
+        .file("pkg/service.py", PY_CHILD_SAVE_SERVICE)
+        .write(
+            "pkg/mid.py",
+            "from pkg.roots import Base\nfrom pkg.models import Account, User\n\n\nclass Mid(Base[Account]):\n    pass\n",
+        )
+        .edge_throughout("function make", "calls", "method Base::create")
+        .no_edge_before("function keep", "calls", "method User::save")
+        .no_edge_after("function keep", "calls", "method Account::save")
+}
+
+const PY_MANAGERS: &str = "class QuerySet:\n    @classmethod\n    def filter(cls):\n        return 1\n\n\nclass OtherQuerySet:\n    @classmethod\n    def filter(cls):\n        return 2\n\n\nclass BaseManager:\n    @classmethod\n    def from_queryset(cls, queryset_class):\n        return cls\n\n    @classmethod\n    def get_queryset(cls):\n        return 1\n\n\nclass OtherManager:\n    @classmethod\n    def from_queryset(cls, queryset_class):\n        return cls\n\n    @classmethod\n    def get_queryset(cls):\n        return 2\n";
+const PY_MANAGER_BASE: &str = "from pkg.managers import BaseManager, OtherManager, OtherQuerySet, QuerySet\n\n\nclass Manager(BaseManager.from_queryset(QuerySet)):\n    pass\n";
+const PY_MANAGER_OTHER: &str = "from pkg.managers import BaseManager, OtherManager, OtherQuerySet, QuerySet\n\n\nclass Manager(OtherManager.from_queryset(OtherQuerySet)):\n    pass\n";
+
+/// A base a class's factory builds changes its class and argument in the
+/// subclass's head.
+pub fn python_factory_base_changes() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/managers.py", PY_MANAGERS)
+        .file("pkg/manager.py", PY_MANAGER_BASE)
+        .file(
+            "pkg/service.py",
+            "from pkg.manager import Manager\n\n\ndef queryset():\n    return Manager.get_queryset()\n\n\ndef filtered():\n    return Manager.filter()\n",
+        )
+        .write("pkg/manager.py", PY_MANAGER_OTHER)
+        .edge_before("function queryset", "calls", "method BaseManager::get_queryset")
+        .edge_before("function filtered", "calls", "method QuerySet::filter")
+        .edge_after("function queryset", "calls", "method OtherManager::get_queryset")
+        .edge_after("function filtered", "calls", "method OtherQuerySet::filter")
+}
+
+/// The same in a base's head.
+pub fn python_factory_base_of_a_base_changes() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/managers.py", PY_MANAGERS)
+        .file("pkg/manager.py", PY_MANAGER_BASE)
+        .file(
+            "pkg/site.py",
+            "from pkg.manager import Manager\n\n\nclass SiteManager(Manager):\n    pass\n",
+        )
+        .file(
+            "pkg/service.py",
+            "from pkg.site import SiteManager\n\n\ndef queryset():\n    return SiteManager.get_queryset()\n\n\ndef filtered():\n    return SiteManager.filter()\n",
+        )
+        .write("pkg/manager.py", PY_MANAGER_OTHER)
+        .edge_before("function queryset", "calls", "method BaseManager::get_queryset")
+        .edge_before("function filtered", "calls", "method QuerySet::filter")
+        .edge_after("function queryset", "calls", "method OtherManager::get_queryset")
+        .edge_after("function filtered", "calls", "method OtherQuerySet::filter")
+}
+
+/// More unresolved `….create` calls than one tail retries in a sync, through
+/// receivers nothing types.
+static UNTYPED_CREATE_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("def noise():\n");
+    for index in 0..501 {
+        text.push_str(&format!("    n{index}.create({index})\n"));
+    }
+    text
+});
+
+/// A wrapped base list gains, on its second line, the base whose method a
+/// parked class-name call names, however many parked calls share its
+/// name's tail.
+pub fn python_multiline_base_gains_a_base_past_tail_ceiling() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Python])
+        .file("pkg/roots.py", PY_ROOTS)
+        .file("pkg/blank.py", "class Blank:\n    pass\n")
+        .file(
+            "pkg/child.py",
+            "from pkg.roots import Base, Mixin, Other\nfrom pkg.blank import Blank\n\n\nclass Child(\n    Mixin,\n    Blank,\n):\n    pass\n",
+        )
+        .file("pkg/service.py", PY_CHILD_SERVICE)
+        .file("noise.py", UNTYPED_CREATE_CALLS.as_str())
+        .write(
+            "pkg/child.py",
+            "from pkg.roots import Base, Mixin, Other\nfrom pkg.blank import Blank\n\n\nclass Child(\n    Mixin,\n    Base,\n):\n    pass\n",
+        )
+        .no_edge_before("function make", "calls", "method Base::create")
+        .no_edge_before("function make", "calls", "method Other::create")
+        .edge_after("function make", "calls", "method Base::create")
 }
 
 /// Five levels up the base is in reach; the fourth class's head changed to
@@ -7157,7 +17509,115 @@ pub fn pascal_rename_a_unit_function() -> Case {
             "Utils.pas",
             "unit Utils;\n\ninterface\n\nfunction Twice(Value: Integer): Integer;\n\nimplementation\n\nfunction Twice(Value: Integer): Integer;\nbegin\n  Result := Value * 2;\nend;\n\nend.\n",
         )
-        .edge_before("file:Main.pas", "calls", "function Double")
+        .edge_before("function Quadruple", "calls", "function Double")
+}
+
+/// G19: a call written into a routine's body comes from the routine its
+/// declaration made, in another unit's function.
+pub fn pascal_routine_body_gains_a_call() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Pascal])
+        .file("Lib.pas", PASCAL_LIB)
+        .file(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nprocedure Run;\n\nimplementation\n\nprocedure Run;\nbegin\n  Translate(1);\nend;\n\nend.\n",
+        )
+        .write(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nprocedure Run;\n\nimplementation\n\nprocedure Run;\nbegin\n  Translate(1);\n  Emit(2);\nend;\n\nend.\n",
+        )
+        .edge_before("function Run", "calls", "function Translate")
+        .edge_after("function Run", "calls", "function Emit")
+        .no_edge_after("file:Use.pas", "calls", "function Emit")
+}
+
+/// G19: a call taken out of a routine's body leaves it.
+pub fn pascal_routine_body_loses_a_call() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Pascal])
+        .file("Lib.pas", PASCAL_LIB)
+        .file(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nprocedure Run;\n\nimplementation\n\nprocedure Run;\nbegin\n  Translate(1);\n  Emit(2);\nend;\n\nend.\n",
+        )
+        .write(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nprocedure Run;\n\nimplementation\n\nprocedure Run;\nbegin\n  Translate(1);\nend;\n\nend.\n",
+        )
+        .edge_before("function Run", "calls", "function Emit")
+        .no_edge_after("function Run", "calls", "function Emit")
+        .edge_after("function Run", "calls", "function Translate")
+}
+
+/// #2816: a conditional after a routine's header changes from locals to a
+/// hint; the routine keeps its body's calls either way.
+pub fn pascal_conditional_after_a_header_changes_shape() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Pascal])
+        .file("Lib.pas", PASCAL_LIB)
+        .file(
+            "Keys.pas",
+            "unit Keys;\n\ninterface\n\nuses Lib;\n\nprocedure KeyUp;\n\nimplementation\n\nprocedure KeyUp;\n{$IFDEF LINUX}\nvar\n  Code: Byte;\n{$ENDIF}\nbegin\n  Translate(1);\nend;\n\nend.\n",
+        )
+        .write(
+            "Keys.pas",
+            "unit Keys;\n\ninterface\n\nuses Lib;\n\nprocedure KeyUp;\n\nimplementation\n\nprocedure KeyUp; {$IFDEF HASINLINE}inline;{$ENDIF}\nbegin\n  Emit(1);\nend;\n\nend.\n",
+        )
+        .edge_before("function KeyUp", "calls", "function Translate")
+        .edge_after("function KeyUp", "calls", "function Emit")
+}
+
+/// G19: the implementation of a declared routine appears, and its body's
+/// calls come from the declaration's node.
+pub fn pascal_implementation_of_a_declared_routine_appears() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Pascal])
+        .file("Lib.pas", PASCAL_LIB)
+        .file(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nprocedure Run;\n\nimplementation\n\nend.\n",
+        )
+        .write(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nprocedure Run;\n\nimplementation\n\nprocedure Run;\nbegin\n  Emit(1);\nend;\n\nend.\n",
+        )
+        .no_edge_before("function Run", "calls", "function Emit")
+        .edge_after("function Run", "calls", "function Emit")
+}
+
+/// G19: an implementation-only routine is renamed; its function and the
+/// calls of its body move with it.
+pub fn pascal_implementation_only_routine_is_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Pascal])
+        .file("Lib.pas", PASCAL_LIB)
+        .file(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nimplementation\n\nprocedure Helper;\nbegin\n  Emit(1);\nend;\n\nend.\n",
+        )
+        .write(
+            "Use.pas",
+            "unit Use;\n\ninterface\n\nuses Lib;\n\nimplementation\n\nprocedure Assist;\nbegin\n  Emit(1);\nend;\n\nend.\n",
+        )
+        .edge_before("function Helper", "calls", "function Emit")
+        .edge_after("function Assist", "calls", "function Emit")
+        .unnamed_after("function", "Helper")
+}
+
+/// G20: a class head's parent changes to a class of another unit; the
+/// `extends` edge follows, as the class-head row does.
+pub fn pascal_class_head_changes_its_parent() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Pascal])
+        .file(
+            "Bases.pas",
+            "unit Bases;\n\ninterface\n\ntype\n  TBase = class\n  end;\n  TOther = class\n  end;\n\nimplementation\n\nend.\n",
+        )
+        .file(
+            "User.pas",
+            "unit User;\n\ninterface\n\nuses Bases;\n\ntype\n  TUser = class(TBase)\n  end;\n\nimplementation\n\nend.\n",
+        )
+        .write(
+            "User.pas",
+            "unit User;\n\ninterface\n\nuses Bases;\n\ntype\n  TUser = class(TOther, IRunner)\n  end;\n\nimplementation\n\nend.\n",
+        )
+        .edge_before("class TUser", "extends", "class TBase")
+        .no_edge_after("class TUser", "extends", "class TBase")
+        .edge_after("class TUser", "extends", "class TOther")
 }
 
 pub fn scala_rename_a_called_method() -> Case {
@@ -7598,49 +18058,46 @@ pub fn rust_alias_receiver_leaves_the_method_when_the_alias_goes() -> Case {
         .no_edge_after("function run", "calls", "method Widget::fresh")
 }
 
+/// The crate of the W5-06 and X08 cases below, in the 2021 edition:
+/// `src/source.rs` binds `sync` by `use futures::sync;`, then `Take` through
+/// it by `use sync::Take;`, beside the project's own `src/sync.rs` `Take`.
+/// While `futures` is no dependency and no module the project holds, the
+/// walk through `sync` reaches nothing, and `Take` links nothing; once a
+/// manifest the project reads makes `futures` an outside crate, the walk
+/// leaves the project, and `Take` is left to name matching, which takes the
+/// project's (a fallback kept for paths that leave the project).
+const RUST_FUTURES_MANIFEST: &str =
+    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+const RUST_FUTURES_MANIFEST_DEPENDING: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nfutures = \"0.3\"\n";
+const RUST_FUTURES_SOURCE: &str =
+    "use futures::sync;\nuse sync::Take;\n\npub fn drain(t: Take) {\n    let _ = t;\n}\n";
+
 /// Upstream #2214 (W4-RS-01): a crate the manifest comes to depend on is
-/// outside the project, so a name the file imports from it is no project
-/// item. `Cargo.toml` is not a source file; W5-06 makes its change
-/// re-resolve the project's Rust files.
+/// outside the project, so the walk through a module a `use` takes from it
+/// leaves the project. `Cargo.toml` is not a source file; W5-06 makes its
+/// change re-resolve the project's Rust files.
 pub fn rust_cargo_dependency_appears() -> Case {
     Case::new(Change::ControlFile, &[Language::Rust])
-        .file(
-            "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
-        .file("src/lib.rs", "mod stream;\nmod source;\n")
-        .file("src/stream.rs", "pub trait Stream {}\n")
-        .file(
-            "src/source.rs",
-            "use futures::Stream;\n\npub fn drain(s: impl Stream) {\n    let _ = s;\n}\n",
-        )
-        .write(
-            "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfutures = \"0.3\"\n",
-        )
-        .edge_before("function drain", "references", "trait Stream")
-        .no_edge_after("function drain", "references", "trait Stream")
+        .file("Cargo.toml", RUST_FUTURES_MANIFEST)
+        .file("src/lib.rs", "mod sync;\nmod source;\n")
+        .file("src/sync.rs", "pub struct Take;\n")
+        .file("src/source.rs", RUST_FUTURES_SOURCE)
+        .write("Cargo.toml", RUST_FUTURES_MANIFEST_DEPENDING)
+        .no_edge_before("function drain", "references", "struct Take")
+        .edge_after("function drain", "references", "struct Take")
 }
 
-/// W5-06: the dependency leaving the manifest, the name is the project's
-/// item again.
+/// W5-06: the dependency leaving the manifest, the walk reaches nothing
+/// again.
 pub fn rust_cargo_dependency_leaves() -> Case {
     Case::new(Change::ControlFile, &[Language::Rust])
-        .file(
-            "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nfutures = \"0.3\"\n",
-        )
-        .file("src/lib.rs", "mod stream;\nmod source;\n")
-        .file("src/stream.rs", "pub trait Stream {}\n")
-        .file(
-            "src/source.rs",
-            "use futures::Stream;\n\npub fn drain(s: impl Stream) {\n    let _ = s;\n}\n",
-        )
-        .write(
-            "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
-        .edge_after("function drain", "references", "trait Stream")
+        .file("Cargo.toml", RUST_FUTURES_MANIFEST_DEPENDING)
+        .file("src/lib.rs", "mod sync;\nmod source;\n")
+        .file("src/sync.rs", "pub struct Take;\n")
+        .file("src/source.rs", RUST_FUTURES_SOURCE)
+        .write("Cargo.toml", RUST_FUTURES_MANIFEST)
+        .edge_before("function drain", "references", "struct Take")
+        .no_edge_after("function drain", "references", "struct Take")
 }
 
 /// W5-06: a workspace member's manifest appearing makes its crate the
@@ -7694,7 +18151,9 @@ pub fn rust_first_source_under_a_nested_manifest_makes_its_crate_the_projects() 
 
 /// W5-06: the last `.rs` file under a nested manifest deleted: its crate is
 /// an outside dependency again, so the `use` no longer binds the project's
-/// namesake.
+/// namesake. While it is the project's, `gamma` passes on a `Thing` of the
+/// app crate it depends on, which no module of the app's library names, so
+/// name matching finds the app's own `Thing` within gamma's reach (#2692).
 pub fn rust_last_source_under_a_nested_manifest_leaves_its_crate_outside() -> Case {
     Case::new(Change::DeleteImportedModule, &[Language::Rust])
         .file(
@@ -7703,9 +18162,9 @@ pub fn rust_last_source_under_a_nested_manifest_leaves_its_crate_outside() -> Ca
         )
         .file(
             "crates/c/Cargo.toml",
-            "[package]\nname = \"gamma\"\nversion = \"0.1.0\"\n",
+            "[package]\nname = \"gamma\"\nversion = \"0.1.0\"\n\n[dependencies]\napp = { path = \"../..\" }\n",
         )
-        .file("crates/c/src/lib.rs", "pub struct Other;\n")
+        .file("crates/c/src/lib.rs", "pub use app::Thing;\n")
         .file("src/thing.rs", "pub struct Thing;\n")
         .file("src/main.rs", GAMMA_MAIN)
         .edge_before("function make", "references", "struct Thing")
@@ -7724,25 +18183,21 @@ const DRIVE_NAMED_MANIFEST: &str =
 /// On Unix `C:outside` is an ordinary directory name, but a path that starts
 /// with a Windows drive's name is never probed for a `Cargo.toml`, as none is
 /// for a `go.mod`: an intentional over-rejection. The first `.rs` file there
-/// leaves its manifest unread, so the dependency it declares never makes the
-/// imported name an outside item, and each sync, its control-input rows
-/// included, equals a fresh index.
+/// leaves its manifest unread, so the dependency it declares never makes
+/// `futures` an outside crate: the walk through `use futures::sync;` keeps
+/// reaching nothing, `Take` links nothing, and each sync, its control-input
+/// rows included, equals a fresh index.
 #[cfg(unix)]
 pub fn rust_cargo_drive_letter_directory_source_appears() -> Case {
     Case::new(Change::AddImportTarget, &[Language::Rust])
-        .file(
-            "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
+        .file("Cargo.toml", RUST_FUTURES_MANIFEST)
         .file("C:outside/Cargo.toml", DRIVE_NAMED_MANIFEST)
-        .file("src/lib.rs", "mod stream;\nmod source;\n")
-        .file("src/stream.rs", "pub trait Stream {}\n")
-        .file(
-            "src/source.rs",
-            "use futures::Stream;\n\npub fn drain(s: impl Stream) {\n    let _ = s;\n}\n",
-        )
+        .file("src/lib.rs", "mod sync;\nmod source;\n")
+        .file("src/sync.rs", "pub struct Take;\n")
+        .file("src/source.rs", RUST_FUTURES_SOURCE)
         .write("C:outside/x.rs", "pub fn outside() {}\n")
-        .edge_throughout("function drain", "references", "trait Stream")
+        .no_edge_before("function drain", "references", "struct Take")
+        .no_edge_after("function drain", "references", "struct Take")
 }
 
 /// X08 (OD-B15): the last `.rs` file under the drive-named directory
@@ -7750,20 +18205,15 @@ pub fn rust_cargo_drive_letter_directory_source_appears() -> Case {
 #[cfg(unix)]
 pub fn rust_cargo_drive_letter_directory_source_leaves() -> Case {
     Case::new(Change::DeleteImportedModule, &[Language::Rust])
-        .file(
-            "Cargo.toml",
-            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
-        )
+        .file("Cargo.toml", RUST_FUTURES_MANIFEST)
         .file("C:outside/Cargo.toml", DRIVE_NAMED_MANIFEST)
         .file("C:outside/x.rs", "pub fn outside() {}\n")
-        .file("src/lib.rs", "mod stream;\nmod source;\n")
-        .file("src/stream.rs", "pub trait Stream {}\n")
-        .file(
-            "src/source.rs",
-            "use futures::Stream;\n\npub fn drain(s: impl Stream) {\n    let _ = s;\n}\n",
-        )
+        .file("src/lib.rs", "mod sync;\nmod source;\n")
+        .file("src/sync.rs", "pub struct Take;\n")
+        .file("src/source.rs", RUST_FUTURES_SOURCE)
         .remove("C:outside/x.rs")
-        .edge_throughout("function drain", "references", "trait Stream")
+        .no_edge_before("function drain", "references", "struct Take")
+        .no_edge_after("function drain", "references", "struct Take")
 }
 
 // ----- names the index cannot store (#363) --------------------------------
@@ -12062,6 +22512,146 @@ pub fn python_django_model_gains_a_second_candidate_in_its_tier() -> Case {
         )
 }
 
+/// `cde4cd74`: a C++ call's one candidate in its own file settles the match
+/// only inside the class it belongs to. The method moves from a sibling class
+/// into the caller's, and the call it already reached scores 0.9, not 0.4.
+pub fn cpp_exact_match_member_moves_into_caller_class() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Cpp])
+        .file("src/other.h", "inline int area() { return 0; }\n")
+        .file(
+            "src/shapes.cpp",
+            "#include \"other.h\"\nstruct Square {\n  int area() { return 1; }\n};\nstruct Circle {\n  int twice() { return area() * 2; }\n};\n",
+        )
+        .write(
+            "src/shapes.cpp",
+            "#include \"other.h\"\nstruct Square {\n  int side() { return 1; }\n};\nstruct Circle {\n  int area() { return 2; }\n  int twice() { return area() * 2; }\n};\n",
+        )
+        .edge_before("method Circle::twice", "calls", "method Square::area")
+        .edge_after("method Circle::twice", "calls", "method Circle::area")
+}
+
+/// `cde4cd74`: the method moves out of the caller's class into a sibling
+/// one, and the call scores 0.4 again.
+pub fn cpp_exact_match_member_moves_out_of_caller_class() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Cpp])
+        .file("src/other.h", "inline int area() { return 0; }\n")
+        .file(
+            "src/shapes.cpp",
+            "#include \"other.h\"\nstruct Square {\n  int side() { return 1; }\n};\nstruct Circle {\n  int area() { return 2; }\n  int twice() { return area() * 2; }\n};\n",
+        )
+        .write(
+            "src/shapes.cpp",
+            "#include \"other.h\"\nstruct Square {\n  int area() { return 1; }\n};\nstruct Circle {\n  int twice() { return area() * 2; }\n};\n",
+        )
+        .edge_before("method Circle::twice", "calls", "method Circle::area")
+        .edge_after("method Circle::twice", "calls", "method Square::area")
+}
+
+/// `81559dcc`: a second copy of a module appears under another source root.
+/// The unchanged callers in either copy reach their own copy at 0.8: the
+/// first copy's caller kept its target, at 0.9 as the one candidate before,
+/// and the new copy's caller moves to the new copy.
+pub fn python_exact_match_copy_file_added() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Python])
+        .file("a/b/c/d/e/f/rc2/util.py", "def compute():\n    return 1\n")
+        .file(
+            "a/b/c/d/e/f/rc2/main.py",
+            "def run():\n    return compute()\n",
+        )
+        .file(
+            "a/b/c/d/e/f/rcpro2/main.py",
+            "def run():\n    return compute()\n",
+        )
+        .write(
+            "a/b/c/d/e/f/rcpro2/util.py",
+            "def compute():\n    return 1\n",
+        )
+        .edge_before(
+            "function run @a/b/c/d/e/f/rcpro2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rc2/util.py",
+        )
+        .edge_throughout(
+            "function run @a/b/c/d/e/f/rc2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rc2/util.py",
+        )
+        .edge_after(
+            "function run @a/b/c/d/e/f/rcpro2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rcpro2/util.py",
+        )
+        .no_edge_after(
+            "function run @a/b/c/d/e/f/rcpro2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rc2/util.py",
+        )
+}
+
+/// `81559dcc`: one copy of a duplicated module goes. The unchanged callers
+/// reach the copy left, now the one candidate, at 0.9: the first copy's
+/// caller keeps its target, the gone copy's caller moves to it.
+pub fn python_exact_match_copy_file_removed() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Python])
+        .file("a/b/c/d/e/f/rc2/util.py", "def compute():\n    return 1\n")
+        .file(
+            "a/b/c/d/e/f/rcpro2/util.py",
+            "def compute():\n    return 1\n",
+        )
+        .file(
+            "a/b/c/d/e/f/rc2/main.py",
+            "def run():\n    return compute()\n",
+        )
+        .file(
+            "a/b/c/d/e/f/rcpro2/main.py",
+            "def run():\n    return compute()\n",
+        )
+        .remove("a/b/c/d/e/f/rcpro2/util.py")
+        .edge_before(
+            "function run @a/b/c/d/e/f/rcpro2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rcpro2/util.py",
+        )
+        .edge_throughout(
+            "function run @a/b/c/d/e/f/rc2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rc2/util.py",
+        )
+        .edge_after(
+            "function run @a/b/c/d/e/f/rcpro2/main.py",
+            "calls",
+            "function compute @a/b/c/d/e/f/rc2/util.py",
+        )
+}
+
+/// #3052: an Objective-C file gains a C function of the name a C++ call
+/// reached as its one candidate. C, C++ and Objective-C rank as one
+/// language, so the unchanged call takes the nearer definition, the new one.
+pub fn objc_namesake_of_a_cpp_function_added() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp, Language::ObjC])
+        .file("native/lib/clock.cpp", "long getTime() { return 1; }\n")
+        .file(
+            "native/app/main.cpp",
+            "long run() {\n  return getTime();\n}\n",
+        )
+        .write("native/app/clock.m", "long getTime(void) { return 2; }\n")
+        .edge_before(
+            "function run",
+            "calls",
+            "function getTime @native/lib/clock.cpp",
+        )
+        .edge_after(
+            "function run",
+            "calls",
+            "function getTime @native/app/clock.m",
+        )
+        .no_edge_after(
+            "function run",
+            "calls",
+            "function getTime @native/lib/clock.cpp",
+        )
+}
+
 /// W7-19b (#2225): the second model goes away: the pick is Django's again.
 pub fn python_django_model_loses_its_second_candidate() -> Case {
     Case::new(Change::AddCompetitor, &[Language::Python])
@@ -14056,6 +24646,158 @@ pub fn csharp_aspnet_group_loses_its_route_prefix() -> Case {
         .named_after("route", "POST /api/TodoItems")
 }
 
+/// A controller with no `[Route]` of its own, two levels below the base
+/// that declares one, in another file (upstream #3389): the route is named
+/// from the base's template, which only post-extraction reads.
+const ASPNET_BASES_FILE: &str = "src/Web/Api/BaseApiController.cs";
+const ASPNET_BASES: &str = "[Route(\"[controller]\")]\npublic class BaseApiController : ControllerBase\n{\n}\n\npublic class VersionedController : BaseApiController\n{\n}\n\n[Route(\"legacy/[controller]\")]\npublic class LegacyApiController : ControllerBase\n{\n}\n";
+const ASPNET_BASES_V2: &str = "[Route(\"v2/[controller]\")]\npublic class BaseApiController : ControllerBase\n{\n}\n\npublic class VersionedController : BaseApiController\n{\n}\n\n[Route(\"legacy/[controller]\")]\npublic class LegacyApiController : ControllerBase\n{\n}\n";
+const ASPNET_BASES_NO_LITERAL: &str = "[Route(Routes.Api)]\npublic class BaseApiController : ControllerBase\n{\n}\n\npublic class VersionedController : BaseApiController\n{\n}\n\n[Route(\"legacy/[controller]\")]\npublic class LegacyApiController : ControllerBase\n{\n}\n";
+const ASPNET_AUDIO_FILE: &str = "src/Web/Controllers/AudioController.cs";
+const ASPNET_AUDIO: &str = "public class AudioController : VersionedController\n{\n    [HttpGet(\"{itemId}/stream\")]\n    public IActionResult Stream(string itemId) => Ok();\n}\n";
+const ASPNET_AUDIO_LEGACY: &str = "public class AudioController : LegacyApiController\n{\n    [HttpGet(\"{itemId}/stream\")]\n    public IActionResult Stream(string itemId) => Ok();\n}\n";
+const ASPNET_AUDIO_ROUTE: &str = "route src/Web/Controllers/AudioController.cs::aspnet-base:VersionedController:Audio:Stream:GET:\"{itemId}/stream\"";
+const ASPNET_AUDIO_STREAM: &str = "method AudioController::Stream";
+
+/// #3389: the base's `[Route]` changes: the route, in a file the sync does
+/// not read, is named from the new template and still reaches its action.
+pub fn csharp_aspnet_base_route_template_changes() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .write(ASPNET_BASES_FILE, ASPNET_BASES_V2)
+        .named_before("route", "GET /Audio/{itemId}/stream")
+        .named_after("route", "GET /v2/Audio/{itemId}/stream")
+        .edge_throughout(ASPNET_AUDIO_ROUTE, "references", ASPNET_AUDIO_STREAM)
+}
+
+/// #3389: the base's `[Route]` changes back.
+pub fn csharp_aspnet_base_route_template_changes_back() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES_V2)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .write(ASPNET_BASES_FILE, ASPNET_BASES)
+        .named_before("route", "GET /v2/Audio/{itemId}/stream")
+        .named_after("route", "GET /Audio/{itemId}/stream")
+        .edge_throughout(ASPNET_AUDIO_ROUTE, "references", ASPNET_AUDIO_STREAM)
+}
+
+/// #3389: the base's `[Route]` comes to name no literal: the route, in
+/// another file, keeps the name its own file gives it, as colby's does
+/// (post-extraction renames a route but cannot remove one; in the base's
+/// own file such a template gives no route).
+pub fn csharp_aspnet_base_route_template_is_no_literal() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .write(ASPNET_BASES_FILE, ASPNET_BASES_NO_LITERAL)
+        .named_before("route", "GET /Audio/{itemId}/stream")
+        .named_after("route", "GET /{itemId}/stream")
+        .edge_throughout(ASPNET_AUDIO_ROUTE, "references", ASPNET_AUDIO_STREAM)
+}
+
+/// #3389: the base's `[Route]` names a literal again.
+pub fn csharp_aspnet_base_route_template_is_a_literal_again() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES_NO_LITERAL)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .write(ASPNET_BASES_FILE, ASPNET_BASES)
+        .named_before("route", "GET /{itemId}/stream")
+        .named_after("route", "GET /Audio/{itemId}/stream")
+        .edge_throughout(ASPNET_AUDIO_ROUTE, "references", ASPNET_AUDIO_STREAM)
+}
+
+/// #3389: the base controllers' file is deleted: the route gets back the
+/// name its own file gives it (KEEP-RUST: colby's sync keeps the last one).
+pub fn csharp_aspnet_base_controller_is_deleted() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .remove(ASPNET_BASES_FILE)
+        .named_before("route", "GET /Audio/{itemId}/stream")
+        .named_after("route", "GET /{itemId}/stream")
+}
+
+/// #3389: the base controllers' file comes back.
+pub fn csharp_aspnet_base_controller_comes_back() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::CSharp])
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .write(ASPNET_BASES_FILE, ASPNET_BASES)
+        .named_before("route", "GET /{itemId}/stream")
+        .named_after("route", "GET /Audio/{itemId}/stream")
+}
+
+/// #3389: the controller comes to derive from another base: its route is
+/// named from that base's template.
+pub fn csharp_aspnet_controller_changes_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .write(ASPNET_AUDIO_FILE, ASPNET_AUDIO_LEGACY)
+        .named_before("route", "GET /Audio/{itemId}/stream")
+        .named_after("route", "GET /legacy/Audio/{itemId}/stream")
+}
+
+/// #3389: the controller derives from its first base again.
+pub fn csharp_aspnet_controller_changes_base_back() -> Case {
+    Case::new(Change::EditHeritage, &[Language::CSharp])
+        .file(ASPNET_BASES_FILE, ASPNET_BASES)
+        .file(ASPNET_AUDIO_FILE, ASPNET_AUDIO_LEGACY)
+        .write(ASPNET_AUDIO_FILE, ASPNET_AUDIO)
+        .named_before("route", "GET /legacy/Audio/{itemId}/stream")
+        .named_after("route", "GET /Audio/{itemId}/stream")
+}
+
+/// A controller whose template reads `[controller]`, with one action under
+/// it and one whose template stands alone (upstream #3389).
+const ASPNET_CRUD_FILE: &str = "src/Web/Controllers/CrudController.cs";
+const ASPNET_CRUD: &str = "[Route(\"api/[controller]\")]\npublic class CrudController : ControllerBase\n{\n    [HttpGet]\n    public IActionResult List() => Ok();\n\n    [HttpGet(\"~/crud/ping\")]\n    public IActionResult Ping() => Ok();\n}\n";
+const ASPNET_CRUD_ABSTRACT: &str = "[Route(\"api/[controller]\")]\npublic abstract class CrudController : ControllerBase\n{\n    [HttpGet]\n    public IActionResult List() => Ok();\n\n    [HttpGet(\"~/crud/ping\")]\n    public IActionResult Ping() => Ok();\n}\n";
+const ASPNET_CRUD_LIST_ROUTE: &str = "route src/Web/Controllers/CrudController.cs::route:/api/Crud";
+const ASPNET_CRUD_PING_ROUTE: &str =
+    "route src/Web/Controllers/CrudController.cs::route:/crud/ping";
+
+/// #3389: the controller becomes abstract, which ASP.NET Core makes no
+/// controller of: the route reading `[controller]` goes, the one standing
+/// alone stays.
+pub fn csharp_aspnet_controller_becomes_abstract() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(ASPNET_CRUD_FILE, ASPNET_CRUD)
+        .write(ASPNET_CRUD_FILE, ASPNET_CRUD_ABSTRACT)
+        .named_before("route", "GET /api/Crud")
+        .edge_before(
+            ASPNET_CRUD_LIST_ROUTE,
+            "references",
+            "method CrudController::List",
+        )
+        .unnamed_after("route", "GET /api/Crud")
+        .edge_throughout(
+            ASPNET_CRUD_PING_ROUTE,
+            "references",
+            "method CrudController::Ping",
+        )
+}
+
+/// #3389: the controller is no longer abstract: the route reading
+/// `[controller]` comes back.
+pub fn csharp_aspnet_controller_is_no_longer_abstract() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(ASPNET_CRUD_FILE, ASPNET_CRUD_ABSTRACT)
+        .write(ASPNET_CRUD_FILE, ASPNET_CRUD)
+        .unnamed_before("route", "GET /api/Crud")
+        .named_after("route", "GET /api/Crud")
+        .edge_after(
+            ASPNET_CRUD_LIST_ROUTE,
+            "references",
+            "method CrudController::List",
+        )
+        .edge_throughout(
+            ASPNET_CRUD_PING_ROUTE,
+            "references",
+            "method CrudController::Ping",
+        )
+}
+
 /// Two classes named `OrderService`, one in a `/Services/` folder Pattern 2
 /// prefers; a parameter of that type, in a controller that shows ASP.NET.
 const ASPNET_SERVICE: &str = "public class OrderService\n{\n}\n";
@@ -14161,6 +24903,699 @@ pub fn razor_aspnet_page_model_beside_the_page_is_deleted() -> Case {
         "references",
         "class IndexModel @Pages/Index.cshtml.cs",
     )
+}
+
+// ----- C# calls through `this.`/`base.`, `?.`, method groups and call
+// results (upstream #3387, #3388, #3391; G28) --------------------------------
+
+const CSHARP_MAIL: &str = "namespace App;\n\npublic class Mailer\n{\n    public void Send(string to) { }\n}\n\npublic class Queue\n{\n    public void Send(string to) { }\n}\n";
+const CSHARP_BASE_MAKES_MAILER: &str = "namespace App;\n\npublic class BaseConsumer\n{\n    protected Mailer Make() => new Mailer();\n}\n";
+const CSHARP_BASE_MAKES_QUEUE: &str = "namespace App;\n\npublic class BaseConsumer\n{\n    protected Queue Make() => new Queue();\n}\n";
+const CSHARP_CHAIN_INHERITED: &str = "namespace App;\n\npublic class Consumer : BaseConsumer\n{\n    public void Inherited() { Make().Send(\"e\"); }\n}\n";
+const CSHARP_CHAIN_HIDDEN: &str = "namespace App;\n\npublic class Consumer : BaseConsumer\n{\n    private new Mailer Make() => new Mailer();\n\n    public void Chained() { this.Make().Send(\"c\"); }\n}\n";
+
+/// Upstream #3388: a call on what a bare call returns is a method of the
+/// type the bare call's method is declared to return, so the method in
+/// another file changing its return type moves the call.
+pub fn csharp_callee_return_type_changes() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Mail.cs", CSHARP_MAIL)
+        .file("src/Base.cs", CSHARP_BASE_MAKES_MAILER)
+        .file("src/Consumer.cs", CSHARP_CHAIN_INHERITED)
+        .write("src/Base.cs", CSHARP_BASE_MAKES_QUEUE)
+        .edge_before(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Mailer::Send",
+        )
+        .edge_after(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Queue::Send",
+        )
+}
+
+/// The same edit the other way.
+pub fn csharp_callee_return_type_changes_back() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Mail.cs", CSHARP_MAIL)
+        .file("src/Base.cs", CSHARP_BASE_MAKES_QUEUE)
+        .file("src/Consumer.cs", CSHARP_CHAIN_INHERITED)
+        .write("src/Base.cs", CSHARP_BASE_MAKES_MAILER)
+        .edge_before(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Queue::Send",
+        )
+        .edge_after(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Mailer::Send",
+        )
+}
+
+/// Upstream #3388: the methods a bare call can mean must all declare one
+/// return type. The caller's own `Make` stays what `this.Make()` links;
+/// its base's, in another file, coming to return another type leaves the
+/// call on its result unlinked.
+pub fn csharp_callee_return_types_come_to_differ() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Mail.cs", CSHARP_MAIL)
+        .file("src/Base.cs", CSHARP_BASE_MAKES_MAILER)
+        .file("src/Consumer.cs", CSHARP_CHAIN_HIDDEN)
+        .write("src/Base.cs", CSHARP_BASE_MAKES_QUEUE)
+        .edge_before(
+            "method App::Consumer::Chained",
+            "calls",
+            "method App::Mailer::Send",
+        )
+        .no_edge_after(
+            "method App::Consumer::Chained",
+            "calls",
+            "method App::Mailer::Send",
+        )
+        .no_edge_after(
+            "method App::Consumer::Chained",
+            "calls",
+            "method App::Queue::Send",
+        )
+}
+
+/// The same edit the other way: the two come to agree.
+pub fn csharp_callee_return_types_come_to_agree() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Mail.cs", CSHARP_MAIL)
+        .file("src/Base.cs", CSHARP_BASE_MAKES_QUEUE)
+        .file("src/Consumer.cs", CSHARP_CHAIN_HIDDEN)
+        .write("src/Base.cs", CSHARP_BASE_MAKES_MAILER)
+        .no_edge_before(
+            "method App::Consumer::Chained",
+            "calls",
+            "method App::Mailer::Send",
+        )
+        .edge_after(
+            "method App::Consumer::Chained",
+            "calls",
+            "method App::Mailer::Send",
+        )
+}
+
+const CSHARP_MAILER_POSTS: &str =
+    "namespace App;\n\npublic class Mailer\n{\n    public void Post(string to) { }\n}\n";
+const CSHARP_MAILER_SENDS: &str =
+    "namespace App;\n\npublic class Mailer\n{\n    public void Send(string to) { }\n}\n";
+const CSHARP_NULL_CONDITIONAL: &str = "namespace App;\n\npublic class Consumer\n{\n    private Mailer? _maybe;\n\n    public void Go() { _maybe?.Send(\"b\"); }\n}\n";
+
+/// Upstream #3387: `_maybe?.Send(…)` waits under the name `_maybe.Send`;
+/// the method it calls appearing by a rename in another file links it.
+pub fn csharp_null_conditional_rename() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Mailer.cs", CSHARP_MAILER_POSTS)
+        .file("src/Consumer.cs", CSHARP_NULL_CONDITIONAL)
+        .write("src/Mailer.cs", CSHARP_MAILER_SENDS)
+        .edge_after(
+            "method App::Consumer::Go",
+            "calls",
+            "method App::Mailer::Send",
+        )
+}
+
+/// The same rename the other way.
+pub fn csharp_null_conditional_rename_back() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Mailer.cs", CSHARP_MAILER_SENDS)
+        .file("src/Consumer.cs", CSHARP_NULL_CONDITIONAL)
+        .write("src/Mailer.cs", CSHARP_MAILER_POSTS)
+        .edge_before(
+            "method App::Consumer::Go",
+            "calls",
+            "method App::Mailer::Send",
+        )
+}
+
+const CSHARP_WORKER_EMPTY: &str = "namespace App;\n\npublic class Worker\n{\n}\n";
+const CSHARP_WORKER_RUNS: &str =
+    "namespace App;\n\npublic class Worker\n{\n    public void Run() { }\n}\n";
+const CSHARP_METHOD_GROUP: &str = "using System.Threading.Tasks;\n\nnamespace App;\n\npublic class Consumer\n{\n    public Task Start()\n    {\n        var worker = new Worker();\n        return Task.Run(worker.Run);\n    }\n}\n";
+
+/// Upstream #3391: a method group through a receiver waits under its
+/// receiver and name; the method appearing on the receiver's type, in
+/// another file, links it.
+pub fn csharp_method_group_target_appears() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Worker.cs", CSHARP_WORKER_EMPTY)
+        .file("src/Consumer.cs", CSHARP_METHOD_GROUP)
+        .write("src/Worker.cs", CSHARP_WORKER_RUNS)
+        .edge_after(
+            "method App::Consumer::Start",
+            "references",
+            "method App::Worker::Run",
+        )
+}
+
+/// The method going leaves the value unlinked.
+pub fn csharp_method_group_target_goes() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Worker.cs", CSHARP_WORKER_RUNS)
+        .file("src/Consumer.cs", CSHARP_METHOD_GROUP)
+        .write("src/Worker.cs", CSHARP_WORKER_EMPTY)
+        .edge_before(
+            "method App::Consumer::Start",
+            "references",
+            "method App::Worker::Run",
+        )
+}
+
+const CSHARP_BASKET_EMPTY: &str = "namespace Shop;\n\npublic class Basket\n{\n}\n";
+const CSHARP_BASKET_PINGS: &str =
+    "namespace Shop;\n\npublic class Basket\n{\n    public void Ping() { }\n}\n";
+const CSHARP_CART_PINGS_THIS: &str =
+    "namespace Shop;\n\npublic class Cart : Basket\n{\n    public void Go() { this.Ping(); }\n}\n";
+
+/// G28: `this.Ping()` is a member of the caller's type or its bases; the
+/// base in another file gaining it links the call.
+pub fn csharp_this_call_target_appears_in_a_base() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Basket.cs", CSHARP_BASKET_EMPTY)
+        .file("src/Cart.cs", CSHARP_CART_PINGS_THIS)
+        .write("src/Basket.cs", CSHARP_BASKET_PINGS)
+        .edge_after(
+            "method Shop::Cart::Go",
+            "calls",
+            "method Shop::Basket::Ping",
+        )
+}
+
+/// The base losing it leaves the call unlinked.
+pub fn csharp_this_call_target_leaves_a_base() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Basket.cs", CSHARP_BASKET_PINGS)
+        .file("src/Cart.cs", CSHARP_CART_PINGS_THIS)
+        .write("src/Basket.cs", CSHARP_BASKET_EMPTY)
+        .edge_before(
+            "method Shop::Cart::Go",
+            "calls",
+            "method Shop::Basket::Ping",
+        )
+}
+
+/// More unresolved C# `….Ping` and `….Run` calls than one tail retries in
+/// a sync, on receivers nothing declares.
+static CSHARP_UNTYPED_PING_CALLS: LazyLock<String> = LazyLock::new(|| csharp_untyped_calls("Ping"));
+static CSHARP_UNTYPED_RUN_CALLS: LazyLock<String> = LazyLock::new(|| csharp_untyped_calls("Run"));
+
+fn csharp_untyped_calls(method: &str) -> String {
+    let mut text =
+        String::from("namespace Noise;\n\npublic class Noise\n{\n    public void Calls()\n    {\n");
+    for index in 0..501 {
+        text.push_str(&format!("        n{index}.{method}({index});\n"));
+    }
+    text.push_str("    }\n}\n");
+    text
+}
+
+/// G28 past the tail ceiling: the parked `this.Ping` is found though more
+/// parked calls share its tail than one tail retries.
+pub fn csharp_this_call_target_appears_in_a_base_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Basket.cs", CSHARP_BASKET_EMPTY)
+        .file("src/Cart.cs", CSHARP_CART_PINGS_THIS)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_PING_CALLS.as_str())
+        .write("src/Basket.cs", CSHARP_BASKET_PINGS)
+        .edge_after(
+            "method Shop::Cart::Go",
+            "calls",
+            "method Shop::Basket::Ping",
+        )
+}
+
+/// More unresolved C# `….Send` calls than one tail retries in a sync.
+static CSHARP_UNTYPED_SEND_CALLS: LazyLock<String> = LazyLock::new(|| csharp_untyped_calls("Send"));
+
+/// Upstream #3387 past the tail ceiling: the parked `_maybe?.Send(…)`,
+/// named `_maybe.Send`, is found though more parked calls share its tail
+/// than one tail retries, as a plain `_mailer.Send(…)` is.
+pub fn csharp_null_conditional_rename_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Mailer.cs", CSHARP_MAILER_POSTS)
+        .file("src/Consumer.cs", CSHARP_NULL_CONDITIONAL)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_SEND_CALLS.as_str())
+        .write("src/Mailer.cs", CSHARP_MAILER_SENDS)
+        .edge_after(
+            "method App::Consumer::Go",
+            "calls",
+            "method App::Mailer::Send",
+        )
+}
+
+/// Upstream #3391 past the tail ceiling: the parked method group
+/// `worker.Run` is found the same way.
+pub fn csharp_method_group_target_appears_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Worker.cs", CSHARP_WORKER_EMPTY)
+        .file("src/Consumer.cs", CSHARP_METHOD_GROUP)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_RUN_CALLS.as_str())
+        .write("src/Worker.cs", CSHARP_WORKER_RUNS)
+        .edge_after(
+            "method App::Consumer::Start",
+            "references",
+            "method App::Worker::Run",
+        )
+}
+
+/// The method going leaves the value unlinked, past the ceiling too.
+pub fn csharp_method_group_target_goes_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Worker.cs", CSHARP_WORKER_RUNS)
+        .file("src/Consumer.cs", CSHARP_METHOD_GROUP)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_RUN_CALLS.as_str())
+        .write("src/Worker.cs", CSHARP_WORKER_EMPTY)
+        .edge_before(
+            "method App::Consumer::Start",
+            "references",
+            "method App::Worker::Run",
+        )
+}
+
+/// More unresolved C# `….Make` calls than one tail retries in a sync.
+static CSHARP_UNTYPED_MAKE_CALLS: LazyLock<String> = LazyLock::new(|| csharp_untyped_calls("Make"));
+
+/// Upstream #3388 with more parked calls of the inner method's name than
+/// one tail retries: the method changing its return type moves the call
+/// on its result as a fresh index places it.
+pub fn csharp_callee_return_type_changes_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Mail.cs", CSHARP_MAIL)
+        .file("src/Base.cs", CSHARP_BASE_MAKES_MAILER)
+        .file("src/Consumer.cs", CSHARP_CHAIN_INHERITED)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_MAKE_CALLS.as_str())
+        .write("src/Base.cs", CSHARP_BASE_MAKES_QUEUE)
+        .edge_before(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Mailer::Send",
+        )
+        .edge_after(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Queue::Send",
+        )
+}
+
+/// The same edit the other way.
+pub fn csharp_callee_return_type_changes_back_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Mail.cs", CSHARP_MAIL)
+        .file("src/Base.cs", CSHARP_BASE_MAKES_QUEUE)
+        .file("src/Consumer.cs", CSHARP_CHAIN_INHERITED)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_MAKE_CALLS.as_str())
+        .write("src/Base.cs", CSHARP_BASE_MAKES_MAILER)
+        .edge_before(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Queue::Send",
+        )
+        .edge_after(
+            "method App::Consumer::Inherited",
+            "calls",
+            "method App::Mailer::Send",
+        )
+}
+
+/// More C# method-group values through receivers nothing types (`oN.Name`,
+/// property reads) than one tail retries in a sync, in one file.
+fn csharp_member_values(member: &str) -> String {
+    let mut text =
+        String::from("namespace Noise;\n\npublic class Values\n{\n    public void Read()\n    {\n");
+    for index in 0..520 {
+        text.push_str(&format!("        Use(o{index}.{member});\n"));
+    }
+    text.push_str("    }\n\n    private void Use(object value) { }\n}\n");
+    text
+}
+
+static CSHARP_COUNT_VALUES: LazyLock<String> = LazyLock::new(|| csharp_member_values("Count"));
+
+/// A Go call parked on a method its receiver's type gains in another file
+/// is retried by its tail, though more C# method-group values share that
+/// tail than one tail retries: they count against the ceiling apart from
+/// the calls.
+pub fn go_receiver_call_reaches_a_method_past_csharp_values_of_its_tail() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Go, Language::CSharp])
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file("app/w.go", "package app\n\ntype W struct{}\n")
+        .file(
+            "app/use.go",
+            "package app\n\nfunc use(w *W) int {\n\treturn w.Count()\n}\n",
+        )
+        .file("noise/Values.cs", CSHARP_COUNT_VALUES.as_str())
+        .write(
+            "app/count.go",
+            "package app\n\nfunc (w *W) Count() int { return 0 }\n",
+        )
+        .edge_after("function use", "calls", "method W::Count")
+}
+
+static CSHARP_VALUE_VALUES: LazyLock<String> = LazyLock::new(|| csharp_member_values("Value"));
+static CSHARP_RUN2_VALUES: LazyLock<String> = LazyLock::new(|| csharp_member_values("Run2"));
+static CSHARP_FIRE_VALUES: LazyLock<String> = LazyLock::new(|| csharp_member_values("Fire"));
+
+const CSHARP_BASE_VALUE_METHOD: &str =
+    "namespace App;\n\npublic class Base\n{\n    public string Value(object key) => \"\";\n}\n";
+const CSHARP_HOLDER_HIDES_VALUE: &str = "namespace App;\n\npublic class Holder : Base\n{\n    public new string Value { get; set; } = \"\";\n}\n";
+const CSHARP_HOLDER_PLAIN: &str = "namespace App;\n\npublic class Holder : Base\n{\n}\n";
+const CSHARP_HOLDER_READER: &str = "namespace App;\n\npublic class Reader\n{\n    private Holder _h = new Holder();\n\n    public object Read() { System.Func<object, string> f = _h.Value; return f; }\n}\n";
+
+/// C# member lookup: `_h.Value` is a method group of `Base`'s `Value(key)`
+/// once the property of the name `Holder` declared, hiding it, goes, though
+/// more method-group values share the tail than one tail retries.
+pub fn csharp_hiding_property_leaves_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Base.cs", CSHARP_BASE_VALUE_METHOD)
+        .file("src/Holder.cs", CSHARP_HOLDER_HIDES_VALUE)
+        .file("src/Reader.cs", CSHARP_HOLDER_READER)
+        .file("noise/Values.cs", CSHARP_VALUE_VALUES.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_PLAIN)
+        .no_edge_before(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Value",
+        )
+        .edge_after(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Value",
+        )
+}
+
+/// The property appearing hides the method again.
+pub fn csharp_hiding_property_appears_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Base.cs", CSHARP_BASE_VALUE_METHOD)
+        .file("src/Holder.cs", CSHARP_HOLDER_PLAIN)
+        .file("src/Reader.cs", CSHARP_HOLDER_READER)
+        .file("noise/Values.cs", CSHARP_VALUE_VALUES.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_HIDES_VALUE)
+        .edge_before(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Value",
+        )
+        .no_edge_after(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Value",
+        )
+}
+
+const CSHARP_NAMED_RUN2: &str =
+    "namespace App;\n\npublic class Named\n{\n    public string Run2 { get; set; } = \"\";\n}\n";
+const CSHARP_WORKER_RUNS2: &str =
+    "namespace App;\n\npublic class Worker : Named\n{\n    public new void Run2() { }\n}\n";
+const CSHARP_WORKER_NAMED: &str = "namespace App;\n\npublic class Worker : Named\n{\n}\n";
+const CSHARP_RUN2_GROUP: &str = "namespace App;\n\npublic class Consumer\n{\n    public object Start(Worker w) { System.Action a = w.Run2; return a; }\n}\n";
+
+/// C# member lookup: a method `Worker` gains hides the property of its
+/// name `Worker`'s base declares, so `w.Run2` becomes a method group of
+/// it, past the ceiling too.
+pub fn csharp_derived_method_hides_a_base_property_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Named.cs", CSHARP_NAMED_RUN2)
+        .file("src/Worker.cs", CSHARP_WORKER_NAMED)
+        .file("src/Consumer.cs", CSHARP_RUN2_GROUP)
+        .file("noise/Values.cs", CSHARP_RUN2_VALUES.as_str())
+        .write("src/Worker.cs", CSHARP_WORKER_RUNS2)
+        .edge_after(
+            "method App::Consumer::Start",
+            "references",
+            "method App::Worker::Run2",
+        )
+}
+
+/// The method going leaves the base's property, which is no method.
+pub fn csharp_derived_method_leaves_a_base_property_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Named.cs", CSHARP_NAMED_RUN2)
+        .file("src/Worker.cs", CSHARP_WORKER_RUNS2)
+        .file("src/Consumer.cs", CSHARP_RUN2_GROUP)
+        .file("noise/Values.cs", CSHARP_RUN2_VALUES.as_str())
+        .write("src/Worker.cs", CSHARP_WORKER_NAMED)
+        .edge_before(
+            "method App::Consumer::Start",
+            "references",
+            "method App::Worker::Run2",
+        )
+}
+
+const CSHARP_BASE_FIRES: &str =
+    "namespace App;\n\npublic class Base\n{\n    public void Fire() { }\n}\n";
+const CSHARP_HOLDER_HIDES_FIRE: &str = "namespace App;\n\npublic class Holder : Base\n{\n    public new event System.Action Fire;\n}\n";
+const CSHARP_HOLDER_FIRE_READER: &str = "namespace App;\n\npublic class Reader\n{\n    private Holder _h = new Holder();\n\n    public object Read() { System.Action f = _h.Fire; return f; }\n}\n";
+
+/// C# member lookup: an event, which has no node, hides its bases'
+/// methods of its name as a property does: the event going makes `_h.Fire`
+/// a method group of `Base`'s `Fire`, past the ceiling too.
+pub fn csharp_hiding_event_leaves_past_the_tail_ceiling() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Base.cs", CSHARP_BASE_FIRES)
+        .file("src/Holder.cs", CSHARP_HOLDER_HIDES_FIRE)
+        .file("src/Reader.cs", CSHARP_HOLDER_FIRE_READER)
+        .file("noise/Values.cs", CSHARP_FIRE_VALUES.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_PLAIN)
+        .no_edge_before(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Fire",
+        )
+        .edge_after(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Fire",
+        )
+}
+
+/// The event appearing hides the method again.
+pub fn csharp_hiding_event_appears() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::CSharp])
+        .file("src/Base.cs", CSHARP_BASE_FIRES)
+        .file("src/Holder.cs", CSHARP_HOLDER_PLAIN)
+        .file("src/Reader.cs", CSHARP_HOLDER_FIRE_READER)
+        .write("src/Holder.cs", CSHARP_HOLDER_HIDES_FIRE)
+        .edge_before(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Fire",
+        )
+        .no_edge_after(
+            "method App::Reader::Read",
+            "references",
+            "method App::Base::Fire",
+        )
+}
+
+const CSHARP_BASES_OF_HOLDER: &str = "namespace App;\n\npublic class Base\n{\n    public void Run() { }\n}\n\npublic class Base2\n{\n}\n";
+const CSHARP_HOLDER_ON_BASE2: &str = "namespace App;\n\npublic class Holder : Base2\n{\n}\n";
+const CSHARP_HOLDER_ON_BASE: &str = "namespace App;\n\npublic class Holder : Base\n{\n}\n";
+const CSHARP_HOLDER_USER: &str = "namespace App;\n\npublic class User\n{\n    public object Group(Holder h) { System.Action run = h.Run; return run; }\n\n    public void Call(Holder h) { h.Run(); }\n}\n";
+
+/// More parked C# `oN.Run` method-group values and `oN.Run()` calls than
+/// one tail retries in a sync, in one file.
+static CSHARP_RUN_VALUES_AND_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text =
+        String::from("namespace Noise;\n\npublic class Runs\n{\n    public void Read()\n    {\n");
+    for index in 0..520 {
+        text.push_str(&format!("        Use(o{index}.Run);\n"));
+        text.push_str(&format!("        o{index}.Run();\n"));
+    }
+    text.push_str("    }\n\n    private void Use(object value) { }\n}\n");
+    text
+});
+
+/// C# member lookup reads a type's bases: `Holder`'s base list coming to
+/// name a type that declares `Run` makes `h.Run` a method group of it and
+/// `h.Run()` a call to it, in a file the edit leaves as it is, past the
+/// ceiling too.
+pub fn csharp_base_list_comes_to_reach_a_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::EditHeritage, &[Language::CSharp])
+        .file("src/Bases.cs", CSHARP_BASES_OF_HOLDER)
+        .file("src/Holder.cs", CSHARP_HOLDER_ON_BASE2)
+        .file("src/User.cs", CSHARP_HOLDER_USER)
+        .file("noise/Runs.cs", CSHARP_RUN_VALUES_AND_CALLS.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_ON_BASE)
+        .no_edge_before(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+        .edge_after(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+        .edge_after("method App::User::Call", "calls", "method App::Base::Run")
+}
+
+/// The base list coming to name another type leaves `h.Run` and `h.Run()`
+/// with no method.
+pub fn csharp_base_list_comes_to_leave_a_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::EditHeritage, &[Language::CSharp])
+        .file("src/Bases.cs", CSHARP_BASES_OF_HOLDER)
+        .file("src/Holder.cs", CSHARP_HOLDER_ON_BASE)
+        .file("src/User.cs", CSHARP_HOLDER_USER)
+        .file("noise/Runs.cs", CSHARP_RUN_VALUES_AND_CALLS.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_ON_BASE2)
+        .edge_before(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+        .edge_before("method App::User::Call", "calls", "method App::Base::Run")
+        .no_edge_after(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+        .no_edge_after("method App::User::Call", "calls", "method App::Base::Run")
+}
+
+/// A new file declaring `Holder : Base` gives the parked `h.Run` and
+/// `h.Run()` of an unchanged file the type whose base declares `Run`.
+pub fn csharp_new_type_reaches_a_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::CSharp])
+        .file("src/Bases.cs", CSHARP_BASES_OF_HOLDER)
+        .file("src/User.cs", CSHARP_HOLDER_USER)
+        .file("noise/Runs.cs", CSHARP_RUN_VALUES_AND_CALLS.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_ON_BASE)
+        .edge_after(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+        .edge_after("method App::User::Call", "calls", "method App::Base::Run")
+}
+
+const CSHARP_MIDDLE_HIDES_RUN: &str = "namespace App;\n\npublic class Base\n{\n    public void Run() { }\n}\n\npublic class Base2\n{\n}\n\npublic class Middle : Base\n{\n    public new int Run { get; set; }\n}\n";
+const CSHARP_HOLDER_ON_MIDDLE: &str = "namespace App;\n\npublic class Holder : Middle\n{\n}\n";
+
+/// `Holder`'s base list coming to skip `Middle`, whose property hides
+/// `Base`'s `Run`, makes `h.Run` a method group of `Base`'s method, which
+/// `Holder` reached before too, past the ceiling.
+pub fn csharp_base_list_comes_to_skip_a_hiding_property_past_the_tail_ceiling() -> Case {
+    Case::new(Change::EditHeritage, &[Language::CSharp])
+        .file("src/Bases.cs", CSHARP_MIDDLE_HIDES_RUN)
+        .file("src/Holder.cs", CSHARP_HOLDER_ON_MIDDLE)
+        .file("src/User.cs", CSHARP_HOLDER_USER)
+        .file("noise/Runs.cs", CSHARP_RUN_VALUES_AND_CALLS.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_ON_BASE)
+        .no_edge_before(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+        .edge_after(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Run",
+        )
+}
+
+const CSHARP_LEVELS: &str = "namespace App;\n\npublic interface ILevel\n{\n    int Level { get; }\n}\n\npublic class Base\n{\n    public int Level() => 0;\n}\n";
+const CSHARP_HOLDER_LEVEL_IMPLICIT: &str =
+    "namespace App;\n\npublic class Holder : Base, ILevel\n{\n    public new int Level => 1;\n}\n";
+const CSHARP_HOLDER_LEVEL_EXPLICIT: &str =
+    "namespace App;\n\npublic class Holder : Base, ILevel\n{\n    int ILevel.Level => 1;\n}\n";
+const CSHARP_LEVEL_USER: &str = "namespace App;\n\npublic class User\n{\n    public object Group(Holder h) { System.Func<int> f = h.Level; return f; }\n}\n";
+static CSHARP_LEVEL_VALUES: LazyLock<String> = LazyLock::new(|| csharp_member_values("Level"));
+
+/// C# member lookup: a property implementing an interface's explicitly
+/// (`int ILevel.Level`) is no member of its class by its name, so turning
+/// the hiding `Level` property into one makes `h.Level` a method group of
+/// `Base`'s method, past the ceiling too.
+pub fn csharp_hiding_property_becomes_an_explicit_implementation_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Levels.cs", CSHARP_LEVELS)
+        .file("src/Holder.cs", CSHARP_HOLDER_LEVEL_IMPLICIT)
+        .file("src/User.cs", CSHARP_LEVEL_USER)
+        .file("noise/Values.cs", CSHARP_LEVEL_VALUES.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_LEVEL_EXPLICIT)
+        .no_edge_before(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Level",
+        )
+        .edge_after(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Level",
+        )
+}
+
+/// The same edit the other way.
+pub fn csharp_explicit_implementation_becomes_a_hiding_property_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/Levels.cs", CSHARP_LEVELS)
+        .file("src/Holder.cs", CSHARP_HOLDER_LEVEL_EXPLICIT)
+        .file("src/User.cs", CSHARP_LEVEL_USER)
+        .file("noise/Values.cs", CSHARP_LEVEL_VALUES.as_str())
+        .write("src/Holder.cs", CSHARP_HOLDER_LEVEL_IMPLICIT)
+        .edge_before(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Level",
+        )
+        .no_edge_after(
+            "method App::User::Group",
+            "references",
+            "method App::Base::Level",
+        )
+}
+
+const CSHARP_VIRTUAL_M: &str =
+    "namespace App;\n\npublic class A\n{\n    public virtual void M() { }\n}\n";
+const CSHARP_VIRTUAL_M_OVERLOADS: &str = "namespace App;\n\npublic class A\n{\n    public virtual void M() { }\n\n    public virtual void M(int i) { }\n}\n";
+const CSHARP_B_OVERRIDES_M: &str =
+    "namespace App;\n\npublic class B : A\n{\n    public override void M() { }\n}\n";
+const CSHARP_C_CALLS_BASE_M: &str =
+    "namespace App;\n\npublic class C : B\n{\n    public void Go() { base.M(); }\n}\n";
+
+/// G28: `base.M()` in `C` calls `B`'s override of `M`, the one overload of
+/// its name on `B` and its bases, until `A` declares another overload: the
+/// overload is then the exact-name ranking's, and so is its confidence, in
+/// a file the edit leaves as it is.
+pub fn csharp_a_base_overload_comes_beside_an_overridden_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/A.cs", CSHARP_VIRTUAL_M)
+        .file("src/B.cs", CSHARP_B_OVERRIDES_M)
+        .file("src/C.cs", CSHARP_C_CALLS_BASE_M)
+        .write("src/A.cs", CSHARP_VIRTUAL_M_OVERLOADS)
+        .edge_before("method App::C::Go", "calls", "method App::B::M")
+        .edge_after("method App::C::Go", "calls", "method App::B::M")
+}
+
+/// The same edit the other way.
+pub fn csharp_a_base_overload_goes_beside_an_overridden_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/A.cs", CSHARP_VIRTUAL_M_OVERLOADS)
+        .file("src/B.cs", CSHARP_B_OVERRIDES_M)
+        .file("src/C.cs", CSHARP_C_CALLS_BASE_M)
+        .write("src/A.cs", CSHARP_VIRTUAL_M)
+        .edge_before("method App::C::Go", "calls", "method App::B::M")
+        .edge_after("method App::C::Go", "calls", "method App::B::M")
+}
+
+static CSHARP_UNTYPED_M_CALLS: LazyLock<String> = LazyLock::new(|| csharp_untyped_calls("M"));
+
+/// The overload that comes, though more parked calls share the tail of
+/// `M` than one tail retries.
+pub fn csharp_a_base_overload_comes_beside_an_overridden_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file("src/A.cs", CSHARP_VIRTUAL_M)
+        .file("src/B.cs", CSHARP_B_OVERRIDES_M)
+        .file("src/C.cs", CSHARP_C_CALLS_BASE_M)
+        .file("noise/Noise.cs", CSHARP_UNTYPED_M_CALLS.as_str())
+        .write("src/A.cs", CSHARP_VIRTUAL_M_OVERLOADS)
+        .edge_before("method App::C::Go", "calls", "method App::B::M")
+        .edge_after("method App::C::Go", "calls", "method App::B::M")
 }
 
 /// A root `Package.swift` that names `vapor`, which Vapor is detected by, and
@@ -15347,7 +26782,10 @@ pub fn go_route_handler_leaves_another_file_of_its_package() -> Case {
 
 /// A bare parameter type `Order`, its package's own `type Order` (and a
 /// build-tag twin of it) perhaps beside it, and namesakes in other
-/// packages; once with the type written through `model`.
+/// packages; once with the type written through `model`. The other
+/// packages' files are `orders.go`: in an `order.go` of their own, the
+/// namesakes would be copies of the type, and exact name matching scores
+/// the caller's own copy 0.8, above the convention's 0.7.
 const GO_SHIP_FILE: &str = "api/ship.go";
 const GO_SHIP: &str = "package api\n\nfunc Ship(o Order) int { return 0 }\n";
 const GO_SHIP_QUALIFIED: &str = "package api\n\nimport \"example.com/shop/model\"\n\nfunc Ship(o model.Order) int { return 0 }\n";
@@ -15355,16 +26793,16 @@ const GO_API_ORDER_FILE: &str = "api/order.go";
 const GO_API_ORDER: &str = "package api\n\ntype Order struct{}\n";
 const GO_API_ORDER_TWIN_FILE: &str = "api/order_windows.go";
 const GO_API_ORDER_TWIN: &str = "//go:build windows\n\npackage api\n\ntype Order struct{}\n";
-const GO_MODEL_ORDER_FILE: &str = "model/order.go";
+const GO_MODEL_ORDER_FILE: &str = "model/orders.go";
 const GO_MODEL_ORDER: &str = "package model\n\ntype Order struct{}\n";
-const GO_STORE_ORDER_FILE: &str = "store/order.go";
+const GO_STORE_ORDER_FILE: &str = "store/orders.go";
 const GO_STORE_ORDER: &str = "package store\n\ntype Order struct{}\n";
 const GO_SHIP_API_ORDER: (&str, &str, &str) =
     ("function Ship", "references", "struct Order @api/order.go");
 const GO_SHIP_MODEL_ORDER: (&str, &str, &str) = (
     "function Ship",
     "references",
-    "struct Order @model/order.go",
+    "struct Order @model/orders.go",
 );
 const GO_SHIP_ORDER_TWIN: (&str, &str, &str) = (
     "function Ship",
@@ -15786,6 +27224,345 @@ pub fn typescript_workspace_member_directory_appears() -> Case {
         )
         .write("packages/kit/package.json", "{\"name\":\"@acme/kit\"}\n")
         .write("packages/kit/index.ts", "export class Button {}\n")
+        .edge_after("file:src/app.ts", "imports", "class Button")
+}
+
+/// Upstream #3351's layout (`workspace-outside-project.test.ts`) in a sync:
+/// `src/main.ts` imports `pad` from `left-pad2`, which the root manifest
+/// declares as a registry dependency, the project's own `src/util.ts`
+/// declares an unrelated `pad`, a member named `left-pad2` sits under
+/// `packages/`, and another folder of that name sits beside the project
+/// root, outside it.
+const WS_LEFT_PAD_MANIFEST: &str = "{\"name\":\"left-pad2\",\"main\":\"index.ts\"}\n";
+const WS_PAD: &str = "export function pad(s: string) { return s; }\n";
+const WS_RUN: &str =
+    "import { pad } from 'left-pad2';\nexport function run() { return pad('x'); }\n";
+/// The root manifest naming the member inside the project.
+const WS_INSIDE_ROOT: &str = "{\"name\":\"app\",\"workspaces\":[\"packages/*\"],\"dependencies\":{\"left-pad2\":\"^1.0.0\"}}\n";
+/// The root manifest naming the folder beside the project root.
+const WS_OUTSIDE_ROOT: &str = "{\"name\":\"app\",\"workspaces\":[\"../sibling\"],\"dependencies\":{\"left-pad2\":\"^1.0.0\"}}\n";
+/// The call through the import, into the member.
+const WS_RUN_CALLS_MEMBER: (&str, &str, &str) = (
+    "function run",
+    "calls",
+    "function pad @packages/left-pad2/index.ts",
+);
+/// The call bound by name to the project's unrelated `pad`.
+const WS_RUN_CALLS_UTIL: (&str, &str, &str) =
+    ("function run", "calls", "function pad @src/util.ts");
+
+fn workspace_outside_case(root_manifest: &'static str) -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .beside("sibling/package.json", WS_LEFT_PAD_MANIFEST)
+        .beside("sibling/index.ts", WS_PAD)
+        .file("package.json", root_manifest)
+        .file("packages/left-pad2/package.json", WS_LEFT_PAD_MANIFEST)
+        .file("packages/left-pad2/index.ts", WS_PAD)
+        .file("src/util.ts", WS_PAD)
+        .file("src/main.ts", WS_RUN)
+}
+
+/// #3351: the workspaces entry comes to name `../sibling`, outside the
+/// project: no member is named `left-pad2` any more, so its import is an
+/// outside package's and the call binds neither the member's `pad` nor,
+/// by name, the project's unrelated one; each sync equals a fresh index.
+pub fn typescript_workspaces_entry_comes_to_leave_the_project() -> Case {
+    let (source, kind, member) = WS_RUN_CALLS_MEMBER;
+    let (_, _, util) = WS_RUN_CALLS_UTIL;
+    workspace_outside_case(WS_INSIDE_ROOT)
+        .write("package.json", WS_OUTSIDE_ROOT)
+        .edge_before(source, kind, member)
+        .no_edge_before(source, kind, util)
+        .no_edge_after(source, kind, util)
+        .no_edge_after(source, kind, member)
+}
+
+/// #3351: the entry leaves the project, then names `packages/*` again: the
+/// call goes back into the member, as a fresh index binds it, and never to
+/// the project's unrelated `pad`.
+pub fn typescript_workspaces_entry_leaves_the_project_and_comes_back() -> Case {
+    let (source, kind, member) = WS_RUN_CALLS_MEMBER;
+    let (_, _, util) = WS_RUN_CALLS_UTIL;
+    workspace_outside_case(WS_INSIDE_ROOT)
+        .write("package.json", WS_OUTSIDE_ROOT)
+        .then()
+        .write("package.json", WS_INSIDE_ROOT)
+        .edge_before(source, kind, member)
+        .edge_after(source, kind, member)
+        .no_edge_after(source, kind, util)
+}
+
+/// The pnpm workspace of upstream's nested-glob test (#2638,
+/// `workspace-nested-globs.test.ts`): `packages/**/*` names members at any
+/// depth below `packages/`, and `main` calls a member's `fmt` under another
+/// name, so only the import can link the call.
+const WS_NESTED_PNPM: &str = "packages:\n  - 'apps/*'\n  - 'packages/**/*'\n";
+const WS_NESTED_FMT: &str = "export function fmt(s: string) {\n  return s.trim();\n}\n";
+const WS_NESTED_MAIN: &str = "import { fmt as format } from '@acme/utils';\nexport function main() {\n  return format('x');\n}\n";
+
+/// #2638: a member two folders below `packages/` gains its manifest: the
+/// import of its package resolves into it, through the listing of a folder
+/// below the glob's literal prefix.
+pub fn typescript_nested_workspace_member_gains_its_manifest() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_NESTED_PNPM)
+        .file("apps/web/package.json", "{\"name\":\"@acme/web\"}\n")
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .file("packages/internal/utils/index.ts", WS_NESTED_FMT)
+        .write(
+            "packages/internal/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .no_edge_before("function main", "calls", "function fmt")
+        .edge_after("function main", "calls", "function fmt")
+}
+
+/// #2638: a negated glob comes to leave a member out, from wherever it is
+/// listed: the import of its package is an outside package's again.
+pub fn typescript_negated_workspace_glob_comes_to_leave_a_member_out() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n")
+        .file(
+            "packages/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/utils/index.ts", WS_NESTED_FMT)
+        .file("src/main.ts", WS_NESTED_MAIN)
+        .write(
+            "pnpm-workspace.yaml",
+            "packages:\n  - '!**/utils'\n  - 'packages/*'\n",
+        )
+        .edge_before("function main", "calls", "function fmt")
+        .no_edge_after("function main", "calls", "function fmt")
+}
+
+/// A pnpm workspace whose one glob walks every folder below `packages/`.
+const WS_WALK_PNPM: &str = "packages:\n  - 'packages/**'\n";
+
+/// #2638's walk in a sync: folders come into the walk of `packages/**`
+/// and name no member, an empty folder below a member's sources and a
+/// build's `dist/esm/a/d`, which the scan does not index. The members stay
+/// as they were, so no synthesis step runs again, and the folders the walk
+/// lists are recorded as a fresh index records them.
+pub fn typescript_workspace_walk_gains_folders_that_name_no_member() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file(
+            "packages/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/utils/index.ts", WS_NESTED_FMT)
+        .file("packages/utils/src/a/d/zero.ts", "export const zero = 0;\n")
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .mkdir("packages/utils/src/a/d/empty")
+        .mkdir("packages/utils/dist")
+        .mkdir("packages/utils/dist/esm")
+        .mkdir("packages/utils/dist/esm/a")
+        .mkdir("packages/utils/dist/esm/a/d")
+        .edge_throughout("function main", "calls", "function fmt")
+        .reruns_nothing()
+}
+
+/// The guard beside it: a member's folder comes into the same walk, its
+/// manifest and its module together, two folders below `packages/`. The
+/// members move, so every JavaScript-family file re-resolves and the
+/// synthesis stage runs whole; the import resolves into the new member.
+pub fn typescript_workspace_walk_gains_a_member_folder() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file("packages/kit/package.json", "{\"name\":\"@acme/kit\"}\n")
+        .file("packages/kit/src/a/d/zero.ts", "export const zero = 0;\n")
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .mkdir("packages/internal")
+        .mkdir("packages/internal/utils")
+        .write(
+            "packages/internal/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .write("packages/internal/utils/index.ts", WS_NESTED_FMT)
+        .edge_after("function main", "calls", "function fmt")
+        .whole_stage()
+}
+
+/// The dual-package marker a build writes into a package's `dist/esm`: a
+/// manifest that declares no name.
+const WS_DIST_MARKER: &str = "{\"type\":\"module\"}\n";
+
+/// A build writes a dual-package marker into a member's `dist/esm`: a
+/// manifest that declares no name, in a folder the walk of `packages/**`
+/// probes for a member and the scan does not index. It names no member,
+/// so the members stay as they were and no synthesis step runs again; the
+/// rows equal a fresh index's.
+pub fn typescript_workspace_walk_gains_a_manifest_that_names_no_member() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file(
+            "packages/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/utils/index.ts", WS_NESTED_FMT)
+        .file("packages/utils/src/a/d/zero.ts", "export const zero = 0;\n")
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .mkdir("packages/utils/dist")
+        .mkdir("packages/utils/dist/esm")
+        .write("packages/utils/dist/esm/package.json", WS_DIST_MARKER)
+        .edge_throughout("function main", "calls", "function fmt")
+        .reruns_nothing()
+}
+
+/// The marker of the case before is deleted: the members stay as they
+/// were, and no synthesis step runs again. The built module beside it,
+/// which the scan does not index, keeps the folder in every tree.
+pub fn typescript_workspace_walk_loses_a_manifest_that_named_no_member() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file(
+            "packages/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/utils/index.ts", WS_NESTED_FMT)
+        .file("packages/utils/src/a/d/zero.ts", "export const zero = 0;\n")
+        .file("packages/utils/dist/esm/package.json", WS_DIST_MARKER)
+        .file(
+            "packages/utils/dist/esm/index.js",
+            "export const built = 1;\n",
+        )
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .remove("packages/utils/dist/esm/package.json")
+        .edge_throughout("function main", "calls", "function fmt")
+        .reruns_nothing()
+}
+
+/// A build copies a member's manifest into its `dist`: the copy declares
+/// the member's name a level further from the root, so the member keeps
+/// it and the copy names no member. No synthesis step runs again.
+pub fn typescript_workspace_walk_gains_a_copy_of_a_members_manifest() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file(
+            "packages/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/utils/index.ts", WS_NESTED_FMT)
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .mkdir("packages/utils/dist")
+        .write(
+            "packages/utils/dist/package.json",
+            "{\"name\":\"@acme/utils\",\"version\":\"1.0.0\"}\n",
+        )
+        .edge_throughout("function main", "calls", "function fmt")
+        .reruns_nothing()
+}
+
+/// A guard beside them: a member two folders below `packages/` renames
+/// its package in the same walk. The members move, so every
+/// JavaScript-family file re-resolves and the synthesis stage runs whole;
+/// the import of the old name no longer reaches the member.
+pub fn typescript_workspace_walk_member_renames_its_package() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file(
+            "packages/internal/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/internal/utils/index.ts", WS_NESTED_FMT)
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .write(
+            "packages/internal/utils/package.json",
+            "{\"name\":\"@acme/kit\"}\n",
+        )
+        .edge_before("function main", "calls", "function fmt")
+        .no_edge_after("function main", "calls", "function fmt")
+        .whole_stage()
+}
+
+/// A guard beside them: a member two folders below `packages/` that holds
+/// no source file gains `exports` in the same walk. Its name and folder
+/// stay, but its own manifest moved, which no reader but the workspace
+/// loader reads here: the kind moves and the synthesis stage runs whole.
+pub fn typescript_workspace_walk_member_manifest_gains_exports() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("package.json", "{\"name\":\"root\"}\n")
+        .file("pnpm-workspace.yaml", WS_WALK_PNPM)
+        .file(
+            "packages/utils/package.json",
+            "{\"name\":\"@acme/utils\"}\n",
+        )
+        .file("packages/utils/index.ts", WS_NESTED_FMT)
+        .file(
+            "packages/internal/kit/package.json",
+            "{\"name\":\"@acme/kit\"}\n",
+        )
+        .file("apps/web/src/main.ts", WS_NESTED_MAIN)
+        .write(
+            "packages/internal/kit/package.json",
+            "{\"name\":\"@acme/kit\",\"exports\":{\".\":\"./src/index.ts\"}}\n",
+        )
+        .edge_throughout("function main", "calls", "function fmt")
+        .whole_stage()
+}
+
+/// A manifest of `size` bytes holding `fields`, then a string of padding.
+fn padded_manifest(fields: &str, size: usize) -> String {
+    let head = format!("{{{fields},\"pad\":\"");
+    let tail = "\"}\n";
+    let text = format!("{head}{}{tail}", "x".repeat(size - head.len() - tail.len()));
+    assert_eq!(text.len(), size);
+    text
+}
+
+/// The member manifests of 1 MiB the budget case writes, `@acme/p1` to
+/// `@acme/p4`.
+static BUDGET_MEMBER_MANIFESTS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    (1..=4)
+        .map(|index| padded_manifest(&format!("\"name\":\"@acme/p{index}\""), 1 << 20))
+        .collect()
+});
+
+/// The ohpm member manifests of 1,024,000 bytes the budget case writes,
+/// `data1` to `data4`, each naming the entry `src/entry.ets`.
+static BUDGET_OHPM_MANIFESTS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    (1..=4)
+        .map(|index| {
+            padded_manifest(
+                &format!("\"name\":\"data{index}\",\"main\":\"src/entry.ets\""),
+                1_024_000,
+            )
+        })
+        .collect()
+});
+
+/// The step budget one workspace load reads member manifests under reads
+/// three manifests of 1 MiB whole and refuses the fourth's read part way,
+/// so `@acme/p4` is no member and the import of it names nothing. The
+/// manifest shrinks, its read fits, and the import comes to name the
+/// member, as a fresh index finds it.
+pub fn typescript_workspace_member_manifest_the_budget_refused_shrinks() -> Case {
+    let manifests = &*BUDGET_MEMBER_MANIFESTS;
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file(
+            "package.json",
+            "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}\n",
+        )
+        .file("packages/p1/package.json", &manifests[0])
+        .file("packages/p2/package.json", &manifests[1])
+        .file("packages/p3/package.json", &manifests[2])
+        .file("packages/p4/package.json", &manifests[3])
+        .file("packages/p4/index.ts", "export class Button {}\n")
+        .file(
+            "src/app.ts",
+            "import { Button } from '@acme/p4';\n\nexport const b = new Button();\n",
+        )
+        .write("packages/p4/package.json", "{\"name\":\"@acme/p4\"}\n")
+        .no_edge_before("file:src/app.ts", "imports", "class Button")
         .edge_after("file:src/app.ts", "imports", "class Button")
 }
 
@@ -18732,6 +30509,9 @@ pub fn liquid_json_template_gains_its_own_themes_section() -> Case {
 
 // ----- a `.h` header changes from C to C++ ----------------------------------
 
+/// A unit declaring and implementing `Translate` and `Emit`.
+const PASCAL_LIB: &str = "unit Lib;\n\ninterface\n\nprocedure Translate(N: Integer);\nprocedure Emit(N: Integer);\n\nimplementation\n\nprocedure Translate(N: Integer); begin end;\nprocedure Emit(N: Integer); begin end;\n\nend.\n";
+
 /// A unit calling `Helper` (W4-PAS-01).
 const PASCAL_VIEW: &str = "unit View;\ninterface\nfunction Render: Integer;\nimplementation\nfunction Render: Integer;\nbegin\n  Result := Helper(10);\nend;\nend.\n";
 /// An include declaring `Helper`, of Pascal shapes.
@@ -18745,7 +30525,7 @@ pub fn pascal_include_flips_from_php_and_its_routine_is_called() -> Case {
         .file("View.pas", PASCAL_VIEW)
         .file("routines.inc", "<?php\necho 1;\n")
         .write("routines.inc", PASCAL_HELPER_INCLUDE)
-        .edge_after("file:View.pas", "calls", "function Helper")
+        .edge_after("function Render", "calls", "function Helper")
         .file_language_after("routines.inc", "pascal")
 }
 
@@ -18756,7 +30536,7 @@ pub fn pascal_include_flips_to_php_and_its_routine_leaves() -> Case {
         .file("View.pas", PASCAL_VIEW)
         .file("routines.inc", PASCAL_HELPER_INCLUDE)
         .write("routines.inc", "<?php\necho 1;\n")
-        .edge_before("file:View.pas", "calls", "function Helper")
+        .edge_before("function Render", "calls", "function Helper")
         .file_language_after("routines.inc", "php")
 }
 
@@ -18879,6 +30659,412 @@ pub fn dart_part_joins_its_library_and_shadows_an_imported_name() -> Case {
         )
         .edge_before("function run", "calls", "function helper @lib/a_util.dart")
         .edge_after("function run", "calls", "function helper @lib/extra.dart")
+}
+
+/// Upstream #2832: a library comes to list a part that declares a private
+/// name: an unchanged part's call to it links, the name now the library's.
+pub fn dart_part_joins_its_library_and_lends_it_a_private_name() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/feature.dart", "part 'other.dart';\n")
+        .file(
+            "lib/other.dart",
+            "part of 'feature.dart';\n\nint run() => _helper();\n",
+        )
+        .file(
+            "lib/extra.dart",
+            "part of 'feature.dart';\n\nint _helper() => 2;\n",
+        )
+        .write(
+            "lib/feature.dart",
+            "part 'other.dart';\npart 'extra.dart';\n",
+        )
+        .no_edge_before("function run", "calls", "function _helper")
+        .edge_after("function run", "calls", "function _helper")
+}
+
+/// The same part dropped from the library: the unchanged part's call to
+/// its private name links nothing.
+pub fn dart_part_leaves_its_library_with_its_private_name() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file(
+            "lib/feature.dart",
+            "part 'other.dart';\npart 'extra.dart';\n",
+        )
+        .file(
+            "lib/other.dart",
+            "part of 'feature.dart';\n\nint run() => _helper();\n",
+        )
+        .file(
+            "lib/extra.dart",
+            "part of 'feature.dart';\n\nint _helper() => 2;\n",
+        )
+        .write("lib/feature.dart", "part 'other.dart';\n")
+        .edge_before("function run", "calls", "function _helper")
+        .no_edge_after("function run", "calls", "function _helper")
+}
+
+/// Upstream #2832: a part leaves the library, and an unchanged part's call
+/// through a receiver to a private method the leaving part declares links
+/// nothing: the method is no longer the library's.
+pub fn dart_private_method_leaves_a_call_through_a_receiver_with_its_part() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/greeter.dart", "part 'impl.dart';\npart 'use.dart';\n")
+        .file(
+            "lib/impl.dart",
+            "part of 'greeter.dart';\n\nclass Impl {\n  int _local() => 1;\n}\n",
+        )
+        .file(
+            "lib/use.dart",
+            "part of 'greeter.dart';\n\nint run(Impl g) => g._local();\n",
+        )
+        .write("lib/greeter.dart", "part 'use.dart';\n")
+        .edge_before("function run", "calls", "method Impl::_local")
+        .no_edge_after("function run", "calls", "method Impl::_local")
+}
+
+/// Upstream #2832 without a pubspec: a part comes to name another library
+/// with its `part of`, and its private name leaves the first library's
+/// unchanged caller.
+pub fn dart_part_moves_to_another_library_with_its_private_name() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file(
+            "lib/feature.dart",
+            "part 'other.dart';\npart 'extra.dart';\n",
+        )
+        .file(
+            "lib/other.dart",
+            "part of 'feature.dart';\n\nint run() => _helper();\n",
+        )
+        .file("lib/second.dart", "part 'extra.dart';\n")
+        .file(
+            "lib/extra.dart",
+            "part of 'feature.dart';\n\nint _helper() => 2;\n",
+        )
+        .write("lib/feature.dart", "part 'other.dart';\n")
+        .write(
+            "lib/extra.dart",
+            "part of 'second.dart';\n\nint _helper() => 2;\n",
+        )
+        .edge_before("function run", "calls", "function _helper")
+        .no_edge_after("function run", "calls", "function _helper")
+}
+
+/// Upstream #2832 without a pubspec: a library renames itself away from the
+/// name its unchanged parts write in `part of`, and one part's call to the
+/// private function another part declares links nothing, both parts now of
+/// no library. The renamed file declares no name, so only the parts'
+/// library moving can re-resolve the call.
+pub fn dart_library_renamed_away_leaves_its_unchanged_parts_private_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file(
+            "lib/named.dart",
+            "library app.named;\n\npart 'named_part.dart';\npart 'seed.dart';\n",
+        )
+        .file(
+            "lib/named_part.dart",
+            "part of app.named;\n\nint usesSeed() => _seed();\n",
+        )
+        .file("lib/seed.dart", "part of app.named;\n\nint _seed() => 6;\n")
+        .write(
+            "lib/named.dart",
+            "library app.other;\n\npart 'named_part.dart';\npart 'seed.dart';\n",
+        )
+        .edge_before("function usesSeed", "calls", "function _seed")
+        .no_edge_after("function usesSeed", "calls", "function _seed")
+}
+
+const DART_USER_WITH_FREEZED: &str = "part 'user.freezed.dart';\npart 'user_ext.dart';\n\nclass User with _$User {\n  const User(this.name);\n  final String name;\n}\n";
+const DART_USER_WITHOUT_FREEZED: &str = "part 'user_ext.dart';\n\nclass User with _$User {\n  const User(this.name);\n  final String name;\n}\n";
+const DART_USER_ALONE_WITH_FREEZED: &str = "part 'user.freezed.dart';\n\nclass User with _$User {\n  const User(this.name);\n  final String name;\n}\n";
+const DART_USER_ALONE: &str =
+    "class User with _$User {\n  const User(this.name);\n  final String name;\n}\n";
+const DART_USER_FREEZED: &str = "part of 'user.dart';\n\nmixin _$User {\n  User copyWith({String? name}) => throw 0;\n  String describe() => '';\n}\n";
+const DART_USER_EXT: &str = "part of 'user.dart';\n\nString inPart(User u) => u.describe();\n";
+const DART_USER_IMPORTER: &str = "import 'user.dart';\n\nString show(User u) => u.describe();\n";
+
+/// Upstream #2832 without a pubspec: a library drops the generated part
+/// that declares its class's private mixin (`with _$User`, as freezed
+/// writes it), and an unchanged part's call to a member the class took
+/// from the mixin links nothing, the mixin now another library's.
+pub fn dart_part_dropped_with_a_private_mixin_leaves_a_staying_parts_inherited_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/user.dart", DART_USER_WITH_FREEZED)
+        .file("lib/user.freezed.dart", DART_USER_FREEZED)
+        .file("lib/user_ext.dart", DART_USER_EXT)
+        .write("lib/user.dart", DART_USER_WITHOUT_FREEZED)
+        .edge_before("function inPart", "calls", "method _$User::describe")
+        .no_edge_after("function inPart", "calls", "method _$User::describe")
+}
+
+/// The same part listed again: the unchanged part's call reaches the
+/// member the class takes from the mixin.
+pub fn dart_part_listed_with_a_private_mixin_gives_a_staying_part_its_inherited_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/user.dart", DART_USER_WITHOUT_FREEZED)
+        .file("lib/user.freezed.dart", DART_USER_FREEZED)
+        .file("lib/user_ext.dart", DART_USER_EXT)
+        .write("lib/user.dart", DART_USER_WITH_FREEZED)
+        .no_edge_before("function inPart", "calls", "method _$User::describe")
+        .edge_after("function inPart", "calls", "method _$User::describe")
+}
+
+/// Upstream #2832 without a pubspec, in another library: the generated part
+/// leaves, and an unchanged importer's call to a member the class took from
+/// its private mixin links nothing. No unchanged file stays in the library.
+pub fn dart_part_dropped_with_a_private_mixin_leaves_an_importers_inherited_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/user.dart", DART_USER_ALONE_WITH_FREEZED)
+        .file("lib/user.freezed.dart", DART_USER_FREEZED)
+        .file("lib/use.dart", DART_USER_IMPORTER)
+        .write("lib/user.dart", DART_USER_ALONE)
+        .edge_before("function show", "calls", "method _$User::describe")
+        .no_edge_after("function show", "calls", "method _$User::describe")
+}
+
+/// The same part listed again: the unchanged importer's call reaches the
+/// member.
+pub fn dart_part_listed_with_a_private_mixin_gives_an_importer_its_inherited_call() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/user.dart", DART_USER_ALONE)
+        .file("lib/user.freezed.dart", DART_USER_FREEZED)
+        .file("lib/use.dart", DART_USER_IMPORTER)
+        .write("lib/user.dart", DART_USER_ALONE_WITH_FREEZED)
+        .no_edge_before("function show", "calls", "method _$User::describe")
+        .edge_after("function show", "calls", "method _$User::describe")
+}
+
+/// The private mixin's part dropped under a pubspec.yaml: the staying part's
+/// and the importer's calls to its members link nothing.
+pub fn dart_part_dropped_with_a_private_mixin_under_a_pubspec_leaves_its_inherited_calls() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/user.dart", DART_USER_WITH_FREEZED)
+        .file("lib/user.freezed.dart", DART_USER_FREEZED)
+        .file("lib/user_ext.dart", DART_USER_EXT)
+        .file("lib/use.dart", DART_USER_IMPORTER)
+        .write("lib/user.dart", DART_USER_WITHOUT_FREEZED)
+        .edge_before("function inPart", "calls", "method _$User::describe")
+        .edge_before("function show", "calls", "method _$User::describe")
+        .no_edge_after("function inPart", "calls", "method _$User::describe")
+        .no_edge_after("function show", "calls", "method _$User::describe")
+}
+
+/// The same part listed again under a pubspec.yaml: both calls link.
+pub fn dart_part_listed_with_a_private_mixin_under_a_pubspec_gives_its_inherited_calls() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/user.dart", DART_USER_WITHOUT_FREEZED)
+        .file("lib/user.freezed.dart", DART_USER_FREEZED)
+        .file("lib/user_ext.dart", DART_USER_EXT)
+        .file("lib/use.dart", DART_USER_IMPORTER)
+        .write("lib/user.dart", DART_USER_WITH_FREEZED)
+        .no_edge_before("function inPart", "calls", "method _$User::describe")
+        .no_edge_before("function show", "calls", "method _$User::describe")
+        .edge_after("function inPart", "calls", "method _$User::describe")
+        .edge_after("function show", "calls", "method _$User::describe")
+}
+
+const DART_LIB_THREE_PARTS: &str = "part 'p1.dart';\npart 'p2.dart';\npart 'p4.dart';\n";
+const DART_LIB_WITHOUT_P2: &str = "part 'p1.dart';\npart 'p4.dart';\n";
+const DART_LIB_WITHOUT_P1: &str = "part 'p2.dart';\npart 'p4.dart';\n";
+const DART_SUBCLASSES: &str =
+    "part of 'l.dart';\n\nclass A extends _Base {}\n\nclass A3 with _Mx2 {}\n";
+const DART_SUBCLASSES_OF_M: &str =
+    "part of 'm.dart';\n\nclass A extends _Base {}\n\nclass A3 with _Mx2 {}\n";
+const DART_PRIVATE_BASES: &str =
+    "part of 'l.dart';\n\nclass _Base {\n  void bar() {}\n}\n\nmixin _Mx2 {\n  void mx() {}\n}\n";
+const DART_TYPED_CALLS: &str =
+    "part of 'l.dart';\n\nvoid typed(A a, A3 b) {\n  a.bar();\n  b.mx();\n}\n";
+const DART_TYPED_IMPORTER: &str =
+    "import 'l.dart';\n\nvoid z(A a, A3 b) {\n  a.bar();\n  b.mx();\n}\n";
+const DART_TYPED_IMPORTER_OF_BOTH: &str =
+    "import 'l.dart';\nimport 'm.dart';\n\nvoid z(A a, A3 b) {\n  a.bar();\n  b.mx();\n}\n";
+const DART_LIB_M: &str = "library;\n\nvoid m() {}\n";
+const DART_LIB_M_WITH_P1: &str = "library;\n\npart 'p1.dart';\n\nvoid m() {}\n";
+const DART_LIB_M_WITH_P2: &str = "library;\n\npart 'p2.dart';\n\nvoid m() {}\n";
+
+/// Upstream #2832 without a pubspec: a library drops the part declaring the
+/// private superclass and mixin its other part's classes extend, and the
+/// calls on receivers typed by those classes, in a staying part and in an
+/// importer, link nothing.
+pub fn dart_part_dropped_with_a_private_superclass_leaves_the_calls_it_lent() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/l.dart", DART_LIB_THREE_PARTS)
+        .file("lib/p1.dart", DART_SUBCLASSES)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER)
+        .write("lib/l.dart", DART_LIB_WITHOUT_P2)
+        .edge_before("function typed", "calls", "method _Base::bar")
+        .edge_before("function z", "calls", "method _Mx2::mx")
+        .no_edge_after("function typed", "calls", "method _Base::bar")
+        .no_edge_after("function typed", "calls", "method _Mx2::mx")
+        .no_edge_after("function z", "calls", "method _Base::bar")
+        .no_edge_after("function z", "calls", "method _Mx2::mx")
+}
+
+/// The same part listed again: both calls reach the members again.
+pub fn dart_part_listed_with_a_private_superclass_lends_the_calls() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/l.dart", DART_LIB_WITHOUT_P2)
+        .file("lib/p1.dart", DART_SUBCLASSES)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER)
+        .write("lib/l.dart", DART_LIB_THREE_PARTS)
+        .no_edge_before("function typed", "calls", "method _Base::bar")
+        .no_edge_before("function z", "calls", "method _Mx2::mx")
+        .edge_after("function typed", "calls", "method _Base::bar")
+        .edge_after("function typed", "calls", "method _Mx2::mx")
+        .edge_after("function z", "calls", "method _Base::bar")
+        .edge_after("function z", "calls", "method _Mx2::mx")
+}
+
+/// The private superclass's part dropped under a pubspec.yaml: the calls
+/// link nothing.
+pub fn dart_part_dropped_with_a_private_superclass_under_a_pubspec_leaves_the_calls_it_lent() -> Case
+{
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/l.dart", DART_LIB_THREE_PARTS)
+        .file("lib/p1.dart", DART_SUBCLASSES)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER)
+        .write("lib/l.dart", DART_LIB_WITHOUT_P2)
+        .edge_before("function typed", "calls", "method _Base::bar")
+        .edge_before("function z", "calls", "method _Mx2::mx")
+        .no_edge_after("function typed", "calls", "method _Base::bar")
+        .no_edge_after("function z", "calls", "method _Mx2::mx")
+}
+
+/// Without a pubspec, the part declaring the private superclass and mixin
+/// moves to another library, though its own `part of` still names the
+/// first: the calls lent through them link nothing.
+pub fn dart_part_moved_with_a_private_superclass_leaves_the_calls_it_lent() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/l.dart", DART_LIB_THREE_PARTS)
+        .file("lib/m.dart", DART_LIB_M)
+        .file("lib/p1.dart", DART_SUBCLASSES)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER)
+        .write("lib/l.dart", DART_LIB_WITHOUT_P2)
+        .write("lib/m.dart", DART_LIB_M_WITH_P2)
+        .edge_before("function typed", "calls", "method _Mx2::mx")
+        .edge_before("function z", "calls", "method _Base::bar")
+        .no_edge_after("function typed", "calls", "method _Mx2::mx")
+        .no_edge_after("function z", "calls", "method _Base::bar")
+}
+
+/// The same part moved back: the calls reach the members again.
+pub fn dart_part_moved_back_with_a_private_superclass_lends_the_calls() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/l.dart", DART_LIB_WITHOUT_P2)
+        .file("lib/m.dart", DART_LIB_M_WITH_P2)
+        .file("lib/p1.dart", DART_SUBCLASSES)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER)
+        .write("lib/l.dart", DART_LIB_THREE_PARTS)
+        .write("lib/m.dart", DART_LIB_M)
+        .no_edge_before("function typed", "calls", "method _Mx2::mx")
+        .no_edge_before("function z", "calls", "method _Base::bar")
+        .edge_after("function typed", "calls", "method _Mx2::mx")
+        .edge_after("function z", "calls", "method _Base::bar")
+}
+
+/// Without a pubspec, the part whose classes extend a private superclass
+/// and mixin moves, with its own `part of`, to another library, and the
+/// calls on receivers typed by those classes link nothing: the classes no
+/// longer reach the members.
+pub fn dart_subclass_part_moved_from_its_private_superclass_leaves_the_inherited_calls() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/l.dart", DART_LIB_THREE_PARTS)
+        .file("lib/m.dart", DART_LIB_M)
+        .file("lib/p1.dart", DART_SUBCLASSES)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER_OF_BOTH)
+        .write("lib/l.dart", DART_LIB_WITHOUT_P1)
+        .write("lib/m.dart", DART_LIB_M_WITH_P1)
+        .write("lib/p1.dart", DART_SUBCLASSES_OF_M)
+        .edge_before("function typed", "calls", "method _Base::bar")
+        .edge_before("function z", "calls", "method _Mx2::mx")
+        .no_edge_after("function typed", "calls", "method _Base::bar")
+        .no_edge_after("function z", "calls", "method _Mx2::mx")
+}
+
+/// The same part moved back: the calls reach the members again.
+pub fn dart_subclass_part_moved_back_to_its_private_superclass_reaches_the_inherited_calls() -> Case
+{
+    Case::new(Change::ReexportEdit, &[Language::Dart])
+        .file("lib/l.dart", DART_LIB_WITHOUT_P1)
+        .file("lib/m.dart", DART_LIB_M_WITH_P1)
+        .file("lib/p1.dart", DART_SUBCLASSES_OF_M)
+        .file("lib/p2.dart", DART_PRIVATE_BASES)
+        .file("lib/p4.dart", DART_TYPED_CALLS)
+        .file("lib/use.dart", DART_TYPED_IMPORTER_OF_BOTH)
+        .write("lib/l.dart", DART_LIB_THREE_PARTS)
+        .write("lib/m.dart", DART_LIB_M)
+        .write("lib/p1.dart", DART_SUBCLASSES)
+        .no_edge_before("function typed", "calls", "method _Base::bar")
+        .no_edge_before("function z", "calls", "method _Mx2::mx")
+        .edge_after("function typed", "calls", "method _Base::bar")
+        .edge_after("function z", "calls", "method _Mx2::mx")
+}
+
+/// Upstream #2763: a typedef's aliased type changes, and so do the types it
+/// references.
+pub fn dart_typedef_follows_its_aliased_type() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/report.dart", "class Report {}\n\nclass Summary {}\n")
+        .file(
+            "lib/callback.dart",
+            "import 'report.dart';\n\ntypedef ReportCallback = void Function(Report r);\n",
+        )
+        .write(
+            "lib/callback.dart",
+            "import 'report.dart';\n\ntypedef ReportCallback = void Function(Summary s);\n",
+        )
+        .edge_before("type_alias ReportCallback", "references", "class Report")
+        .edge_after("type_alias ReportCallback", "references", "class Summary")
+        .no_edge_after("type_alias ReportCallback", "references", "class Report")
+}
+
+/// Upstream #2763: an unchanged typedef follows the class it names into the
+/// file that comes to declare it.
+pub fn dart_typedef_reaches_an_aliased_class_that_appears() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Dart])
+        .file("pubspec.yaml", "name: app\n")
+        .file("lib/report.dart", "class Summary {}\n")
+        .file(
+            "lib/callback.dart",
+            "import 'report.dart';\n\ntypedef ReportCallback = void Function(Report r);\n",
+        )
+        .write("lib/report.dart", "class Summary {}\n\nclass Report {}\n")
+        .edge_after("type_alias ReportCallback", "references", "class Report")
+}
+
+/// Upstream #3406: a class gains a named primary constructor, and an
+/// unchanged call through its name links it.
+pub fn dart_named_primary_constructor_appears_for_an_unchanged_call() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Dart])
+        .file(
+            "pubspec.yaml",
+            "name: app\nenvironment:\n  sdk: \">=3.13.0 <4.0.0\"\n",
+        )
+        .file("lib/spot.dart", "class Spot {}\n")
+        .file(
+            "lib/use.dart",
+            "import 'spot.dart';\n\nObject make() => Spot.at(1);\n",
+        )
+        .write("lib/spot.dart", "class const Spot.at(final int offset);\n")
+        .edge_after("function make", "calls", "method Spot::at")
 }
 
 /// A library gains an import: an unchanged part's bare call reaches what it
@@ -27976,11 +40162,12 @@ const DRIVE_NAMED_MEMBER_BUTTON: &str = "export class Button {}\n";
 const DRIVE_NAMED_MEMBER_APP: &str =
     "import { Button } from '@acme/ui';\n\nexport const b = new Button();\n";
 
-/// A workspace member in a directory named `C:web`, an ordinary name on
-/// Unix, renames its package. The workspace loader reads the member's
-/// manifest whatever the lexical rule framework detection probes by says,
-/// so the import of the old name stops resolving into the member and each
-/// sync equals a fresh index.
+/// A folder named `C:web`, an ordinary name on Unix, that the root manifest
+/// names as a workspace member renames its package. The workspace loader
+/// refuses the entry by the lexical rule framework detection probes by,
+/// which refuses a drive-shaped first segment on every host, so `C:web` is
+/// no member before or after: the import of its package is an outside
+/// package's throughout, and each sync equals a fresh index.
 #[cfg(unix)]
 pub fn typescript_drive_named_workspace_member_renames_its_package() -> Case {
     Case::new(Change::ControlFile, &[Language::TypeScript])
@@ -27989,11 +40176,12 @@ pub fn typescript_drive_named_workspace_member_renames_its_package() -> Case {
         .file("C:web/index.ts", DRIVE_NAMED_MEMBER_BUTTON)
         .file("src/app.ts", DRIVE_NAMED_MEMBER_APP)
         .write("C:web/package.json", "{\"name\":\"@acme/kit\"}\n")
-        .edge_before("file:src/app.ts", "imports", "class Button")
+        .no_edge_before("file:src/app.ts", "imports", "class Button")
         .no_edge_after("file:src/app.ts", "imports", "class Button")
 }
 
-/// The same member found by a workspace glob.
+/// The same folder found by a workspace glob: the loader joins the folders
+/// a glob finds to the root by the same rule, so it is no member either.
 #[cfg(unix)]
 pub fn typescript_drive_named_workspace_glob_member_renames_its_package() -> Case {
     Case::new(Change::ControlFile, &[Language::TypeScript])
@@ -28002,12 +40190,12 @@ pub fn typescript_drive_named_workspace_glob_member_renames_its_package() -> Cas
         .file("C:web/index.ts", DRIVE_NAMED_MEMBER_BUTTON)
         .file("src/app.ts", DRIVE_NAMED_MEMBER_APP)
         .write("C:web/package.json", "{\"name\":\"@acme/kit\"}\n")
-        .edge_before("file:src/app.ts", "imports", "class Button")
+        .no_edge_before("file:src/app.ts", "imports", "class Button")
         .no_edge_after("file:src/app.ts", "imports", "class Button")
 }
 
-/// The drive-named member's manifest deleted: the import of its package
-/// stops resolving into the member.
+/// The drive-named folder's manifest deleted: the import of its package
+/// never resolved into the folder, and still does not.
 #[cfg(unix)]
 pub fn typescript_drive_named_workspace_member_manifest_is_deleted() -> Case {
     Case::new(Change::ControlFile, &[Language::TypeScript])
@@ -28016,12 +40204,12 @@ pub fn typescript_drive_named_workspace_member_manifest_is_deleted() -> Case {
         .file("C:web/index.ts", DRIVE_NAMED_MEMBER_BUTTON)
         .file("src/app.ts", DRIVE_NAMED_MEMBER_APP)
         .remove("C:web/package.json")
-        .edge_before("file:src/app.ts", "imports", "class Button")
+        .no_edge_before("file:src/app.ts", "imports", "class Button")
         .no_edge_after("file:src/app.ts", "imports", "class Button")
 }
 
-/// The drive-named member's manifest appears: the import of its package
-/// resolves into the member.
+/// The drive-named folder's manifest appears: the folder is no member, so
+/// the import of its package stays an outside package's.
 #[cfg(unix)]
 pub fn typescript_drive_named_workspace_member_manifest_appears() -> Case {
     Case::new(Change::ControlFile, &[Language::TypeScript])
@@ -28029,7 +40217,8 @@ pub fn typescript_drive_named_workspace_member_manifest_appears() -> Case {
         .file("C:web/index.ts", DRIVE_NAMED_MEMBER_BUTTON)
         .file("src/app.ts", DRIVE_NAMED_MEMBER_APP)
         .write("C:web/package.json", "{\"name\":\"@acme/ui\"}\n")
-        .edge_after("file:src/app.ts", "imports", "class Button")
+        .no_edge_before("file:src/app.ts", "imports", "class Button")
+        .no_edge_after("file:src/app.ts", "imports", "class Button")
 }
 
 /// W7-24a1: the ohpm member `data` of upstream's test, entry `Index.ets`.
@@ -28119,6 +40308,244 @@ pub fn arkts_ohpm_manifest_appears() -> Case {
     ohpm_case(None)
         .write("feature/goods/oh-package.json5", OHPM_GOODS_WITH_DATA)
         .edge_after(OHPM_CONSUMER_NODE, "imports", OHPM_DATA_CLASS)
+}
+
+/// The step budget one workspace load reads ohpm members' `main` under
+/// reads three manifests of 1,024,000 bytes whole and refuses the fourth's
+/// read part way, so `data4` is no member; its folder holds no
+/// `Index.ets`, and `data1` holds a class of the same name, so the import
+/// of it names nothing. The manifest shrinks, its read fits, and the
+/// import comes to name the class its entry re-exports, as a fresh index
+/// finds it.
+pub fn arkts_ohpm_main_manifest_the_budget_refused_shrinks() -> Case {
+    let consumer = "feature/goods/src/main/ets/GoodsViewModel.ets";
+    let mut case = Case::new(Change::ControlFile, &[Language::ArkTs])
+        .file(
+            "feature/goods/oh-package.json5",
+            "{\n  \"name\": \"goods\",\n  \"dependencies\": {\n    \"data1\": \"file:../../core/data1\",\n    \"data2\": \"file:../../core/data2\",\n    \"data3\": \"file:../../core/data3\",\n    \"data4\": \"file:../../core/data4\",\n  },\n}\n",
+        )
+        .file(
+            consumer,
+            "import { CartRepository } from \"data4\";\n\nexport function make(): CartRepository {\n  return new CartRepository();\n}\n",
+        )
+        .file("core/data1/src/main/ets/CartRepository.ets", OHPM_CART)
+        .file("core/data4/src/main/ets/CartRepository.ets", OHPM_CART)
+        .file(
+            "core/data4/src/entry.ets",
+            "export { CartRepository } from './main/ets/CartRepository';\n",
+        );
+    for (path, manifest) in [
+        "core/data1/oh-package.json5",
+        "core/data2/oh-package.json5",
+        "core/data3/oh-package.json5",
+        "core/data4/oh-package.json5",
+    ]
+    .into_iter()
+    .zip(BUDGET_OHPM_MANIFESTS.iter())
+    {
+        case = case.file(path, manifest);
+    }
+    let class = "class CartRepository @core/data4/src/main/ets/CartRepository.ets:1";
+    case.write(
+        "core/data4/oh-package.json5",
+        "{\n  \"name\": \"data4\",\n  \"main\": \"src/entry.ets\",\n}\n",
+    )
+    .no_edge_before(
+        "file:feature/goods/src/main/ets/GoodsViewModel.ets",
+        "imports",
+        class,
+    )
+    .edge_after(
+        "file:feature/goods/src/main/ets/GoodsViewModel.ets",
+        "imports",
+        class,
+    )
+}
+
+/// As the case above, but `data4`'s folder also holds an `Index.ets` whose
+/// class has the same name, and no other member holds one. The member
+/// whose read the budget refused is no member, so the import of it names
+/// nothing, not the class of that `Index.ets`, which a guess in the folder
+/// would find though the manifest's `main` names `src/entry.ets`. The
+/// manifest shrinks, its read fits, and the import comes to name the class
+/// its entry re-exports, never the `Index.ets` one, as a fresh index finds
+/// it.
+pub fn arkts_ohpm_main_manifest_the_budget_refused_beside_an_index_shrinks() -> Case {
+    let consumer = "feature/goods/src/main/ets/GoodsViewModel.ets";
+    let mut case = Case::new(Change::ControlFile, &[Language::ArkTs])
+        .file(
+            "feature/goods/oh-package.json5",
+            "{\n  \"name\": \"goods\",\n  \"dependencies\": {\n    \"data1\": \"file:../../core/data1\",\n    \"data2\": \"file:../../core/data2\",\n    \"data3\": \"file:../../core/data3\",\n    \"data4\": \"file:../../core/data4\",\n  },\n}\n",
+        )
+        .file(
+            consumer,
+            "import { CartRepository } from \"data4\";\n\nexport function make(): CartRepository {\n  return new CartRepository();\n}\n",
+        )
+        .file("core/data4/src/main/ets/CartRepository.ets", OHPM_CART)
+        .file(
+            "core/data4/src/entry.ets",
+            "export { CartRepository } from './main/ets/CartRepository';\n",
+        )
+        .file(
+            "core/data4/Index.ets",
+            "export class CartRepository {\n  legacy(): void {}\n}\n",
+        );
+    for (path, manifest) in [
+        "core/data1/oh-package.json5",
+        "core/data2/oh-package.json5",
+        "core/data3/oh-package.json5",
+        "core/data4/oh-package.json5",
+    ]
+    .into_iter()
+    .zip(BUDGET_OHPM_MANIFESTS.iter())
+    {
+        case = case.file(path, manifest);
+    }
+    let entry_class = "class CartRepository @core/data4/src/main/ets/CartRepository.ets:1";
+    let index_class = "class CartRepository @core/data4/Index.ets:1";
+    case.write(
+        "core/data4/oh-package.json5",
+        "{\n  \"name\": \"data4\",\n  \"main\": \"src/entry.ets\",\n}\n",
+    )
+    .no_edge_before(
+        "file:feature/goods/src/main/ets/GoodsViewModel.ets",
+        "imports",
+        index_class,
+    )
+    .edge_after(
+        "file:feature/goods/src/main/ets/GoodsViewModel.ets",
+        "imports",
+        entry_class,
+    )
+    .no_edge_after(
+        "file:feature/goods/src/main/ets/GoodsViewModel.ets",
+        "imports",
+        index_class,
+    )
+}
+
+/// `data4`'s small ohpm manifest, which a load reads whole after the three
+/// of 1,024,000 bytes.
+const OHPM_SCOPE_DATA4_SMALL: &str =
+    "{\n  \"name\": \"data4\",\n  \"main\": \"src/entry.ets\",\n}\n";
+const OHPM_SCOPE_PAGE_DETAIL: &str = "@Entry\n@Component\nstruct Detail {\n  build() {\n  }\n}\n";
+
+/// The ohpm members `data1` to `data4` under `core/`, the first three
+/// manifests of 1,024,000 bytes and `data4`'s `data4_manifest`, and a
+/// consumer of `data4`'s entry. `data4` holds a router call to
+/// `pages/Detail`, a page `core/data1` (a member) and `entry/` (no member)
+/// each hold, one to `pages/Cart`, which only `data4` holds, and an emit of
+/// a dotted key that a function in `data4` and one in `entry/` subscribe
+/// to.
+fn ohpm_scope_case(data4_manifest: &'static str) -> Case {
+    let mut case = Case::new(Change::ControlFile, &[Language::ArkTs])
+        .file(
+            "feature/goods/oh-package.json5",
+            "{\n  \"name\": \"goods\",\n  \"dependencies\": {\n    \"data1\": \"file:../../core/data1\",\n    \"data2\": \"file:../../core/data2\",\n    \"data3\": \"file:../../core/data3\",\n    \"data4\": \"file:../../core/data4\",\n  },\n}\n",
+        )
+        .file(
+            "feature/goods/src/main/ets/Use.ets",
+            "import { v4 } from \"data4\";\n\nexport function use(): number {\n  return v4();\n}\n",
+        )
+        .file(
+            "core/data4/src/entry.ets",
+            "export function v4(): number {\n  return 4;\n}\n",
+        )
+        .file(
+            "core/data4/src/main/ets/Nav.ets",
+            "import router from '@ohos.router';\n\nexport function go(): void {\n  router.pushUrl({ url: 'pages/Detail' });\n}\n\nexport function open(): void {\n  router.pushUrl({ url: 'pages/Cart' });\n}\n",
+        )
+        .file(
+            "core/data4/src/main/ets/Bus.ets",
+            "import emitter from '@ohos.events.emitter';\n\nexport function fire(): void {\n  emitter.emit(EventIds.CART_CHANGED);\n}\n\nexport function hear(): void {\n  emitter.on(EventIds.CART_CHANGED, () => {});\n}\n",
+        )
+        .file(
+            "core/data4/src/main/ets/pages/Cart.ets",
+            "@Entry\n@Component\nstruct Cart {\n  build() {\n  }\n}\n",
+        )
+        .file(
+            "core/data1/src/main/ets/pages/Detail.ets",
+            OHPM_SCOPE_PAGE_DETAIL,
+        )
+        .file("entry/src/main/ets/pages/Detail.ets", OHPM_SCOPE_PAGE_DETAIL)
+        .file(
+            "entry/src/main/ets/Listen.ets",
+            "import emitter from '@ohos.events.emitter';\n\nexport function listen(): void {\n  emitter.on(EventIds.CART_CHANGED, () => {});\n}\n",
+        )
+        .file("core/data4/oh-package.json5", data4_manifest);
+    for (path, manifest) in [
+        "core/data1/oh-package.json5",
+        "core/data2/oh-package.json5",
+        "core/data3/oh-package.json5",
+    ]
+    .into_iter()
+    .zip(BUDGET_OHPM_MANIFESTS.iter())
+    {
+        case = case.file(path, manifest);
+    }
+    case
+}
+
+/// The edges of [`ohpm_scope_case`] that hold whether or not the budget
+/// refused `data4`'s read: its folder is its module either way, so its
+/// call to `pages/Detail` stays ambiguous and its emit pairs only with the
+/// subscriber in its own folder.
+fn ohpm_scope_edges(case: Case) -> Case {
+    let entry_detail = "struct Detail @entry/src/main/ets/pages/Detail.ets";
+    let data1_detail = "struct Detail @core/data1/src/main/ets/pages/Detail.ets";
+    case.no_edge_before("function go", "calls", entry_detail)
+        .no_edge_before("function go", "calls", data1_detail)
+        .no_edge_before("function fire", "calls", "function listen")
+        .edge_before("function fire", "calls", "function hear")
+        .edge_before("function open", "calls", "struct Cart")
+        .no_edge_after("function go", "calls", entry_detail)
+        .no_edge_after("function go", "calls", data1_detail)
+        .no_edge_after("function fire", "calls", "function listen")
+        .edge_after("function fire", "calls", "function hear")
+        .edge_after("function open", "calls", "struct Cart")
+}
+
+/// The budget refuses `data4`'s `main` read part way, so no import of it
+/// resolves, but its folder stays its module, as the `file:` dependency
+/// names it without the read; the manifest shrinks, its read fits, and the
+/// import comes to name the entry's function while the router and emitter
+/// edges stay as they were, as a fresh index finds them.
+pub fn arkts_ohpm_main_manifest_the_budget_refused_keeps_its_module_and_shrinks() -> Case {
+    ohpm_scope_edges(
+        ohpm_scope_case(&BUDGET_OHPM_MANIFESTS[3])
+            .write("core/data4/oh-package.json5", OHPM_SCOPE_DATA4_SMALL)
+            .no_edge_before(
+                "file:feature/goods/src/main/ets/Use.ets",
+                "imports",
+                "function v4",
+            )
+            .edge_after(
+                "file:feature/goods/src/main/ets/Use.ets",
+                "imports",
+                "function v4",
+            ),
+    )
+}
+
+/// `data4`'s manifest grows past what the budget holds after the three of
+/// 1,024,000 bytes, so the import of it stops resolving, and its folder
+/// stays its module: the router and emitter edges stay as they were, as a
+/// fresh index finds them.
+pub fn arkts_ohpm_main_manifest_grows_past_the_budget_and_keeps_its_module() -> Case {
+    ohpm_scope_edges(
+        ohpm_scope_case(OHPM_SCOPE_DATA4_SMALL)
+            .write("core/data4/oh-package.json5", &BUDGET_OHPM_MANIFESTS[3])
+            .edge_before(
+                "file:feature/goods/src/main/ets/Use.ets",
+                "imports",
+                "function v4",
+            )
+            .no_edge_after(
+                "file:feature/goods/src/main/ets/Use.ets",
+                "imports",
+                "function v4",
+            ),
+    )
 }
 
 /// W7-24a1: the module an ArkTS relative import names appears; the import
@@ -30182,6 +42609,545 @@ pub fn row27_a_framework_change_runs_the_stage_whole() -> Case {
         "function About",
     )
     .whole_stage()
+}
+
+/// A body that calls a method after an infix or prefix operator is edited:
+/// tree-sitter-swift 0.7.3 and 0.7.4 write those calls as different trees,
+/// and the edited file is extracted again as a fresh index extracts it.
+pub fn swift_operator_member_call_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Swift])
+        .file(
+            "Sources/App/Run.swift",
+            "final class Box {\n    func c() -> Int { 1 }\n}\n\nfinal class Flag {\n    func b() -> Bool { true }\n}\n\nfunc run(a: Int, box: Box, flag: Flag) -> Int {\n    let sum = a + box.c()\n    return !flag.b() ? sum : 0\n}\n",
+        )
+        .write(
+            "Sources/App/Run.swift",
+            "final class Box {\n    func c() -> Int { 1 }\n}\n\nfinal class Flag {\n    func b() -> Bool { true }\n}\n\nfunc run(a: Int, box: Box, flag: Flag) -> Int {\n    let product = a * box.c()\n    let inverted = !flag.b()\n    return inverted ? product : -box.c()\n}\n",
+        )
+        .edge_throughout("function run", "calls", "method Box::c")
+        .edge_throughout("function run", "calls", "method Flag::b")
+}
+
+/// A body that calls a method after `try`, `try?` or `try!` and an infix
+/// operator is edited: tree-sitter-swift 0.7.4 writes such a call as a call
+/// of the `try` expression, 0.7.3 as a member access on it, and the edited
+/// file is extracted again as a fresh index extracts it.
+pub fn swift_try_operator_member_call_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Swift])
+        .file(
+            "Sources/App/Run.swift",
+            "final class Box {\n    func c() throws -> Int { 1 }\n    func d() throws -> Int { 2 }\n    var e: Box { self }\n}\n\nfunc run(a: Int, box: Box) throws -> Int {\n    let sum = try a + box.c()\n    return try a * box.e.d()\n}\n",
+        )
+        .write(
+            "Sources/App/Run.swift",
+            "final class Box {\n    func c() throws -> Int { 1 }\n    func d() throws -> Int { 2 }\n    var e: Box { self }\n}\n\nfunc run(a: Int, box: Box) throws -> Int {\n    let maybe = try? a + -box.c()\n    let forced = try! a / box.c()\n    return try a + box.e.d()\n}\n",
+        )
+        .edge_throughout("function run", "calls", "method Box::c")
+        .edge_throughout("function run", "calls", "method Box::d")
+}
+
+/// A Dart body that constructs through a type with type arguments
+/// (`Box<int>.named()`, a `constructor_invocation` in tree-sitter-dart 0.3.0)
+/// and keeps a function in a map literal is edited.
+pub fn dart_constructor_invocation_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Dart])
+        .file(
+            "lib/box.dart",
+            "class Box<T> {\n  Box.named();\n}\n\nvoid onOpen() {}\n\nvoid setup() {\n  Box<int>.named();\n  var handlers = {'open': onOpen};\n}\n",
+        )
+        .write(
+            "lib/box.dart",
+            "class Box<T> {\n  Box.named();\n}\n\nvoid onOpen() {}\n\nvoid setup() {\n  final box = Box<String>.named();\n  var handlers = {'opened': onOpen, 'box': box};\n}\n",
+        )
+        .edge_throughout("function setup", "calls", "method Box::named")
+        .edge_throughout("function setup", "references", "function onOpen")
+}
+
+/// A C# method body whose calls sit in `#if` / `#else` branches is edited
+/// (tree-sitter-c-sharp 0.24.0 reads preprocessor branches in more places).
+pub fn csharp_preprocessor_branch_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(
+            "src/Svc.cs",
+            "class Log\n{\n    public static void Write() {}\n    public static void Quiet() {}\n}\n\nclass Svc\n{\n    void Run()\n    {\n#if DEBUG\n        Log.Write();\n#else\n        Log.Quiet();\n#endif\n    }\n}\n",
+        )
+        .write(
+            "src/Svc.cs",
+            "class Log\n{\n    public static void Write() {}\n    public static void Quiet() {}\n}\n\nclass Svc\n{\n    void Run()\n    {\n        var verbose = true;\n#if DEBUG\n        if (verbose) Log.Write();\n#else\n        Log.Quiet();\n#endif\n    }\n}\n",
+        )
+        .edge_throughout("method Svc::Run", "calls", "method Log::Write")
+        .edge_throughout("method Svc::Run", "calls", "method Log::Quiet")
+}
+
+/// A CFML component's function body is edited; its parameter carries a
+/// numeric attribute, which tree-sitter-cfml 0.26.47 reads and 0.26.43 did
+/// not.
+pub fn cfml_function_with_a_numeric_attribute_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cfml])
+        .file(
+            "Page.cfc",
+            "component accessors=true {\n    function helper() {\n        return 1;\n    }\n    function run(required string x hint=1) {\n        return helper();\n    }\n}\n",
+        )
+        .write(
+            "Page.cfc",
+            "component accessors=true {\n    function helper() {\n        return 1;\n    }\n    function run(required string x hint=1) {\n        var y = helper();\n        return y;\n    }\n}\n",
+        )
+        .edge_throughout("method Page::run", "calls", "method Page::helper")
+}
+
+/// An Erlang function body is edited under tree-sitter-erlang 0.22.0's
+/// regenerated parser.
+pub fn erlang_local_call_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Erlang])
+        .file(
+            "src/calc.erl",
+            "-module(calc).\n-export([run/1]).\n\nrun(X) ->\n    double(X).\n\ndouble(X) ->\n    X * 2.\n",
+        )
+        .write(
+            "src/calc.erl",
+            "-module(calc).\n-export([run/1]).\n\nrun(X) ->\n    Y = double(X),\n    Y + 1.\n\ndouble(X) ->\n    X * 2.\n",
+        )
+        .edge_throughout("function calc::run/1", "calls", "function calc::double/1")
+}
+
+/// A PHP method body casting and cloning call results is edited
+/// (tree-sitter-php 0.25.2 moved `cast_expression` and widened
+/// `clone_expression`).
+pub fn php_cast_and_clone_body_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Php])
+        .file(
+            "src/Store.php",
+            "<?php\nclass Store\n{\n    public function count() { return 1; }\n    public function make() { return new Store(); }\n    public function run()\n    {\n        $n = (int) $this->count();\n        $c = clone $this->make();\n        return $n;\n    }\n}\n",
+        )
+        .write(
+            "src/Store.php",
+            "<?php\nclass Store\n{\n    public function count() { return 1; }\n    public function make() { return new Store(); }\n    public function run()\n    {\n        $copy = clone $this->make();\n        return (string) $this->count();\n    }\n}\n",
+        )
+        .edge_throughout("method Store::run", "calls", "method Store::count")
+        .edge_throughout("method Store::run", "calls", "method Store::make")
+}
+
+/// A component of the name a tsx file declares itself appears in its folder,
+/// sorting first: the file's tags keep rendering its own declaration, the
+/// one in its own body (`<Pill />` inside `Pill`, which name matching cannot
+/// tell from the namesake) too (X16).
+pub fn tsx_same_folder_namesake_added() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Tsx])
+        .file(
+            "src/ui/Toolbar.tsx",
+            "function Pill({ items }) {\n  return <span>{items.map((item) => <Pill items={item.items} />)}</span>;\n}\n\nexport function Toolbar() {\n  return <div><Pill items={[]} /></div>;\n}\n",
+        )
+        .edge_before(
+            "function Toolbar",
+            "references",
+            "function Pill @src/ui/Toolbar.tsx",
+        )
+        .write(
+            "src/ui/Pill.tsx",
+            "export function Pill() {\n  return <span>decoy</span>;\n}\n",
+        )
+        .edge_after(
+            "function Toolbar",
+            "references",
+            "function Pill @src/ui/Toolbar.tsx",
+        )
+        .no_edge_after(
+            "function Toolbar",
+            "references",
+            "function Pill @src/ui/Pill.tsx",
+        )
+        .no_edge_after(
+            "function Pill @src/ui/Toolbar.tsx",
+            "references",
+            "function Pill @src/ui/Pill.tsx",
+        )
+}
+
+/// A tsx file drops its own declaration of a name its tag renders: the tag
+/// then takes the one component of the name in its folder.
+pub fn tsx_own_declaration_removed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Tsx])
+        .file(
+            "src/ui/Toolbar.tsx",
+            "function Pill() {\n  return <span>local</span>;\n}\n\nexport function Toolbar() {\n  return <div><Pill /></div>;\n}\n",
+        )
+        .file(
+            "src/ui/Pill.tsx",
+            "export function Pill() {\n  return <span>beside</span>;\n}\n",
+        )
+        .edge_before(
+            "function Toolbar",
+            "references",
+            "function Pill @src/ui/Toolbar.tsx",
+        )
+        .write(
+            "src/ui/Toolbar.tsx",
+            "export function Toolbar() {\n  return <div><Pill /></div>;\n}\n",
+        )
+        .edge_after(
+            "function Toolbar",
+            "references",
+            "function Pill @src/ui/Pill.tsx",
+        )
+}
+
+/// A `Widget.vue` appears in `src/ui-kit/`, a sibling folder whose name only
+/// starts with `src/ui`: `src/ui/`'s reference keeps its folder's component.
+pub fn vue_sibling_folder_component_added() -> Case {
+    Case::new(
+        Change::AddCompetitor,
+        &[Language::Vue, Language::TypeScript],
+    )
+    .file(
+        "src/ui/mount.ts",
+        "export function mount() {\n  return Widget({});\n}\n",
+    )
+    .file(
+        "src/ui/Widget.vue",
+        "<template><span>ui</span></template>\n",
+    )
+    .edge_before(
+        "function mount",
+        "calls",
+        "component src/ui/Widget.vue::Widget",
+    )
+    .write(
+        "src/ui-kit/Widget.vue",
+        "<template><span>kit</span></template>\n",
+    )
+    .edge_after(
+        "function mount",
+        "calls",
+        "component src/ui/Widget.vue::Widget",
+    )
+    .no_edge_after(
+        "function mount",
+        "calls",
+        "component src/ui-kit/Widget.vue::Widget",
+    )
+}
+
+/// A second component of a tag's name appears in the referencing file's
+/// folder, below it: the folder now holds two, and React's pick of the one
+/// it held (over `lib/`'s) gives way, as a fresh index has nothing to choose
+/// by.
+pub fn tsx_folder_gains_a_second_namesake() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Tsx])
+        .file(
+            "src/ui/Card.tsx",
+            "export function Card() {\n  return <Widget />;\n}\n",
+        )
+        .file(
+            "src/ui/Widget.tsx",
+            "export function Widget() {\n  return <b />;\n}\n",
+        )
+        .file(
+            "lib/Widget.tsx",
+            "export function Widget() {\n  return <u />;\n}\n",
+        )
+        .edge_metadata_before(
+            (
+                "function Card",
+                "references",
+                "function Widget @src/ui/Widget.tsx",
+            ),
+            "framework",
+            "react",
+        )
+        .write(
+            "src/ui/forms/Widget.tsx",
+            "export function Widget() {\n  return <i />;\n}\n",
+        )
+        .no_edge_metadata_after(
+            (
+                "function Card",
+                "references",
+                "function Widget @src/ui/Widget.tsx",
+            ),
+            "framework",
+            "react",
+        )
+}
+
+/// #2769: a module's `Nav$Link` comes to wrap React Router's `Link`; the
+/// `<Nav$Link to>` of a file that imports it, unchanged, navigates, the `$`
+/// of the wrapper's name escaped in the pass's prefilter.
+pub fn tsx_dollar_named_wrapper_comes_to_wrap_a_link() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Tsx])
+        .file("package.json", LINKS_REACT_ROUTER_PACKAGE)
+        .file("src/App.tsx", LINKS_REACT_ROUTER_FEATURES_APP)
+        .file(
+            "src/links.tsx",
+            "import { Link } from 'react-router-dom'\nimport styled from 'styled-components'\nimport { Button } from './Button'\nexport const Nav$Link = styled(Button)`\n  color: red;\n`\n",
+        )
+        .file(
+            "src/Nav.tsx",
+            "import { Nav$Link } from './links'\nexport function Nav() {\n  return <Nav$Link to=\"/features\">Features</Nav$Link>\n}\n",
+        )
+        .write(
+            "src/links.tsx",
+            "import { Link } from 'react-router-dom'\nimport styled from 'styled-components'\nimport { Button } from './Button'\nexport const Nav$Link = styled(Link)`\n  color: red;\n`\n",
+        )
+        .edge_after(
+            "function Nav",
+            "navigates",
+            "route src/App.tsx::route:/features",
+        )
+}
+
+/// A route file that declares its layout `Shell` and renders its `/` route
+/// inside it.
+const ROUTES_WITH_OWN_LAYOUT: &str = "import { Routes, Route, Outlet } from 'react-router-dom'\nimport { Home } from './pages/Home'\nfunction Shell() {\n  return <div><Outlet /></div>\n}\nexport function App() {\n  return (\n    <Routes>\n      <Route element={<Shell />}>\n        <Route path=\"/\" element={<Home />} />\n      </Route>\n    </Routes>\n  )\n}\n";
+
+/// Another `Shell` appears below the route file's folder, listed before the
+/// route file: the route keeps rendering inside the layout its file
+/// declares, which no name match would give back.
+pub fn tsx_route_layout_namesake_added() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Tsx])
+        .file("package.json", REACT_ROUTER_PACKAGE)
+        .file("src/routes.tsx", ROUTES_WITH_OWN_LAYOUT)
+        .file(
+            "src/pages/Home.tsx",
+            "export function Home() {\n  return null\n}\n",
+        )
+        .edge_before(
+            "route src/routes.tsx::route:/",
+            "references",
+            "function Shell @src/routes.tsx",
+        )
+        .write(
+            "src/components/Shell.tsx",
+            "export function Shell() {\n  return null\n}\n",
+        )
+        .edge_after(
+            "route src/routes.tsx::route:/",
+            "references",
+            "function Shell @src/routes.tsx",
+        )
+        .no_edge_after(
+            "route src/routes.tsx::route:/",
+            "references",
+            "function Shell @src/components/Shell.tsx",
+        )
+}
+
+// ----- the scan's default readings (PR-SCAN) --------------------------------
+
+const SRC_BUILD_APP: &str = "import { feature } from './build/feature';\n\nexport function run(): number {\n  return feature();\n}\n";
+const SRC_BUILD_FEATURE: &str = "export function feature(): number {\n  return 1;\n}\n";
+
+/// Upstream #2681: a feature kept in `src/build/` arrives, is indexed and
+/// satisfies the import.
+pub fn typescript_feature_arrives_in_src_build() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("src/app.ts", SRC_BUILD_APP)
+        .write("src/build/feature.ts", SRC_BUILD_FEATURE)
+        .edge_after(
+            "function run",
+            "calls",
+            "function feature @src/build/feature.ts",
+        )
+}
+
+/// Upstream #2681: a feature kept in `src/build/` is deleted, and the import
+/// it satisfied is left without it.
+pub fn typescript_feature_leaves_src_build() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::TypeScript])
+        .file("src/app.ts", SRC_BUILD_APP)
+        .file("src/build/feature.ts", SRC_BUILD_FEATURE)
+        .remove("src/build/feature.ts")
+        .edge_before(
+            "function run",
+            "calls",
+            "function feature @src/build/feature.ts",
+        )
+}
+
+/// Upstream #2681: the JavaScript a build writes into `src/build/` is never
+/// indexed, so its namesake never takes the call from the module the app
+/// imports.
+pub fn javascript_build_output_in_src_build_stays_out() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::TypeScript])
+        .file("src/app.ts", SRC_BUILD_APP)
+        .file("src/build/feature.ts", SRC_BUILD_FEATURE)
+        .write(
+            "src/build/out.js",
+            "export function feature() {\n  return 2;\n}\n",
+        )
+        .edge_throughout(
+            "function run",
+            "calls",
+            "function feature @src/build/feature.ts",
+        )
+}
+
+const GODOT_PROJECT: &str = "config_version=5\n\n[application]\n\nconfig/name=\"Game\"\n";
+const ADDON_HELPER: &str = "export function helper(): number {\n  return 1;\n}\n";
+const ADDON_CALLER: &str = "export function run(): number {\n  return helper();\n}\n";
+
+/// OD-B17: a `project.godot` arriving beside `addons/` makes it a Godot
+/// project's vendored plugins, which leave the index.
+pub fn godot_project_file_arrives_beside_addons() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("addons/helper.ts", ADDON_HELPER)
+        .file("src/app.ts", ADDON_CALLER)
+        .write("project.godot", GODOT_PROJECT)
+        .edge_before("function run", "calls", "function helper @addons/helper.ts")
+}
+
+/// OD-B17: when the `project.godot` beside `addons/` goes, the folder is
+/// first-party code again and comes back into the index.
+pub fn godot_project_file_leaves_beside_addons() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("project.godot", GODOT_PROJECT)
+        .file("addons/helper.ts", ADDON_HELPER)
+        .file("src/app.ts", ADDON_CALLER)
+        .remove("project.godot")
+        .edge_after("function run", "calls", "function helper @addons/helper.ts")
+}
+
+/// The default directory globs: a CMake build tree written beside the source
+/// is never indexed, so its namesake never takes the call.
+pub fn c_cmake_build_tree_stays_out() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::C])
+        .file("src/util.c", "int helper(void) {\n    return 1;\n}\n")
+        .file(
+            "src/main.c",
+            "int helper(void);\n\nint main(void) {\n    return helper();\n}\n",
+        )
+        .write(
+            "cmake-build-debug/gen/helper.c",
+            "int helper(void) {\n    return 2;\n}\n",
+        )
+        .edge_throughout("function main", "calls", "function helper @src/util.c")
+}
+
+/// Upstream #3401: a `.h` that gains a declaration with a reference
+/// parameter and a default argument is read as C++.
+pub fn c_header_gains_cpp_declaration_syntax() -> Case {
+    Case::new(Change::HeaderFlip, &[Language::C, Language::Cpp])
+        .file(
+            "path.h",
+            "#pragma once\n\nint path_length(const char *path);\n",
+        )
+        .file(
+            "main.c",
+            "#include \"path.h\"\n\nint main(void) {\n    return path_length(\"a\");\n}\n",
+        )
+        .write(
+            "path.h",
+            "#pragma once\n\nint path_length(const char *path);\nbool read_path(bstr_t& path, int depth = 0);\n",
+        )
+        .edge_throughout("file:main.c", "imports", "file:path.h")
+        .file_language_after("path.h", "cpp")
+}
+
+/// Upstream #3050: a root `.gitignore` rule with a run of three asterisks
+/// is a globstar, as git reads it, so a sync after the rule arrives drops
+/// the folder's file as a fresh index does.
+pub fn typescript_gitignore_globstar_of_three_asterisks_arrives() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file(
+            "src/app.ts",
+            "import { z } from '../stars/z';\n\nexport function run(): number {\n  return z();\n}\n",
+        )
+        .file("stars/z.ts", "export function z(): number {\n  return 1;\n}\n")
+        .write(".gitignore", "stars/***/z.ts\n")
+        .edge_before("function run", "calls", "function z @stars/z.ts")
+        .unindexed_after("stars/z.ts")
+}
+
+const WORKTREE_APP: &str = "import { feature } from './feature';\n\nexport function run(): number {\n  return feature();\n}\n";
+const WORKTREE_FEATURE: &str = "export function feature(): number {\n  return 1;\n}\n";
+const WORKTREE_POINTER: &str = "gitdir: ../.git/worktrees/wt\n";
+
+/// Upstream #848: a linked worktree added inside the project after it was
+/// indexed is a second copy of the tree; a sync leaves it out, as a fresh
+/// index does.
+pub fn typescript_nested_worktree_arrives() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::TypeScript])
+        .file("src/app.ts", WORKTREE_APP)
+        .file("src/feature.ts", WORKTREE_FEATURE)
+        .write("wt/.git", WORKTREE_POINTER)
+        .write("wt/src/app.ts", WORKTREE_APP)
+        .write("wt/src/feature.ts", WORKTREE_FEATURE)
+        .edge_throughout(
+            "function run @src/app.ts",
+            "calls",
+            "function feature @src/feature.ts",
+        )
+        .unindexed_after("wt/src/app.ts")
+        .unindexed_after("wt/src/feature.ts")
+}
+
+/// Upstream #848: a nested linked worktree removed after the index was
+/// built leaves nothing of it behind.
+pub fn typescript_nested_worktree_leaves() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::TypeScript])
+        .file("src/app.ts", WORKTREE_APP)
+        .file("src/feature.ts", WORKTREE_FEATURE)
+        .file("wt/.git", WORKTREE_POINTER)
+        .file("wt/src/app.ts", WORKTREE_APP)
+        .file("wt/src/feature.ts", WORKTREE_FEATURE)
+        .remove("wt/src/feature.ts")
+        .remove("wt/src/app.ts")
+        .remove("wt/.git")
+        .edge_throughout(
+            "function run @src/app.ts",
+            "calls",
+            "function feature @src/feature.ts",
+        )
+        .unindexed_before("wt/src/app.ts")
+        .unindexed_before("wt/src/feature.ts")
+}
+
+/// Upstream #848: only the `.git` pointer of a nested linked worktree goes,
+/// its files staying as they were; the folder is no worktree any more, so
+/// a sync brings its files in, as a fresh index does.
+pub fn typescript_nested_worktree_pointer_goes() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("src/app.ts", WORKTREE_APP)
+        .file("src/feature.ts", WORKTREE_FEATURE)
+        .file("wt/.git", WORKTREE_POINTER)
+        .file("wt/src/app.ts", WORKTREE_APP)
+        .file("wt/src/feature.ts", WORKTREE_FEATURE)
+        .remove("wt/.git")
+        .edge_throughout(
+            "function run @src/app.ts",
+            "calls",
+            "function feature @src/feature.ts",
+        )
+        .edge_after(
+            "function run @wt/src/app.ts",
+            "calls",
+            "function feature @wt/src/feature.ts",
+        )
+        .unindexed_before("wt/src/app.ts")
+        .unindexed_before("wt/src/feature.ts")
+}
+
+/// Upstream #848: a `.git` pointer naming a worktree is written into an
+/// indexed folder whose files stay as they were; the folder is a linked
+/// worktree now, so a sync leaves its files out, as a fresh index does.
+pub fn typescript_nested_worktree_pointer_arrives() -> Case {
+    Case::new(Change::ControlFile, &[Language::TypeScript])
+        .file("src/app.ts", WORKTREE_APP)
+        .file("src/feature.ts", WORKTREE_FEATURE)
+        .file("wt/src/app.ts", WORKTREE_APP)
+        .file("wt/src/feature.ts", WORKTREE_FEATURE)
+        .write("wt/.git", WORKTREE_POINTER)
+        .edge_throughout(
+            "function run @src/app.ts",
+            "calls",
+            "function feature @src/feature.ts",
+        )
+        .edge_before(
+            "function run @wt/src/app.ts",
+            "calls",
+            "function feature @wt/src/feature.ts",
+        )
+        .unindexed_after("wt/src/app.ts")
+        .unindexed_after("wt/src/feature.ts")
 }
 
 // ----- a framework or Lua loader change finds a stored file gone (W5-06) ----

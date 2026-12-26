@@ -29,12 +29,17 @@
 #[path = "../probes/support.rs"]
 mod support;
 
+mod c_preparse_cases;
 mod cases;
+mod cpp_budget;
 mod escalation;
 #[cfg(unix)]
 mod literal;
+mod rust_cases;
 #[cfg(unix)]
 mod unreadable;
+#[cfg(windows)]
+mod unreadable_windows;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -44,6 +49,48 @@ use codegraph_bench::oracle::{canonicalize_db, diff_canonical};
 use codegraph_core::types::Language;
 
 use support::{Graph, Indexed, Project};
+
+/// The metadata rows [`run_case`] compares beside the canonical rows, by key
+/// prefix: what the cases that build their trees themselves (`unreadable`,
+/// `unreadable_windows`) and those that run their own flow (a framework or
+/// Lua loader change that finds a stored file gone, in `cases`) compare as
+/// well.
+const METADATA_PREFIXES: &[&str] = &[
+    "js_module_surface",
+    "cpp_type_surface",
+    "cpp_namespace_surface",
+    "java_type_heads",
+    "kotlin_surface",
+    "scala_surface",
+    "csharp_surface",
+    "member_surface",
+    "ruby_heads",
+    "cfml_heads",
+    "solidity_heads",
+    "swift_heads",
+    "objc_heads",
+    "go_heads",
+    "rust_module",
+    "php_heads",
+    "lua_module",
+    "dart_heads",
+    "dart_library",
+    "shopify_themes",
+    "class_heads",
+    "control_inputs",
+    "frameworks_",
+    "dart_pubspec",
+    "synthesis_unindexed_inputs",
+    "synthesis_pass",
+    "play_routes",
+    "laravel_routes",
+    "drupal_refs",
+    "vapor_routes",
+    "rust_crate_roots",
+    "rn_bridge",
+    "binding_facts",
+    "lua_loaders",
+];
 
 /// The kind of change a case applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,10 +111,13 @@ pub enum Change {
     /// A project control file changes: one resolution reads (`package.json`,
     /// `tsconfig.json`, `jsconfig.json` or a config it extends, a workspace
     /// member's manifest, a `.csproj` or `.props`, a `Cargo.toml`, a `go.mod`,
-    /// a Tauri config, an Angular workspace's `angular.json` or `nx.json`),
+    /// a Tauri config, an Angular workspace's `angular.json` or `nx.json`,
+    /// a folder a workspace glob's walk lists),
     /// the root `.gitignore`, `.git/info/exclude`, the index root's
-    /// `config.toml` or `codegraph.json`, or a Shopify theme marker
-    /// (`layout/theme.liquid`, `config/settings_schema.json`).
+    /// `config.toml` or `codegraph.json`, a Shopify theme marker
+    /// (`layout/theme.liquid`, `config/settings_schema.json`), or a file
+    /// that moves a folder's unchanged files in or out of scope (a
+    /// `project.godot`, a nested `.git` pointer).
     ControlFile,
     /// A `.h` header changes from C to C++ content, or an `.inc` include
     /// between PHP and Pascal content.
@@ -103,6 +153,8 @@ pub enum Op {
     Replace(&'static str, &'static str),
     Remove(&'static str),
     Rename(&'static str, &'static str),
+    /// Create one directory, whose parent exists: a watcher event names it.
+    Mkdir(&'static str),
     /// Write a file under a literal name, whose components may hold a `\`
     /// ([`literal::relative`]).
     #[cfg(unix)]
@@ -119,11 +171,18 @@ pub enum Op {
 /// No fixture file starts with a NUL.
 const LINK_MARKER: &str = "\0symlink -> ";
 
+/// How the final tree records a directory an edit made and left with no
+/// entry: an empty directory is in no other entry's path.
+const DIR_MARKER: &str = "\0directory";
+
 impl Op {
     /// The paths a watcher event batch for this operation names.
     fn paths(&self) -> Vec<&'static str> {
         match *self {
-            Self::Write(path, _) | Self::Replace(path, _) | Self::Remove(path) => vec![path],
+            Self::Write(path, _)
+            | Self::Replace(path, _)
+            | Self::Remove(path)
+            | Self::Mkdir(path) => vec![path],
             Self::Rename(from, to) => vec![from, to],
             #[cfg(unix)]
             Self::Literal(path, _) | Self::RemoveLiteral(path) | Self::Link(path, _) => {
@@ -146,6 +205,7 @@ pub struct Case {
     edit: Vec<Op>,
     edges_before: Vec<EdgeSpec>,
     edges_after: Vec<EdgeSpec>,
+    absent_before: Vec<EdgeSpec>,
     absent_after: Vec<EdgeSpec>,
     metadata_before: Vec<MetadataSpec>,
     metadata_after: Vec<MetadataSpec>,
@@ -153,8 +213,14 @@ pub struct Case {
     languages_after: Vec<(&'static str, &'static str)>,
     names_before: Vec<(&'static str, &'static str)>,
     names_after: Vec<(&'static str, &'static str)>,
+    unnamed_before: Vec<(&'static str, &'static str)>,
+    unnamed_after: Vec<(&'static str, &'static str)>,
     detected_before: Vec<(&'static str, bool)>,
     detected_after: Vec<(&'static str, bool)>,
+    /// Files on disk the `before` index must not hold.
+    unindexed_before: Vec<&'static str>,
+    /// Files on disk no index of the final tree may hold, fresh or synced.
+    unindexed_after: Vec<&'static str>,
     /// Edits after the first, each applied and synced in turn.
     later: Vec<Vec<Op>>,
     /// The synthesis steps the last sync must run again (W9-00 row 27).
@@ -163,6 +229,8 @@ pub struct Case {
     keeps: Vec<&'static str>,
     /// Whether the last sync must run the synthesis stage whole.
     whole: bool,
+    /// Whether the last sync must run no synthesis step again.
+    reruns_nothing: bool,
     /// Whether the last sync must leave the synthesis stage alone: it does
     /// not run.
     untouched: bool,
@@ -184,6 +252,7 @@ impl Case {
             edit: Vec::new(),
             edges_before: Vec::new(),
             edges_after: Vec::new(),
+            absent_before: Vec::new(),
             absent_after: Vec::new(),
             metadata_before: Vec::new(),
             metadata_after: Vec::new(),
@@ -191,12 +260,17 @@ impl Case {
             languages_after: Vec::new(),
             names_before: Vec::new(),
             names_after: Vec::new(),
+            unnamed_before: Vec::new(),
+            unnamed_after: Vec::new(),
             detected_before: Vec::new(),
             detected_after: Vec::new(),
+            unindexed_before: Vec::new(),
+            unindexed_after: Vec::new(),
             later: Vec::new(),
             reruns: Vec::new(),
             keeps: Vec::new(),
             whole: false,
+            reruns_nothing: false,
             untouched: false,
             literal: Vec::new(),
             beside: Vec::new(),
@@ -235,6 +309,13 @@ impl Case {
     /// output.
     pub fn whole_stage(mut self) -> Self {
         self.whole = true;
+        self
+    }
+
+    /// The last sync runs no synthesis step again: the stage does not run,
+    /// or keeps every step's output.
+    pub fn reruns_nothing(mut self) -> Self {
+        self.reruns_nothing = true;
         self
     }
 
@@ -277,10 +358,12 @@ impl Case {
         self.absent_metadata_after.clear();
         self.languages_after.clear();
         self.names_after = self.names_before.clone();
+        self.unnamed_after = self.unnamed_before.clone();
         self.detected_after = self.detected_before.clone();
         self.reruns.clear();
         self.keeps = vec![step];
         self.whole = false;
+        self.reruns_nothing = false;
         self.untouched = false;
         self
     }
@@ -312,6 +395,13 @@ impl Case {
     /// Edit: move a file.
     pub fn rename(mut self, from: &'static str, to: &'static str) -> Self {
         self.current().push(Op::Rename(from, to));
+        self
+    }
+
+    /// Edit: create the directory `path`, whose parent exists (see
+    /// [`Op::Mkdir`]).
+    pub fn mkdir(mut self, path: &'static str) -> Self {
+        self.current().push(Op::Mkdir(path));
         self
     }
 
@@ -351,7 +441,6 @@ impl Case {
 
     /// A file every tree of this case holds beside its project root, at
     /// `path` under the root's parent directory.
-    #[cfg(unix)]
     pub fn beside(mut self, path: &'static str, contents: &'static str) -> Self {
         self.beside.push((path, contents));
         self
@@ -389,7 +478,11 @@ impl Case {
     /// link.
     fn storable(&self, tree: &BTreeMap<String, String>) -> BTreeSet<String> {
         tree.iter()
-            .filter(|(path, contents)| !self.is_literal(path) && !contents.starts_with(LINK_MARKER))
+            .filter(|(path, contents)| {
+                !self.is_literal(path)
+                    && !contents.starts_with(LINK_MARKER)
+                    && *contents != DIR_MARKER
+            })
             .map(|(path, _)| path.clone())
             .collect()
     }
@@ -413,6 +506,17 @@ impl Case {
         target: &'static str,
     ) -> Self {
         self.edges_after.push((source, kind, target));
+        self
+    }
+
+    /// An edge the `before` index must NOT hold, between nodes it does hold.
+    pub fn no_edge_before(
+        mut self,
+        source: &'static str,
+        kind: &'static str,
+        target: &'static str,
+    ) -> Self {
+        self.absent_before.push((source, kind, target));
         self
     }
 
@@ -467,6 +571,20 @@ impl Case {
         self
     }
 
+    /// A file of the `before` tree its index must not hold: one the scan
+    /// leaves out.
+    pub fn unindexed_before(mut self, path: &'static str) -> Self {
+        self.unindexed_before.push(path);
+        self
+    }
+
+    /// A file of the final tree that neither a fresh index nor a synced one
+    /// may hold: one the scan leaves out.
+    pub fn unindexed_after(mut self, path: &'static str) -> Self {
+        self.unindexed_after.push(path);
+        self
+    }
+
     /// The language a fresh index of the final tree records for file `path`.
     pub fn file_language_after(mut self, path: &'static str, language: &'static str) -> Self {
         self.languages_after.push((path, language));
@@ -484,6 +602,20 @@ impl Case {
     /// hold.
     pub fn named_after(mut self, kind: &'static str, name: &'static str) -> Self {
         self.names_after.push((kind, name));
+        self
+    }
+
+    /// No node of `kind` named `name` may be in the `before` index: a change
+    /// that adds a node no edge of the case can show (a route).
+    pub fn unnamed_before(mut self, kind: &'static str, name: &'static str) -> Self {
+        self.unnamed_before.push((kind, name));
+        self
+    }
+
+    /// No node of `kind` named `name` may be in a fresh index of the final
+    /// tree: a change that removes a node no edge of the case can show.
+    pub fn unnamed_after(mut self, kind: &'static str, name: &'static str) -> Self {
+        self.unnamed_after.push((kind, name));
         self
     }
 
@@ -563,6 +695,26 @@ impl Case {
                 Op::Link(path, target) => {
                     tree.insert(path.to_string(), format!("{LINK_MARKER}{target}"));
                 }
+                Op::Mkdir(path) => {
+                    assert!(
+                        tree.insert(path.to_string(), DIR_MARKER.to_string())
+                            .is_none(),
+                        "makes the directory {path} over an existing entry"
+                    );
+                }
+            }
+        }
+        // A directory an edit made is recorded only while it holds nothing:
+        // an entry below it records it too.
+        let made: Vec<String> = tree
+            .iter()
+            .filter(|(_, contents)| *contents == DIR_MARKER)
+            .map(|(path, _)| path.clone())
+            .collect();
+        for dir in made {
+            let prefix = format!("{dir}/");
+            if tree.keys().any(|path| path.starts_with(&prefix)) {
+                tree.remove(&dir);
             }
         }
         tree
@@ -591,6 +743,12 @@ impl Case {
             support::write_file(&parent, path, contents, support::base_mtime());
         }
         for (path, contents) in entries {
+            if contents == DIR_MARKER {
+                let dir = project.root().join(support::checked_relative(path));
+                fs::create_dir_all(&dir)
+                    .unwrap_or_else(|err| panic!("create {}: {err}", dir.display()));
+                continue;
+            }
             #[cfg(unix)]
             {
                 if let Some(target) = contents.strip_prefix(LINK_MARKER) {
@@ -645,6 +803,11 @@ impl Case {
                 Op::Link(path, target) => {
                     literal::link(project.root(), path, target);
                 }
+                Op::Mkdir(path) => {
+                    let dir = project.root().join(support::checked_relative(path));
+                    fs::create_dir(&dir)
+                        .unwrap_or_else(|err| panic!("create {}: {err}", dir.display()));
+                }
             }
             for path in op.paths() {
                 if !changed.contains(&path) {
@@ -692,9 +855,12 @@ fn run_case_observing(
     if case.writes_unstorable(&before_tree) {
         expect_stored_files(name, "before", cli.graph(), &case.storable(&before_tree));
     }
+    expect_unindexed(name, "before", cli.graph(), &case.unindexed_before);
     expect_edges(name, "before", cli.graph(), &case.edges_before);
+    expect_no_edges(name, "before", cli.graph(), &case.absent_before);
     expect_edge_metadata(name, "before", cli.graph(), &case.metadata_before);
     expect_names(name, "before", cli.graph(), &case.names_before);
+    expect_no_names(name, "before", cli.graph(), &case.unnamed_before);
     expect_detected(name, "before", &cli.db(), &case.detected_before);
     let mut languages = indexed_languages(cli.graph());
     let before_files = cli.graph().files.len();
@@ -733,11 +899,15 @@ fn run_case_observing(
             expect_stored_files(name, label, project.graph(), &storable);
         }
     }
+    for (label, project) in [("fresh", &fresh), ("cli", &cli), ("watch", &watch)] {
+        expect_unindexed(name, label, project.graph(), &case.unindexed_after);
+    }
     expect_edges(name, "fresh", fresh.graph(), &case.edges_after);
     expect_no_edges(name, "fresh", fresh.graph(), &case.absent_after);
     expect_edge_metadata(name, "fresh", fresh.graph(), &case.metadata_after);
     expect_no_edge_metadata(name, "fresh", fresh.graph(), &case.absent_metadata_after);
     expect_names(name, "fresh", fresh.graph(), &case.names_after);
+    expect_no_names(name, "fresh", fresh.graph(), &case.unnamed_after);
     expect_detected(name, "fresh", &fresh.db(), &case.detected_after);
     for &(path, language) in &case.languages_after {
         let recorded = fresh
@@ -848,6 +1018,8 @@ fn run_case_observing(
         "vapor_routes",
         // The Rust crate roots marker (W7-19h).
         "rust_crate_roots",
+        // The Rust module rows and marker (upstream #3014).
+        "rust_module",
         // The bridge-facts rows and the bridge lane marker (W7-21).
         "rn_bridge",
         // The binding-facts rows lane B compares (W7-31, OD-B72).
@@ -1030,44 +1202,6 @@ fn run_case_observing(
     });
 }
 
-/// The metadata rows [`run_case`] compares beside the canonical rows, by key
-/// prefix: what a case that runs its own flow compares too.
-const METADATA_PREFIXES: &[&str] = &[
-    "js_module_surface",
-    "cpp_type_surface",
-    "cpp_namespace_surface",
-    "java_type_heads",
-    "kotlin_surface",
-    "scala_surface",
-    "csharp_surface",
-    "member_surface",
-    "ruby_heads",
-    "cfml_heads",
-    "solidity_heads",
-    "swift_heads",
-    "objc_heads",
-    "go_heads",
-    "php_heads",
-    "lua_module",
-    "dart_heads",
-    "dart_library",
-    "shopify_themes",
-    "class_heads",
-    "control_inputs",
-    "frameworks_",
-    "dart_pubspec",
-    "synthesis_unindexed_inputs",
-    "synthesis_pass",
-    "play_routes",
-    "laravel_routes",
-    "drupal_refs",
-    "vapor_routes",
-    "rust_crate_roots",
-    "rn_bridge",
-    "binding_facts",
-    "lua_loaders",
-];
-
 /// The `prefix` rows of `db`, a control-input row's keys outside the project
 /// (absolute paths) dropped.
 fn comparable_rows(db: &Path, prefix: &str) -> Vec<(String, String)> {
@@ -1141,6 +1275,19 @@ fn event_path(root: &Path, path: &str) -> PathBuf {
         return root.join(literal::relative(path));
     }
     root.join(support::checked_relative(path))
+}
+
+/// None of `paths` may be a file row of `graph`.
+#[track_caller]
+fn expect_unindexed(name: &str, label: &str, graph: &Graph, paths: &[&'static str]) {
+    let held = paths
+        .iter()
+        .filter(|path| graph.files.iter().any(|file| file.path == **path))
+        .collect::<Vec<_>>();
+    assert!(
+        held.is_empty(),
+        "[{name}] the {label} index holds {held:?}, which the scan leaves out"
+    );
 }
 
 /// The paths of `graph`'s file rows must be exactly `expected`.
@@ -1269,6 +1416,15 @@ fn expect_stage(name: &str, driver: &str, case: &Case, stage: &StageRun) {
         );
         return;
     }
+    if case.reruns_nothing
+        && let Some((rerun, kept)) = &stage.ran
+    {
+        assert!(
+            rerun.is_empty(),
+            "[{name}] the {driver} driver's last sync ran {rerun:?} again (kept {kept:?}); it \
+             must run no step again"
+        );
+    }
     if case.reruns.is_empty() && case.keeps.is_empty() && !case.whole {
         return;
     }
@@ -1338,6 +1494,18 @@ fn expect_names(name: &str, label: &str, graph: &Graph, names: &[(&str, &str)]) 
             !graph.nodes_named(kind, node_name).is_empty(),
             "[{name}] the {label} index has no {kind} named `{node_name}`, which this case \
              exists to exercise\n{}",
+            graph.report()
+        );
+    }
+}
+
+#[track_caller]
+fn expect_no_names(name: &str, label: &str, graph: &Graph, names: &[(&str, &str)]) {
+    for &(kind, node_name) in names {
+        assert!(
+            graph.nodes_named(kind, node_name).is_empty(),
+            "[{name}] the {label} index has a {kind} named `{node_name}`, which this case \
+             exists to rule out\n{}",
             graph.report()
         );
     }
@@ -1453,13 +1621,29 @@ fn assert_tree(name: &str, root: &Path, expected: &BTreeMap<String, String>) {
             }
         }
     }
+    // A directory an edit made is on disk; it holds no file to compare.
+    let mut files = expected.clone();
+    files.retain(|path, contents| {
+        if contents != DIR_MARKER {
+            return true;
+        }
+        assert!(
+            paths
+                .project()
+                .join(support::checked_relative(path))
+                .is_dir(),
+            "[{name}] the directory {path} an edit made is not under {}",
+            root.display()
+        );
+        false
+    });
     assert!(
-        actual == *expected,
+        actual == files,
         "[{name}] the tree under {} is not the tree the fresh index was built from\n\
          on disk: {:?}\nexpected: {:?}",
         root.display(),
         actual.keys().collect::<Vec<_>>(),
-        expected.keys().collect::<Vec<_>>()
+        files.keys().collect::<Vec<_>>()
     );
 }
 
@@ -1539,6 +1723,7 @@ fn describe_edit(edit: &[Op]) -> String {
             Op::Replace(path, _) => format!("replace {path}, its mtime kept"),
             Op::Remove(path) => format!("remove {path}"),
             Op::Rename(from, to) => format!("rename {from} -> {to}"),
+            Op::Mkdir(path) => format!("make the directory {path}"),
             #[cfg(unix)]
             Op::Literal(path, _) => format!("write the literal name {path:?}"),
             #[cfg(unix)]
@@ -1589,7 +1774,12 @@ macro_rules! matrix {
         )*
 
         fn registered() -> Vec<(&'static str, Option<&'static str>, Case)> {
-            vec![$((stringify!($name), gap!($($gap)?), cases::$name()),)*]
+            // Each case is built as the list is collected: a literal of all
+            // of them builds every case in one stack frame, which a debug
+            // test thread's stack no longer holds.
+            let cases: &[(&'static str, Option<&'static str>, fn() -> Case)] =
+                &[$((stringify!($name), gap!($($gap)?), cases::$name as fn() -> Case),)*];
+            cases.iter().map(|(name, gap, case)| (*name, *gap, case())).collect()
         }
     };
 }
@@ -1615,6 +1805,15 @@ matrix! {
     lua_module_root_target_appears_and_takes_over,
     lua_file_literal_target_appears,
     typescript_out_of_repo_call_ignores_an_added_namesake,
+    typescript_manual_mock_appears,
+    typescript_manual_mock_deleted,
+    typescript_manual_mock_deleted_then_restored,
+    typescript_real_module_arrives_after_its_manual_mock,
+    typescript_production_edit_beside_a_manual_mock,
+    vue_manual_mock_components_appear,
+    vue_manual_mock_components_deleted,
+    typescript_emitter_manual_mock_appears,
+    typescript_emitter_manual_mock_deleted,
     svelte_lib_alias_call_reaches_an_added_module,
     vue_bare_call_ignores_an_added_interface_property,
     javascript_unexported_namesake_appears,
@@ -1630,10 +1829,14 @@ matrix! {
     tsx_tag_becomes_a_parameter_body_edit,
     tsx_route_element_body_edit,
     tsx_wrapper_value_body_edit,
+    non_ascii_constant_value_edited,
     tsx_framework_edge_keeps_its_resolvers_name,
     typescript_interface_moves_into_a_declare_module_body,
     vue_options_api_this_call_body_edit,
     vue_template_call_reaches_an_added_composable,
+    vue_self_closing_script_gains_body,
+    svelte_self_closing_script_removed,
+    vue_script_lang_ts_to_tsx,
     javascript_fetch_body_call_ignores_an_added_method,
     python_bare_call_ignores_an_added_method,
     python_outside_import_ignores_an_added_function,
@@ -1656,6 +1859,31 @@ matrix! {
     python_module_global_gains_an_external_write,
     python_module_global_loses_an_unknown_write,
     python_module_global_writer_is_deleted,
+    python_module_global_class_gains_method,
+    python_module_global_rebound_to_other_class,
+    python_module_global_base_changes,
+    python_module_global_base_changes_away,
+    python_module_global_alias_base_changes,
+    python_module_global_base_of_its_class_changes,
+    python_module_global_class_gains_a_shadowing_attribute,
+    python_module_global_alias_class_gains_a_shadowing_attribute,
+    python_module_global_gains_an_external_instance_write,
+    python_module_global_loses_an_external_instance_write,
+    python_assignment_initializer_callee_renamed,
+    python_assignment_initializer_callee_appears,
+    python_module_global_method_added_past_tail_ceiling,
+    python_module_global_subclass_base_gains_method_past_tail_ceiling,
+    python_module_global_base_reexport_switches,
+    python_module_global_package_base_reexport_switches,
+    python_module_global_aliased_base_gains_method_past_tail_ceiling,
+    python_module_global_reexported_base_gains_method_past_tail_ceiling,
+    python_module_global_class_reexport_switches,
+    python_module_global_dotted_base_comes_under_an_outside_root,
+    python_module_global_dotted_base_leaves_an_outside_root,
+    python_module_global_dotted_import_gains_an_alias,
+    python_module_global_dotted_import_loses_its_alias,
+    python_module_global_base_comes_under_an_unread_import,
+    python_module_global_base_leaves_an_unread_import,
     javascript_require_imports_an_added_module,
     javascript_require_member_reaches_an_added_module,
     typescript_require_default_of_an_added_es_module,
@@ -1690,6 +1918,210 @@ matrix! {
     cpp_header_member_becomes_a_library_type,
     cpp_project_declares_a_lowercase_outside_type,
     cpp_nested_template_member_type_moves_an_unchanged_receiver,
+    cpp_held_type_alias_retarget_moves_an_unchanged_receiver,
+    cpp_held_type_of_a_header_member_moves_an_unchanged_receiver,
+    cpp_base_gains_the_method_a_declared_receiver_calls,
+    #[ignore = "B-C04: an auto loop's element read from a data member another header declares; closed by the data members of the cpp_dependents type surface"]
+    cpp_auto_loop_member_type_moves_an_unchanged_receiver,
+    #[ignore = "B-C03: an auto loop's element read from the written return type of a function another header declares; closed by the return types of the cpp_dependents type surface"]
+    cpp_auto_loop_return_type_moves_an_unchanged_receiver,
+    cpp_header_raw_string_gains_a_declaration_text,
+    cpp_declared_type_gains_a_nearer_class,
+    cpp_declared_type_loses_a_nearer_class,
+    cpp_declared_class_base_gains_its_definition,
+    cpp_declared_class_base_loses_its_definition,
+    cpp_common_type_name_gains_a_namesake,
+    cpp_header_member_type_gains_a_nearer_class,
+    cpp_auto_loop_element_gains_a_nearer_class,
+    cpp_list_opened_above_a_declared_type_gains_a_nearer_class,
+    cpp_list_opened_above_a_declared_type_loses_a_nearer_class,
+    cpp_held_type_above_a_comment_with_a_semicolon_gains_a_nearer_class,
+    cpp_held_type_above_a_comment_with_a_semicolon_loses_a_nearer_class,
+    cpp_declared_type_above_a_comment_with_a_semicolon_gains_a_nearer_class,
+    cpp_declared_type_above_a_comment_with_a_semicolon_loses_a_nearer_class,
+    cpp_held_type_in_a_list_with_a_comment_line_gains_a_nearer_class,
+    cpp_held_type_in_a_list_with_a_comment_line_loses_a_nearer_class,
+    cpp_held_class_gains_a_method_past_the_tail_ceiling,
+    cpp_held_class_loses_a_method_past_the_tail_ceiling,
+    cpp_loop_class_gains_a_method_past_the_tail_ceiling,
+    cpp_loop_class_loses_a_method_past_the_tail_ceiling,
+    cpp_declared_class_gains_a_method_past_the_tail_ceiling,
+    cpp_declared_class_loses_a_method_past_the_tail_ceiling,
+    cpp_base_of_a_held_class_gains_a_method_past_the_tail_ceiling,
+    cpp_receiver_and_method_named_outside_ascii_gain_a_nearer_class,
+    cpp_class_gains_a_method_named_outside_ascii_past_the_tail_ceiling,
+    cpp_classes_gain_static_methods_named_outside_ascii_past_the_tail_ceiling,
+    cpp_qualified_type_named_outside_ascii_reaches_a_class_that_comes,
+    cpp_base_change_reaches_an_out_of_line_method_of_a_class_named_outside_ascii,
+    cpp_class_read_from_inside_a_word_gains_a_method_past_the_tail_ceiling,
+    cpp_using_alias_of_a_declared_type_gains_a_nearer_class,
+    cpp_using_alias_of_a_declared_type_loses_a_nearer_class,
+    cpp_typedef_of_a_declared_type_gains_a_nearer_class,
+    cpp_typedef_of_a_declared_type_loses_a_nearer_class,
+    cpp_local_typedef_of_a_declared_type_gains_a_nearer_class,
+    cpp_local_typedef_of_a_declared_type_loses_a_nearer_class,
+    cpp_local_using_alias_of_a_declared_type_gains_a_nearer_class,
+    cpp_local_using_alias_of_a_declared_type_loses_a_nearer_class,
+    cpp_using_directive_reaches_a_class_that_comes,
+    cpp_using_directive_reaches_a_class_that_goes,
+    cpp_using_declaration_reaches_a_class_that_comes,
+    cpp_using_declaration_reaches_a_class_that_goes,
+    cpp_qualified_type_reaches_a_class_that_comes,
+    cpp_qualified_type_reaches_a_class_that_goes,
+    cpp_only_namesake_gains_a_rival,
+    cpp_only_namesake_loses_a_rival,
+    cpp_only_namesake_past_a_commented_using_gains_a_rival,
+    cpp_global_class_comes_past_a_namespace_walker,
+    cpp_global_class_goes_past_a_namespace_walker,
+    cpp_only_namesake_above_a_later_using_gains_a_rival,
+    cpp_only_namesake_above_a_later_using_loses_a_rival,
+    cpp_base_gains_a_nested_class_its_derived_method_reads,
+    cpp_base_loses_a_nested_class_its_derived_method_reads,
+    cpp_construction_loses_a_rival_owner,
+    cpp_construction_gains_a_rival_owner,
+    cpp_derived_class_base_moves_to_a_class_that_comes,
+    cpp_derived_class_base_moves_back_when_the_class_goes,
+    cpp_sibling_method_local_gains_a_nearer_class,
+    cpp_sibling_method_local_loses_a_nearer_class,
+    cpp_header_sibling_method_local_gains_a_nearer_class,
+    cpp_header_sibling_method_local_loses_a_nearer_class,
+    cpp_global_qualified_held_type_gains_a_rival,
+    cpp_global_qualified_held_type_loses_a_rival,
+    cpp_project_namespace_alias_reaches_a_class_that_comes,
+    cpp_project_namespace_alias_reaches_a_class_that_goes,
+    cpp_global_walker_through_a_project_namespace_alias_reaches_a_class_that_comes,
+    cpp_global_walker_through_a_project_namespace_alias_reaches_a_class_that_goes,
+    cpp_construction_past_an_enum_namesake_gains_a_rival_owner,
+    cpp_construction_past_an_enum_namesake_loses_a_rival_owner,
+    cpp_only_namesake_of_a_global_class_member_gains_a_rival,
+    cpp_only_namesake_of_a_global_class_member_loses_a_rival,
+    cpp_alias_of_an_alias_of_a_declared_type_gains_a_nearer_class,
+    cpp_alias_of_an_alias_of_a_declared_type_loses_a_nearer_class,
+    cpp_auto_line_lambda_parameter_gains_a_nearer_class,
+    cpp_auto_line_lambda_parameter_loses_a_nearer_class,
+    cpp_auto_line_lambda_reference_parameter_gains_a_nearer_class,
+    cpp_auto_line_lambda_reference_parameter_loses_a_nearer_class,
+    cpp_auto_line_comparator_parameters_gain_a_nearer_class,
+    cpp_auto_line_comparator_parameters_lose_a_nearer_class,
+    cpp_auto_line_function_parameter_gains_a_nearer_class,
+    cpp_auto_line_function_parameter_loses_a_nearer_class,
+    cpp_auto_line_second_declaration_gains_a_nearer_class,
+    cpp_auto_line_second_declaration_loses_a_nearer_class,
+    cpp_auto_line_typed_loop_gains_a_nearer_class,
+    cpp_auto_line_typed_loop_loses_a_nearer_class,
+    cpp_auto_return_parameter_gains_a_nearer_class,
+    cpp_auto_return_parameter_loses_a_nearer_class,
+    cpp_trailing_return_parameter_gains_a_nearer_class,
+    cpp_trailing_return_parameter_loses_a_nearer_class,
+    cpp_auto_line_lambda_called_below_gains_a_nearer_class,
+    cpp_auto_line_lambda_called_below_loses_a_nearer_class,
+    cpp_decltype_auto_line_lambda_parameter_gains_a_nearer_class,
+    cpp_decltype_auto_line_lambda_parameter_loses_a_nearer_class,
+    cpp_auto_line_lambda_class_gains_a_method_past_the_tail_ceiling,
+    cpp_auto_line_lambda_class_loses_a_method_past_the_tail_ceiling,
+    cpp_auto_return_class_gains_a_method_past_the_tail_ceiling,
+    cpp_auto_return_class_loses_a_method_past_the_tail_ceiling,
+    cpp_auto_line_lambda_called_below_class_gains_a_method_past_the_tail_ceiling,
+    cpp_auto_line_lambda_called_below_class_loses_a_method_past_the_tail_ceiling,
+    cpp_directive_past_a_line_comment_gains_a_class,
+    cpp_directive_past_a_line_comment_loses_a_class,
+    cpp_directive_past_a_block_comment_gains_a_class,
+    cpp_directive_past_a_block_comment_loses_a_class,
+    cpp_directive_commented_after_using_gains_a_class,
+    cpp_directive_commented_after_using_loses_a_class,
+    cpp_using_declaration_past_a_block_comment_gains_a_class,
+    cpp_using_declaration_past_a_block_comment_loses_a_class,
+    cpp_using_declaration_past_a_line_comment_gains_a_class,
+    cpp_using_declaration_past_a_line_comment_loses_a_class,
+    cpp_directive_commented_in_its_path_gains_a_class,
+    cpp_directive_commented_in_its_path_loses_a_class,
+    cpp_directive_in_a_string_gains_a_class,
+    cpp_directive_in_a_string_loses_a_class,
+    cpp_directive_in_a_raw_string_gains_a_class,
+    cpp_directive_in_a_raw_string_loses_a_class,
+    cpp_directive_in_a_raw_string_over_lines_gains_a_class,
+    cpp_directive_in_a_raw_string_over_lines_loses_a_class,
+    cpp_directive_after_a_quote_character_gains_a_class,
+    cpp_directive_after_a_quote_character_loses_a_class,
+    cpp_directive_past_a_line_comment_ending_in_a_space_gains_a_class,
+    cpp_directive_past_a_line_comment_ending_in_a_space_loses_a_class,
+    cpp_directive_past_a_line_comment_ending_in_a_tab_gains_a_class,
+    cpp_directive_past_a_line_comment_ending_in_a_tab_loses_a_class,
+    cpp_directive_past_an_empty_line_comment_gains_a_class,
+    cpp_directive_past_an_empty_line_comment_loses_a_class,
+    cpp_directive_past_two_line_comments_gains_a_class,
+    cpp_directive_past_two_line_comments_loses_a_class,
+    cpp_directive_past_a_line_comment_in_chinese_gains_a_class,
+    cpp_directive_past_a_line_comment_in_chinese_loses_a_class,
+    cpp_directive_past_a_line_comment_ending_in_an_accent_gains_a_class,
+    cpp_directive_past_a_line_comment_ending_in_an_accent_loses_a_class,
+    cpp_directive_past_a_line_comment_ending_in_an_emoji_gains_a_class,
+    cpp_directive_past_a_line_comment_ending_in_an_emoji_loses_a_class,
+    cpp_directive_past_a_line_comment_ending_in_a_no_break_space_gains_a_class,
+    cpp_directive_past_a_line_comment_ending_in_a_no_break_space_loses_a_class,
+    cpp_directive_past_a_line_comment_in_chinese_then_ascii_gains_a_class,
+    cpp_directive_past_a_line_comment_in_chinese_then_ascii_loses_a_class,
+    cpp_directive_past_a_line_comment_in_a_crlf_file_gains_a_class,
+    cpp_directive_past_a_line_comment_in_a_crlf_file_loses_a_class,
+    cpp_directive_in_a_crlf_file_gains_a_class,
+    cpp_directive_in_a_crlf_file_loses_a_class,
+    cpp_directive_past_a_block_comment_in_a_crlf_file_gains_a_class,
+    cpp_directive_past_a_block_comment_in_a_crlf_file_loses_a_class,
+    cpp_using_declaration_past_a_line_comment_in_a_crlf_file_gains_a_class,
+    cpp_using_declaration_past_a_line_comment_in_a_crlf_file_loses_a_class,
+    cpp_namespace_alias_past_a_line_comment_ending_in_a_space_gains_a_class,
+    cpp_namespace_alias_past_a_line_comment_ending_in_a_space_loses_a_class,
+    cpp_namespace_alias_past_a_line_comment_in_a_crlf_file_gains_a_class,
+    cpp_namespace_alias_past_a_line_comment_in_a_crlf_file_loses_a_class,
+    cpp_directive_spaced_by_a_no_break_space_after_using_gains_a_class,
+    cpp_directive_spaced_by_a_no_break_space_after_using_loses_a_class,
+    cpp_directive_spaced_by_a_no_break_space_after_namespace_gains_a_class,
+    cpp_directive_spaced_by_a_no_break_space_after_namespace_loses_a_class,
+    cpp_directive_spaced_by_a_no_break_space_around_its_scope_gains_a_class,
+    cpp_directive_spaced_by_a_no_break_space_around_its_scope_loses_a_class,
+    cpp_directive_spaced_by_a_no_break_space_before_its_end_gains_a_class,
+    cpp_directive_spaced_by_a_no_break_space_before_its_end_loses_a_class,
+    cpp_directive_spaced_by_an_ideographic_space_after_using_gains_a_class,
+    cpp_directive_spaced_by_an_ideographic_space_after_using_loses_a_class,
+    cpp_directive_spaced_by_an_ideographic_space_after_namespace_gains_a_class,
+    cpp_directive_spaced_by_an_ideographic_space_after_namespace_loses_a_class,
+    cpp_directive_spaced_by_an_ideographic_space_around_its_scope_gains_a_class,
+    cpp_directive_spaced_by_an_ideographic_space_around_its_scope_loses_a_class,
+    cpp_directive_spaced_by_an_ideographic_space_before_its_end_gains_a_class,
+    cpp_directive_spaced_by_an_ideographic_space_before_its_end_loses_a_class,
+    cpp_directive_spaced_by_a_vertical_tab_after_using_gains_a_class,
+    cpp_directive_spaced_by_a_vertical_tab_after_using_loses_a_class,
+    cpp_directive_spaced_by_a_vertical_tab_after_namespace_gains_a_class,
+    cpp_directive_spaced_by_a_vertical_tab_after_namespace_loses_a_class,
+    cpp_directive_spaced_by_a_vertical_tab_around_its_scope_gains_a_class,
+    cpp_directive_spaced_by_a_vertical_tab_around_its_scope_loses_a_class,
+    cpp_directive_spaced_by_a_vertical_tab_before_its_end_gains_a_class,
+    cpp_directive_spaced_by_a_vertical_tab_before_its_end_loses_a_class,
+    cpp_declaration_past_a_line_comment_opening_a_block_one_gains_a_class,
+    cpp_declaration_past_a_line_comment_opening_a_block_one_loses_a_class,
+    cpp_declaration_through_a_spaced_qualifier_gains_a_class,
+    cpp_declaration_through_a_spaced_qualifier_loses_a_class,
+    cpp_base_through_a_global_namespace_alias_gains_a_class_past_the_tail_ceiling,
+    cpp_base_through_a_global_namespace_alias_loses_a_class_past_the_tail_ceiling,
+    cpp_base_through_a_spaced_global_namespace_alias_gains_a_class_past_the_tail_ceiling,
+    cpp_base_through_a_spaced_global_namespace_alias_loses_a_class_past_the_tail_ceiling,
+    cpp_base_through_its_own_global_namespace_alias_gains_a_class_past_the_tail_ceiling,
+    cpp_base_through_its_own_global_namespace_alias_loses_a_class_past_the_tail_ceiling,
+    cpp_qualifiers_past_a_line_break_gain_a_class,
+    cpp_qualifiers_past_a_line_break_lose_a_class,
+    cpp_qualified_call_past_a_spliced_string_gains_a_class_past_the_tail_ceiling,
+    cpp_qualified_call_past_a_spliced_string_loses_a_class_past_the_tail_ceiling,
+    cpp_construction_through_an_alias_gains_a_rival_owner,
+    cpp_construction_through_an_alias_loses_a_rival_owner,
+    cpp_construction_through_a_typedef_of_two_declarators_gains_a_rival_owner,
+    cpp_construction_through_a_typedef_of_two_declarators_loses_a_rival_owner,
+    cpp_name_qualified_past_a_class_that_comes_reaches_its_member,
+    cpp_name_qualified_past_a_class_that_goes_loses_its_member,
+    cpp_class_gains_a_static_method_past_the_tail_ceiling,
+    cpp_class_loses_a_static_method_past_the_tail_ceiling,
+    cpp_class_gains_a_method_its_pointer_names_past_the_tail_ceiling,
+    cpp_class_loses_a_method_its_pointer_names_past_the_tail_ceiling,
+    cpp_many_classes_come_at_once_past_a_qualified_namesake,
     cpp_cross_file_namespace_alias_retarget,
     cpp_macro_opener_opens_another_namespace,
     cpp_macro_alias_moves_an_opener_it_feeds,
@@ -1720,9 +2152,102 @@ matrix! {
     python_inherited_classmethod_of_an_added_base,
     typescript_test_suite_namesake_appears,
     java_overload_delegation_body_edit,
+    java_field_initializer_call_moves,
+    java_field_initializer_call_moves_and_back,
+    kotlin_lazy_delegate_call_moves,
+    kotlin_function_moves_into_a_property_s_object,
+    kotlin_function_moves_out_of_a_property_s_object,
+    kotlin_object_expression_override_follows_a_renamed_interface_method,
+    java_class_moves_into_a_field_s_lambda,
+    java_class_moves_out_of_a_field_s_lambda,
+    scala_class_moves_into_a_val_s_block,
+    scala_class_moves_out_of_a_val_s_block,
+    kotlin_property_becomes_an_object_whose_class_an_import_names,
+    kotlin_object_becomes_a_property_whose_class_an_import_names,
+    kotlin_property_becomes_an_object_whose_nested_class_a_bare_call_reaches,
+    kotlin_function_becomes_an_object_whose_class_an_import_names,
+    kotlin_function_becomes_an_object_whose_nested_class_a_bare_call_reaches,
+    scala_val_becomes_an_object_whose_class_an_import_names,
+    scala_object_becomes_a_val_whose_class_an_import_names,
+    scala_def_becomes_an_object_whose_class_an_import_names,
+    java_class_moves_from_a_field_to_its_same_named_class,
+    java_class_moves_from_a_class_to_its_same_named_field,
+    java_class_moves_from_a_method_to_its_same_named_class,
+    kotlin_class_moves_from_a_property_to_its_same_named_object,
+    kotlin_class_moves_from_an_object_to_its_same_named_property,
+    kotlin_class_moves_from_a_function_to_its_same_named_object,
+    kotlin_class_moves_from_a_var_to_its_same_named_object,
+    kotlin_class_moves_from_a_factory_to_its_same_named_class,
+    scala_class_moves_from_a_val_to_its_same_named_class,
+    scala_class_moves_from_a_class_to_its_same_named_val,
+    scala_class_moves_from_a_def_to_its_same_named_class,
+    java_constant_added_before_a_same_named_nested_interface,
+    java_constant_removed_before_a_same_named_nested_interface,
+    java_constant_moves_before_a_same_named_nested_interface,
+    java_constant_moves_after_a_same_named_nested_interface,
+    java_lambda_constant_added_before_a_same_named_nested_interface,
+    java_lambda_constant_removed_before_a_same_named_nested_interface,
+    java_constant_renamed_like_a_nested_interface,
+    java_constant_renamed_away_from_a_nested_interface,
+    java_field_added_before_a_same_named_nested_class,
+    java_field_removed_before_a_same_named_nested_class,
+    java_method_added_before_a_same_named_nested_class,
+    java_method_removed_before_a_same_named_nested_class,
+    java_field_moves_before_a_same_named_nested_class,
+    java_field_moves_after_a_same_named_nested_class,
+    java_enum_constant_s_class_gains_a_same_named_nested_class,
+    java_enum_constant_s_class_loses_a_same_named_nested_class,
+    java_enum_constant_s_class_gains_a_same_named_type_on_its_line,
+    java_enum_constant_s_class_loses_a_same_named_type_on_its_line,
+    java_one_line_enum_constant_s_class_gains_a_same_named_type,
+    java_one_line_enum_constant_s_class_loses_a_same_named_type,
+    java_field_lambda_class_gains_a_same_named_type_on_its_line,
+    java_field_lambda_class_loses_a_same_named_type_on_its_line,
+    java_method_class_gains_a_same_named_type_on_its_line,
+    java_method_class_loses_a_same_named_type_on_its_line,
+    java_one_line_enum_constant_s_class_moves_into_a_same_named_type,
+    java_one_line_same_named_type_s_class_moves_into_the_enum_constant,
+    java_enum_constant_s_class_moves_into_a_same_named_type_on_its_line,
+    java_same_named_type_s_class_moves_into_the_enum_constant_on_its_line,
+    java_enum_constant_s_class_becomes_a_same_named_nested_class_s,
+    java_same_named_nested_class_s_class_becomes_an_enum_constant_s,
+    scala_val_initializer_call_moves,
+    java_record_component_added_reaches_typed_caller,
+    java_record_component_added_and_removed,
+    java_interface_constant_renamed,
+    java_dotted_base_renamed_in_other_file,
+    java_dotted_base_renamed_in_other_file_and_back,
+    java_dotted_base_returns_beside_many_namesake_paths,
+    kotlin_supertype_path_changes,
+    csharp_qualified_base_moves,
+    java_eight_level_chain_middle_changes_parent,
+    java_supertype_import_changes_which_namesake_is_in_reach,
+    java_supertype_import_change_reaches_many_references_of_a_name,
+    java_supertype_namesake_appears_in_reach,
+    java_supertype_namesake_appears_in_reach_six_levels_down,
+    java_anonymous_class_loses_a_supertype_to_a_headless_namesake,
+    java_anonymous_class_loses_a_supertype_to_a_headless_namesake_moving_package,
+    java_anonymous_class_regains_a_supertype_when_a_headless_namesake_goes,
+    java_anonymous_class_two_heads_down_loses_a_supertype_to_a_headless_namesake,
+    java_anonymous_class_loses_a_supertype_to_two_headless_namesakes_on_demand,
+    java_anonymous_class_loses_a_supertype_to_a_headless_namesake_of_no_package,
+    java_anonymous_class_loses_a_supertype_when_a_text_block_drops_a_package_line,
+    java_anonymous_class_regains_a_supertype_when_a_text_block_gains_a_package_line,
+    java_anonymous_class_regains_a_supertype_when_a_text_block_package_leaves_its_writer,
+    java_anonymous_class_loses_a_supertype_when_a_text_block_namesake_moves_file,
+    java_anonymous_class_loses_a_supertype_when_a_text_block_follows_an_unread_package,
+    java_anonymous_class_regains_a_supertype_when_a_text_block_follows_an_unread_package,
+    java_anonymous_class_regains_a_supertype_when_a_text_block_follows_a_spaced_package,
+    java_named_subclass_loses_a_supertype_when_a_text_block_drops_a_package_line,
+    java_anonymous_class_two_heads_down_loses_a_supertype_when_a_text_block_drops_a_package_line,
+    java_anonymous_class_loses_a_supertype_to_a_namesake_beside_a_text_block_one,
     python_call_ignores_a_react_hook_body_edit,
     typescript_type_parameter_added_body_edit,
     typescript_local_receiver_declared_above_repeated_calls,
+    wrapper_receiver_becomes_this,
+    wrapper_receiver_becomes_this_and_back,
+    wrapper_call_reaches_an_added_class_named_after_its_receiver,
+    wrapper_call_leaves_a_removed_class_named_after_its_receiver,
     python_function_value_bound_by_an_added_parameter,
     javascript_minified_script_becomes_readable,
     javascript_readable_script_becomes_minified,
@@ -1768,6 +2293,13 @@ matrix! {
     swift_type_path_call_drops_a_namesake_an_extension_loses,
     swift_bare_call_follows_a_superclass_change_in_another_file,
     swift_typed_property_follows_an_inherited_declaration,
+    swift_nested_type_conformance_change_gives_the_outer_type_no_member,
+    swift_nested_type_gains_a_conformance_the_outer_type_does_not_take,
+    swift_nested_class_gains_a_superclass_the_outer_types_extension_does_not_see,
+    swift_nested_class_loses_a_superclass_the_outer_types_extension_never_saw,
+    swift_closure_call_follows_overloads_trading_a_function_parameter,
+    swift_value_call_follows_overloads_trading_a_function_parameter,
+    swift_try_initialized_local_keeps_its_type_beside_a_new_namesake,
     go_embedded_method_follows_an_embedding_change_in_another_file,
     go_field_chain_follows_a_field_type_change_in_another_file,
     go_field_chain_reaches_a_retyped_field_past_the_tail_ceiling,
@@ -1779,10 +2311,64 @@ matrix! {
     go_alias_chain_follows_a_middle_alias_change_in_another_file,
     go_alias_method_reaches_the_aliased_type_once_the_alias_appears,
     go_defined_type_reaches_a_type_its_package_gains,
+    go_struct_field_reference_follows_a_field_type_change,
+    go_struct_field_reaches_a_type_its_package_gains,
+    go_package_variable_call_unlinks_once_its_name_is_unexported,
+    go_doc_comment_detached_by_a_blank_line,
+    go_package_value_call_follows_a_retyped_variable_in_another_file,
+    go_package_value_call_unlinks_once_the_variable_leaves,
+    go_package_value_call_settles_past_the_tail_ceiling,
+    go_stdlib_named_project_package_appears,
+    go_stdlib_named_project_package_leaves,
+    go_stdlib_named_import_switches_to_the_standard_library,
     go_external_qualified_reference_never_reaches_a_namesake_that_appears,
     go_asserted_call_follows_an_embedding_change_in_another_file,
     go_asserted_call_reaches_a_method_the_asserted_type_gains,
     go_type_position_reaches_a_type_its_package_gains,
+    go_stdlib_named_local_call_settles_once_a_namesake_is_renamed_past_the_tail_ceiling,
+    go_stdlib_named_local_call_drops_its_method_once_a_namesake_appears_past_the_tail_ceiling,
+    go_stdlib_named_local_call_settles_on_its_packages_method_past_the_tail_ceiling,
+    go_typed_receiver_reaches_a_method_its_type_gains_past_the_tail_ceiling,
+    go_typed_receiver_drops_a_method_its_type_loses_past_the_tail_ceiling,
+    go_receiver_named_after_its_type_reaches_a_method_the_type_gains_past_the_tail_ceiling,
+    go_call_result_receiver_reaches_a_method_its_type_gains_past_the_tail_ceiling,
+    go_package_value_call_reaches_a_method_its_type_gains_past_the_tail_ceiling,
+    go_embedding_receiver_reaches_a_method_an_embedded_type_gains_past_the_tail_ceiling,
+    go_field_chain_reaches_a_method_the_fields_type_gains_past_the_tail_ceiling,
+    go_stdlib_named_local_call_drops_its_method_once_its_source_returns_an_outside_type,
+    go_stdlib_named_local_call_reaches_its_method_once_its_source_returns_a_project_type,
+    go_stdlib_named_var_call_drops_its_method_once_its_source_returns_an_outside_type,
+    go_stdlib_named_var_group_call_reaches_its_method_once_its_source_returns_a_project_type,
+    go_package_value_call_follows_a_second_import_of_its_qualifier,
+    go_stdlib_named_local_call_drops_its_method_once_its_source_returns_an_outside_alias,
+    go_stdlib_named_local_call_reaches_its_method_once_its_outside_source_is_removed,
+    go_stdlib_named_local_after_another_binding_of_its_line_drops_its_method_once_its_source_returns_an_outside_type,
+    go_stdlib_named_local_after_another_binding_of_its_line_reaches_its_method_once_its_source_returns_a_project_type,
+    go_stdlib_named_local_after_an_assignment_of_its_line_drops_its_method_once_its_source_returns_an_outside_type,
+    go_stdlib_named_local_after_an_assignment_of_its_line_reaches_its_method_once_its_source_returns_a_project_type,
+    go_stdlib_named_var_in_a_package_variables_literal_drops_its_method_once_its_source_returns_an_outside_type,
+    go_stdlib_named_var_in_a_package_variables_literal_reaches_its_method_once_its_source_returns_a_project_type,
+    go_receiver_through_a_shared_import_name_reaches_a_method_its_type_gains,
+    go_receiver_through_a_shared_import_name_drops_a_method_its_type_loses,
+    go_calls_keep_the_project_package_once_a_standard_import_shares_its_name,
+    go_calls_keep_the_project_package_once_a_standard_import_sharing_its_name_leaves,
+    go_stdlib_named_local_call_drops_its_method_once_its_sources_alias_names_an_outside_type,
+    go_stdlib_named_local_call_reaches_its_method_once_its_sources_alias_names_a_project_type,
+    go_stdlib_named_local_call_reaches_its_method_once_its_sources_alias_becomes_a_struct,
+    go_stdlib_named_local_call_drops_its_method_once_its_sources_struct_becomes_an_outside_alias,
+    go_stdlib_named_local_call_keeps_its_method_once_its_sources_alias_names_another_project_type,
+    go_receiver_keeps_its_packages_method_once_its_type_file_grows_past_the_size_limit,
+    go_receiver_keeps_its_packages_method_once_its_type_file_shrinks_under_the_size_limit,
+    go_receiver_of_an_unindexed_type_reaches_a_method_its_package_gains,
+    go_receiver_of_an_unindexed_type_drops_a_method_its_package_loses,
+    go_stdlib_named_local_call_drops_its_method_once_its_sources_dot_imported_alias_names_an_outside_type,
+    go_stdlib_named_local_call_reaches_its_method_once_its_sources_dot_imported_alias_names_a_project_type,
+    go_stdlib_named_local_call_reaches_its_method_once_its_sources_dot_imported_alias_becomes_a_struct,
+    go_stdlib_named_local_call_drops_its_method_once_its_sources_dot_imported_struct_becomes_an_outside_alias,
+    go_stdlib_named_local_call_reaches_its_method_once_its_sources_dot_import_moves_to_a_struct,
+    go_stdlib_named_local_call_drops_its_method_once_its_sources_dot_import_moves_to_an_outside_alias,
+    go_stdlib_named_local_from_a_non_ascii_function_drops_its_method_once_its_source_returns_an_outside_type,
+    go_stdlib_named_local_from_a_non_ascii_function_reaches_its_method_once_its_source_returns_a_project_type,
     objc_self_send_follows_a_superclass_change_in_another_file,
     objc_super_send_follows_the_header_of_its_class,
     objc_typed_property_receiver_follows_a_declared_type_change,
@@ -1849,6 +2435,27 @@ matrix! {
     dart_export_show_gains_a_name_an_unchanged_importer_calls,
     dart_export_hide_drops_a_name_an_unchanged_importer_calls,
     dart_part_joins_its_library_and_shadows_an_imported_name,
+    dart_part_joins_its_library_and_lends_it_a_private_name,
+    dart_part_leaves_its_library_with_its_private_name,
+    dart_part_moves_to_another_library_with_its_private_name,
+    dart_private_method_leaves_a_call_through_a_receiver_with_its_part,
+    dart_library_renamed_away_leaves_its_unchanged_parts_private_call,
+    dart_part_dropped_with_a_private_mixin_leaves_a_staying_parts_inherited_call,
+    dart_part_listed_with_a_private_mixin_gives_a_staying_part_its_inherited_call,
+    dart_part_dropped_with_a_private_mixin_leaves_an_importers_inherited_call,
+    dart_part_listed_with_a_private_mixin_gives_an_importer_its_inherited_call,
+    dart_part_dropped_with_a_private_mixin_under_a_pubspec_leaves_its_inherited_calls,
+    dart_part_listed_with_a_private_mixin_under_a_pubspec_gives_its_inherited_calls,
+    dart_part_dropped_with_a_private_superclass_leaves_the_calls_it_lent,
+    dart_part_listed_with_a_private_superclass_lends_the_calls,
+    dart_part_dropped_with_a_private_superclass_under_a_pubspec_leaves_the_calls_it_lent,
+    dart_part_moved_with_a_private_superclass_leaves_the_calls_it_lent,
+    dart_part_moved_back_with_a_private_superclass_lends_the_calls,
+    dart_subclass_part_moved_from_its_private_superclass_leaves_the_inherited_calls,
+    dart_subclass_part_moved_back_to_its_private_superclass_reaches_the_inherited_calls,
+    dart_typedef_follows_its_aliased_type,
+    dart_typedef_reaches_an_aliased_class_that_appears,
+    dart_named_primary_constructor_appears_for_an_unchanged_call,
     dart_library_import_reaches_its_unchanged_part,
     dart_library_import_leaves_its_unchanged_part,
     dart_import_prefix_swap_moves_an_unchanged_parts_type,
@@ -1943,12 +2550,148 @@ matrix! {
     scala_object_call_follows_a_base_change_in_another_file,
     objc_class_message_follows_a_base_change_in_another_file,
     pascal_class_function_call_follows_a_base_change_in_another_file,
+    python_base_class_changes_enclosing_call,
+    python_base_class_gained_moves_enclosing_call,
+    python_base_import_change_moves_enclosing_call,
+    java_extends_changes_enclosing_call,
+    java_extends_gained_moves_enclosing_call,
+    python_enclosing_call_past_the_ceiling_follows_a_gained_base,
+    python_enclosing_call_past_the_ceiling_loses_a_removed_base,
+    python_enclosing_calls_past_the_tail_ceiling_follow_a_gained_base,
+    python_enclosing_calls_past_the_tail_ceiling_lose_a_removed_base,
+    python_enclosing_calls_past_the_site_limit_follow_a_gained_base,
+    python_enclosing_calls_past_the_site_limit_lose_a_removed_base,
+    python_enclosing_calls_in_two_files_follow_a_gained_base,
+    python_enclosing_calls_in_two_files_lose_a_removed_base,
+    scala_supertype_added_moves_a_nested_bare_call_to_the_outer_class,
+    scala_supertype_removed_leaves_a_nested_bare_call_to_the_ranking,
+    java_supertypes_added_move_nested_bare_calls_to_the_outer_class,
+    java_supertypes_removed_leave_nested_bare_calls_to_the_ranking,
+    python_base_added_breaks_the_mro_of_a_self_call,
+    python_base_removed_restores_the_mro_of_a_self_call,
+    typescript_base_added_takes_a_this_call_past_the_walks_budget,
+    typescript_base_removed_brings_a_this_call_back_within_the_walks_budget,
+    typescript_property_member_gained_through_implements,
+    typescript_property_member_lost_through_implements,
+    typescript_property_member_gained_through_an_aliased_base,
+    typescript_property_member_lost_through_an_aliased_base,
+    python_nested_class_member_gained_through_an_aliased_base,
+    python_nested_class_member_lost_through_an_aliased_base,
+    python_enclosing_call_past_the_ceiling_follows_a_base_gained_through_an_alias,
+    python_enclosing_call_past_the_ceiling_loses_a_base_removed_through_an_alias,
+    python_enclosing_calls_past_the_tail_ceiling_follow_a_base_gained_through_an_alias,
+    python_enclosing_calls_past_the_tail_ceiling_lose_a_base_removed_through_an_alias,
+    python_self_call_ordered_once_a_base_past_the_walks_levels_goes,
+    python_self_call_back_to_the_ranking_once_a_base_past_the_walks_levels_comes,
+    python_self_call_below_an_aliased_base_whose_head_breaks_the_order,
+    python_self_call_below_an_aliased_base_whose_head_restores_the_order,
+    python_self_call_below_a_plain_base_whose_head_breaks_the_order,
+    python_self_call_below_a_plain_base_whose_head_restores_the_order,
+    python_self_call_regains_its_order_when_an_aliased_base_is_removed,
+    typescript_this_call_below_an_aliased_base_goes_past_the_walks_budget,
+    typescript_this_call_below_an_aliased_base_comes_back_within_the_walks_budget,
+    java_anonymous_class_bare_call_stops_once_its_supertype_is_renamed,
+    java_anonymous_class_bare_call_walks_on_once_its_supertype_is_named_again,
+    python_self_call_loses_its_order_when_a_reexport_moves_a_base,
+    python_self_call_regains_its_order_when_a_reexport_moves_a_base_back,
+    python_self_call_loses_its_order_when_a_reexport_moves_a_base_beside_a_seed_of_the_same_name,
+    python_self_call_regains_its_order_when_a_reexport_moves_a_base_back_beside_a_seed_of_the_same_name,
+    python_self_call_ordered_once_a_bare_base_past_the_walks_levels_goes,
+    python_self_call_back_to_the_ranking_once_a_bare_base_past_the_walks_levels_comes,
+    python_self_call_ordered_once_the_class_past_the_walks_levels_is_renamed,
+    python_self_call_back_to_the_ranking_once_the_class_past_the_walks_levels_is_named_again,
+    python_self_call_keeps_the_ranking_when_the_class_past_the_walks_levels_gains_a_base,
+    python_self_call_keeps_the_ranking_when_the_class_past_the_walks_levels_loses_its_base,
+    python_self_call_keeps_the_ranking_when_the_class_past_the_walks_levels_swaps_its_bases,
+    python_self_call_keeps_the_ranking_when_the_class_past_the_walks_levels_swaps_its_bases_back,
+    python_self_call_keeps_the_ranking_when_the_walks_last_level_names_another_base,
+    python_self_call_keeps_the_ranking_when_the_walks_last_level_names_its_first_base_again,
+    python_self_call_follows_two_aliases_swapped_at_the_walks_last_level,
+    python_self_call_follows_two_aliases_swapped_back_at_the_walks_last_level,
+    python_self_call_follows_a_head_reordered_at_the_walks_last_level,
+    python_self_call_follows_two_aliases_swapped_in_the_bases_file,
+    python_self_call_follows_two_aliases_swapped_back_in_the_bases_file,
+    python_self_call_follows_a_bases_head_reordered,
+    typescript_this_call_follows_two_aliases_swapped_in_the_bases_file,
+    typescript_this_call_follows_two_aliases_swapped_back_in_the_bases_file,
+    typescript_this_call_follows_a_barrel_swapping_the_names_an_interface_extends,
+    typescript_this_call_follows_a_barrel_swapping_back_the_names_an_interface_extends,
+    typescript_this_call_follows_a_barrel_swapping_the_names_a_class_implements,
+    typescript_this_call_follows_a_barrel_swapping_back_the_names_a_class_implements,
+    typescript_this_call_follows_a_barrel_swapping_the_names_with_the_second_targets_file_edited,
+    typescript_this_call_follows_a_barrel_swapping_back_the_names_with_the_second_targets_file_edited,
+    typescript_this_call_follows_a_barrel_moving_a_name_whose_files_also_changed,
+    typescript_this_call_follows_a_barrel_moving_back_a_name_whose_files_also_changed,
+    typescript_this_call_follows_a_barrel_moving_the_name_an_interface_extends,
+    typescript_this_call_follows_a_barrel_moving_a_name_beside_a_seed_of_the_same_name,
+    typescript_this_call_follows_a_barrel_moving_back_a_name_beside_a_seed_of_the_same_name,
+    typescript_this_call_follows_a_barrel_swapping_the_names_beside_a_seed_of_the_same_name,
+    typescript_this_call_follows_a_barrel_swapping_back_the_names_beside_a_seed_of_the_same_name,
     typescript_static_call_through_an_imported_subclass_reads_no_head,
+    typescript_interface_gains_an_extends_moves_a_typed_call,
+    typescript_interface_loses_its_extends_drops_a_typed_call,
+    typescript_typed_call_follows_two_aliases_swapped_in_the_bases_file,
+    typescript_typed_call_follows_two_aliases_swapped_back_in_the_bases_file,
+    typescript_interface_gains_an_extends_moves_a_typed_call_past_the_tail_ceiling,
+    typescript_generic_class_head_changes_its_base,
+    javascript_subclass_base_renamed,
+    typescript_parameterized_implements_of_an_added_file,
+    typescript_abstract_method_added,
+    javascript_base_gains_a_static_namesake,
+    javascript_member_becomes_static,
+    javascript_middle_class_gains_the_method_a_super_call_names,
+    javascript_middle_class_import_moves_a_super_call,
+    javascript_middle_class_loses_its_parent_drops_a_super_call,
+    javascript_grandparent_method_becomes_static_drops_a_super_call,
+    typescript_class_expression_renamed,
+    typescript_class_becomes_a_class_expression,
+    typescript_class_expression_becomes_a_class,
+    javascript_commonjs_class_expression_stops_being_exported,
+    tsx_base_method_added,
+    typescript_middle_interface_import_moves_a_typed_call,
+    typescript_middle_class_import_moves_a_typed_call,
+    typescript_middle_interface_import_moves_a_typed_call_two_levels_down,
+    typescript_middle_interface_import_removed_drops_a_typed_call,
+    typescript_middle_class_implements_import_moves_a_typed_call,
+    typescript_middle_interface_import_moves_a_typed_call_past_the_tail_ceiling,
+    typescript_middle_class_barrel_moves_a_typed_call,
+    typescript_middle_interface_barrel_moves_a_typed_call,
+    typescript_middle_interface_star_barrel_moves_a_typed_call,
+    typescript_middle_class_barrel_two_levels_up_moves_a_typed_call,
+    typescript_middle_class_barrel_appears_and_moves_a_typed_call,
+    typescript_middle_interface_barrel_appears_and_moves_a_typed_call,
+    javascript_middle_class_barrel_appears_and_moves_a_call,
+    typescript_middle_class_module_ahead_of_its_folder_moves_a_typed_call,
+    javascript_imported_value_file_declares_its_type_as_a_function,
+    javascript_imported_value_file_exports_its_type_as_a_function,
+    javascript_imported_value_file_type_import_answered_by_a_new_barrel,
+    javascript_imported_value_type_import_answered_by_the_call_file,
+    javascript_imported_value_type_module_ahead_of_its_folder_names_the_call_file,
+    javascript_awaited_value_type_import_moves,
+    typescript_imported_value_file_type_import_answered_by_a_new_barrel,
+    typescript_imported_value_type_module_ahead_of_its_folder_names_another_class,
+    typescript_imported_value_type_import_answered_by_the_call_file,
+    tsx_imported_value_file_type_import_answered_by_a_new_barrel,
+    typescript_awaited_value_type_import_moves,
+    typescript_awaited_value_type_barrel_moves,
+    typescript_same_file_factory_awaited_value_follows_its_barrel,
+    typescript_same_file_factory_awaited_value_type_import_answered_by_a_new_barrel,
+    typescript_same_file_factory_awaited_value_type_module_ahead_of_its_folder,
+    typescript_same_file_factory_awaited_value_type_changes_its_base,
     python_inherited_classmethod_leaves_a_deleted_base,
     python_inherited_classmethod_follows_a_middle_class_base_change,
     python_inherited_classmethod_leaves_a_base_pushed_past_five_levels,
     python_parked_class_method_reaches_a_base_its_middle_class_gains,
     python_inherited_classmethod_follows_a_base_two_levels_above_the_changed_head,
+    python_multiline_base_second_line_changes,
+    python_multiline_base_of_a_base_second_line_changes,
+    python_pep695_params_change,
+    python_pep695_params_of_a_base_change,
+    python_type_argument_only_changes,
+    python_type_argument_of_a_base_only_changes,
+    python_factory_base_changes,
+    python_factory_base_of_a_base_changes,
+    python_multiline_base_gains_a_base_past_tail_ceiling,
     typescript_value_reader_body_edit,
     astro_frontmatter_call_body_edit,
     go_value_initializer_body_edit,
@@ -1964,6 +2707,17 @@ matrix! {
     svelte_instance_script_call_edit,
     ruby_receiver_call_body_edit,
     objc_implementation_body_edit,
+    c_lone_macro_line_added_below_an_include,
+    c_lone_macro_line_removed_below_an_include,
+    c_if_group_opens_around_an_else_arm,
+    c_if_group_around_an_else_arm_goes,
+    c_statement_macro_block_body_edit,
+    objc_lone_macro_header_body_edit,
+    objc_lone_macro_lines_added_around_a_header,
+    objc_lone_macro_lines_removed_around_a_header,
+    objc_ns_enum_renamed,
+    objc_super_send_follows_the_superclass_of_a_class_an_attribute_macro_opens,
+    objc_super_send_reaches_a_method_once_a_class_an_attribute_macro_opens_derives_its_owner,
     gdscript_autoload_method_body_edit,
     typescript_rename_an_imported_function,
     javascript_rename_a_function_used_by_import_and_require,
@@ -1971,6 +2725,12 @@ matrix! {
     csharp_rename_a_called_method,
     svelte_rename_an_imported_function,
     pascal_rename_a_unit_function,
+    pascal_routine_body_gains_a_call,
+    pascal_routine_body_loses_a_call,
+    pascal_conditional_after_a_header_changes_shape,
+    pascal_implementation_of_a_declared_routine_appears,
+    pascal_implementation_only_routine_is_renamed,
+    pascal_class_head_changes_its_parent,
     scala_rename_a_called_method,
     terraform_rename_a_variable,
     erlang_rename_a_remotely_called_function,
@@ -2021,6 +2781,16 @@ matrix! {
     kotlin_infix_function_appears_in_another_file,
     kotlin_number_bitwise_extension_appears_in_another_file,
     kotlin_when_guard_keeps_the_class_around_it,
+    kotlin_file_ends_in_an_annotation_without_a_newline,
+    kotlin_file_ending_in_an_annotation_is_restored,
+    kotlin_one_line_body_split,
+    kotlin_one_line_body_joined,
+    kotlin_one_line_body_split_and_joined,
+    kotlin_one_line_enum_entry_bodies_split_and_joined,
+    kotlin_property_initializer_becomes_a_backing_field,
+    kotlin_backing_field_becomes_a_property_initializer,
+    kotlin_multi_dollar_literal_template_appears,
+    kotlin_multi_dollar_literal_template_goes,
     java_nested_type_follows_a_base_change_in_another_file,
     java_nested_type_ignores_an_added_namesake,
     java_import_package_appears_in_the_project,
@@ -2219,6 +2989,11 @@ matrix! {
     python_django_model_gains_a_namesake_in_the_directory,
     python_django_model_loses_its_namesake_in_the_directory,
     python_django_model_gains_a_second_candidate_in_its_tier,
+    cpp_exact_match_member_moves_into_caller_class,
+    cpp_exact_match_member_moves_out_of_caller_class,
+    python_exact_match_copy_file_added,
+    python_exact_match_copy_file_removed,
+    objc_namesake_of_a_cpp_function_added,
     python_django_model_loses_its_second_candidate,
     python_django_model_moves_into_a_function_body,
     python_django_model_moves_under_tests,
@@ -2344,10 +3119,52 @@ matrix! {
     csharp_aspnet_group_head_file_is_deleted,
     csharp_aspnet_group_gains_a_route_prefix,
     csharp_aspnet_group_loses_its_route_prefix,
+    csharp_aspnet_base_route_template_changes,
+    csharp_aspnet_base_route_template_changes_back,
+    csharp_aspnet_base_route_template_is_no_literal,
+    csharp_aspnet_base_route_template_is_a_literal_again,
+    csharp_aspnet_base_controller_is_deleted,
+    csharp_aspnet_base_controller_comes_back,
+    csharp_aspnet_controller_changes_base,
+    csharp_aspnet_controller_changes_base_back,
+    csharp_aspnet_controller_becomes_abstract,
+    csharp_aspnet_controller_is_no_longer_abstract,
     csharp_aspnet_service_moves_out_of_services,
     csharp_aspnet_service_moves_into_services,
     razor_aspnet_page_model_beside_the_page_appears,
     razor_aspnet_page_model_beside_the_page_is_deleted,
+    csharp_callee_return_type_changes,
+    csharp_callee_return_type_changes_back,
+    csharp_callee_return_types_come_to_differ,
+    csharp_callee_return_types_come_to_agree,
+    csharp_null_conditional_rename,
+    csharp_null_conditional_rename_back,
+    csharp_method_group_target_appears,
+    csharp_method_group_target_goes,
+    csharp_this_call_target_appears_in_a_base,
+    csharp_this_call_target_leaves_a_base,
+    csharp_this_call_target_appears_in_a_base_past_the_tail_ceiling,
+    csharp_method_group_target_appears_past_the_tail_ceiling,
+    csharp_null_conditional_rename_past_the_tail_ceiling,
+    csharp_method_group_target_goes_past_the_tail_ceiling,
+    csharp_callee_return_type_changes_past_the_tail_ceiling,
+    csharp_callee_return_type_changes_back_past_the_tail_ceiling,
+    go_receiver_call_reaches_a_method_past_csharp_values_of_its_tail,
+    csharp_hiding_property_leaves_past_the_tail_ceiling,
+    csharp_hiding_property_appears_past_the_tail_ceiling,
+    csharp_derived_method_hides_a_base_property_past_the_tail_ceiling,
+    csharp_derived_method_leaves_a_base_property_past_the_tail_ceiling,
+    csharp_hiding_event_leaves_past_the_tail_ceiling,
+    csharp_hiding_event_appears,
+    csharp_base_list_comes_to_reach_a_method_past_the_tail_ceiling,
+    csharp_base_list_comes_to_leave_a_method_past_the_tail_ceiling,
+    csharp_new_type_reaches_a_method_past_the_tail_ceiling,
+    csharp_base_list_comes_to_skip_a_hiding_property_past_the_tail_ceiling,
+    csharp_a_base_overload_comes_beside_an_overridden_method,
+    csharp_a_base_overload_goes_beside_an_overridden_method,
+    csharp_a_base_overload_comes_beside_an_overridden_method_past_the_tail_ceiling,
+    csharp_hiding_property_becomes_an_explicit_implementation_past_the_tail_ceiling,
+    csharp_explicit_implementation_becomes_a_hiding_property_past_the_tail_ceiling,
     swift_vapor_handler_type_appears,
     swift_vapor_handler_type_is_deleted,
     swift_vapor_handler_overload_gains_the_request,
@@ -2468,6 +3285,681 @@ matrix! {
     rust_route_handler_module_is_deleted,
     rust_handler_moves_into_handlers,
     rust_handler_moves_out_of_handlers,
+    rust_call_appears_in_a_macros_arguments,
+    rust_turbofish_call_appears,
+    rust_module_path_moves_to_an_inline_module_the_root_gains,
+    rust_module_path_leaves_an_inline_module_the_root_loses,
+    rust_block_use_rename_rebinds_its_call,
+    rust_use_leaves_a_crate_its_manifest_stops_depending_on,
+    rust_use_reaches_a_crate_its_manifest_starts_depending_on,
+    rust_glob_chain_middle_module_drops_its_glob,
+    rust_glob_chain_middle_module_gains_its_glob,
+    rust_use_reaches_a_name_its_module_starts_passing_on,
+    rust_use_through_a_module_that_gains_a_path_attribute,
+    rust_renamed_use_reaches_an_item_its_module_gains_past_the_tail_ceiling,
+    rust_module_path_reaches_a_name_its_module_starts_passing_on_past_the_tail_ceiling,
+    rust_module_path_moves_to_an_inline_module_renamed_into_its_name,
+    rust_module_path_loses_its_file_module_to_an_empty_inline_module,
+    rust_module_path_reaches_an_item_an_inline_module_unwraps_in_place,
+    rust_module_path_follows_a_renamed_module_use_to_its_new_module,
+    rust_module_path_follows_a_reexported_module_to_its_new_module,
+    rust_glob_follows_a_renamed_module_use_to_its_new_module,
+    rust_module_path_follows_a_rename_of_a_renamed_module_to_its_new_module,
+    rust_module_path_reaches_an_item_below_a_module_file_that_appears,
+    rust_module_path_leaves_an_item_below_a_module_file_that_goes,
+    rust_module_path_reaches_a_module_the_root_starts_declaring,
+    rust_module_path_leaves_a_module_the_root_stops_declaring,
+    rust_module_path_leaves_a_module_whose_braces_stop_closing,
+    rust_module_path_returns_to_a_module_whose_braces_close_again,
+    rust_renamed_call_links_once_its_item_becomes_a_function,
+    rust_module_path_leaves_a_glob_whose_module_stops_closing_its_braces,
+    rust_module_path_returns_to_a_glob_whose_module_closes_its_braces_again,
+    rust_glob_chain_middle_module_stops_closing_its_braces,
+    rust_glob_chain_middle_module_closes_its_braces_again,
+    rust_module_path_leaves_a_parent_glob_whose_module_stops_closing_its_braces,
+    rust_module_path_returns_to_a_parent_glob_whose_module_closes_its_braces_again,
+    rust_module_path_reaches_a_private_use_through_a_parent_glob_that_comes,
+    rust_module_path_leaves_a_private_use_through_a_parent_glob_that_goes,
+    rust_module_path_into_a_module_that_stops_closing_its_braces_takes_no_root_namesake,
+    rust_module_path_into_a_module_that_closes_its_braces_again_takes_no_root_namesake,
+    rust_glob_over_a_module_that_stops_closing_its_braces_takes_no_namesake_module,
+    rust_glob_over_a_module_that_closes_its_braces_again_takes_no_namesake_module,
+    rust_module_use_from_a_module_that_stops_closing_its_braces_takes_no_root_namesake,
+    rust_module_use_from_a_module_that_closes_its_braces_again_takes_no_root_namesake,
+    rust_glob_beside_an_unfollowed_one_keeps_its_namesake_module_as_braces_stop_closing,
+    rust_glob_beside_an_unfollowed_one_keeps_its_namesake_module_as_braces_close_again,
+    rust_use_through_a_module_that_stops_closing_its_braces_takes_no_namesake,
+    rust_use_through_a_module_that_closes_its_braces_again_takes_no_namesake,
+    rust_block_use_through_a_module_that_stops_closing_its_braces_takes_no_namesake,
+    rust_block_use_through_a_module_that_closes_its_braces_again_takes_no_namesake,
+    rust_renamed_use_through_a_module_that_stops_closing_its_braces_takes_no_namesake,
+    rust_renamed_use_through_a_module_that_closes_its_braces_again_takes_no_namesake,
+    rust_type_use_through_a_module_that_stops_closing_its_braces_takes_no_namesake,
+    rust_type_use_through_a_module_that_closes_its_braces_again_takes_no_namesake,
+    rust_glob_beside_a_block_use_over_a_module_that_stops_closing_its_braces_takes_no_namesake,
+    rust_glob_beside_a_block_use_over_a_module_that_closes_its_braces_again_takes_no_namesake,
+    rust_use_of_a_macro_item_through_a_module_that_stops_closing_its_braces_takes_no_namesake,
+    rust_use_of_a_macro_item_through_a_module_that_closes_its_braces_again_takes_no_namesake,
+    rust_use_through_a_module_whose_use_stops_reading_takes_no_namesake,
+    rust_use_through_a_module_whose_use_reads_again_takes_no_namesake,
+    rust_module_path_through_a_rename_leaves_its_item_as_the_braces_stop_closing,
+    rust_inline_module_rename_leaves_its_item_as_the_braces_stop_closing,
+    rust_module_path_follows_a_reexported_inline_module_to_its_new_module,
+    rust_glob_reaches_an_inline_module_of_another_file_that_it_starts_globbing,
+    rust_glob_leaves_an_inline_module_of_another_file_that_it_stops_globbing,
+    rust_glob_reaches_a_use_of_an_inline_module_of_another_file_that_it_starts_globbing,
+    rust_use_through_a_module_whose_other_use_stops_being_told_keeps_its_item,
+    rust_use_through_a_module_whose_other_use_is_told_again_keeps_its_item,
+    rust_module_path_through_a_module_whose_other_use_stops_being_told_keeps_its_item,
+    rust_module_path_through_a_module_whose_other_use_is_told_again_keeps_its_item,
+    rust_module_path_back_into_its_own_file_leaves_its_item_as_the_roots_glob_goes,
+    rust_module_path_back_into_its_own_file_leaves_its_item_as_the_roots_use_goes,
+    rust_use_back_into_its_own_file_leaves_its_item_as_the_roots_use_goes,
+    rust_module_path_back_into_its_own_file_leaves_its_item_as_the_root_stops_closing,
+    rust_let_held_path_links_an_item_that_appears,
+    rust_let_held_path_links_an_item_whose_module_closes_its_braces_again,
+    rust_let_held_path_links_an_item_that_leaves_a_macro,
+    rust_let_held_path_links_an_item_whose_file_appears,
+    rust_use_through_a_glob_of_super_in_an_inline_module_links_its_item_as_the_glob_appears,
+    rust_module_path_through_a_glob_of_super_super_leaves_its_item_as_the_glob_goes,
+    rust_module_path_through_a_glob_of_super_super_links_its_item_as_the_glob_appears,
+    rust_module_path_follows_an_item_into_an_inline_module_ahead_of_its_glob,
+    rust_use_up_through_a_module_leaves_its_item_as_the_modules_file_goes,
+    rust_use_up_through_a_module_links_its_item_as_the_modules_file_comes,
+    rust_module_path_up_through_a_module_leaves_its_item_as_the_modules_file_goes,
+    rust_module_path_up_through_a_module_links_its_item_as_the_modules_file_comes,
+    rust_block_use_from_an_empty_module_converges_as_its_file_goes,
+    rust_block_use_from_an_empty_module_converges_as_its_file_comes,
+    rust_use_of_super_through_a_glob_of_an_empty_module_converges_as_its_file_goes,
+    rust_use_of_super_through_a_glob_of_an_empty_module_converges_as_its_file_comes,
+    rust_use_of_the_root_through_its_glob_of_an_empty_module_converges_as_its_file_goes,
+    rust_use_of_the_root_through_its_glob_of_an_empty_module_converges_as_its_file_comes,
+    rust_renamed_use_converges_as_a_glob_that_cant_be_followed_appears,
+    rust_renamed_use_converges_as_a_glob_that_cant_be_followed_goes,
+    rust_use_through_a_glob_of_super_super_converges_as_the_globbed_modules_file_goes,
+    rust_use_through_a_glob_of_super_super_converges_as_the_globbed_modules_file_comes,
+    rust_use_of_super_in_an_inline_module_converges_as_the_roots_globbed_file_goes,
+    rust_use_of_super_in_an_inline_module_converges_as_the_roots_globbed_file_comes,
+    rust_use_of_a_name_two_uses_bind_converges_as_one_modules_file_goes,
+    rust_use_of_a_name_two_uses_bind_converges_as_one_modules_file_comes,
+    rust_block_use_of_super_converges_as_its_module_stops_closing_its_braces,
+    rust_block_use_of_super_converges_as_its_module_closes_its_braces_again,
+    rust_use_through_an_inline_module_converges_as_the_module_goes_with_its_open_brace,
+    rust_use_through_an_inline_module_converges_as_the_module_comes_with_its_open_brace,
+    rust_use_into_a_module_with_a_glob_that_cant_be_followed_converges_as_it_stops_closing,
+    rust_use_into_a_module_with_a_glob_that_cant_be_followed_converges_as_it_closes_again,
+    rust_module_path_through_a_glob_that_cant_be_followed_converges_as_it_stops_closing,
+    rust_module_path_through_a_glob_that_cant_be_followed_converges_as_it_closes_again,
+    rust_use_path_starts_from_its_module_as_the_manifest_gains_an_edition,
+    rust_use_path_starts_from_the_root_as_the_manifest_loses_its_edition,
+    rust_use_path_starts_from_its_module_as_the_edition_moves_from_2015_to_2021,
+    rust_use_path_starts_from_the_root_as_the_edition_moves_from_2021_to_2015,
+    rust_use_path_starts_from_its_module_as_the_inherited_edition_moves_to_2021,
+    rust_use_path_starts_from_the_root_as_the_inherited_edition_moves_to_2015,
+    rust_glob_of_super_links_the_roots_module_as_the_parent_globs_the_root,
+    rust_glob_of_super_leaves_the_roots_module_as_the_parent_stops_globbing_it,
+    rust_block_use_through_a_path_module_converges_as_its_path_attribute_goes,
+    rust_block_use_through_a_path_module_converges_as_its_path_attribute_comes,
+    rust_block_use_through_a_path_module_converges_as_a_cfg_attr_path_goes,
+    rust_block_use_through_a_path_module_converges_as_a_cfg_attr_path_comes,
+    rust_use_past_a_module_with_a_glob_converges_as_its_inline_module_is_renamed,
+    rust_use_past_a_module_with_a_glob_converges_as_its_inline_module_is_named_back,
+    rust_use_beside_a_glob_of_a_sibling_converges_as_its_empty_module_file_goes,
+    rust_use_through_a_module_converges_as_it_gains_a_glob_of_a_sibling,
+    rust_use_through_a_module_converges_as_it_loses_its_glob_of_a_sibling,
+    rust_path_head_below_a_module_converges_as_it_gains_a_glob_of_a_sibling,
+    rust_path_head_below_a_module_converges_as_it_loses_its_glob_of_a_sibling,
+    rust_path_past_a_module_converges_as_it_gains_a_pub_glob,
+    rust_path_past_a_module_converges_as_it_loses_its_pub_glob,
+    rust_path_past_a_module_converges_as_it_gains_a_pub_glob_of_a_glob,
+    rust_path_head_through_a_glob_converges_as_a_mod_line_becomes_pub,
+    rust_path_head_through_a_glob_converges_as_a_mod_line_stops_being_pub,
+    rust_path_head_through_a_glob_converges_as_an_inline_module_becomes_pub,
+    rust_use_through_a_glob_converges_as_an_inline_module_comes_to_shadow_it,
+    rust_use_through_a_glob_converges_as_a_shadowing_inline_module_goes,
+    rust_use_through_a_glob_converges_as_a_shadowing_module_file_goes,
+    rust_use_through_a_glob_converges_as_a_private_mod_line_comes_to_hide_it,
+    rust_use_through_two_globs_converges_as_an_inline_module_comes_to_shadow_it,
+    rust_call_through_two_globs_converges_as_an_inline_module_comes_to_shadow_it,
+    rust_bin_use_of_the_library_converges_as_a_bin_named_like_the_package_goes,
+    rust_bin_use_of_the_library_converges_as_a_bin_named_like_the_package_goes_2015,
+    rust_test_use_of_the_library_converges_as_a_test_named_like_the_package_goes,
+    rust_test_use_of_the_library_converges_as_a_test_named_like_the_package_goes_2015,
+    rust_bin_use_of_the_library_converges_as_a_bin_named_like_the_package_comes,
+    rust_test_use_of_the_library_converges_as_a_test_named_like_the_package_comes,
+    rust_bin_module_path_converges_as_its_mod_line_goes,
+    rust_bin_module_path_converges_as_its_mod_line_comes,
+    rust_glob_converges_as_an_items_restricted_pub_widens,
+    rust_glob_converges_as_an_items_pub_is_restricted,
+    rust_glob_converges_as_a_uses_restricted_pub_widens,
+    rust_glob_converges_as_a_uses_crate_pub_narrows,
+    rust_glob_converges_as_a_modules_restricted_pub_widens,
+    rust_path_below_the_root_converges_as_the_root_gains_a_glob,
+    rust_path_below_the_root_converges_as_the_root_loses_its_glob,
+    rust_path_below_the_root_converges_as_a_second_glob_brings_a_namesake,
+    rust_use_below_the_root_converges_as_the_root_gains_an_outside_glob,
+    rust_use_below_the_root_converges_as_the_root_globs_a_std_bound_name,
+    rust_bare_name_below_the_root_converges_as_the_root_globs_a_std_bound_name,
+    rust_path_below_a_module_converges_as_it_globs_its_parent_with_an_undeclared_file,
+    rust_path_below_a_module_converges_as_it_globs_its_parent_whose_undeclared_file_has_a_namesake,
+    rust_path_below_a_module_converges_as_it_stops_globbing_its_parent_whose_undeclared_file_has_a_namesake,
+    rust_path_two_below_a_module_converges_as_it_globs_a_grandparent_whose_undeclared_mod_rs_has_a_namesake,
+    rust_path_two_below_a_module_converges_as_it_stops_globbing_a_grandparent_whose_undeclared_mod_rs_has_a_namesake,
+    rust_use_below_a_module_converges_as_it_globs_a_grandparent_whose_undeclared_mod_rs_has_a_namesake,
+    rust_path_below_a_module_converges_as_it_stops_globbing_a_grandparent_whose_undeclared_file_has_a_namesake,
+    rust_use_below_a_module_converges_as_it_globs_a_grandparent_whose_undeclared_file_has_a_namesake_beside_a_root_namesake,
+    rust_path_through_two_globs_converges_as_an_inline_module_comes_to_one_of_them,
+    rust_path_through_two_globs_converges_as_an_inline_module_leaves_one_of_them,
+    rust_path_through_two_globs_converges_as_a_pub_mod_line_comes_to_one_of_them,
+    rust_path_through_two_globs_converges_as_an_inline_module_comes_beside_a_namesake_file,
+    rust_path_through_two_globs_converges_as_an_inline_module_comes_beside_a_renamed_namesake,
+    rust_path_below_a_glob_of_the_parent_converges_as_an_undeclared_file_comes_beside_a_namesake,
+    rust_path_below_a_glob_of_the_parent_converges_as_an_undeclared_file_goes_beside_a_namesake,
+    rust_path_below_a_glob_of_the_parent_converges_as_a_private_inline_module_comes_beside_a_namesake,
+    rust_path_through_a_glob_of_a_glob_converges_as_an_undeclared_file_comes_beside_a_namesake,
+    rust_path_two_below_a_glob_of_the_parent_converges_as_an_undeclared_file_goes_beside_a_namesake,
+    rust_path_beside_a_use_of_a_module_converges_as_the_module_comes_beside_a_globbed_namesake,
+    rust_path_beside_a_use_of_the_parents_module_converges_as_its_file_goes_beside_a_globbed_namesake,
+    rust_use_through_a_module_converges_as_it_gains_an_outside_glob_beside_a_relative_one,
+    rust_use_through_a_module_converges_as_it_loses_an_outside_glob_beside_a_relative_one,
+    rust_use_through_a_module_converges_as_it_gains_a_std_bound_glob_beside_a_relative_one,
+    rust_use_through_a_module_converges_as_it_gains_a_private_outside_glob_beside_a_relative_one,
+    rust_use_through_a_module_converges_as_it_gains_an_outside_glob_beside_a_relative_use,
+    rust_use_past_a_step_converges_as_its_module_gains_an_outside_glob,
+    rust_use_past_a_step_converges_as_its_module_binds_it_from_std,
+    rust_use_past_a_step_converges_as_its_module_gains_an_outside_glob_beside_a_project_one,
+    rust_glob_through_a_module_converges_as_it_gains_an_outside_glob_beside_a_relative_one,
+    rust_use_past_a_step_converges_as_its_module_binds_it_from_an_outside_crate,
+    rust_glob_of_a_module_converges_as_it_gains_an_outside_glob,
+    rust_glob_of_a_module_converges_as_it_binds_a_name_from_std,
+    rust_use_of_a_module_step_converges_as_it_gains_an_outside_glob,
+    rust_use_through_the_parent_converges_as_it_binds_the_step_from_std,
+    rust_glob_of_the_parent_converges_as_it_binds_a_name_from_an_outside_crate,
+    rust_use_past_a_step_converges_as_a_std_use_shadows_a_globbed_module,
+    rust_use_through_the_parent_converges_as_a_std_use_shadows_a_globbed_module,
+    rust_path_below_a_module_converges_as_its_glob_brings_a_namesake_of_a_readers_glob,
+    rust_path_below_a_module_converges_as_its_glob_of_a_readers_namesake_goes,
+    rust_path_below_a_module_converges_as_its_crate_glob_brings_a_namesake_of_a_readers_glob,
+    rust_path_two_below_a_module_converges_as_its_glob_brings_a_namesake_of_a_readers_glob,
+    rust_path_outside_a_module_converges_as_its_pub_glob_brings_a_namesake_of_a_readers_glob,
+    rust_path_below_the_root_converges_as_its_glob_brings_a_namesake_of_a_readers_glob,
+    rust_path_outside_a_module_converges_as_a_glob_brings_a_namesake_a_child_passes_on,
+    rust_path_below_a_module_converges_as_it_gains_a_glob_of_its_parent,
+    rust_path_below_a_module_converges_as_it_loses_its_glob_of_its_parent,
+    rust_path_under_a_childs_glob_converges_as_its_parent_gains_a_glob,
+    rust_path_two_below_a_module_converges_as_it_loses_its_glob_of_its_parent,
+    rust_path_below_a_module_converges_as_it_gains_a_crate_glob_of_its_parent,
+    rust_path_below_a_module_converges_as_it_gains_a_self_glob_of_its_child,
+    rust_step_below_a_module_converges_as_it_globs_its_parent_with_an_undeclared_file,
+    rust_path_outside_a_module_converges_as_it_gains_a_glob_bringing_an_item,
+    rust_held_path_below_a_module_converges_as_it_gains_a_glob_of_its_parent,
+    rust_path_to_its_own_file_below_a_module_converges_as_it_loses_a_glob_of_its_parent,
+    rust_path_below_a_module_converges_as_its_glob_of_its_parent_meets_its_own_namesake,
+    rust_path_outside_a_module_converges_as_a_glob_brings_the_head_of_its_use,
+    rust_path_outside_a_module_converges_as_a_glob_brings_a_childs_use_its_step,
+    rust_path_outside_a_module_converges_as_a_glob_brings_a_childs_module_use_its_step,
+    rust_path_outside_a_module_converges_as_a_glob_reaches_a_childs_pub_glob,
+    rust_path_outside_a_module_converges_as_a_glob_reaches_a_grandchilds_pub_glob,
+    rust_renamed_use_below_a_module_converges_as_it_gains_a_glob_of_its_parent,
+    rust_path_beside_a_use_through_a_module_converges_as_its_glob_brings_the_module,
+    rust_path_beside_a_use_through_a_module_converges_as_its_glob_of_the_module_goes,
+    rust_path_two_below_beside_a_use_through_a_module_converges_as_its_glob_brings_the_module,
+    rust_path_outside_beside_a_use_through_a_module_converges_as_its_crate_glob_goes,
+    rust_path_outside_beside_a_use_a_child_passes_on_converges_as_its_glob_brings_the_module,
+    rust_path_outside_beside_a_use_through_a_module_converges_as_its_crate_glob_of_a_std_user_goes,
+    rust_path_outside_beside_a_use_a_child_passes_on_converges_as_its_glob_of_a_std_user_comes,
+    rust_path_outside_a_module_converges_as_its_pub_glob_of_a_std_user_brings_a_namesake,
+    rust_path_outside_a_module_converges_as_a_glob_of_a_std_user_brings_a_namesake_a_child_passes_on,
+    rust_path_outside_a_module_converges_as_a_glob_of_a_std_user_brings_a_renamed_module,
+    rust_path_outside_a_module_converges_as_a_glob_brings_a_renamed_module_past_a_std_users_glob,
+    rust_path_outside_converges_as_a_mod_rs_module_gains_a_glob_a_childs_pub_glob_reads_through,
+    rust_path_outside_converges_as_a_mod_rs_module_loses_a_glob_a_childs_pub_glob_reads_through,
+    rust_use_outside_converges_as_a_mod_rs_module_gains_a_glob_a_childs_pub_glob_reads_through,
+    rust_use_outside_converges_as_a_mod_rs_module_loses_a_glob_a_childs_pub_glob_reads_through,
+    rust_path_outside_converges_as_a_mod_rs_module_gains_a_glob_a_childs_pub_glob_reads_through_beside_a_namesake,
+    rust_path_outside_converges_as_a_mod_rs_module_loses_a_glob_a_childs_pub_glob_reads_through_beside_a_namesake,
+    rust_path_outside_converges_as_a_mod_rs_module_gains_a_glob_a_childs_pub_glob_reads_a_module_through,
+    rust_path_outside_converges_as_a_mod_rs_module_loses_a_glob_a_childs_pub_glob_reads_a_module_through,
+    rust_path_outside_converges_as_a_mod_rs_module_gains_a_glob_its_pub_glob_reads_through,
+    rust_path_outside_converges_as_a_mod_rs_module_loses_a_glob_its_pub_glob_reads_through,
+    rust_path_outside_converges_as_a_module_gains_a_glob_its_glob_reads_through,
+    rust_path_outside_converges_as_a_module_loses_a_glob_its_glob_reads_through_beside_a_namesake,
+    rust_path_outside_converges_as_a_module_loses_a_glob_its_self_glob_reads_through,
+    rust_path_outside_converges_as_a_module_gains_a_glob_its_self_glob_reads_through_beside_a_namesake,
+    rust_path_outside_converges_as_a_module_gains_a_glob_its_pub_glob_reads_through,
+    rust_path_outside_converges_as_a_module_loses_a_glob_its_pub_glob_reads_through_beside_a_namesake,
+    rust_path_outside_converges_as_a_module_gains_a_glob_a_childs_glob_reads_through,
+    rust_path_outside_converges_as_a_module_loses_a_glob_a_childs_glob_reads_through_beside_a_namesake,
+    rust_use_outside_converges_as_a_module_loses_a_glob_a_childs_glob_reads_through,
+    rust_use_outside_converges_as_a_module_gains_a_glob_a_childs_glob_reads_through_beside_a_namesake,
+    rust_path_outside_converges_as_a_module_loses_a_glob_a_childs_pub_glob_reads_through,
+    rust_path_outside_converges_as_a_module_gains_a_glob_a_childs_pub_glob_reads_through_beside_a_namesake,
+    rust_use_outside_converges_as_a_module_gains_a_glob_a_childs_pub_glob_reads_through,
+    rust_use_outside_converges_as_a_module_loses_a_glob_a_childs_pub_glob_reads_through_beside_a_namesake,
+    rust_glob_outside_converges_as_a_module_gains_a_glob_a_childs_pub_glob_reads_through,
+    rust_glob_outside_converges_as_a_module_loses_a_glob_a_childs_pub_glob_reads_through_beside_a_namesake,
+    rust_path_outside_converges_as_a_module_gains_a_glob_a_childs_crate_glob_reads_through,
+    rust_path_outside_converges_as_a_module_loses_a_glob_a_childs_crate_glob_reads_through_beside_a_namesake,
+    rust_use_outside_converges_as_a_module_loses_a_glob_a_childs_crate_glob_reads_through,
+    rust_use_outside_converges_as_a_module_gains_a_glob_a_childs_crate_glob_reads_through_beside_a_namesake,
+    rust_glob_outside_converges_as_a_module_loses_a_glob_a_childs_crate_glob_reads_through,
+    rust_glob_outside_converges_as_a_module_gains_a_glob_a_childs_crate_glob_reads_through_beside_a_namesake,
+    rust_path_below_a_module_converges_as_its_glob_brings_a_module_passing_a_module_on,
+    rust_path_below_a_module_converges_as_its_glob_of_a_module_passing_a_module_on_goes,
+    rust_path_below_a_module_converges_as_its_glob_brings_a_module_passing_a_module_tree_on,
+    rust_path_below_a_module_converges_as_its_glob_brings_a_module_passing_a_renamed_module_on,
+    rust_path_below_a_module_converges_as_its_glob_of_a_module_passing_a_chain_of_modules_on_goes,
+    rust_path_outside_a_module_converges_as_its_pub_glob_brings_a_module_passing_a_module_on,
+    rust_path_outside_a_module_converges_as_a_glob_brings_a_childs_use_of_a_module_passing_a_module_on,
+    rust_path_outside_a_module_converges_as_a_glob_of_a_childs_glob_of_a_module_passing_a_module_on_goes,
+    rust_path_converges_as_a_use_binds_a_module_passing_a_module_on,
+    rust_path_into_a_bound_modules_file_module_converges_as_the_use_comes,
+    rust_path_into_a_bound_modules_file_module_converges_as_the_use_goes,
+    rust_path_into_a_bound_modules_file_module_converges_without_a_namesake_as_the_use_comes,
+    rust_path_into_a_bound_modules_file_module_converges_without_a_namesake_as_the_use_goes,
+    rust_path_into_a_privately_bound_modules_file_module_converges_as_the_use_comes,
+    rust_path_into_a_privately_bound_modules_file_module_converges_as_the_use_goes,
+    rust_path_into_a_module_a_use_binds_by_its_name_converges_as_the_use_comes,
+    rust_path_into_a_module_a_use_binds_by_its_name_converges_as_the_use_goes,
+    rust_path_into_a_module_the_crate_root_binds_converges_as_the_use_comes,
+    rust_path_into_a_module_the_crate_root_binds_converges_as_the_use_goes,
+    rust_path_into_a_bound_mod_rs_modules_file_module_converges_as_the_use_comes,
+    rust_path_into_a_bound_mod_rs_modules_file_module_converges_as_the_use_goes,
+    rust_path_two_file_modules_into_a_bound_module_converges_as_the_use_comes,
+    rust_path_two_file_modules_into_a_bound_module_converges_as_the_use_goes,
+    rust_use_into_a_bound_modules_file_module_converges_as_the_use_comes,
+    rust_use_into_a_bound_modules_file_module_converges_as_the_use_goes,
+    rust_path_into_a_platform_alias_modules_file_module_converges_as_the_use_comes,
+    rust_path_into_a_platform_alias_modules_file_module_converges_as_the_use_goes,
+    rust_path_into_a_bound_modules_file_module_converges_beside_other_modules_as_the_use_comes,
+    rust_path_into_a_bound_modules_file_module_converges_beside_other_modules_as_the_use_goes,
+    rust_path_reading_a_bound_modules_private_glob_converges_as_the_use_comes,
+    rust_path_reading_a_bound_modules_private_glob_converges_as_the_use_goes,
+    rust_path_reading_a_passed_on_modules_private_glob_converges_as_the_use_comes,
+    rust_path_reading_a_passed_on_modules_private_glob_converges_as_the_use_goes,
+    rust_path_reading_a_bound_modules_private_use_converges_as_the_use_comes,
+    rust_path_reading_a_bound_modules_private_use_converges_as_the_use_goes,
+    rust_path_below_reading_a_brought_modules_file_modules_private_glob_converges_as_the_glob_comes,
+    rust_path_below_reading_a_brought_modules_file_modules_private_glob_converges_as_the_glob_goes,
+    rust_path_reading_a_brought_ancestors_private_glob_through_a_glob_inside_it_converges_as_the_glob_comes,
+    rust_path_reading_a_brought_ancestors_private_glob_through_a_glob_inside_it_converges_as_the_glob_goes,
+    rust_path_reading_the_private_glob_of_a_brought_module_a_child_passes_on_converges_as_the_glob_comes,
+    rust_path_reading_the_private_glob_of_a_brought_module_a_child_passes_on_converges_as_the_glob_goes,
+    rust_path_reading_the_private_use_of_a_brought_module_a_child_passes_on_converges_as_the_glob_comes,
+    rust_path_reading_the_private_use_of_a_brought_module_a_child_passes_on_converges_as_the_glob_goes,
+    rust_path_walking_a_bound_modules_private_module_use_converges_as_the_use_comes,
+    rust_path_walking_a_bound_modules_private_module_use_converges_as_the_use_goes,
+    rust_path_reading_a_bound_modules_inline_private_glob_converges_as_the_use_comes,
+    rust_path_reading_a_bound_modules_inline_private_glob_converges_as_the_use_goes,
+    rust_path_below_reading_a_brought_modules_private_glob_converges_as_the_glob_comes,
+    rust_path_below_reading_a_brought_modules_private_glob_converges_as_the_glob_goes,
+    rust_path_below_reading_a_brought_modules_private_use_converges_as_the_glob_comes,
+    rust_path_below_reading_a_brought_modules_private_use_converges_as_the_glob_goes,
+    rust_path_walking_the_private_module_use_of_a_bound_module_a_child_passes_on_converges_as_the_use_comes,
+    rust_path_walking_the_private_module_use_of_a_bound_module_a_child_passes_on_converges_as_the_use_goes,
+    rust_path_inside_a_brought_module_walking_its_private_module_use_converges_as_the_glob_comes,
+    rust_path_inside_a_brought_module_walking_its_private_module_use_converges_as_the_glob_goes,
+    rust_path_walking_a_renamed_brought_modules_private_module_use_converges_as_the_glob_comes,
+    rust_path_walking_a_renamed_brought_modules_private_module_use_converges_as_the_glob_goes,
+    rust_use_reading_a_bound_modules_private_use_converges_as_the_use_comes,
+    rust_use_reading_a_bound_modules_private_use_converges_as_the_use_goes,
+    rust_use_inside_reading_a_passed_on_modules_private_group_use_converges_as_the_use_comes,
+    rust_use_inside_reading_a_passed_on_modules_private_group_use_converges_as_the_use_goes,
+    rust_path_walking_a_super_bound_modules_private_module_use_converges_as_the_use_comes,
+    rust_path_walking_a_super_bound_modules_private_module_use_converges_as_the_use_goes,
+    rust_path_reading_a_brought_ancestors_pub_glob_through_a_glob_inside_it_converges_as_the_glob_comes,
+    rust_path_reading_a_brought_ancestors_pub_glob_through_a_glob_inside_it_converges_as_the_glob_goes,
+    rust_path_through_a_childs_pub_glob_of_a_brought_modules_private_glob_converges_as_the_glob_comes,
+    rust_path_through_a_childs_pub_glob_of_a_brought_modules_private_glob_converges_as_the_glob_goes,
+    rust_path_below_reading_the_private_use_of_a_module_a_glob_brings_by_a_use_converges_as_the_glob_comes,
+    rust_path_below_reading_the_private_use_of_a_module_a_glob_brings_by_a_use_converges_as_the_glob_goes,
+    rust_path_below_through_a_pub_glob_below_a_brought_module_converges_as_the_glob_comes,
+    rust_path_below_through_a_pub_glob_below_a_brought_module_converges_as_the_glob_goes,
+    rust_path_below_through_a_pub_use_below_a_brought_module_converges_as_the_glob_comes,
+    rust_path_below_through_a_pub_use_below_a_brought_module_converges_as_the_glob_goes,
+    rust_use_linked_to_a_module_file_converges_as_a_pub_glob_of_its_name_comes,
+    rust_use_linked_to_a_module_file_converges_as_a_use_of_its_name_comes,
+    rust_use_linked_to_a_module_file_converges_as_a_glob_of_its_name_comes,
+    rust_bare_call_linked_to_a_module_file_converges_as_a_function_of_its_name_goes,
+    rust_module_fallback_block_use_from_a_block_through_an_inline_childs_crate_glob_converges_as_a_use_of_q_comes,
+    rust_module_fallback_glob_from_a_sibling_of_its_parent_through_an_inline_childs_crate_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_block_use_from_a_deep_module_through_an_inline_childs_pub_glob_converges_as_a_use_of_q_comes,
+    rust_module_fallback_glob_from_a_sibling_of_its_parent_through_an_inline_childs_pub_glob_converges_as_a_use_of_q_comes,
+    rust_module_fallback_use_from_a_sibling_of_its_parent_through_an_inline_childs_pub_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_use_from_an_inline_module_through_a_childs_pub_glob_converges_as_a_glob_of_its_parent_by_path_comes,
+    rust_module_fallback_block_use_from_a_sibling_of_its_parent_through_a_childs_pub_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_block_use_from_a_block_through_a_childs_private_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_block_use_from_a_deep_module_through_a_childs_private_glob_converges_as_a_glob_of_its_parent_by_path_comes,
+    rust_module_fallback_use_from_a_deep_module_through_a_childs_private_glob_converges_as_a_use_of_q_comes,
+    rust_module_fallback_use_from_an_inline_module_through_a_childs_private_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_block_use_from_a_block_through_a_grandchilds_crate_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_block_use_from_a_sibling_through_a_grandchilds_crate_glob_converges_as_a_glob_of_its_parent_by_path_comes,
+    rust_module_fallback_use_from_a_sibling_through_a_grandchilds_crate_glob_converges_as_a_use_of_q_comes,
+    rust_module_fallback_use_from_a_sibling_of_its_parent_through_a_grandchilds_crate_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_block_use_from_a_block_through_a_grandchilds_pub_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_block_use_from_a_deep_module_through_a_grandchilds_pub_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_use_from_an_inline_module_through_a_grandchilds_pub_glob_converges_as_a_glob_of_its_parent_by_path_comes,
+    rust_module_fallback_use_from_a_sibling_through_a_grandchilds_pub_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_use_from_a_deep_module_through_a_grandchilds_private_glob_converges_as_a_glob_of_its_parent_by_path_comes,
+    rust_module_fallback_block_use_from_a_sibling_through_a_modules_crate_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_block_use_from_a_sibling_through_a_modules_crate_glob_converges_as_a_glob_of_its_parent_comes_2,
+    rust_module_fallback_use_from_a_sibling_through_a_modules_crate_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_use_from_the_crate_root_through_a_modules_crate_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_block_use_from_a_block_through_a_modules_pub_glob_converges_as_a_glob_of_its_parent_by_path_comes,
+    rust_module_fallback_glob_from_a_deep_module_through_a_modules_pub_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_block_use_from_a_sibling_through_a_modules_pub_glob_converges_as_a_glob_of_its_parent_by_path_comes,
+    rust_module_fallback_block_use_from_a_sibling_through_a_modules_pub_glob_converges_as_a_use_of_q_comes,
+    rust_module_fallback_block_use_from_a_block_through_a_modules_private_glob_converges_as_a_glob_of_its_parent_comes,
+    rust_module_fallback_block_use_from_a_block_through_a_modules_private_glob_converges_as_a_use_of_q_comes,
+    rust_use_linked_to_a_module_file_converges_as_a_pub_glob_of_its_name_goes,
+    rust_use_linked_to_a_module_file_converges_as_a_use_of_its_name_goes,
+    rust_use_linked_to_a_module_file_converges_as_a_glob_of_its_name_goes,
+    rust_bare_call_linked_to_a_module_file_converges_as_a_function_of_its_name_comes,
+    rust_module_fallback_block_use_from_a_block_through_an_inline_childs_crate_glob_converges_as_a_use_of_q_goes,
+    rust_module_fallback_glob_from_a_sibling_of_its_parent_through_an_inline_childs_crate_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_block_use_from_a_deep_module_through_an_inline_childs_pub_glob_converges_as_a_use_of_q_goes,
+    rust_module_fallback_glob_from_a_sibling_of_its_parent_through_an_inline_childs_pub_glob_converges_as_a_use_of_q_goes,
+    rust_module_fallback_use_from_a_sibling_of_its_parent_through_an_inline_childs_pub_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_use_from_an_inline_module_through_a_childs_pub_glob_converges_as_a_glob_of_its_parent_by_path_goes,
+    rust_module_fallback_block_use_from_a_sibling_of_its_parent_through_a_childs_pub_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_block_use_from_a_block_through_a_childs_private_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_block_use_from_a_deep_module_through_a_childs_private_glob_converges_as_a_glob_of_its_parent_by_path_goes,
+    rust_module_fallback_use_from_a_deep_module_through_a_childs_private_glob_converges_as_a_use_of_q_goes,
+    rust_module_fallback_use_from_an_inline_module_through_a_childs_private_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_block_use_from_a_block_through_a_grandchilds_crate_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_block_use_from_a_sibling_through_a_grandchilds_crate_glob_converges_as_a_glob_of_its_parent_by_path_goes,
+    rust_module_fallback_use_from_a_sibling_through_a_grandchilds_crate_glob_converges_as_a_use_of_q_goes,
+    rust_module_fallback_use_from_a_sibling_of_its_parent_through_a_grandchilds_crate_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_block_use_from_a_block_through_a_grandchilds_pub_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_block_use_from_a_deep_module_through_a_grandchilds_pub_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_use_from_an_inline_module_through_a_grandchilds_pub_glob_converges_as_a_glob_of_its_parent_by_path_goes,
+    rust_module_fallback_use_from_a_sibling_through_a_grandchilds_pub_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_use_from_a_deep_module_through_a_grandchilds_private_glob_converges_as_a_glob_of_its_parent_by_path_goes,
+    rust_module_fallback_block_use_from_a_sibling_through_a_modules_crate_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_block_use_from_a_sibling_through_a_modules_crate_glob_converges_as_a_glob_of_its_parent_goes_2,
+    rust_module_fallback_use_from_a_sibling_through_a_modules_crate_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_use_from_the_crate_root_through_a_modules_crate_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_block_use_from_a_block_through_a_modules_pub_glob_converges_as_a_glob_of_its_parent_by_path_goes,
+    rust_module_fallback_glob_from_a_deep_module_through_a_modules_pub_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_block_use_from_a_sibling_through_a_modules_pub_glob_converges_as_a_glob_of_its_parent_by_path_goes,
+    rust_module_fallback_block_use_from_a_sibling_through_a_modules_pub_glob_converges_as_a_use_of_q_goes,
+    rust_module_fallback_block_use_from_a_block_through_a_modules_private_glob_converges_as_a_glob_of_its_parent_goes,
+    rust_module_fallback_block_use_from_a_block_through_a_modules_private_glob_converges_as_a_use_of_q_goes,
+    rust_use_linked_to_a_mod_rs_module_file_converges_as_a_use_of_its_name_comes,
+    rust_use_linked_to_a_mod_rs_module_file_converges_as_a_use_of_its_name_goes,
+    rust_bare_call_linked_to_a_workspace_crate_root_converges_as_a_function_of_its_name_comes,
+    rust_bare_call_linked_to_a_workspace_crate_root_converges_as_a_function_of_its_name_goes,
+    rust_path_reading_a_file_modules_private_use_converges_as_an_inline_module_shadows_it_comes,
+    rust_path_reading_a_file_modules_private_use_converges_as_an_inline_module_shadows_it_goes,
+    rust_path_below_reading_a_brought_modules_private_use_converges_as_a_module_shadows_it_comes,
+    rust_path_below_reading_a_brought_modules_private_use_converges_as_a_module_shadows_it_goes,
+    rust_path_in_a_binary_reading_a_modules_private_use_converges_as_its_mod_line_comes,
+    rust_path_in_a_binary_reading_a_modules_private_use_converges_as_its_mod_line_goes,
+    rust_glob_reading_a_modules_private_use_converges_as_its_mod_line_turns_pub,
+    rust_glob_reading_a_modules_private_use_converges_as_its_mod_line_turns_private,
+    rust_path_reading_a_child_files_private_use_converges_as_its_parent_file_comes,
+    rust_path_reading_a_child_files_private_use_converges_as_its_parent_file_goes,
+    rust_path_reading_a_private_child_files_private_use_converges_as_its_parent_file_comes,
+    rust_path_reading_a_private_child_files_private_use_converges_as_its_parent_file_goes,
+    rust_path_below_reading_a_use_bound_brought_modules_private_use_converges_as_a_module_shadows_it_comes,
+    rust_path_below_reading_a_use_bound_brought_modules_private_use_converges_as_a_module_shadows_it_goes,
+    rust_path_below_a_glob_through_a_brought_modules_private_module_use_links_nothing_as_the_glob_comes,
+    rust_path_below_a_glob_through_a_brought_modules_private_module_use_links_nothing_as_the_glob_goes,
+    rust_path_below_a_glob_through_a_use_bound_modules_private_module_use_links_nothing_as_the_glob_comes,
+    rust_path_below_a_glob_through_a_use_bound_modules_private_module_use_links_nothing_as_the_glob_goes,
+    rust_path_below_a_crate_path_glob_through_a_brought_modules_private_module_use_links_nothing_as_the_glob_comes,
+    rust_path_below_a_crate_path_glob_through_a_brought_modules_private_module_use_links_nothing_as_the_glob_goes,
+    rust_path_from_a_child_through_a_siblings_private_module_use_links_nothing_as_a_super_glob_comes,
+    rust_path_from_a_child_through_a_siblings_private_module_use_links_nothing_as_a_super_glob_goes,
+    rust_path_from_a_child_through_a_siblings_private_module_use_links_nothing_as_a_crate_glob_comes,
+    rust_path_from_a_child_through_a_siblings_private_module_use_links_nothing_as_a_crate_glob_goes,
+    rust_path_from_outside_a_module_converges_as_its_use_turns_pub_self,
+    rust_path_from_outside_a_module_converges_as_its_pub_self_use_turns_private,
+    rust_step_from_outside_a_module_converges_as_its_glob_turns_pub_self,
+    rust_step_from_outside_a_module_converges_as_its_pub_self_glob_turns_private,
+    rust_path_inside_a_brought_module_through_its_private_module_use_converges_as_a_pub_glob_comes,
+    rust_path_inside_a_brought_module_through_its_private_module_use_converges_as_a_pub_glob_goes,
+    rust_path_inside_a_brought_ancestor_through_its_private_module_use_converges_as_a_glob_comes,
+    rust_path_inside_a_brought_ancestor_through_its_private_module_use_converges_as_a_glob_goes,
+    rust_path_through_a_use_binding_an_ancestor_converges_as_the_use_comes,
+    rust_path_through_a_use_binding_an_ancestor_converges_as_the_use_goes,
+    rust_path_inside_a_module_a_pub_use_binds_converges_as_the_use_comes,
+    rust_path_inside_a_module_a_pub_use_binds_converges_as_the_use_goes,
+    rust_step_inside_a_brought_module_through_its_private_glob_converges_as_a_pub_glob_comes,
+    rust_step_inside_a_brought_module_through_its_private_glob_converges_as_a_pub_glob_goes,
+    rust_path_through_a_brought_ancestors_private_module_use_converges_as_a_glob_comes,
+    rust_path_through_a_brought_ancestors_private_module_use_converges_as_a_glob_goes,
+    rust_path_through_a_pub_use_of_a_private_module_use_converges_as_the_use_comes,
+    rust_path_through_a_pub_use_of_a_private_module_use_converges_as_the_use_goes,
+    rust_path_through_a_pub_use_of_a_glob_brought_module_converges_as_a_module_shadows_it_comes,
+    rust_path_through_a_pub_use_of_a_glob_brought_module_converges_as_a_module_shadows_it_goes,
+    rust_path_through_a_pub_use_of_a_private_use_of_a_glob_converges_as_the_glob_comes,
+    rust_path_through_a_pub_use_of_a_private_use_of_a_glob_converges_as_the_glob_goes,
+    rust_path_through_a_pub_glob_of_a_private_glob_converges_as_the_glob_comes,
+    rust_path_through_a_pub_glob_of_a_private_glob_converges_as_the_glob_goes,
+    rust_path_through_a_pub_use_of_a_private_rename_of_a_private_use_converges_as_the_use_comes,
+    rust_path_through_a_pub_use_of_a_private_rename_of_a_private_use_converges_as_the_use_goes,
+    rust_path_through_a_pub_rename_beside_a_private_glob_of_a_private_use_converges_as_the_use_comes,
+    rust_path_through_a_pub_rename_beside_a_private_glob_of_a_private_use_converges_as_the_use_goes,
+    rust_path_through_a_pub_glob_of_a_private_module_use_converges_as_the_use_comes,
+    rust_path_through_a_pub_glob_of_a_private_module_use_converges_as_the_use_goes,
+    rust_path_inside_a_brought_module_past_its_private_module_use_into_a_file_below_converges_as_the_glob_comes,
+    rust_path_inside_a_brought_module_past_its_private_module_use_into_a_file_below_converges_as_the_glob_goes,
+    rust_path_inside_a_brought_module_past_its_private_module_use_beside_a_namesake_converges_as_the_glob_comes,
+    rust_path_inside_a_brought_module_past_its_private_module_use_beside_a_namesake_converges_as_the_glob_goes,
+    rust_path_below_a_custom_lib_root_through_its_private_module_use_converges_as_the_use_comes,
+    rust_path_below_a_custom_lib_root_through_its_private_module_use_converges_as_the_use_goes,
+    rust_path_below_a_custom_lib_root_through_its_private_glob_converges_as_the_glob_comes,
+    rust_path_below_a_custom_lib_root_through_its_private_glob_converges_as_the_glob_goes,
+    rust_path_below_a_custom_bin_root_through_its_private_module_use_converges_as_the_use_comes,
+    rust_path_below_a_custom_bin_root_through_its_private_module_use_converges_as_the_use_goes,
+    rust_path_below_a_custom_bin_root_through_its_private_glob_converges_as_the_glob_comes,
+    rust_path_below_a_custom_bin_root_through_its_private_glob_converges_as_the_glob_goes,
+    rust_path_below_the_src_lib_root_through_its_private_module_use_converges_as_the_use_comes,
+    rust_path_below_the_src_lib_root_through_its_private_module_use_converges_as_the_use_goes,
+    rust_path_below_the_src_lib_root_through_its_private_glob_converges_as_the_glob_comes,
+    rust_path_below_the_src_lib_root_through_its_private_glob_converges_as_the_glob_goes,
+    rust_path_below_a_lib_rs_root_placed_by_its_manifest_through_its_private_module_use_converges_as_the_use_comes,
+    rust_path_below_a_lib_rs_root_placed_by_its_manifest_through_its_private_module_use_converges_as_the_use_goes,
+    rust_path_below_a_lib_rs_root_placed_by_its_manifest_through_its_private_glob_converges_as_the_glob_comes,
+    rust_path_below_a_lib_rs_root_placed_by_its_manifest_through_its_private_glob_converges_as_the_glob_goes,
+    rust_path_below_a_custom_lib_root_converges_as_an_inline_module_shadowing_a_file_module_comes,
+    rust_path_below_a_custom_lib_root_converges_as_an_inline_module_shadowing_a_file_module_goes,
+    rust_path_below_a_custom_lib_root_converges_as_the_root_file_comes,
+    rust_path_below_a_custom_lib_root_converges_as_the_root_file_goes,
+    rust_path_below_a_custom_lib_root_through_a_use_binding_the_crate_converges_as_the_use_comes,
+    rust_path_below_a_custom_lib_root_through_a_use_binding_the_crate_converges_as_the_use_goes,
+    rust_path_below_a_custom_bin_root_through_a_use_binding_the_crate_converges_as_the_use_comes,
+    rust_path_below_a_custom_bin_root_through_a_use_binding_the_crate_converges_as_the_use_goes,
+    rust_path_inside_an_inline_module_of_a_custom_lib_root_through_its_private_use_converges_as_a_pub_use_binding_it_comes,
+    rust_path_inside_an_inline_module_of_a_custom_lib_root_through_its_private_use_converges_as_a_pub_use_binding_it_goes,
+    rust_path_below_a_lib_rs_module_that_is_no_root_converges_as_its_parent_glob_comes,
+    rust_path_below_a_lib_rs_module_that_is_no_root_converges_as_its_parent_glob_goes,
+    rust_path_into_a_binary_root_a_sibling_root_declares_converges_as_its_pub_mod_line_comes,
+    rust_path_into_a_binary_root_a_sibling_root_declares_converges_as_its_pub_mod_line_goes,
+    rust_path_into_a_test_root_a_sibling_test_declares_converges_as_its_pub_mod_line_comes,
+    rust_path_into_a_test_root_a_sibling_test_declares_converges_as_its_pub_mod_line_goes,
+    rust_path_into_a_binary_root_a_sibling_root_declares_converges_as_an_inline_module_shadowing_a_file_module_comes,
+    rust_path_into_a_binary_root_a_sibling_root_declares_converges_as_an_inline_module_shadowing_a_file_module_goes,
+    rust_path_through_a_custom_lib_root_named_as_its_own_module_converges_as_an_inline_module_shadowing_a_file_comes,
+    rust_path_through_a_custom_lib_root_named_as_its_own_module_converges_as_an_inline_module_shadowing_a_file_goes,
+    rust_path_below_a_mod_rs_test_root_through_its_private_module_use_converges_as_the_use_comes,
+    rust_path_below_a_mod_rs_test_root_through_its_private_module_use_converges_as_the_use_goes,
+    rust_path_below_a_mod_rs_bench_root_through_its_private_glob_converges_as_the_glob_comes,
+    rust_path_below_a_mod_rs_bench_root_through_its_private_glob_converges_as_the_glob_goes,
+    rust_path_below_a_mod_rs_example_root_through_its_private_glob_of_an_inline_module_converges_as_the_glob_comes,
+    rust_path_below_a_mod_rs_example_root_through_its_private_glob_of_an_inline_module_converges_as_the_glob_goes,
+    rust_path_below_a_nested_mod_rs_test_root_through_its_private_glob_of_a_module_tree_converges_as_the_glob_comes,
+    rust_path_below_a_nested_mod_rs_test_root_through_its_private_glob_of_a_module_tree_converges_as_the_glob_goes,
+    rust_path_in_a_mod_rs_test_roots_helper_through_the_roots_private_glob_of_the_library_prelude_converges_as_the_glob_comes,
+    rust_path_in_a_mod_rs_test_roots_helper_through_the_roots_private_glob_of_the_library_prelude_converges_as_the_glob_goes,
+    rust_path_into_a_mod_rs_test_root_converges_as_its_mod_line_comes,
+    rust_path_into_a_mod_rs_test_root_converges_as_its_mod_line_goes,
+    rust_path_into_a_mod_rs_example_root_converges_as_its_mod_line_comes,
+    rust_path_into_a_mod_rs_example_root_converges_as_its_mod_line_goes,
+    rust_path_into_a_lib_rs_test_root_converges_as_its_mod_line_comes,
+    rust_path_into_a_lib_rs_test_root_converges_as_its_mod_line_goes,
+    rust_path_into_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_mod_line_comes,
+    rust_path_into_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_mod_line_goes,
+    rust_path_into_a_main_rs_binary_root_a_sibling_binary_declares_converges_as_its_mod_line_comes,
+    rust_path_into_a_main_rs_binary_root_a_sibling_binary_declares_converges_as_its_mod_line_goes,
+    rust_path_into_a_main_rs_binary_root_the_library_reads_as_a_module_converges_as_its_mod_line_comes,
+    rust_path_into_a_main_rs_binary_root_the_library_reads_as_a_module_converges_as_its_mod_line_goes,
+    rust_glob_of_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_mod_line_turns_pub,
+    rust_glob_of_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_mod_line_turns_private,
+    rust_glob_of_a_main_rs_test_root_a_sibling_test_declares_converges_as_its_mod_line_turns_pub,
+    rust_glob_of_a_main_rs_test_root_a_sibling_test_declares_converges_as_its_mod_line_turns_private,
+    rust_glob_of_a_main_rs_binary_root_a_sibling_binary_declares_converges_as_its_mod_line_turns_pub,
+    rust_glob_of_a_main_rs_binary_root_a_sibling_binary_declares_converges_as_its_mod_line_turns_private,
+    rust_glob_of_a_main_rs_binary_root_the_library_reads_as_a_module_converges_as_its_mod_line_turns_pub,
+    rust_glob_of_a_main_rs_binary_root_the_library_reads_as_a_module_converges_as_its_mod_line_turns_private,
+    rust_glob_of_a_main_rs_example_root_a_sibling_example_declares_converges_as_its_mod_line_turns_pub,
+    rust_glob_of_a_main_rs_example_root_a_sibling_example_declares_converges_as_its_mod_line_turns_private,
+    rust_glob_of_an_inline_module_of_a_main_rs_binary_root_the_library_reads_converges_as_its_mod_line_turns_pub,
+    rust_glob_of_an_inline_module_of_a_main_rs_binary_root_the_library_reads_converges_as_its_mod_line_turns_private,
+    rust_glob_of_a_main_rs_binary_root_a_sibling_binary_declares_converges_as_its_inline_module_turns_pub,
+    rust_glob_of_a_main_rs_binary_root_a_sibling_binary_declares_converges_as_its_inline_module_turns_private,
+    rust_glob_of_the_library_root_a_binary_declares_converges_as_its_mod_line_comes,
+    rust_glob_of_the_library_root_a_binary_declares_converges_as_its_mod_line_goes,
+    rust_path_into_the_library_root_a_binary_declares_converges_as_an_inline_module_comes_to_shadow_its_file,
+    rust_path_into_the_library_root_a_binary_declares_converges_as_a_shadowing_inline_module_goes,
+    rust_path_into_the_library_root_a_binary_declares_converges_as_a_private_inline_module_comes_to_shadow_its_file,
+    rust_path_into_the_library_root_a_binary_declares_converges_as_a_private_shadowing_inline_module_goes,
+    rust_path_into_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_private_mod_line_comes,
+    rust_path_into_a_lib_rs_test_root_a_sibling_test_declares_converges_as_its_private_mod_line_goes,
+    rust_path_through_an_inline_module_of_the_library_root_converges_as_a_mod_line_in_it_turns_inline,
+    rust_path_through_an_inline_module_of_the_library_root_converges_as_an_inline_module_in_it_turns_into_a_mod_line,
+    rust_path_through_an_inline_module_of_a_file_module_converges_as_a_mod_line_in_it_turns_inline,
+    rust_path_through_an_inline_module_of_a_file_module_converges_as_an_inline_module_in_it_turns_into_a_mod_line,
+    rust_glob_of_the_library_root_a_binary_declares_converges_as_a_mod_line_in_its_inline_module_turns_inline,
+    rust_glob_of_the_library_root_a_binary_declares_converges_as_an_inline_module_in_its_inline_module_turns_into_a_mod_line,
+    rust_glob_through_a_pub_glob_of_a_module_file_named_lib_rs_converges_as_the_glob_comes,
+    rust_glob_through_a_pub_glob_of_a_module_file_named_lib_rs_converges_as_the_glob_goes,
+    rust_path_through_a_pub_use_of_a_module_file_named_main_rs_converges_as_the_use_comes,
+    rust_path_through_a_pub_use_of_a_module_file_named_main_rs_converges_as_the_use_goes,
+    rust_glob_through_a_pub_glob_of_the_binary_root_the_library_reads_converges_as_the_glob_comes,
+    rust_glob_through_a_pub_glob_of_the_binary_root_the_library_reads_converges_as_the_glob_goes,
+    rust_path_through_a_pub_glob_of_the_binary_root_the_library_reads_converges_as_the_glob_comes,
+    rust_path_through_a_pub_glob_of_the_binary_root_the_library_reads_converges_as_the_glob_goes,
+    rust_path_through_a_pub_rename_of_the_binary_root_the_library_reads_converges_as_the_rename_comes,
+    rust_path_through_a_pub_rename_of_the_binary_root_the_library_reads_converges_as_the_rename_goes,
+    rust_path_through_a_pub_use_of_the_binary_root_the_library_reads_converges_as_the_use_comes,
+    rust_path_through_a_pub_use_of_the_binary_root_the_library_reads_converges_as_the_use_goes,
+    rust_path_through_a_private_use_of_the_binary_root_the_library_reads_converges_as_the_use_comes,
+    rust_path_through_a_private_use_of_the_binary_root_the_library_reads_converges_as_the_use_goes,
+    rust_glob_through_a_pub_glob_of_the_library_root_a_binary_declares_converges_as_the_glob_comes,
+    rust_glob_through_a_pub_glob_of_the_library_root_a_binary_declares_converges_as_the_glob_goes,
+    rust_glob_of_a_module_file_named_lib_rs_beside_another_glob_converges_as_an_inline_module_of_its_name_comes,
+    rust_glob_of_a_module_file_named_lib_rs_beside_another_glob_converges_as_an_inline_module_of_its_name_goes,
+    rust_glob_of_a_module_file_named_main_rs_beside_another_glob_converges_as_a_pub_mod_line_of_its_name_comes,
+    rust_glob_of_a_module_file_named_main_rs_beside_another_glob_converges_as_a_pub_mod_line_of_its_name_goes,
+    rust_glob_through_a_module_file_named_lib_rs_beside_a_namesake_glob_converges_as_the_glob_comes,
+    rust_glob_through_a_module_file_named_lib_rs_beside_a_namesake_glob_converges_as_the_glob_goes,
+    rust_glob_through_the_binary_root_the_library_reads_beside_a_namesake_glob_converges_as_the_glob_comes,
+    rust_glob_through_the_binary_root_the_library_reads_beside_a_namesake_glob_converges_as_the_glob_goes,
+    rust_path_below_a_glob_of_the_parent_converges_as_an_undeclared_file_named_lib_rs_comes_beside_a_namesake,
+    rust_path_below_a_glob_of_the_parent_converges_as_an_undeclared_file_named_lib_rs_goes_beside_a_namesake,
+    rust_path_two_below_a_glob_of_the_parent_converges_as_an_undeclared_file_named_main_rs_comes_beside_a_namesake,
+    rust_path_two_below_a_glob_of_the_parent_converges_as_an_undeclared_file_named_main_rs_goes_beside_a_namesake,
+    rust_path_beside_a_use_of_the_parents_module_converges_as_its_file_named_main_rs_goes_beside_a_globbed_namesake,
+    rust_path_through_a_pub_use_of_a_module_converges_as_an_inline_module_of_its_name_comes_beside_it,
+    rust_path_through_a_pub_use_of_a_module_converges_as_an_inline_module_of_its_name_goes_beside_it,
+    rust_path_through_a_private_use_of_a_module_converges_as_an_inline_module_of_its_name_comes_beside_it,
+    rust_path_through_a_private_use_of_a_module_converges_as_an_inline_module_of_its_name_goes_beside_it,
+    rust_path_through_a_private_use_of_a_module_converges_as_a_file_of_its_name_comes_beside_it,
+    rust_path_through_a_private_use_of_a_module_converges_as_a_file_of_its_name_goes_beside_it,
+    rust_glob_through_a_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_comes_beside_it,
+    rust_glob_through_a_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_goes_beside_it,
+    rust_glob_through_a_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_with_no_file_comes_beside_it,
+    rust_glob_through_a_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_with_no_file_goes_beside_it,
+    rust_glob_chain_through_a_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_comes_beside_it,
+    rust_glob_chain_through_a_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_goes_beside_it,
+    rust_glob_chain_through_a_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_with_no_file_comes_beside_it,
+    rust_glob_chain_through_a_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_with_no_file_goes_beside_it,
+    rust_glob_through_a_pub_use_in_a_module_file_named_lib_rs_converges_as_a_private_mod_line_of_its_name_comes_beside_it,
+    rust_glob_through_a_pub_use_in_a_module_file_named_lib_rs_converges_as_a_private_mod_line_of_its_name_goes_beside_it,
+    rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_comes_in_it,
+    rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_goes_from_it,
+    rust_glob_of_an_inline_module_in_a_file_with_no_glob_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_comes_in_it,
+    rust_glob_of_an_inline_module_in_a_file_with_no_glob_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_goes_from_it,
+    rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_with_no_file_comes_in_it,
+    rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_with_no_file_goes_from_it,
+    rust_glob_chain_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_comes_in_it,
+    rust_glob_chain_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_goes_from_it,
+    rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_moves_into_it,
+    rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_moves_out_of_it,
+    rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_moves_in_from_another_inline_module,
+    rust_glob_of_an_inline_module_through_its_pub_use_of_a_module_converges_as_a_private_mod_line_of_its_name_moves_out_to_another_inline_module,
+    rust_glob_through_a_pub_glob_of_a_namesake_converges_as_a_private_mod_line_of_its_name_moves_into_an_inline_module,
+    rust_glob_through_a_pub_glob_of_a_namesake_converges_as_a_private_mod_line_of_its_name_moves_out_of_an_inline_module,
+    rust_path_through_a_module_of_a_binary_root_converges_as_its_mod_line_moves_into_an_inline_module,
+    rust_path_through_a_module_of_a_binary_root_converges_as_its_mod_line_moves_out_of_an_inline_module,
+    rust_path_through_an_inline_module_of_a_binary_root_converges_as_a_mod_line_moves_into_it,
+    rust_path_through_an_inline_module_of_a_binary_root_converges_as_a_mod_line_moves_out_of_it,
+    rust_glob_of_the_first_of_two_inline_modules_of_one_name_converges_as_it_gains_the_pub_use_of_a_module_the_second_holds,
+    rust_glob_of_the_first_of_two_inline_modules_of_one_name_converges_as_it_loses_the_pub_use_of_a_module_the_second_holds,
+    rust_glob_of_the_first_of_two_inline_modules_of_one_name_converges_as_it_gains_the_pub_glob_the_second_holds,
+    rust_glob_of_the_first_of_two_inline_modules_of_one_name_converges_as_it_loses_the_pub_glob_the_second_holds,
+    rust_glob_of_the_first_of_two_inline_modules_of_one_name_converges_as_it_gains_the_private_mod_line_of_its_use_the_second_holds,
+    rust_glob_of_the_first_of_two_inline_modules_of_one_name_converges_as_it_loses_the_private_mod_line_of_its_use_the_second_holds,
+    rust_glob_of_the_first_of_two_inline_modules_of_one_name_converges_as_it_gains_the_pub_mod_line_the_second_holds,
+    rust_glob_of_the_first_of_two_inline_modules_of_one_name_converges_as_it_loses_the_pub_mod_line_the_second_holds,
+    rust_path_into_the_first_of_two_inline_modules_of_one_name_converges_as_its_pub_use_of_a_module_moves_to_the_second,
+    rust_path_into_the_first_of_two_inline_modules_of_one_name_converges_as_its_pub_use_of_a_module_moves_back_from_the_second,
+    rust_glob_of_the_first_of_two_inline_modules_of_one_name_converges_as_a_private_mod_line_beside_its_pub_use_moves_to_the_second,
+    rust_glob_of_the_first_of_two_inline_modules_of_one_name_converges_as_a_private_mod_line_beside_its_pub_use_moves_back_from_the_second,
+    rust_glob_of_a_use_only_inline_module_of_the_first_of_two_inline_modules_of_one_name_converges_as_it_moves_to_the_second,
+    rust_glob_of_a_use_only_inline_module_of_the_first_of_two_inline_modules_of_one_name_converges_as_it_moves_back_from_the_second,
+    rust_glob_through_a_pub_glob_of_the_first_of_two_private_inline_modules_of_one_name_converges_as_it_gains_the_pub_use_of_a_module_the_second_holds,
+    rust_glob_through_a_pub_glob_of_the_first_of_two_private_inline_modules_of_one_name_converges_as_it_loses_the_pub_use_of_a_module_the_second_holds,
+    rust_path_through_a_pub_glob_of_the_first_of_two_private_inline_modules_of_one_name_converges_as_it_gains_the_pub_use_of_a_module_the_second_holds,
+    rust_path_through_a_pub_glob_of_the_first_of_two_private_inline_modules_of_one_name_converges_as_it_loses_the_pub_use_of_a_module_the_second_holds,
+    rust_use_through_a_pub_glob_of_the_first_of_two_private_inline_modules_of_one_name_converges_as_it_gains_the_pub_use_of_a_module_the_second_holds,
+    rust_use_through_a_pub_glob_of_the_first_of_two_private_inline_modules_of_one_name_converges_as_it_loses_the_pub_use_of_a_module_the_second_holds,
+    rust_path_through_the_first_of_two_pub_uses_of_one_name_converges_as_they_swap,
+    rust_path_through_the_first_of_two_pub_uses_of_one_name_converges_as_they_swap_back,
+    rust_glob_of_an_inline_module_with_two_pub_uses_of_one_name_converges_as_they_swap,
+    rust_glob_of_an_inline_module_with_two_pub_uses_of_one_name_converges_as_they_swap_back,
+    rust_use_through_the_first_of_two_inline_modules_of_one_name_with_two_pub_uses_of_one_name_converges_as_they_swap,
+    rust_use_through_the_first_of_two_inline_modules_of_one_name_with_two_pub_uses_of_one_name_converges_as_they_swap_back,
+    rust_glob_chain_to_two_pub_uses_of_one_name_converges_as_they_swap,
+    rust_glob_chain_to_two_pub_uses_of_one_name_converges_as_they_swap_back,
+    rust_super_path_through_two_private_uses_of_one_name_converges_as_they_swap,
+    rust_super_path_through_two_private_uses_of_one_name_converges_as_they_swap_back,
+    rust_path_through_two_pub_uses_renaming_modules_to_one_name_converges_as_they_swap,
+    rust_path_through_two_pub_uses_renaming_modules_to_one_name_converges_as_they_swap_back,
+    rust_super_path_through_two_private_uses_renaming_modules_to_one_name_converges_as_they_swap,
+    rust_super_path_through_two_private_uses_renaming_modules_to_one_name_converges_as_they_swap_back,
+    rust_path_through_two_uses_of_one_name_of_two_reaches_converges_as_they_swap,
+    rust_path_through_two_uses_of_one_name_of_two_reaches_converges_as_they_swap_back,
+    rust_path_through_two_pub_uses_of_one_name_with_an_item_between_converges_as_they_swap,
+    rust_path_through_two_pub_uses_of_one_name_with_an_item_between_converges_as_they_swap_back,
+    rust_path_through_two_pub_globs_bringing_in_one_name_converges_as_they_swap,
+    rust_path_through_two_pub_globs_bringing_in_one_name_converges_as_they_swap_back,
+    rust_use_through_two_pub_globs_of_an_inline_module_bringing_in_one_name_converges_as_they_swap,
+    rust_use_through_two_pub_globs_of_an_inline_module_bringing_in_one_name_converges_as_they_swap_back,
+    rust_use_through_a_glob_beside_a_private_path_module_converges_as_it_moves_into_an_inline_module,
+    rust_use_through_a_glob_beside_a_private_path_module_converges_as_it_moves_back_out,
+    rust_glob_from_outside_of_a_restricted_item_beside_an_inline_namesake_converges_as_it_turns_pub,
+    rust_glob_from_outside_of_a_pub_in_item_beside_an_inline_namesake_converges_as_it_turns_pub,
+    rust_glob_from_outside_of_a_restricted_item_beside_two_inline_namesakes_converges_as_its_reach_widens,
+    rust_glob_from_outside_of_an_inline_restricted_item_beside_a_namesake_converges_as_it_turns_pub,
+    rust_glob_from_outside_of_the_first_of_two_inline_modules_of_one_name_with_a_restricted_item_converges_as_it_turns_pub,
+    rust_glob_from_outside_of_the_first_of_two_restricted_items_of_one_name_converges_as_it_turns_pub,
+    rust_glob_from_outside_of_a_restricted_item_beside_an_inline_namesake_converges_as_it_turns_restricted_again,
+    rust_glob_from_outside_of_a_pub_in_item_beside_an_inline_namesake_converges_as_it_turns_restricted_again,
+    rust_glob_from_outside_of_a_restricted_item_beside_two_inline_namesakes_converges_as_its_reach_narrows_again,
+    rust_glob_from_outside_of_an_inline_restricted_item_beside_a_namesake_converges_as_it_turns_restricted_again,
+    rust_glob_from_outside_of_the_first_of_two_inline_modules_of_one_name_with_a_restricted_item_converges_as_it_turns_restricted_again,
+    rust_glob_from_outside_of_the_first_of_two_restricted_items_of_one_name_converges_as_it_turns_restricted_again,
+    #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
+    rust_block_use_converges_as_a_glob_through_a_path_module_goes,
+    #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
+    rust_use_converges_as_a_glob_comes_beside_a_cfg_attr_path_module,
+    #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
+    rust_use_converges_as_a_use_is_cut_short_beside_a_glob_of_a_cfg_attr_path_module,
+    #[ignore = "B-RS2: a walk through a #[path] or cfg_attr-path module that a use, a glob or a cut use elsewhere reaches; closed by porting upstream #3064 and #3184"]
+    rust_block_use_converges_as_a_module_file_goes_beside_a_glob_of_a_cfg_attr_path_module,
     go_router_gains_a_route_line,
     go_router_loses_a_route_line,
     go_route_path_loses_its_leading_slash,
@@ -2498,6 +3990,18 @@ matrix! {
     typescript_workspace_member_manifest_is_deleted,
     typescript_workspace_glob_gains_a_member,
     typescript_workspace_member_directory_appears,
+    typescript_workspaces_entry_comes_to_leave_the_project,
+    typescript_workspaces_entry_leaves_the_project_and_comes_back,
+    typescript_nested_workspace_member_gains_its_manifest,
+    typescript_negated_workspace_glob_comes_to_leave_a_member_out,
+    typescript_workspace_walk_gains_folders_that_name_no_member,
+    typescript_workspace_walk_gains_a_member_folder,
+    typescript_workspace_walk_gains_a_manifest_that_names_no_member,
+    typescript_workspace_walk_loses_a_manifest_that_named_no_member,
+    typescript_workspace_walk_gains_a_copy_of_a_members_manifest,
+    typescript_workspace_walk_member_renames_its_package,
+    typescript_workspace_walk_member_manifest_gains_exports,
+    typescript_workspace_member_manifest_the_budget_refused_shrinks,
     tauri_config_marker_appears,
     tauri_command_attribute_makes_an_invoke_call_its_edge,
     tauri_command_body_edit_keeps_the_invoke_edges_resolver_name,
@@ -2837,6 +4341,10 @@ matrix! {
     arkts_ohpm_dependency_retargets,
     arkts_ohpm_main_changes,
     arkts_ohpm_manifest_appears,
+    arkts_ohpm_main_manifest_the_budget_refused_shrinks,
+    arkts_ohpm_main_manifest_the_budget_refused_beside_an_index_shrinks,
+    arkts_ohpm_main_manifest_the_budget_refused_keeps_its_module_and_shrinks,
+    arkts_ohpm_main_manifest_grows_past_the_budget_and_keeps_its_module,
     arkts_relative_import_target_appears,
     arkts_extend_decorator_added_elsewhere,
     arkts_extend_decorator_removed_elsewhere,
@@ -2968,6 +4476,31 @@ matrix! {
     row27_a_file_starts_to_emit,
     row27_a_dispatcher_body_changes_its_field,
     row27_a_framework_change_runs_the_stage_whole,
+    swift_operator_member_call_body_edit,
+    swift_try_operator_member_call_body_edit,
+    dart_constructor_invocation_body_edit,
+    csharp_preprocessor_branch_body_edit,
+    cfml_function_with_a_numeric_attribute_body_edit,
+    erlang_local_call_body_edit,
+    php_cast_and_clone_body_edit,
+    tsx_same_folder_namesake_added,
+    tsx_own_declaration_removed,
+    vue_sibling_folder_component_added,
+    tsx_folder_gains_a_second_namesake,
+    tsx_dollar_named_wrapper_comes_to_wrap_a_link,
+    tsx_route_layout_namesake_added,
+    typescript_feature_arrives_in_src_build,
+    typescript_feature_leaves_src_build,
+    javascript_build_output_in_src_build_stays_out,
+    godot_project_file_arrives_beside_addons,
+    godot_project_file_leaves_beside_addons,
+    c_cmake_build_tree_stays_out,
+    c_header_gains_cpp_declaration_syntax,
+    typescript_gitignore_globstar_of_three_asterisks_arrives,
+    typescript_nested_worktree_arrives,
+    typescript_nested_worktree_leaves,
+    typescript_nested_worktree_pointer_goes,
+    typescript_nested_worktree_pointer_arrives,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named
@@ -3013,10 +4546,10 @@ fn typescript_angular_drive_letter_directory_source_leaves() {
     );
 }
 
-// A workspace member in a directory named `C:web`, Unix-only for the same
-// reason: the workspace loader reads its manifest, so the manifest's edits,
-// deletion and arrival must reach the sync. Each sync must equal a fresh
-// index.
+// A workspace entry naming a directory `C:web`, Unix-only for the same
+// reason: the workspace loader refuses it by the same lexical rule, so the
+// manifest's edits, deletion and arrival move no member. Each sync must
+// equal a fresh index.
 #[cfg(unix)]
 #[test]
 fn typescript_drive_named_workspace_member_renames_its_package() {
@@ -3367,6 +4900,288 @@ fn tier_edges_converge_beside_an_excluded_import_candidate() {
                 "[{name}] [{driver}] the tier edges differ from a fresh index's"
             );
         }
+    }
+}
+
+/// An index whose Rust module rows an earlier row format wrote (no
+/// `nested_mods`, marker version 1) has them rebuilt before its next sync
+/// reads them: the test fakes that index (the row of `src/o.rs` without
+/// its `nested_mods`, the marker set back), moves the `mod x;` of the
+/// inline module `inner` to the file's top level, which lets the `pub use
+/// crate::a::x;` beside it bind `x` again, and both drivers must draw the
+/// call a fresh index draws and match it, rows and marker included.
+#[test]
+fn rust_module_rows_of_an_earlier_format_are_rebuilt_as_a_mod_line_leaves_an_inline_module() {
+    const BEFORE: &str = "pub mod inner {\n    pub use crate::a::x;\n    mod x;\n}\n";
+    const AFTER: &str = "mod x;\npub mod inner {\n    pub use crate::a::x;\n}\n";
+    let tree = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/a.rs", "pub mod x;\n"),
+        ("src/a/x.rs", "pub fn w() {}\n"),
+        ("src/lib.rs", "pub mod a;\npub mod o;\npub mod p;\n"),
+        ("src/o.rs", BEFORE),
+        (
+            "src/p.rs",
+            "use crate::o::inner::*;\npub fn go_p() {\n    x::w();\n}\n",
+        ),
+    ];
+    let call = |graph: &Graph| {
+        !graph
+            .edges_matching("function go_p", "calls", "function w @src/a/x.rs")
+            .is_empty()
+    };
+    let index_old = |label: &str| {
+        let mut project = tree
+            .iter()
+            .fold(Project::named(label), |project, (path, contents)| {
+                project.file(path, contents)
+            })
+            .index();
+        assert!(!call(project.graph()), "{}", project.graph().report());
+        let conn = rusqlite::Connection::open(project.db()).unwrap();
+        let key = "rust_module:src/o.rs";
+        let value: String = conn
+            .query_row(
+                "SELECT value FROM project_metadata WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut row: serde_json::Value = serde_json::from_str(&value).unwrap();
+        let nested = row.as_object_mut().unwrap().remove("nested_mods");
+        assert_eq!(nested, Some(serde_json::json!(["inner|x"])), "{value}");
+        let updated = conn
+            .execute(
+                "UPDATE project_metadata SET value = ?1 WHERE key = ?2",
+                [row.to_string().as_str(), key],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        let updated = conn
+            .execute(
+                "UPDATE project_metadata SET value = '1' WHERE key = 'rust_modules_version'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        conn.close().unwrap();
+        project.reload();
+        project
+    };
+
+    let mut cli = index_old("cli");
+    cli.write("src/o.rs", AFTER);
+    cli.sync();
+    let mut watch = index_old("watch");
+    watch.write("src/o.rs", AFTER);
+    watcher_sync(&watch, &["src/o.rs"]);
+    watch.reload();
+
+    let fresh = tree
+        .iter()
+        .map(|&(path, contents)| (path, if path == "src/o.rs" { AFTER } else { contents }))
+        .fold(Project::named("fresh"), |project, (path, contents)| {
+            project.file(path, contents)
+        })
+        .index();
+    assert!(call(fresh.graph()), "{}", fresh.graph().report());
+    let expected = canonicalize_db(&fresh.db()).expect("canonicalize the fresh index");
+    let fresh_rows = comparable_rows(&fresh.db(), "rust_module");
+    for (driver, project) in [("cli", &cli), ("watch", &watch)] {
+        let actual = canonicalize_db(&project.db()).expect("canonicalize the synced index");
+        if let Err(diff) = diff_canonical(&expected, &actual, None) {
+            panic!(
+                "[{driver}] the synced index differs from a fresh one\n{}{diff}",
+                readable_difference(fresh.graph(), project.graph()),
+            );
+        }
+        assert_eq!(
+            comparable_rows(&project.db(), "rust_module"),
+            fresh_rows,
+            "[{driver}] the Rust module rows and marker"
+        );
+    }
+}
+
+/// An index whose Rust module rows the second row format wrote (no order
+/// of a module's `use`s of one name, each restricted item as `name|reach`,
+/// no block of a `#[path]` module; marker version 2) has them rebuilt
+/// before its next sync reads them: the test fakes that index (every row
+/// written so, the marker set back), swaps the two `use`s of `x` in
+/// `src/o.rs`, so that `crate::o::x::v()` walks into `src/b/x.rs`, which
+/// holds `v`, and both drivers must draw the call a fresh index draws and
+/// match it, rows and marker included: the row of `src/q.rs`, which no
+/// change touches, too.
+#[test]
+fn rust_module_rows_that_keep_no_order_of_uses_are_rebuilt_as_two_uses_of_one_name_swap() {
+    use codegraph_resolve::rust_modules::ModuleRow;
+    const BEFORE: &str =
+        "#[cfg(unix)]\npub use crate::a::x;\n#[cfg(not(unix))]\npub use crate::b::x;\n";
+    const AFTER: &str =
+        "#[cfg(unix)]\npub use crate::b::x;\n#[cfg(not(unix))]\npub use crate::a::x;\n";
+    let tree = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        ("src/a.rs", "pub mod x;\n"),
+        ("src/a/x.rs", "pub fn w() {}\n"),
+        ("src/b.rs", "pub mod x;\n"),
+        ("src/b/x.rs", "pub fn v() {}\n"),
+        (
+            "src/lib.rs",
+            "pub mod a;\npub mod b;\npub mod o;\npub mod p;\npub mod q;\n",
+        ),
+        ("src/o.rs", BEFORE),
+        ("src/p.rs", "pub fn go_p() {\n    crate::o::x::v();\n}\n"),
+        ("src/q.rs", "pub(crate) fn u() {}\n"),
+    ];
+    let call = |graph: &Graph| {
+        !graph
+            .edges_matching("function go_p", "calls", "function v @src/b/x.rs")
+            .is_empty()
+    };
+    let index_old = |label: &str| {
+        let mut project = tree
+            .iter()
+            .fold(Project::named(label), |project, (path, contents)| {
+                project.file(path, contents)
+            })
+            .index();
+        assert!(!call(project.graph()), "{}", project.graph().report());
+        let conn = rusqlite::Connection::open(project.db()).unwrap();
+        // The second format: a `use`'s local and an item's name without
+        // their `#n`, a restricted item as `name|reach`, no blocks of
+        // `#[path]` modules; written as the row encoder writes a row.
+        let second = |value: &str| -> String {
+            let unnumbered = |name: &str| {
+                name.split_once('#')
+                    .map_or(name, |(base, _)| base)
+                    .to_string()
+            };
+            let mut row = ModuleRow::decode(value).expect("a Rust module row");
+            row.nested_path_mods.clear();
+            row.uses = row
+                .uses
+                .iter()
+                .map(|entry| {
+                    let (head, local) = entry.rsplit_once('|').unwrap();
+                    format!("{head}|{}", unnumbered(local))
+                })
+                .collect();
+            row.reaches = row
+                .reaches
+                .iter()
+                .map(|entry| match entry.split('|').collect::<Vec<_>>()[..] {
+                    [_, name, reach] => format!("{}|{reach}", unnumbered(name)),
+                    _ => entry.clone(),
+                })
+                .collect();
+            row.encode()
+        };
+        let rows: Vec<(String, String)> = conn
+            .prepare("SELECT key, value FROM project_metadata WHERE key LIKE 'rust_module:%'")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let faked: BTreeMap<String, String> = rows
+            .iter()
+            .map(|(key, value)| (key.clone(), second(value)))
+            .collect();
+        let o = ModuleRow::decode(&faked["rust_module:src/o.rs"]).unwrap();
+        assert_eq!(
+            o.uses.iter().collect::<Vec<_>>(),
+            ["1||crate::a::x|x", "1||crate::b::x|x"]
+        );
+        assert!(
+            faked
+                .get("rust_module:src/q.rs")
+                .is_some_and(|row| row.contains("\"reaches\":[\"u|crate\"]")),
+            "{faked:?}"
+        );
+        for (key, value) in &faked {
+            let updated = conn
+                .execute(
+                    "UPDATE project_metadata SET value = ?1 WHERE key = ?2",
+                    [value.as_str(), key.as_str()],
+                )
+                .unwrap();
+            assert_eq!(updated, 1);
+        }
+        let updated = conn
+            .execute(
+                "UPDATE project_metadata SET value = '2' WHERE key = 'rust_modules_version'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+        conn.close().unwrap();
+        project.reload();
+        project
+    };
+
+    let mut cli = index_old("cli");
+    cli.write("src/o.rs", AFTER);
+    cli.sync();
+    let mut watch = index_old("watch");
+    watch.write("src/o.rs", AFTER);
+    watcher_sync(&watch, &["src/o.rs"]);
+    watch.reload();
+
+    let fresh = tree
+        .iter()
+        .map(|&(path, contents)| (path, if path == "src/o.rs" { AFTER } else { contents }))
+        .fold(Project::named("fresh"), |project, (path, contents)| {
+            project.file(path, contents)
+        })
+        .index();
+    assert!(call(fresh.graph()), "{}", fresh.graph().report());
+    let expected = canonicalize_db(&fresh.db()).expect("canonicalize the fresh index");
+    let fresh_rows = comparable_rows(&fresh.db(), "rust_module");
+    for (driver, project) in [("cli", &cli), ("watch", &watch)] {
+        let actual = canonicalize_db(&project.db()).expect("canonicalize the synced index");
+        if let Err(diff) = diff_canonical(&expected, &actual, None) {
+            panic!(
+                "[{driver}] the synced index differs from a fresh one\n{}{diff}",
+                readable_difference(fresh.graph(), project.graph()),
+            );
+        }
+        assert_eq!(
+            comparable_rows(&project.db(), "rust_module"),
+            fresh_rows,
+            "[{driver}] the Rust module rows and marker"
+        );
+    }
+}
+
+/// A `codegraph sync` whose edit moves a Dart library's parts prints on
+/// stderr only what any sync prints there: its progress and, asked for, its
+/// phase timings. Nothing names the library's files, with a pubspec.yaml or
+/// without one.
+#[test]
+fn a_dart_library_losing_a_part_syncs_with_no_debug_output() {
+    let name = "a_dart_library_losing_a_part_syncs_with_no_debug_output";
+    for case in [
+        cases::dart_part_leaves_its_library_with_its_private_name(),
+        cases::dart_part_moves_to_another_library_with_its_private_name(),
+    ] {
+        run_case_observing(name, &case, &[], |syncs| {
+            let stderr = syncs.cli_stderr;
+            let noise: Vec<&str> = stderr
+                .lines()
+                .filter(|line| !line.starts_with("codegraph-phase\t"))
+                .filter(|line| line.contains("DBG") || line.contains("lib/"))
+                .collect();
+            assert!(
+                noise.is_empty(),
+                "[{name}] `codegraph sync` printed debug lines {noise:?}\n--- stderr\n{stderr}"
+            );
+        });
     }
 }
 

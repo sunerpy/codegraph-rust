@@ -19,7 +19,23 @@
 //!   one; the unchanged files declaring a C# type of a closure name
 //!   re-resolve whole;
 //! - a type whose owner flipped between a type and a namespace of the same
-//!   name keeps its node, so its name is touched for the name lane.
+//!   name keeps its node, so its name is touched for the name lane;
+//! - a method that came, went or changed its return type: a call waiting
+//!   for a method of its name (through `this.`, `base.`, a typed receiver,
+//!   a method group or a call's result) is retried by that name however
+//!   many waiting calls share it, each at its site, its unchanged file
+//!   left as it is (the name lane retries a qualified name's tail only up
+//!   to a ceiling);
+//! - a property, field, constant or event that came, went or moved to
+//!   another type hides its bases' methods of its name from a method group
+//!   or stops hiding them: its name is touched for the name lane, as an
+//!   event has no node whose change would touch it, and when one went or
+//!   moved, the method groups waiting for the name are retried the same
+//!   way (one that only came can resolve none of them);
+//! - heads that came, went or changed also give the closure's types other
+//!   members through their bases: a reference parked in another file on
+//!   a method a type of the closure newly reaches, or on a name a value
+//!   member of a type it no longer reaches hid, is retried the same way.
 //!
 //! The rows are written last, with the other rows. An index without the
 //! marker at [`VERSION`] re-resolves every C# file once and rebuilds the
@@ -30,18 +46,22 @@ use std::path::Path;
 
 use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
-use codegraph_core::types::{Language, Node};
+use codegraph_core::types::{Language, Node, NodeKind};
+#[cfg(test)]
+use codegraph_resolve::csharp_types::CsharpMethod;
 use codegraph_resolve::csharp_types::{
     CsharpHead, CsharpSurface, SURFACE_ROW_KEY_PREFIX, csharp_owner_name, is_csharp_owner_type,
     is_csharp_type_kind, surface_row_key,
 };
 use codegraph_store::Store;
+use codegraph_store::queries::ReferenceSite;
 
 /// Metadata key present when no sync left a C# dependent unrefreshed.
 pub const VERSION_KEY: &str = "csharp_surface_version";
-/// Value of [`VERSION_KEY`]: 2 since the rows carry `global_statics` and
-/// each head's `supers` (W4-CS-02).
-pub const VERSION: &str = "2";
+/// Value of [`VERSION_KEY`]: 3 since the rows carry each file's methods
+/// and their return types (2 added `global_statics` and each head's
+/// `supers`, W4-CS-02).
+pub const VERSION: &str = "3";
 
 /// `source`'s surface row, `None` when it records nothing: a file that is no
 /// C# file, holds nothing a row records, or is not text.
@@ -181,6 +201,9 @@ impl CsharpChanges {
 pub(crate) struct CsharpRefresh {
     /// Unchanged files to re-resolve whole.
     pub(crate) files: BTreeSet<String>,
+    /// Sites of unchanged files whose parked references to retry, each
+    /// alone.
+    pub(crate) sites: BTreeSet<ReferenceSite>,
     /// Names to touch for the name lane.
     pub(crate) names: BTreeSet<String>,
     /// Rows to write once the sync's resolution is persisted (`None`
@@ -259,6 +282,72 @@ fn seeds(changes: &CsharpChanges) -> BTreeSet<String> {
     seeds
 }
 
+/// The names of the methods a changed file's rows differ in: a method of
+/// the name came or went, or declares another return type.
+fn method_seeds(changes: &CsharpChanges) -> BTreeSet<String> {
+    let mut seeds = BTreeSet::new();
+    for change in changes.changes.values() {
+        let by_name = |row: Option<&CsharpSurface>| {
+            let mut out: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+            for method in row.map(|row| row.methods.as_slice()).unwrap_or_default() {
+                out.entry(method.name.clone())
+                    .or_default()
+                    .push(method.returns.clone());
+            }
+            out
+        };
+        let old = by_name(change.old_row.as_ref());
+        let new = by_name(change.new_row.as_ref());
+        for name in old.keys().chain(new.keys()) {
+            if old.get(name) != new.get(name) {
+                seeds.insert(name.clone());
+            }
+        }
+    }
+    seeds
+}
+
+/// The names of the properties, fields, constants and events a changed
+/// file's rows differ in: one of the name came, went or moved to another
+/// type.
+fn value_seeds(changes: &CsharpChanges) -> BTreeSet<String> {
+    let mut seeds = BTreeSet::new();
+    for change in changes.changes.values() {
+        let values = |row: Option<&CsharpSurface>| -> BTreeSet<String> {
+            row.map(|row| row.values.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        let old = values(change.old_row.as_ref());
+        let new = values(change.new_row.as_ref());
+        for qualified in old.symmetric_difference(&new) {
+            let name = qualified.rsplit("::").next().unwrap_or(qualified);
+            seeds.insert(name.to_string());
+        }
+    }
+    seeds
+}
+
+/// The names of the properties, fields, constants and events a changed
+/// file's rows held and no longer hold where they were: one of the name
+/// went or moved to another type. One that only comes hides methods of its
+/// name, so no parked reference of the name can come to resolve.
+fn left_value_seeds(changes: &CsharpChanges) -> BTreeSet<String> {
+    let mut seeds = BTreeSet::new();
+    for change in changes.changes.values() {
+        let values = |row: Option<&CsharpSurface>| -> BTreeSet<String> {
+            row.map(|row| row.values.iter().cloned().collect())
+                .unwrap_or_default()
+        };
+        let old = values(change.old_row.as_ref());
+        let new = values(change.new_row.as_ref());
+        for qualified in old.difference(&new) {
+            let name = qualified.rsplit("::").next().unwrap_or(qualified);
+            seeds.insert(name.to_string());
+        }
+    }
+    seeds
+}
+
 /// `seeds` and the name of every head (every unchanged file's row and each
 /// changed file's new one) listing a name already reached as a base to
 /// either reader, until none is added.
@@ -287,6 +376,124 @@ fn closure<'r>(
         }
     }
     reached
+}
+
+/// Each head's name with every base its declarations list to either
+/// reader, over `rows`.
+fn bases_by_name<'r>(
+    rows: impl IntoIterator<Item = &'r CsharpSurface>,
+) -> HashMap<&'r str, BTreeSet<&'r str>> {
+    let mut out: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+    for row in rows {
+        for head in &row.heads {
+            out.entry(head.name.as_str())
+                .or_default()
+                .extend(head.bases.iter().chain(&head.supers).map(String::as_str));
+        }
+    }
+    out
+}
+
+/// `name` and every name its heads reach through their bases.
+fn reached<'r>(bases: &HashMap<&'r str, BTreeSet<&'r str>>, name: &'r str) -> BTreeSet<&'r str> {
+    let mut seen = BTreeSet::from([name]);
+    let mut queue = VecDeque::from([name]);
+    while let Some(next) = queue.pop_front() {
+        for base in bases.get(next).into_iter().flatten() {
+            if seen.insert(*base) {
+                queue.push_back(*base);
+            }
+        }
+    }
+    seen
+}
+
+/// The member names a parked C# reference through a type of a closure can
+/// come to resolve to as the heads change ([`reach_seeds`]).
+#[derive(Debug, Default)]
+struct ReachSeeds {
+    /// The methods of a type the closure's types newly reach through their
+    /// bases.
+    methods: BTreeSet<String>,
+    /// The properties, fields, constants and events of a type they no
+    /// longer reach, which can have hidden a method further up from a
+    /// method group.
+    values: BTreeSet<String>,
+}
+
+/// The [`ReachSeeds`] of the heads' change for the types of `closure`.
+/// `stored` are the unchanged files' rows.
+fn reach_seeds(
+    store: &Store,
+    stored: &[CsharpSurface],
+    changes: &CsharpChanges,
+    closure: &BTreeSet<String>,
+) -> Result<ReachSeeds> {
+    let old_rows: Vec<&CsharpSurface> = stored
+        .iter()
+        .chain(
+            changes
+                .changes
+                .values()
+                .filter_map(|change| change.old_row.as_ref()),
+        )
+        .collect();
+    let before = bases_by_name(old_rows.iter().copied());
+    let after = bases_by_name(
+        stored.iter().chain(
+            changes
+                .changes
+                .values()
+                .filter_map(|change| change.new_row.as_ref()),
+        ),
+    );
+    let mut came: BTreeSet<&str> = BTreeSet::new();
+    let mut left: BTreeSet<&str> = BTreeSet::new();
+    for name in closure {
+        let was = reached(&before, name.as_str());
+        let now = reached(&after, name.as_str());
+        came.extend(now.difference(&was));
+        left.extend(was.difference(&now));
+    }
+    let mut out = ReachSeeds::default();
+    let mut files: HashMap<String, Vec<Node>> = HashMap::new();
+    for name in came {
+        for node in store.nodes_by_name(name)? {
+            if node.language != Language::CSharp || !is_csharp_type_kind(node.kind) {
+                continue;
+            }
+            if !files.contains_key(&node.file_path) {
+                let members = store.nodes_by_file_path(&node.file_path)?;
+                files.insert(node.file_path.clone(), members);
+            }
+            for member in &files[&node.file_path] {
+                if member.kind == NodeKind::Method
+                    && member.language == Language::CSharp
+                    && csharp_owner_name(&member.qualified_name)
+                        == Some(node.qualified_name.as_str())
+                {
+                    out.methods.insert(member.name.clone());
+                }
+            }
+        }
+    }
+    for row in old_rows {
+        for qualified in &row.values {
+            let Some(owner) = csharp_owner_name(qualified) else {
+                continue;
+            };
+            if left.contains(owner.rsplit("::").next().unwrap_or(owner)) {
+                out.values.insert(
+                    qualified
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(qualified)
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Read what the C# lanes call for, after every changed file is
@@ -334,6 +541,61 @@ pub(crate) fn csharp_refresh(
         refresh.names.extend(change.owner_flips.iter().cloned());
         globals_changed |= shared_usings_changed(change);
     }
+    // A C# call waiting for a method by its name (`this.Ping`,
+    // `_maybe.Send`, `worker.Run`, `Make().Send`) is retried by the name
+    // lane only up to a per-tail ceiling: the ones parked in unchanged files
+    // on a method that came, went or changed what it returns, and the
+    // method groups (`worker.Run`) parked on a name a property, field,
+    // constant or event stopped hiding, are retried at their sites instead,
+    // however many there are, and nothing else of their files. A value
+    // member moves no call (none resolves to a property, field, constant or
+    // event, nor past one). One that only comes hides, so it touches its
+    // name (for the edges it takes away) and retries nothing.
+    refresh.names.extend(value_seeds(changes));
+    let mut members = method_seeds(changes);
+    let mut values = left_value_seeds(changes);
+    // Heads that came, went or changed seed a closure over every head
+    // naming one, whose files re-resolve whole below; a reference parked
+    // in another file on one of its types waits for a member the new bases
+    // reach, retried the same way.
+    let seeds = if globals_changed {
+        BTreeSet::new()
+    } else {
+        seeds(changes)
+    };
+    let mut closure_types = BTreeSet::new();
+    if !seeds.is_empty() {
+        let stored: Vec<CsharpSurface> = store
+            .project_metadata_with_prefix(SURFACE_ROW_KEY_PREFIX)?
+            .into_iter()
+            .filter(|(key, _)| {
+                key.strip_prefix(SURFACE_ROW_KEY_PREFIX)
+                    .is_some_and(|path| !changes.changes.contains_key(path))
+            })
+            .filter_map(|(_, value)| CsharpSurface::decode(&value))
+            .collect();
+        closure_types = closure(
+            stored.iter().chain(
+                changes
+                    .changes
+                    .values()
+                    .filter_map(|change| change.new_row.as_ref()),
+            ),
+            seeds,
+        );
+        let reach = reach_seeds(store, &stored, changes, &closure_types)?;
+        members.extend(reach.methods);
+        values.extend(reach.values);
+    }
+    let members: Vec<String> = members.into_iter().collect();
+    let values: Vec<String> = values.into_iter().collect();
+    if !members.is_empty() || !values.is_empty() {
+        for (language, reference) in store.unresolved_ref_sites_by_name_tails(&members, &values)? {
+            if language == Language::CSharp && unchanged(&reference.file_path) {
+                refresh.sites.extend(reference.site);
+            }
+        }
+    }
     if globals_changed {
         for file in store.all_files()? {
             if file.language == Language::CSharp && unchanged(&file.path) {
@@ -342,29 +604,7 @@ pub(crate) fn csharp_refresh(
         }
         return Ok(refresh);
     }
-    let seeds = seeds(changes);
-    if seeds.is_empty() {
-        return Ok(refresh);
-    }
-    let stored: Vec<CsharpSurface> = store
-        .project_metadata_with_prefix(SURFACE_ROW_KEY_PREFIX)?
-        .into_iter()
-        .filter(|(key, _)| {
-            key.strip_prefix(SURFACE_ROW_KEY_PREFIX)
-                .is_some_and(|path| !changes.changes.contains_key(path))
-        })
-        .filter_map(|(_, value)| CsharpSurface::decode(&value))
-        .collect();
-    let closure = closure(
-        stored.iter().chain(
-            changes
-                .changes
-                .values()
-                .filter_map(|change| change.new_row.as_ref()),
-        ),
-        seeds,
-    );
-    for name in &closure {
+    for name in &closure_types {
         for node in store.nodes_by_name(name)? {
             if node.language == Language::CSharp
                 && is_csharp_type_kind(node.kind)
@@ -402,6 +642,256 @@ mod tests {
             },
         );
         changes
+    }
+
+    fn method(name: &str, returns: Option<&str>) -> CsharpMethod {
+        CsharpMethod {
+            name: name.to_string(),
+            returns: returns.map(str::to_string),
+        }
+    }
+
+    fn methods(methods: &[(&str, Option<&str>)]) -> CsharpSurface {
+        CsharpSurface {
+            methods: methods
+                .iter()
+                .map(|(name, returns)| method(name, *returns))
+                .collect(),
+            ..CsharpSurface::default()
+        }
+    }
+
+    #[test]
+    fn a_method_that_comes_goes_or_changes_its_return_type_seeds_its_name() {
+        let old = methods(&[("Make", Some("Mailer")), ("Run", None), ("Stay", None)]);
+        let new = methods(&[("Make", Some("Queue")), ("Ping", None), ("Stay", None)]);
+        assert_eq!(
+            method_seeds(&change(old, new)),
+            BTreeSet::from(["Make".to_string(), "Ping".to_string(), "Run".to_string()])
+        );
+        let overloads = methods(&[("Add", None), ("Add", Some("Cart"))]);
+        let one = methods(&[("Add", None)]);
+        assert_eq!(
+            method_seeds(&change(overloads.clone(), one)),
+            BTreeSet::from(["Add".to_string()])
+        );
+        assert!(method_seeds(&change(overloads.clone(), overloads)).is_empty());
+    }
+
+    #[test]
+    fn a_value_member_that_comes_goes_or_moves_seeds_its_name() {
+        let with = |values: &[&str]| CsharpSurface {
+            values: values.iter().map(|s| s.to_string()).collect(),
+            ..CsharpSurface::default()
+        };
+        assert_eq!(
+            value_seeds(&change(
+                with(&["Lib::Holder::Value", "Lib::Holder::Stay"]),
+                with(&[
+                    "Lib::Other::Value",
+                    "Lib::Holder::Stay",
+                    "Lib::Holder::Fired"
+                ])
+            )),
+            BTreeSet::from(["Fired".to_string(), "Value".to_string()])
+        );
+    }
+
+    /// A store holding `n` parked C# method-group values `oK.Value` and
+    /// `calls` parked calls `cK.Value()` in an unchanged file, and the
+    /// refresh of a change of `src/A.cs` from `old` to `new` values.
+    fn value_refresh(n: usize, calls: usize, old: &[&str], new: &[&str]) -> CsharpRefresh {
+        let with = |values: &[&str]| CsharpSurface {
+            values: values.iter().map(|s| s.to_string()).collect(),
+            ..CsharpSurface::default()
+        };
+        parked_refresh(n, calls, "Value", with(old), with(new))
+    }
+
+    /// A store holding `n` parked C# method-group values `oK.<member>` and
+    /// `calls` parked calls `cK.<member>()` in an unchanged file, and the
+    /// refresh of a change of `src/A.cs`'s row from `old` to `new`.
+    fn parked_refresh(
+        n: usize,
+        calls: usize,
+        member: &str,
+        old: CsharpSurface,
+        new: CsharpSurface,
+    ) -> CsharpRefresh {
+        let dir = std::env::temp_dir().join(format!(
+            "cg-csharp-value-sites-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(&dir.join("index.db")).unwrap();
+        let mut reader = node(NodeKind::Method, "Read", "Noise::Read", 3);
+        reader.file_path = "src/Noise.cs".to_string();
+        store.upsert_nodes(&[reader.clone()]).unwrap();
+        let mut parked: Vec<codegraph_core::types::UnresolvedRef> = (0..n)
+            .map(|k| codegraph_core::types::UnresolvedRef {
+                id: None,
+                from_node_id: reader.id.clone(),
+                reference_name: format!("o{k}.{member}"),
+                reference_kind: codegraph_core::types::EdgeKind::References,
+                line: 4 + k as i64,
+                col: 8,
+                candidates: None,
+                file_path: reader.file_path.clone(),
+                language: Language::CSharp,
+                is_function_ref: true,
+                reference_subkind: None,
+            })
+            .collect();
+        parked.extend((0..calls).map(|k| codegraph_core::types::UnresolvedRef {
+            id: None,
+            from_node_id: reader.id.clone(),
+            reference_name: format!("c{k}.{member}"),
+            reference_kind: codegraph_core::types::EdgeKind::Calls,
+            line: 4 + (n + k) as i64,
+            col: 8,
+            candidates: None,
+            file_path: reader.file_path.clone(),
+            language: Language::CSharp,
+            is_function_ref: false,
+            reference_subkind: None,
+        }));
+        store.insert_unresolved_refs(&parked).unwrap();
+        let refresh = csharp_refresh(
+            &store,
+            &dir,
+            1 << 20,
+            &change(old, new),
+            &HashSet::from(["src/A.cs".to_string()]),
+            &BTreeSet::new(),
+            false,
+        )
+        .unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        refresh
+    }
+
+    /// A property, field, constant or event that comes only hides methods
+    /// of its name, so no parked reference of the name can come to resolve:
+    /// none is retried, and the name is touched for the name lane. One that
+    /// goes, or moves to another type, can stop hiding them: every parked
+    /// reference of the name is retried at its site.
+    #[test]
+    fn only_a_value_member_that_leaves_retries_the_parked_references_of_its_name() {
+        let came = value_refresh(
+            600,
+            0,
+            &["Lib::Other::Stay"],
+            &["Lib::Other::Stay", "Lib::Holder::Value"],
+        );
+        assert_eq!(came.sites.len(), 0, "a value that comes retries no site");
+        assert!(came.names.contains("Value"), "{:?}", came.names);
+        let went = value_refresh(600, 0, &["Lib::Holder::Value"], &[]);
+        assert_eq!(
+            went.sites.len(),
+            600,
+            "a value that goes retries every site"
+        );
+        assert!(went.names.contains("Value"), "{:?}", went.names);
+        let moved = value_refresh(600, 0, &["Lib::Holder::Value"], &["Lib::Other::Value"]);
+        assert_eq!(
+            moved.sites.len(),
+            600,
+            "a value that moves retries every site"
+        );
+        assert!(moved.names.contains("Value"), "{:?}", moved.names);
+    }
+
+    /// No call resolves to a property, field, constant or event, nor past
+    /// one, so a value member that goes or moves retries the parked method
+    /// groups of its name and none of the parked calls.
+    #[test]
+    fn a_value_member_that_leaves_retries_only_the_method_groups_of_its_name() {
+        let went = value_refresh(600, 300, &["Lib::Holder::Value"], &[]);
+        assert_eq!(
+            went.sites.len(),
+            600,
+            "a value that goes retries the groups"
+        );
+        let moved = value_refresh(600, 300, &["Lib::Holder::Value"], &["Lib::Other::Value"]);
+        assert_eq!(
+            moved.sites.len(),
+            600,
+            "a value that moves retries the groups"
+        );
+    }
+
+    /// A type whose base list no longer reaches a middle type stops being
+    /// hidden by the middle type's value member from its bases' methods:
+    /// the parked method groups of the value's name are retried at their
+    /// sites, and none of its parked calls.
+    #[test]
+    fn a_value_member_no_longer_reached_retries_only_the_method_groups_of_its_name() {
+        let row = |holder_base: &str| CsharpSurface {
+            heads: vec![head("Holder", &[holder_base]), head("Mid", &["Base"])],
+            values: vec!["Lib::Mid::Run".to_string()],
+            ..CsharpSurface::default()
+        };
+        let refresh = parked_refresh(600, 300, "Run", row("Mid"), row("Base"));
+        assert_eq!(refresh.sites.len(), 600, "the groups alone are retried");
+    }
+
+    #[test]
+    fn a_files_values_are_its_properties_fields_constants_and_events() {
+        let spanning = |kind, name, qualified_name, line, end_line| Node {
+            end_line,
+            ..node(kind, name, qualified_name, line)
+        };
+        let nodes = [
+            spanning(NodeKind::Class, "Owner", "Owner", 1, 11),
+            node(NodeKind::Property, "Name", "Owner::Name", 3),
+            node(NodeKind::Field, "_count", "Owner::_count", 4),
+            node(NodeKind::Constant, "Limit", "Owner::Limit", 5),
+            node(NodeKind::Method, "Run", "Owner::Run", 6),
+            spanning(NodeKind::Class, "Inner", "Owner::Inner", 8, 10),
+        ];
+        let source = "class Owner {\n    // an event Missed;\n    public string Name { get; set; }\n    int _count;\n    const int Limit = 1;\n    void Run() { }\n    public event System.Action Fired, Done;\n    class Inner {\n        event EventHandler<int> Moved = delegate { };\n    }\n}\n";
+        let row = CsharpSurface::of(source, &nodes);
+        assert_eq!(
+            row.values,
+            [
+                "Owner::Done",
+                "Owner::Fired",
+                "Owner::Inner::Moved",
+                "Owner::Limit",
+                "Owner::Name",
+                "Owner::_count"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_files_methods_are_read_with_their_return_types_in_order() {
+        let mut make = node(NodeKind::Method, "Make", "Owner::Make", 3);
+        make.return_type = Some("Mailer".to_string());
+        let mut blank = node(NodeKind::Method, "Ping", "Owner::Ping", 4);
+        blank.return_type = Some(String::new());
+        let nodes = vec![
+            node(NodeKind::Class, "Owner", "Owner", 1),
+            make,
+            blank,
+            node(NodeKind::Method, "Add", "Owner::Add", 5),
+            node(NodeKind::Property, "Name", "Owner::Name", 6),
+        ];
+        let row = CsharpSurface::of("class Owner {}\n", &nodes);
+        assert_eq!(
+            row.methods,
+            [
+                method("Add", None),
+                method("Make", Some("Mailer")),
+                method("Ping", None)
+            ]
+        );
+        assert!(!row.is_empty());
     }
 
     #[test]
@@ -456,8 +946,11 @@ mod tests {
             globals: vec!["App.Support".to_string()],
             global_statics: vec!["App.Execution.ExpressionBuilder".to_string()],
             heads: vec![head("Reader", &["Base"])],
+            methods: vec![method("Read", Some("Reader"))],
+            values: vec!["Lib::Reader::Name".to_string()],
         };
-        assert!(seeds(&change(row.clone(), row)).is_empty());
+        assert!(seeds(&change(row.clone(), row.clone())).is_empty());
+        assert!(value_seeds(&change(row.clone(), row)).is_empty());
     }
 
     #[test]
@@ -550,6 +1043,8 @@ mod tests {
             globals: vec!["Unit.Support".to_string()],
             global_statics: vec!["Unit.Support.Some".to_string()],
             heads: vec![head("Reader", &["Base", "IDisposable"])],
+            methods: vec![method("Close", None), method("Open", Some("Reader"))],
+            values: vec!["Unit::Reader::Fired".to_string()],
         };
         assert_eq!(CsharpSurface::decode(&row.encode()), Some(row));
         assert_eq!(CsharpSurface::decode("not json"), None);

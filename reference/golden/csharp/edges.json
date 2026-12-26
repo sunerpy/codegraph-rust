@@ -52,7 +52,7 @@
     "kind": "references",
     "line": 47,
     "metadata": {
-      "confidence": 0.7,
+      "confidence": 0.9,
       "resolvedBy": "exact-match"
     },
     "provenance": null,
@@ -76,7 +76,7 @@
     "kind": "instantiates",
     "line": 50,
     "metadata": {
-      "confidence": 0.7,
+      "confidence": 0.9,
       "resolvedBy": "exact-match"
     },
     "provenance": null,
@@ -112,7 +112,7 @@
     "kind": "references",
     "line": 47,
     "metadata": {
-      "confidence": 0.7,
+      "confidence": 0.9,
       "resolvedBy": "exact-match"
     },
     "provenance": null,
@@ -232,7 +232,7 @@
     "kind": "calls",
     "line": 39,
     "metadata": {
-      "confidence": 0.7,
+      "confidence": 0.9,
       "resolvedBy": "exact-match"
     },
     "provenance": null,

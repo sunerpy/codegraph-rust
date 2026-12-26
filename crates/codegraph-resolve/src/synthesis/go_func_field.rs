@@ -40,7 +40,7 @@ use super::MAX_CALLBACKS_PER_CHANNEL;
 use super::dispatch::synthesized;
 use super::stage::{View, enclosing_fn};
 use crate::frameworks::js_scan::{JS_SPACE, is_js_space, js_trim};
-use crate::go_packages::go_module_package_dir;
+use crate::go_packages::{GoBound, go_bound_import, go_module_package_dir};
 use crate::go_scope::{GoScopeIndex, blank_go_code};
 use crate::import_resolver::extract_import_mappings;
 use crate::types::{GoModule, ImportMapping};
@@ -751,11 +751,19 @@ impl<'v, 'a> Reader<'v, 'a> {
         let imports = self.imports_of(file);
         // Upstream's `getGoPackageDir` names the root package `.`, as
         // `pkg_dir` does; the resolver's own rule names it `""`.
-        let dir = imports
-            .iter()
-            .find(|import| import.local_name == qualifier)
-            .and_then(|import| go_module_package_dir(&import.source, Some(file), &self.modules))
-            .map(|dir| if dir.is_empty() { ".".to_string() } else { dir });
+        // The import the name binds, as resolution reads it: of several
+        // listed under it, the one of a project package.
+        let dir = match go_bound_import(qualifier, &imports, |import| {
+            import.source.starts_with('.')
+                || import.source.contains("/internal/")
+                || go_module_package_dir(&import.source, Some(file), &self.modules).is_some()
+        }) {
+            GoBound::Import(import) => {
+                go_module_package_dir(&import.source, Some(file), &self.modules)
+            }
+            GoBound::Unbound | GoBound::Ambiguous => None,
+        }
+        .map(|dir| if dir.is_empty() { ".".to_string() } else { dir });
         self.import_dirs.borrow_mut().insert(key, dir.clone());
         dir
     }

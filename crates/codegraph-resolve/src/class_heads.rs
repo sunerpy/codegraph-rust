@@ -149,17 +149,100 @@ pub(crate) fn declared_supertypes(class: &Node, context: &dyn ResolutionContext)
             return crate::objc_scope::objc_supertypes_of(&class.name, context).to_vec();
         }
         Language::Scala => return scala_supertypes_of(&class.name, context),
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            return ts_head_supertypes(&head_lines(class, TS_HEAD_LINES, " ", context), class);
+        }
+        Language::Python => {
+            return context
+                .source_facts(&class.file_path)
+                .map(|facts| python_supertypes(&facts, class))
+                .unwrap_or_default();
+        }
         _ => {}
     }
     three_line_supertypes(class.language, &head_lines(class, 3, " ", context))
 }
 
-/// The supertypes the first three lines of a Pascal, Python, Ruby, PHP or
-/// TS/JS type declaration, `head`, name.
+/// How many lines from its first a TS/JS declaration's head is read over
+/// (upstream `tsClassHead`'s `startLine - 1 .. startLine + 7`).
+const TS_HEAD_LINES: usize = 8;
+
+/// The supertype a TS/JS class or interface head `text` (its lines from the
+/// declaration's first, joined) names after `extends` (upstream #2648,
+/// `d3a778d0`): the head is read from the `class` or `interface` keyword
+/// before the declaration's name to its body, below any decorator, with
+/// type parameter lists, type arguments and parenthesized text left out,
+/// so the first `extends` of `class A<T extends Base> extends Real` is
+/// `Real`, not a constraint.
+fn ts_head_supertypes(text: &str, decl: &Node) -> Vec<String> {
+    static EXTENDS: OnceLock<Regex> = OnceLock::new();
+    let head = ts_class_head(text, &decl.name);
+    EXTENDS
+        .get_or_init(|| Regex::new(r"\bextends\s+([\w.\\]+)").expect("extends head"))
+        .captures(&head)
+        .map(|c| head_names(&c[1]))
+        .unwrap_or_default()
+}
+
+/// Where the first `class` or `interface` keyword followed by white space
+/// and the word `name` starts in `text` (`\b(?:class|interface)\s+name\b`,
+/// read without compiling a pattern per declaration).
+fn keyword_before(text: &str, name: &str) -> Option<usize> {
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let bounded_before = |at: usize| !text[..at].chars().next_back().is_some_and(is_word);
+    ["class", "interface"]
+        .into_iter()
+        .filter_map(|keyword| {
+            text.match_indices(keyword).find_map(|(at, _)| {
+                let rest = &text[at + keyword.len()..];
+                let after = rest.trim_start();
+                (bounded_before(at)
+                    && after.len() < rest.len()
+                    && after.starts_with(name)
+                    && !after[name.len()..].chars().next().is_some_and(is_word))
+                .then_some(at)
+            })
+        })
+        .min()
+}
+
+/// `text` from the `class` (or `interface`) keyword before `name`, else the
+/// first `class`, else its start, up to the body's `{`, without what angle
+/// brackets and parentheses enclose (upstream `tsClassHead`). A `>` after
+/// `=` is an arrow's, inside a type parameter's constraint.
+fn ts_class_head(text: &str, name: &str) -> String {
+    static CLASS: OnceLock<Regex> = OnceLock::new();
+    let start = keyword_before(text, name)
+        .or_else(|| {
+            CLASS
+                .get_or_init(|| Regex::new(r"\bclass\b").expect("class keyword"))
+                .find(text)
+                .map(|m| m.start())
+        })
+        .unwrap_or(0);
+    let mut head = String::new();
+    let mut angles = 0usize;
+    let mut parens = 0usize;
+    let mut previous = '\0';
+    for ch in text[start..].chars() {
+        match ch {
+            '<' => angles += 1,
+            '>' if angles > 0 && previous != '=' => angles -= 1,
+            '(' => parens += 1,
+            ')' if parens > 0 => parens -= 1,
+            '{' if angles == 0 && parens == 0 => break,
+            _ if angles == 0 && parens == 0 => head.push(ch),
+            _ => {}
+        }
+        previous = ch;
+    }
+    head
+}
+
+/// The supertypes the first three lines of a Pascal, Ruby or PHP type
+/// declaration, `head`, name.
 fn three_line_supertypes(language: Language, head: &str) -> Vec<String> {
     static PASCAL: OnceLock<Regex> = OnceLock::new();
-    static PYTHON: OnceLock<Regex> = OnceLock::new();
-    static PYTHON_KEYWORD: OnceLock<Regex> = OnceLock::new();
     static RUBY: OnceLock<Regex> = OnceLock::new();
     static EXTENDS: OnceLock<Regex> = OnceLock::new();
     let clause = match language {
@@ -167,30 +250,47 @@ fn three_line_supertypes(language: Language, head: &str) -> Vec<String> {
             .get_or_init(|| Regex::new(r"(?i)=\s*class\s*\(([^)]*)\)").expect("pascal head"))
             .captures(head)
             .map(|c| c[1].to_string()),
-        Language::Python => PYTHON
-            .get_or_init(|| Regex::new(r"\bclass\s+\w+\s*\(([^)]*)\)").expect("python head"))
-            .captures(head)
-            .map(|c| {
-                PYTHON_KEYWORD
-                    .get_or_init(|| Regex::new(r"\w+\s*=\s*[\w.]+").expect("python keyword"))
-                    .replace_all(&c[1], "")
-                    .into_owned()
-            }),
         Language::Ruby => RUBY
             .get_or_init(|| Regex::new(r"\bclass\s+[\w:]+\s*<\s*([\w:]+)").expect("ruby head"))
             .captures(head)
             .map(|c| c[1].to_string()),
-        Language::Php
-        | Language::TypeScript
-        | Language::Tsx
-        | Language::JavaScript
-        | Language::Jsx => EXTENDS
+        Language::Php => EXTENDS
             .get_or_init(|| Regex::new(r"\bextends\s+([\w.\\]+)").expect("extends head"))
             .captures(head)
             .map(|c| c[1].to_string()),
         _ => None,
     };
     clause.map(|clause| head_names(&clause)).unwrap_or_default()
+}
+
+/// The supertypes a Python class's head names ([`crate::python_base_list`]:
+/// its base list read whole, without type arguments), each by its last
+/// segment.
+fn python_supertypes(facts: &SourceFacts, class: &Node) -> Vec<String> {
+    crate::python_base_list::base_list(facts, class)
+        .bases
+        .iter()
+        .map(|base| base.last().to_string())
+        .collect()
+}
+
+/// The supertypes a Python class's head names as written, a dotted name
+/// whole (`models.Model`): the names [`declared_supertypes`] reads, by their
+/// last segment, in its order. Read from the class's own file.
+pub(crate) fn python_written_supertypes(
+    class: &Node,
+    context: &dyn ResolutionContext,
+) -> Vec<String> {
+    context
+        .source_facts(&class.file_path)
+        .map(|facts| {
+            crate::python_base_list::base_list(&facts, class)
+                .bases
+                .iter()
+                .map(|base| base.written.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A node an S1 walk starts from or steps to in the languages whose heads it
@@ -224,14 +324,12 @@ pub fn declaration_heads(facts: &SourceFacts, decl: &Node) -> Option<Vec<String>
                 .collect()
         }),
         Language::Scala => is_scala_type(decl).then(|| scala_declaration_supertypes(facts, decl)),
-        Language::Pascal
-        | Language::Python
-        | Language::Ruby
-        | Language::Php
-        | Language::TypeScript
-        | Language::Tsx
-        | Language::JavaScript
-        | Language::Jsx => is_method_owner_kind(decl)
+        Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
+            is_method_owner_kind(decl)
+                .then(|| ts_head_supertypes(&facts_lines(facts, decl, TS_HEAD_LINES, " "), decl))
+        }
+        Language::Python => is_method_owner_kind(decl).then(|| python_supertypes(facts, decl)),
+        Language::Pascal | Language::Ruby | Language::Php => is_method_owner_kind(decl)
             .then(|| three_line_supertypes(decl.language, &facts_lines(facts, decl, 3, " "))),
         _ => None,
     }
@@ -262,17 +360,25 @@ pub fn name_supertypes(language: Language, name: &str, written: bool) -> Vec<Str
 /// The simple names in a supertype clause: each `[A-Za-z_][\w.:\\]*` by its
 /// last `::` / `.` / `\` segment, without `metaclass` and `object`.
 fn head_names(text: &str) -> Vec<String> {
+    written_head_names(text)
+        .map(|(_, last)| last.to_string())
+        .collect()
+}
+
+/// Each name of a supertype clause as written, with its last `::` / `.` /
+/// `\` segment ([`head_names`]).
+fn written_head_names(text: &str) -> impl Iterator<Item = (&str, &str)> {
     static NAME: OnceLock<Regex> = OnceLock::new();
     NAME.get_or_init(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_.:\\]*").expect("head name"))
         .find_iter(text)
         .filter_map(|m| {
-            m.as_str()
+            let written = m.as_str();
+            written
                 .rsplit([':', '.', '\\'])
                 .next()
                 .filter(|last| !last.is_empty() && *last != "metaclass" && *last != "object")
-                .map(str::to_string)
+                .map(|last| (written, last))
         })
-        .collect()
 }
 
 /// The simple names a Java / C# / Kotlin class declaration's head extends or
@@ -663,11 +769,19 @@ mod tests {
             ),
             Some(vec!["Base".to_string()])
         );
-        // Past the third line a TS/JS head is not read.
+        // A TS/JS head is read to its body over eight lines (upstream
+        // #2648), not past them.
         assert_eq!(
             heads(
                 "export class User\n\n\nextends Base {}\n",
                 &decl(TypeScript, NodeKind::Class, "User", (1, 4))
+            ),
+            Some(vec!["Base".to_string()])
+        );
+        assert_eq!(
+            heads(
+                "export class User\n\n\n\n\n\n\n\nextends Base {}\n",
+                &decl(TypeScript, NodeKind::Class, "User", (1, 9))
             ),
             Some(Vec::new())
         );
@@ -746,6 +860,256 @@ mod tests {
         );
         assert!(name_supertypes(Language::ObjC, "UIViewController", true).is_empty());
         assert!(name_supertypes(Language::Python, "Collection", false).is_empty());
+    }
+
+    /// Upstream #2648 (`d3a778d0`): a TS/JS head is read from its `class`
+    /// (or `interface`) keyword to its body, over up to eight lines, below
+    /// its decorators, with type parameter lists and type arguments left
+    /// out: the first `extends` of `class A<T extends Base> extends Real` is
+    /// a constraint, not the class it extends.
+    #[test]
+    fn a_ts_head_extends_the_class_after_its_type_parameters() {
+        use Language::*;
+        let class = |text: &str, lines: (i64, i64)| {
+            heads(text, &decl(TypeScript, NodeKind::Class, "A", lines))
+        };
+        assert_eq!(
+            class("class A<T extends Base> extends Real {}\n", (1, 1)),
+            Some(vec!["Real".to_string()])
+        );
+        assert_eq!(
+            class(
+                "export abstract class A<M extends object = object> extends Composite<M> {\n}\n",
+                (1, 2)
+            ),
+            Some(vec!["Composite".to_string()])
+        );
+        // A head over several lines, below a decorator whose argument holds
+        // `class:`, with an arrow type in a constraint.
+        assert_eq!(
+            class(
+                "@Decorate({ host: { class: 'view' } })\nexport class A<\n  R extends (value: string) => void,\n  S extends object = object\n>\n  extends ns.Disposable {\n  x = 1;\n}\n",
+                (1, 8)
+            ),
+            Some(vec!["Disposable".to_string()])
+        );
+        // An `extends` inside the body is not the head's.
+        assert_eq!(
+            class("class A { m<T extends Base>() {} }\n", (1, 1)),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            heads(
+                "interface I<T extends Base> extends Real {}\n",
+                &decl(TypeScript, NodeKind::Interface, "I", (1, 1))
+            ),
+            Some(vec!["Real".to_string()])
+        );
+        assert_eq!(
+            heads(
+                "class A<T extends Base> extends Real {}\n",
+                &decl(JavaScript, NodeKind::Class, "A", (1, 1))
+            ),
+            Some(vec!["Real".to_string()])
+        );
+    }
+
+    /// The Python class heads of upstream `python-supertype-type-arguments`,
+    /// `python-generic-bases`, `python-multiline-bases` and
+    /// `python-pep695-bases`, and a few more: comments and strings holding
+    /// parentheses and brackets, a backslash continuation before the list
+    /// and in it, starred arguments, empty strings and characters of several
+    /// bytes after quotes.
+    const PYTHON_HEADS: &str = r#"class Plain(Base):
+    pass
+class Leaf(Base[str]):
+    pass
+class Nested(Base[list[int]]):
+    pass
+class Two(Pair[str, dict[str, int]]):
+    pass
+class Multi(
+    Base[
+        str
+    ]
+):
+    pass
+class Chained(Base[int][str]):
+    pass
+class Both(Mixin, Base[str]):
+    pass
+class Dotted(models.Base[int]):
+    pass
+class DottedPlain(models.Base):
+    pass
+class Keyword(Base[str], metaclass=Meta):
+    pass
+class Computed(make()[0]):
+    pass
+class Repo(Base[User]):
+    pass
+class Store(Pair[str, dict[str, User]]):
+    pass
+class Keyed(Base[User], metaclass=type):
+    pass
+class Forward(Base["Pair[str, User]"]):
+    pass
+class Mixed(Base[Optional[User]], Mixin):
+    pass
+class OneLine(Mixin, Base):
+    pass
+class Wrapped(
+    Mixin,
+    Base,
+):
+    pass
+class Commented(
+    Mixin,  # no run here :)
+    # the base that declares run:
+    Base,
+):
+    pass
+class WrappedGeneric(
+    Mixin,
+    Base[
+        dict[str, int]
+    ],
+):
+    pass
+@keep
+class DecoratedWrapped(
+    Mixin,
+    Base,
+):
+    pass
+class Generic695[T]:
+    pass
+class Repo695[T](Base[T]):
+    pass
+class Bounded[T: dict[str, int], *Ts, **P](Mixin, Base[T]):
+    pass
+class Constrained[T: (int, str)](Mixin, Base[T]):
+    pass
+class WrappedParams[
+    K,
+    V: (int, str),
+](
+    Mixin,
+    Base[V],
+):
+    pass
+class NoBases[T]:
+    pass
+class Bare:
+    pass
+class Quoted(  # a ( and ) in a comment
+    Base["Other)("],
+):
+    pass
+class Strung(
+    Base['''a ) and
+    a ( over lines'''],
+):
+    pass
+class Continued \
+        (Mixin, Base):
+    pass
+class Starred(*bases, **options):
+    pass
+class Old(object):
+    pass
+class EmptyKw(Base, x=""):
+    pass
+class EmptySingle(Mixin, Base, sep=''):
+    pass
+class EmptyLiteral(Mixin, Base[Literal[""]]):
+    pass
+class EmptyTriple(Mixin, Base, x=''''''):
+    pass
+class Labelled(Base, label=""):  # 默认为""，表示不限制
+    note = ''  # 空字符串''，不是三引号
+class Documented(Base, doc="""说明""中文""", sep=''):
+    pass
+class BackslashIn(Mixin, \
+        Base):
+    pass
+"#;
+
+    /// The supertypes a Python class's head gives the walk from a class name
+    /// are the names its `extends` references give, read by the tree: a
+    /// base list read whole to its closing parenthesis, past a PEP 695 type
+    /// parameter list, without type arguments, keyword or starred
+    /// arguments, comments and strings. A base a class's factory builds is
+    /// no `extends`, but gives the walk the factory's class and argument,
+    /// and a base a plain function's call builds its name arguments.
+    #[test]
+    fn python_heads_name_the_bases_the_tree_extends() {
+        use codegraph_core::types::EdgeKind;
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../codegraph-bench/fixtures/python_bases");
+        let mut files = vec![("heads.py".to_string(), PYTHON_HEADS.to_string())];
+        for path in [
+            "pkg/models/base.py",
+            "pkg/models/user.py",
+            "pkg/service.py",
+            "tests/test_service.py",
+        ] {
+            let text = std::fs::read_to_string(fixtures.join(path)).expect("python_bases fixture");
+            files.push((path.to_string(), text));
+        }
+        let mut compared = 0;
+        let mut with_bases = 0;
+        for (path, text) in &files {
+            let result = codegraph_extract::extract_source(path, text, Some(Language::Python));
+            let facts = SourceFacts::new(text.as_str().into());
+            for class in result.nodes.iter().filter(|n| n.kind == NodeKind::Class) {
+                let mut tree: Vec<String> = result
+                    .unresolved_references
+                    .iter()
+                    .filter(|r| r.from_node_id == class.id && r.reference_kind == EdgeKind::Extends)
+                    .map(|r| {
+                        r.reference_name
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                    .filter(|name| name != "object")
+                    .collect();
+                tree.sort();
+                let mut read = declaration_heads(&facts, class).expect("a class's head");
+                read.sort();
+                assert_eq!(tree, read, "{path}: class {}", class.name);
+                compared += 1;
+                with_bases += usize::from(!read.is_empty());
+            }
+        }
+        assert_eq!(compared, 45, "every class head compared");
+        assert_eq!(with_bases, 36, "the heads with bases");
+
+        let factory = "class Manager(BaseManager.from_queryset(QuerySet)):\n    pass\nclass Site(models.Manager.from_queryset(sets.QuerySet[int], name=\"x\")):\n    pass\nclass Made(make_base(Base)):\n    pass\nclass Plain(with_metaclass(Meta, Base)):\n    pass\n";
+        let result = codegraph_extract::extract_source("m.py", factory, Some(Language::Python));
+        assert!(
+            !result
+                .unresolved_references
+                .iter()
+                .any(|r| r.reference_kind == EdgeKind::Extends),
+            "a factory's base is computed: {:?}",
+            result.unresolved_references
+        );
+        let facts = SourceFacts::new(factory.into());
+        let read = |name: &str| {
+            let class = result
+                .nodes
+                .iter()
+                .find(|n| n.kind == NodeKind::Class && n.name == name)
+                .expect("class");
+            declaration_heads(&facts, class).expect("a class's head")
+        };
+        assert_eq!(read("Manager"), ["BaseManager", "QuerySet"]);
+        assert_eq!(read("Site"), ["Manager", "QuerySet"]);
+        assert_eq!(read("Made"), ["Base"]);
+        assert_eq!(read("Plain"), ["Meta", "Base"]);
     }
 
     #[test]

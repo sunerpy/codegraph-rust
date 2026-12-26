@@ -51,7 +51,11 @@ impl LanguageSpec for ArkTsSpec {
     }
 
     fn class_types(&self) -> &'static [&'static str] {
-        &["class_declaration", "abstract_class_declaration"]
+        // TypeScript's class types (upstream's ArkTS extractor spreads the
+        // TypeScript one): `class` is a class expression, a class when it is
+        // named and passed over when not (#2499). `classify_class_node`
+        // keeps the default, so each of these is a class.
+        &["class_declaration", "abstract_class_declaration", "class"]
     }
 
     fn method_types(&self) -> &'static [&'static str] {

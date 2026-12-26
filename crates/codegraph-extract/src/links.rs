@@ -51,14 +51,30 @@ pub(crate) fn pseudo_filesystems_beside(root: &Path) -> Vec<PathBuf> {
 /// canonicalize, with the canonical target. `None` for a broken link, a link
 /// to anything else, and a target that cannot be canonicalized or listed.
 ///
-/// The scan takes these very steps for every link it meets ([`link_kind`],
-/// then [`dir_link_target`] or [`file_link_target`]); the rules it applies
-/// afterwards (ignore patterns, blocked prefixes, a directory already scanned
-/// under another path) depend on nothing but the logical path and this
-/// target. So a link whose answer has not changed is one the scan judges as
-/// before; the watcher rechecks the links it knows with it (IDX-D2).
+/// The scan takes these very steps for every link it meets and does not prune
+/// by its name ([`link_kind`], then [`dir_link_target`] or
+/// [`file_link_target`]); the rules it applies afterwards (ignore patterns,
+/// blocked prefixes, a directory already scanned under another path) depend
+/// on nothing but the logical path and this target. Its prune by name, which
+/// it asks first, reads of the link what [`link_kind`] reads, and, for
+/// whether a directory link leads to a linked worktree, the `.git` in the
+/// target; of a link it prunes, the scan reads no more. So the watcher
+/// rechecks the links it knows with
+/// [`NamePrune::read_link`](crate::engine::NamePrune::read_link): that prune,
+/// and this answer for a link the prune keeps. A link that reads the same is
+/// one the scan judges as before (IDX-D2).
 pub fn resolve_link(canonical_root: &Path, path: &Path) -> Option<(LinkKind, PathBuf)> {
-    match link_kind(path)? {
+    link_target(canonical_root, path, link_kind(path)?)
+}
+
+/// [`resolve_link`] of the link at `path`, which [`link_kind`] read to lead
+/// to `kind`.
+pub(crate) fn link_target(
+    canonical_root: &Path,
+    path: &Path,
+    kind: LinkKind,
+) -> Option<(LinkKind, PathBuf)> {
+    match kind {
         LinkKind::Dir => {
             dir_link_target(canonical_root, path).map(|target| (LinkKind::Dir, target))
         }

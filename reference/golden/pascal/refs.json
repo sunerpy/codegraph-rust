@@ -1,0 +1,262 @@
+[
+  {
+    "candidates": null,
+    "col": 0,
+    "file_path": "Auth.pas",
+    "from_node_id": "file:Auth.pas",
+    "language": "pascal",
+    "line": 5,
+    "reference_kind": "imports",
+    "reference_name": "Base"
+  },
+  {
+    "candidates": null,
+    "col": 0,
+    "file_path": "Headers.pas",
+    "from_node_id": "file:Headers.pas",
+    "language": "pascal",
+    "line": 11,
+    "reference_kind": "imports",
+    "reference_name": "Lib"
+  },
+  {
+    "candidates": null,
+    "col": 12,
+    "file_path": "Assembler.pas",
+    "from_node_id": "function:765ce17d9ea9b06df2641eaef99b238b",
+    "language": "pascal",
+    "line": 35,
+    "reference_kind": "calls",
+    "reference_name": "Remainder"
+  },
+  {
+    "candidates": null,
+    "col": 12,
+    "file_path": "Assembler.pas",
+    "from_node_id": "function:c753fba9c747b7c1c3bfff620f3e2f40",
+    "language": "pascal",
+    "line": 25,
+    "reference_kind": "calls",
+    "reference_name": "Log2"
+  },
+  {
+    "candidates": null,
+    "col": 12,
+    "file_path": "Headers.pas",
+    "from_node_id": "function:c518becc3fcb73d959d4acc759c874a3",
+    "language": "pascal",
+    "line": 24,
+    "reference_kind": "calls",
+    "reference_name": "Measure"
+  },
+  {
+    "candidates": null,
+    "col": 14,
+    "file_path": "Alternatives.pas",
+    "from_node_id": "function:76ff6d08585c18468dabfef65d295c0a",
+    "language": "pascal",
+    "line": 32,
+    "reference_kind": "calls",
+    "reference_name": "PosAsm"
+  },
+  {
+    "candidates": null,
+    "col": 14,
+    "file_path": "Alternatives.pas",
+    "from_node_id": "function:76ff6d08585c18468dabfef65d295c0a",
+    "language": "pascal",
+    "line": 34,
+    "reference_kind": "calls",
+    "reference_name": "PosPas"
+  },
+  {
+    "candidates": null,
+    "col": 14,
+    "file_path": "Alternatives.pas",
+    "from_node_id": "function:76ff6d08585c18468dabfef65d295c0a",
+    "language": "pascal",
+    "line": 37,
+    "reference_kind": "calls",
+    "reference_name": "PosLookup"
+  },
+  {
+    "candidates": null,
+    "col": 18,
+    "file_path": "Marks.pas",
+    "from_node_id": "class:ad44b3f344201263504d8afd7bfabb8c",
+    "language": "pascal",
+    "line": 15,
+    "reference_kind": "extends",
+    "reference_name": "TCustomControl"
+  },
+  {
+    "candidates": null,
+    "col": 2,
+    "file_path": "Assembler.pas",
+    "from_node_id": "function:86a9d127c760ee94db3bc1de1d672c27",
+    "language": "pascal",
+    "line": 47,
+    "reference_kind": "calls",
+    "reference_name": "Finish"
+  },
+  {
+    "candidates": null,
+    "col": 2,
+    "file_path": "Begins.pas",
+    "from_node_id": "function:6045acc2f027c4718d9add256992cee4",
+    "language": "pascal",
+    "line": 29,
+    "reference_kind": "calls",
+    "reference_name": "Finish"
+  },
+  {
+    "candidates": null,
+    "col": 2,
+    "file_path": "Begins.pas",
+    "from_node_id": "function:6746e0de639037bf08c36e5c33921e99",
+    "language": "pascal",
+    "line": 16,
+    "reference_kind": "calls",
+    "reference_name": "Fold"
+  },
+  {
+    "candidates": null,
+    "col": 2,
+    "file_path": "Forms.pas",
+    "from_node_id": "function:c011da9ed0fcd30a96e16eb6e3fe948b",
+    "language": "pascal",
+    "line": 12,
+    "reference_kind": "calls",
+    "reference_name": "TParallel.For"
+  },
+  {
+    "candidates": null,
+    "col": 2,
+    "file_path": "Labels.pas",
+    "from_node_id": "function:7e89d66ee393d93e039a78ac73676f37",
+    "language": "pascal",
+    "line": 27,
+    "reference_kind": "calls",
+    "reference_name": "Finish"
+  },
+  {
+    "candidates": null,
+    "col": 2,
+    "file_path": "Marks.pas",
+    "from_node_id": "method:397d1f2864f18ede8c2366f91857d626",
+    "language": "pascal",
+    "line": 28,
+    "reference_kind": "calls",
+    "reference_name": "Refresh"
+  },
+  {
+    "candidates": null,
+    "col": 2,
+    "file_path": "Records.pas",
+    "from_node_id": "method:6bb5fa601ecf4a2e130806e2847f5bd3",
+    "language": "pascal",
+    "line": 46,
+    "reference_kind": "calls",
+    "reference_name": "Post"
+  },
+  {
+    "candidates": null,
+    "col": 20,
+    "file_path": "Marks.pas",
+    "from_node_id": "class:32bb6073973d93db65b32860b0c2054c",
+    "language": "pascal",
+    "line": 6,
+    "reference_kind": "extends",
+    "reference_name": "TObjectList"
+  },
+  {
+    "candidates": null,
+    "col": 28,
+    "file_path": "People.pas",
+    "from_node_id": "class:6768c3d946ee24abc44986264c888608",
+    "language": "pascal",
+    "line": 13,
+    "reference_kind": "extends",
+    "reference_name": "TMVCController"
+  },
+  {
+    "candidates": null,
+    "col": 4,
+    "file_path": "Reraises.pas",
+    "from_node_id": "function:6ace3b641bb7fce0cd9319a0a08d4045",
+    "language": "pascal",
+    "line": 13,
+    "reference_kind": "calls",
+    "reference_name": "Read"
+  },
+  {
+    "candidates": null,
+    "col": 4,
+    "file_path": "Reraises.pas",
+    "from_node_id": "function:6ace3b641bb7fce0cd9319a0a08d4045",
+    "language": "pascal",
+    "line": 15,
+    "reference_kind": "calls",
+    "reference_name": "Log"
+  },
+  {
+    "candidates": null,
+    "col": 4,
+    "file_path": "Reraises.pas",
+    "from_node_id": "function:fb414c299efa211d13f4f15f59274261",
+    "language": "pascal",
+    "line": 23,
+    "reference_kind": "calls",
+    "reference_name": "Scan"
+  },
+  {
+    "candidates": null,
+    "col": 5,
+    "file_path": "Forms.pas",
+    "from_node_id": "function:c011da9ed0fcd30a96e16eb6e3fe948b",
+    "language": "pascal",
+    "line": 16,
+    "reference_kind": "calls",
+    "reference_name": "Assigned"
+  },
+  {
+    "candidates": null,
+    "col": 5,
+    "file_path": "Labels.pas",
+    "from_node_id": "function:393e8b2a613da1c697a8d9c082a610f3",
+    "language": "pascal",
+    "line": 17,
+    "reference_kind": "calls",
+    "reference_name": "Match"
+  },
+  {
+    "candidates": null,
+    "col": 6,
+    "file_path": "Reraises.pas",
+    "from_node_id": "function:fb414c299efa211d13f4f15f59274261",
+    "language": "pascal",
+    "line": 26,
+    "reference_kind": "calls",
+    "reference_name": "Recover"
+  },
+  {
+    "candidates": null,
+    "col": 8,
+    "file_path": "Alternatives.pas",
+    "from_node_id": "function:9af9dc56bb1d2d4cf19c9a340d63cbae",
+    "language": "pascal",
+    "line": 17,
+    "reference_kind": "calls",
+    "reference_name": "CountWide"
+  },
+  {
+    "candidates": null,
+    "col": 8,
+    "file_path": "Alternatives.pas",
+    "from_node_id": "function:9af9dc56bb1d2d4cf19c9a340d63cbae",
+    "language": "pascal",
+    "line": 21,
+    "reference_kind": "calls",
+    "reference_name": "CountAnsi"
+  }
+]

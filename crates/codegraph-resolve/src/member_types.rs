@@ -48,7 +48,7 @@ pub fn is_member_class_kind(kind: NodeKind) -> bool {
 
 /// Words that can stand where a declaration's type does without being one
 /// (upstream `MEMBER_TYPE_NON_TYPES`).
-const MEMBER_TYPE_NON_TYPES: [&str; 46] = [
+const MEMBER_TYPE_NON_TYPES: [&str; 48] = [
     "return",
     "new",
     "case",
@@ -95,6 +95,10 @@ const MEMBER_TYPE_NON_TYPES: [&str; 46] = [
     "virtual",
     "delegate",
     "event",
+    // Java's `sealed interface Shape permits Circle, Square` and `void run()
+    // throws Failure {` (upstream `3a93f57a`).
+    "permits",
+    "throws",
 ];
 
 /// A Java / C# type's optional type arguments (one level of nesting) and
@@ -119,13 +123,15 @@ pub(crate) enum TypeParameterBound {
 type MemberLines = Arc<Vec<(String, usize)>>;
 
 /// The per-pass memos of the member walk (upstream #2181's `MEMBER_LINES`,
-/// `MEMBER_TYPE_MEMO`, `MEMBER_WALKS` and `MEMBER_SHADOWS`).
+/// `MEMBER_TYPE_MEMO`, `MEMBER_WALKS` and `MEMBER_SHADOWS`), and the type
+/// parameters each class declares, read once per pass.
 #[derive(Debug, Default)]
 pub struct MemberTables {
     lines: Mutex<HashMap<String, MemberLines>>,
     member_types: Mutex<HashMap<(String, String), Option<String>>>,
     walks: Mutex<HashMap<(String, String), Option<String>>>,
     shadows: Mutex<HashMap<(String, String), bool>>,
+    type_parameters: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl MemberTables {
@@ -200,7 +206,8 @@ pub(crate) fn infer_member_receiver_type(
     }
     let mut class: Option<Arc<Node>> = None;
     let mut function: Option<Arc<Node>> = None;
-    for node in context.get_nodes_in_file_shared(&reference.file_path) {
+    let in_file = context.get_nodes_in_file_shared(&reference.file_path);
+    for node in in_file.iter().cloned() {
         if node.language != reference.language
             || node.start_line > reference.line
             || node.end_line < reference.line
@@ -223,7 +230,33 @@ pub(crate) fn infer_member_receiver_type(
         }
     }
     let class = class?;
-    let found = member_type_through_hierarchy(&class, name, context)?;
+    let mut found = member_type_through_hierarchy(&class, name, context);
+    // A Kotlin object expression's code sees the class it is written in
+    // (upstream #3051): okhttp's `server.url(…)` in an `object : Callback`'s
+    // `onResponse` is the test class's `MockWebServer`. Its `this` is the
+    // object.
+    let mut inner = class;
+    while found.is_none()
+        && reference.language == Language::Kotlin
+        && receiver == name
+        && crate::jvm_supertypes::is_anonymous_class(&inner)
+    {
+        let Some(outer) = in_file
+            .iter()
+            .filter(|node| {
+                is_member_class_kind(node.kind)
+                    && node.start_line < inner.start_line
+                    && node.end_line >= reference.line
+            })
+            .max_by(|a, b| (a.start_line, &b.id).cmp(&(b.start_line, &a.id)))
+            .cloned()
+        else {
+            break;
+        };
+        found = member_type_through_hierarchy(&outer, name, context);
+        inner = outer;
+    }
+    let found = found?;
     // A lambda parameter, `var` local, `out` variable or `foreach` binding in
     // the calling function shadows the member.
     if function
@@ -248,10 +281,12 @@ fn binds_name_itself(function: &Node, name: &str, context: &dyn ResolutionContex
     let body = joined_lines(function, end, "\n", context);
     let r = regex::escape(name);
     let w = "[A-Za-z0-9_]";
-    let binds = Regex::new(&format!(
-        r"(?-u:\b)(?:var|val|let|out\s+[{w}.<>?]+|foreach\s*\(\s*[{w}.<>?,\s]+?)\s+{r}(?-u:\b)|(?-u:\b)for\s*\([^;)]*\s{r}\s*:|(?-u:\b){r}\s*=>|[(,]\s*{r}\s*(?:,[^()]*)?\)\s*=>|(?-u:\b){r}\s*(?:,[^{{}}]*)?->"
-    ))
-    .is_ok_and(|binds| binds.is_match(&body));
+    // Compiled once per pass for a name, whatever function binds it.
+    let binds = context
+        .compiled_regex(&format!(
+            r"(?-u:\b)(?:var|val|let|out\s+[{w}.<>?]+|foreach\s*\(\s*[{w}.<>?,\s]+?)\s+{r}(?-u:\b)|(?-u:\b)for\s*\([^;)]*\s{r}\s*:|(?-u:\b){r}\s*=>|[(,]\s*{r}\s*(?:,[^()]*)?\)\s*=>|(?-u:\b){r}\s*(?:,[^{{}}]*)?->"
+        ))
+        .is_some_and(|binds| binds.is_match(&body));
     memo_set(&tables.shadows, key, binds);
     binds
 }
@@ -363,12 +398,20 @@ pub(crate) fn angle_arguments(text: &str) -> Vec<String> {
 
 /// The type parameters a class declares: `TFixture` for `class
 /// IntegrationTest<TFixture>` (upstream `declaredTypeParameters`, four lines
-/// of its head).
+/// of its head), read once per pass: a member walk asks it of every
+/// supertype it passes, and a head writing the class's name before `<`
+/// compiles a pattern for it.
 pub(crate) fn class_type_parameters(decl: &Node, context: &dyn ResolutionContext) -> Vec<String> {
-    context
+    let tables = context.member_tables();
+    if let Some(hit) = memo_get(&tables.type_parameters, &decl.id) {
+        return hit;
+    }
+    let parameters = context
         .source_facts(&decl.file_path)
         .map(|facts| class_type_parameters_in(&facts, decl))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    memo_set(&tables.type_parameters, decl.id.clone(), parameters.clone());
+    parameters
 }
 
 /// [`class_type_parameters`] of `decl` in a file whose facts are `facts`.
@@ -431,7 +474,7 @@ fn class_type_parameters_in(facts: &crate::source_facts::SourceFacts, decl: &Nod
 /// (upstream `headTypeArguments`, nine lines of its head).
 fn head_type_arguments(class: &Node, sup: &str, context: &dyn ResolutionContext) -> Vec<String> {
     let head = head_before_brace(class, 9, context);
-    let Ok(at) = Regex::new(&format!(
+    let Some(at) = context.compiled_regex(&format!(
         r"(?:[:,]|(?-u:\b)extends|(?-u:\b)implements)\s*(?:[A-Za-z0-9_.]+\.)?{}\s*<",
         regex::escape(sup)
     )) else {
@@ -468,9 +511,81 @@ pub(crate) fn class_member_type(
     if let Some(hit) = memo_get(&tables.member_types, &key) {
         return hit;
     }
-    let found = member_type_in_lines(&class_member_lines(class, context), name, class.language);
+    // A class whose text writes the name nowhere a member line can declare
+    // it declares no such member: its lines are not read for the name.
+    let found = class_text_may_declare(class, name, context)
+        .then(|| {
+            member_type_in_lines_with(
+                &class_member_lines(class, context),
+                name,
+                class.language,
+                |pattern| context.compiled_regex(pattern),
+            )
+        })
+        .flatten();
     memo_set(&tables.member_types, key, found.clone());
     found
+}
+
+/// Whether the text of `class`, the lines [`member_lines_of`] reads,
+/// writes `name` where one of those lines can declare it
+/// ([`may_write_member_name`]).
+fn class_text_may_declare(class: &Node, name: &str, context: &dyn ResolutionContext) -> bool {
+    let Some(facts) = context.source_facts(&class.file_path) else {
+        return false;
+    };
+    let start = usize::try_from(class.start_line).unwrap_or(1).max(1);
+    let end = usize::try_from(class.end_line)
+        .unwrap_or(0)
+        .min(facts.line_count());
+    if start > end {
+        return false;
+    }
+    let source = facts.source();
+    let lines = facts.lines();
+    let from = lines.raw_line_start(start - 1).unwrap_or(source.len());
+    let to = lines.raw_line_start(end).unwrap_or(source.len());
+    let kotlin = matches!(class.language, Language::Kotlin | Language::Swift);
+    may_write_member_name(&source[from..to], name, kotlin)
+}
+
+/// Whether raw source `text` could become a member line that
+/// [`writes_member_name`]: [`member_lines_of`] only drops what a line's
+/// strings hold, its comments and what a comment covers, putting a space
+/// where a block comment was. So the whitespace before `name` there is
+/// whitespace in `text` or a block comment's closing `/`, and what follows
+/// it past whitespace is what it would be there, or a comment's `/`. A
+/// necessary condition only: a line break counts as whitespace here.
+fn may_write_member_name(text: &str, name: &str, kotlin: bool) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(found) = text[from..].find(name) {
+        let at = from + found;
+        from = at + name.chars().next().map_or(1, char::len_utf8);
+        if !text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_whitespace() || c == '/')
+        {
+            continue;
+        }
+        let next = text[at + name.len()..]
+            .trim_start_matches(char::is_whitespace)
+            .chars()
+            .next();
+        let fits = next == Some('/')
+            || if kotlin {
+                next == Some(':')
+            } else {
+                matches!(next, Some('=' | ';' | ',' | ')' | '{'))
+            };
+        if fits {
+            return true;
+        }
+    }
+    false
 }
 
 /// The type the member-level `lines` of a class of `language` declare a
@@ -482,17 +597,38 @@ pub fn member_type_in_lines(
     name: &str,
     language: Language,
 ) -> Option<String> {
+    member_type_in_lines_with(lines, name, language, |pattern| Regex::new(pattern).ok())
+}
+
+/// [`member_type_in_lines`] with its pattern compiled by `compile` (a
+/// pass's cache of compiled patterns).
+fn member_type_in_lines_with(
+    lines: &[(String, usize)],
+    name: &str,
+    language: Language,
+    compile: impl FnOnce(&str) -> Option<Regex>,
+) -> Option<String> {
+    // Both patterns write the name after whitespace, then past whitespace
+    // the declaration's next token: a line holding no such occurrence
+    // matches neither, and most classes hold none, so nothing is compiled.
+    let kotlin = matches!(language, Language::Kotlin | Language::Swift);
+    if !lines
+        .iter()
+        .any(|(text, _)| writes_member_name(text, name, kotlin))
+    {
+        return None;
+    }
     let r = regex::escape(name);
-    let pattern = if matches!(language, Language::Kotlin | Language::Swift) {
-        Regex::new(&format!(
+    let pattern = if kotlin {
+        compile(&format!(
             r"(?-u:\b)(?:val|var|let)\s+{r}\s*:\s*([A-Z][A-Za-z0-9_.]*)"
         ))
     } else {
-        Regex::new(&format!(
+        compile(&format!(
             r"(?:^|[\s(,])([A-Za-z_][A-Za-z0-9_.]*)\s*{TYPE_ARGS}\??\s+{r}\s*(?:[=;,)]|\{{)"
         ))
     };
-    let pattern = pattern.ok()?;
+    let pattern = pattern?;
     for (text, depth) in lines {
         if !text.contains(name) {
             continue;
@@ -509,6 +645,41 @@ pub fn member_type_in_lines(
         }
     }
     None
+}
+
+/// Whether `text` writes `name` where [`member_type_in_lines`]'s pattern
+/// can match it: after whitespace (`\s+`), and followed, past whitespace,
+/// by `:` (Kotlin and Swift) or by `=`, `;`, `,`, `)` or `{`. A necessary
+/// condition only: the pattern also reads what comes before.
+fn writes_member_name(text: &str, name: &str, kotlin: bool) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(found) = text[from..].find(name) {
+        let at = from + found;
+        from = at + name.chars().next().map_or(1, char::len_utf8);
+        if !text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+        {
+            continue;
+        }
+        let next = text[at + name.len()..]
+            .trim_start_matches(char::is_whitespace)
+            .chars()
+            .next();
+        let fits = if kotlin {
+            next == Some(':')
+        } else {
+            matches!(next, Some('=' | ';' | ',' | ')' | '{'))
+        };
+        if fits {
+            return true;
+        }
+    }
+    false
 }
 
 /// A class's own member-declaration lines with their brace depth: those at
@@ -560,9 +731,23 @@ pub(crate) fn member_lines_of(
             raw = &raw[close + 2..];
             in_comment = false;
         }
-        let text = strings.replace_all(raw, "\"\"");
-        let text = block.replace_all(&text, " ");
-        let mut text = line_comment.replace(&text, "").into_owned();
+        // Each pattern writes a quote, `/*` or `//`: a line without one is
+        // left as it is, unsearched.
+        let text = if raw.contains(['"', '\'']) {
+            strings.replace_all(raw, "\"\"")
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
+        let text = if text.contains("/*") {
+            std::borrow::Cow::Owned(block.replace_all(&text, " ").into_owned())
+        } else {
+            text
+        };
+        let mut text = if text.contains("//") {
+            line_comment.replace(&text, "").into_owned()
+        } else {
+            text.into_owned()
+        };
         if let Some(open) = text.find("/*") {
             text.truncate(open);
             in_comment = true;
@@ -615,29 +800,77 @@ fn type_parameter_bound_in(
     if !uppercase {
         return TypeParameterBound::NotParameter;
     }
+    let heads: Vec<String> = decls
+        .iter()
+        .map(|decl| head_before_brace(decl, 6, context))
+        .collect();
+    bound_in_heads(type_name, &heads, context)
+}
+
+/// [`type_parameter_bound_in`] over the declarations' heads.
+fn bound_in_heads(
+    type_name: &str,
+    heads: &[String],
+    context: &dyn ResolutionContext,
+) -> TypeParameterBound {
+    // Each pattern below writes the name and, past whitespace (`\s` is
+    // Unicode's White_Space, as `trim_start` reads it), `extends` or `:`
+    // (a bound; a `where` clause's after a `where`) or `,` or `>` (a
+    // declaration): one compiles only where a head could match it, and one
+    // that no head could match matches none. Each compiles for any such name.
+    let writes = |head: &str, next: &dyn Fn(&str) -> bool| {
+        crate::name_matcher::occurrences(head, type_name)
+            .any(|at| next(head[at + type_name.len()..].trim_start()))
+    };
+    let may_bound = |head: &str| {
+        writes(head, &|rest| {
+            rest.starts_with("extends") || rest.starts_with(':')
+        })
+    };
+    let may_where =
+        |head: &str| head.contains("where") && writes(head, &|rest| rest.starts_with(':'));
+    let may_declare = |head: &str| writes(head, &|rest| rest.starts_with([',', '>']));
+    let wanted = |may: &dyn Fn(&str) -> bool| heads.iter().any(|head| may(head));
     let t = regex::escape(type_name);
     let variance = r"(?:in\s+|out\s+|reified\s+)?";
-    let (Ok(bound), Ok(where_bound), Ok(declared)) = (
-        Regex::new(&format!(
-            r"[<,]\s*{variance}{t}\s*(?:extends|:)\s*([A-Z][A-Za-z0-9_.]*)"
-        )),
-        Regex::new(&format!(r"(?-u:\b)where\s+{t}\s*:\s*([A-Z][A-Za-z0-9_.]*)")),
-        Regex::new(&format!(r"[<,]\s*{variance}{t}\s*[,>]")),
+    let compile = |needed: bool, pattern: String| {
+        if needed {
+            context.compiled_regex(&pattern).map(Some)
+        } else {
+            Some(None)
+        }
+    };
+    let (Some(bound), Some(where_bound), Some(declared)) = (
+        compile(
+            wanted(&may_bound),
+            format!(r"[<,]\s*{variance}{t}\s*(?:extends|:)\s*([A-Z][A-Za-z0-9_.]*)"),
+        ),
+        compile(
+            wanted(&may_where),
+            format!(r"(?-u:\b)where\s+{t}\s*:\s*([A-Z][A-Za-z0-9_.]*)"),
+        ),
+        compile(
+            wanted(&may_declare),
+            format!(r"[<,]\s*{variance}{t}\s*[,>]"),
+        ),
     ) else {
         return TypeParameterBound::NotParameter;
     };
     let mut is_declared = false;
-    for decl in decls {
-        let head = head_before_brace(decl, 6, context);
+    for head in heads {
         let found = bound
-            .captures(&head)
-            .or_else(|| where_bound.captures(&head))
+            .as_ref()
+            .and_then(|bound| bound.captures(head))
+            .or_else(|| where_bound.as_ref().and_then(|bound| bound.captures(head)))
             .map(|caps| caps[1].to_string());
         if let Some(found) = found {
             let last = found.rsplit('.').next().unwrap_or(&found).to_string();
             return TypeParameterBound::Bound(last);
         }
-        if declared.is_match(&head) {
+        if declared
+            .as_ref()
+            .is_some_and(|declared| declared.is_match(head))
+        {
             is_declared = true;
         }
     }
@@ -820,6 +1053,115 @@ mod tests {
         );
     }
 
+    /// A class whose text writes a name nowhere a member line can declare
+    /// it ([`may_write_member_name`]) declares no member of that name: over
+    /// lines around the name with strings, line and block comments, a
+    /// comment open across lines and a parameter list, whenever the member
+    /// lines declare it, the text could.
+    #[test]
+    fn a_class_text_writing_a_name_nowhere_a_member_line_can_declare_it_declares_none() {
+        let prefixes = [
+            "    ",
+            "    private ",
+            "    void M(",
+            "    /* open\n    still */",
+            "    var s = \"a\"; ",
+            "    x */ ",
+            "    // ",
+        ];
+        let befores = [
+            "",
+            " ",
+            "Foo ",
+            "Foo<int> ",
+            "Foo? ",
+            "(Foo ",
+            ", Foo ",
+            "Foo/* c */",
+            "Foo /* c */ ",
+            "Foo\"s\"",
+            "\"s\" ",
+            "Foo\t",
+            "*/",
+            "x.",
+            "val ",
+            "var ",
+            "Foo\n    ",
+        ];
+        let afters = [
+            ";",
+            " ;",
+            " = 1;",
+            "/* c */;",
+            " /* c */ = 2;",
+            " { get; }",
+            "{",
+            ")",
+            ",",
+            ".Run;",
+            "(",
+            " // c ;",
+            "\"s\";",
+            ": Int",
+            " : Int",
+            "/* x */: Int",
+            "/* open",
+            "\n;",
+        ];
+        let mut declared = 0;
+        for language in [Language::CSharp, Language::Kotlin] {
+            let kotlin = language == Language::Kotlin;
+            for prefix in prefixes {
+                for before in befores {
+                    for after in afters {
+                        let body = format!("{prefix}{before}Nm{after}");
+                        let source = format!("class C\n{{\n{body}\n}}\n");
+                        let facts =
+                            crate::source_facts::SourceFacts::new(Arc::from(source.as_str()));
+                        let mut class = test_node("C");
+                        class.language = language;
+                        class.end_line = i64::try_from(facts.line_count()).unwrap_or(0);
+                        let found =
+                            member_type_in_lines(&member_lines_of(&facts, &class), "Nm", language);
+                        if found.is_some() {
+                            declared += 1;
+                            assert!(
+                                may_write_member_name(&source, "Nm", kotlin),
+                                "{language:?} {source:?} declares Nm as {found:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(declared > 100, "only {declared} texts declare the name");
+        for written in [
+            "CultureInfo.InvariantCulture",
+            "new CultureInfo(\"en\")",
+            "(CultureInfo)x",
+            "CultureInfo culture = null;",
+            "\"CultureInfo;\"",
+        ] {
+            let source = format!("class C\n{{\n    void M() {{ var x = {written} }}\n}}\n");
+            let facts = crate::source_facts::SourceFacts::new(Arc::from(source.as_str()));
+            let mut class = test_node("C");
+            class.end_line = 4;
+            assert_eq!(
+                member_type_in_lines(
+                    &member_lines_of(&facts, &class),
+                    "CultureInfo",
+                    Language::CSharp
+                ),
+                None,
+                "{written}"
+            );
+            assert!(
+                !may_write_member_name(&source, "CultureInfo", false),
+                "{written}"
+            );
+        }
+    }
+
     fn test_node(name: &str) -> Node {
         Node {
             id: format!("class:{name}"),
@@ -843,6 +1185,171 @@ mod tests {
             type_parameters: Vec::new(),
             return_type: None,
             updated_at: 0,
+        }
+    }
+
+    /// One Java file's source, for the type-parameter heads, and the
+    /// patterns compiled through it.
+    struct OneSource(&'static str, std::cell::RefCell<Vec<String>>);
+
+    impl ResolutionContext for OneSource {
+        fn compiled_regex(&self, pattern: &str) -> Option<Regex> {
+            self.1.borrow_mut().push(pattern.to_string());
+            Regex::new(pattern).ok()
+        }
+        fn get_nodes_in_file(&self, _file_path: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_nodes_by_name(&self, _name: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_nodes_by_qualified_name(&self, _qualified_name: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_nodes_by_kind(&self, _kind: NodeKind) -> Vec<Node> {
+            Vec::new()
+        }
+        fn file_exists(&self, _file_path: &str) -> bool {
+            true
+        }
+        fn read_file(&self, _file_path: &str) -> Option<String> {
+            Some(self.0.to_string())
+        }
+        fn get_project_root(&self) -> &str {
+            "/proj"
+        }
+        fn get_all_files(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn get_nodes_by_lower_name(&self, _lower_name: &str) -> Vec<Node> {
+            Vec::new()
+        }
+        fn get_node_by_id(&self, _id: &str) -> Option<Node> {
+            None
+        }
+        fn get_import_mappings(
+            &self,
+            _file_path: &str,
+            _language: Language,
+        ) -> Vec<crate::types::ImportMapping> {
+            Vec::new()
+        }
+    }
+
+    /// A type parameter's bound is read from the heads of the declarations
+    /// around a call, and a name no head writes is no type parameter.
+    #[test]
+    fn a_type_parameter_bound_is_read_from_the_heads_that_name_it() {
+        let context = OneSource(
+            "class Box<T extends Number> {\n  <U> void put(U u, T t) {\n    t.intValue();\n  }\n}\n",
+            Default::default(),
+        );
+        let mut class = test_node("Box");
+        class.file_path = "Box.java".to_string();
+        class.language = Language::Java;
+        class.end_line = 5;
+        let mut method = class.clone();
+        method.kind = NodeKind::Method;
+        method.name = "put".to_string();
+        method.start_line = 2;
+        method.end_line = 4;
+        let decls = [Arc::new(class), Arc::new(method)];
+        let bound = |name: &str| type_parameter_bound_in(name, &decls, &context);
+        assert_eq!(bound("T"), TypeParameterBound::Bound("Number".to_string()));
+        assert_eq!(bound("U"), TypeParameterBound::Unbounded);
+        assert_eq!(bound("Number"), TypeParameterBound::NotParameter);
+        assert_eq!(bound("Missing"), TypeParameterBound::NotParameter);
+        assert_eq!(bound("lower"), TypeParameterBound::NotParameter);
+        assert_eq!(
+            type_parameter_bound_in("T", &[], &context),
+            TypeParameterBound::NotParameter
+        );
+    }
+
+    /// A head that writes the name only as a type argument
+    /// (`new TypeAdapter<Number>()`) compiles the declaration's pattern alone.
+    #[test]
+    fn a_type_parameter_bound_compiles_only_what_a_head_could_match() {
+        let context = OneSource("", Default::default());
+        let heads = ["new TypeAdapter<Number>() ".to_string()];
+        assert_eq!(
+            bound_in_heads("Number", &heads, &context),
+            TypeParameterBound::Unbounded
+        );
+        assert_eq!(
+            *context.1.borrow(),
+            [r"[<,]\s*(?:in\s+|out\s+|reified\s+)?Number\s*[,>]"]
+        );
+        context.1.borrow_mut().clear();
+        assert_eq!(
+            bound_in_heads("Missing", &heads, &context),
+            TypeParameterBound::NotParameter
+        );
+        assert!(context.1.borrow().is_empty());
+    }
+
+    /// [`bound_in_heads`] answers as compiling all three patterns and trying
+    /// each on every head does, whichever of them its checks skip.
+    #[test]
+    fn a_type_parameter_bound_skips_only_patterns_no_head_could_match() {
+        fn every_pattern(type_name: &str, heads: &[String]) -> TypeParameterBound {
+            let t = regex::escape(type_name);
+            let variance = r"(?:in\s+|out\s+|reified\s+)?";
+            let bound = Regex::new(&format!(
+                r"[<,]\s*{variance}{t}\s*(?:extends|:)\s*([A-Z][A-Za-z0-9_.]*)"
+            ))
+            .unwrap();
+            let where_bound =
+                Regex::new(&format!(r"(?-u:\b)where\s+{t}\s*:\s*([A-Z][A-Za-z0-9_.]*)")).unwrap();
+            let declared = Regex::new(&format!(r"[<,]\s*{variance}{t}\s*[,>]")).unwrap();
+            let mut is_declared = false;
+            for head in heads {
+                let found = bound
+                    .captures(head)
+                    .or_else(|| where_bound.captures(head))
+                    .map(|caps| caps[1].to_string());
+                if let Some(found) = found {
+                    let last = found.rsplit('.').next().unwrap_or(&found).to_string();
+                    return TypeParameterBound::Bound(last);
+                }
+                is_declared |= declared.is_match(head);
+            }
+            if is_declared {
+                TypeParameterBound::Unbounded
+            } else {
+                TypeParameterBound::NotParameter
+            }
+        }
+        let heads = [
+            "class Box<T extends Number> ",
+            "class Box<T>",
+            "class Pair<K, V>",
+            "class Pair<out K\u{3000}, in V\u{a0}>",
+            "fun <T : Comparable<T>> max(a: T, b: T): T ",
+            "class Repo<T> where T\u{2003}: Entity, T : Named",
+            "public static <TT extends Map.Entry> TT first(TT a) ",
+            "new TypeAdapter<Number>() ",
+            "class Wrapper<T,U extends T>",
+            "interface I<reified T:Base>",
+            "class Plain extends Base",
+            "void put(T t, U u)",
+            "",
+        ]
+        .map(str::to_string);
+        let context = OneSource("", Default::default());
+        for name in [
+            "T", "U", "K", "V", "TT", "Number", "Base", "Entity", "Missing",
+        ] {
+            for take in 0..=heads.len() {
+                for skip in 0..heads.len() {
+                    let around: Vec<String> = heads.iter().skip(skip).take(take).cloned().collect();
+                    assert_eq!(
+                        bound_in_heads(name, &around, &context),
+                        every_pattern(name, &around),
+                        "{name} over {around:?}"
+                    );
+                }
+            }
         }
     }
 

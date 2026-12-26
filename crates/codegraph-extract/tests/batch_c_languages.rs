@@ -163,3 +163,6 @@ fn assert_ref(refs: &[codegraph_core::types::UnresolvedRef], kind: EdgeKind, nam
         "missing {kind:?} {name}; refs={refs:#?}"
     );
 }
+
+#[path = "batch_c_languages/pascal_delphi.rs"]
+mod pascal_delphi;

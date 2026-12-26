@@ -156,6 +156,30 @@
     "target": "struct:306ad387530d1e49ad70e35ee0097658"
   },
   {
+    "col": 10,
+    "kind": "references",
+    "line": 21,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "struct:8aefb8f45fcaf50d0ec2790e5cf8a531",
+    "target": "type_alias:e73237bbfed7e10ddc7970e008f40349"
+  },
+  {
+    "col": 10,
+    "kind": "references",
+    "line": 8,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "struct:f3bd083b128204a4a98cb72d3ad0e848",
+    "target": "type_alias:e73237bbfed7e10ddc7970e008f40349"
+  },
+  {
     "col": 11,
     "kind": "calls",
     "line": 8,
@@ -469,9 +493,8 @@
     "kind": "references",
     "line": 14,
     "metadata": {
-      "confidence": 0.7,
-      "framework": "go",
-      "resolvedBy": "framework"
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
     },
     "provenance": null,
     "source": "function:207fddb9f2ee9a4411fbcefb730ff29a",
@@ -568,9 +591,8 @@
     "kind": "references",
     "line": 18,
     "metadata": {
-      "confidence": 0.7,
-      "framework": "go",
-      "resolvedBy": "framework"
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
     },
     "provenance": null,
     "source": "function:f8f21c17f8656f84fc213474805a9ec3",
@@ -593,7 +615,7 @@
     "kind": "calls",
     "line": 5,
     "metadata": {
-      "confidence": 0.7,
+      "confidence": 0.9,
       "resolvedBy": "exact-match"
     },
     "provenance": null,
@@ -647,6 +669,30 @@
     "provenance": null,
     "source": "method:6c6925fe488048baffe7829bf858bf9d",
     "target": "class:0d1fdbdc20d3c1524720e79b000ddd1d"
+  },
+  {
+    "col": 40,
+    "kind": "references",
+    "line": 10,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "struct:9913848e6f980d5dd318f7e9c0c30431",
+    "target": "struct:1c8d98fa3bc515c71e3b7706aac50e26"
+  },
+  {
+    "col": 40,
+    "kind": "references",
+    "line": 15,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "struct:306ad387530d1e49ad70e35ee0097658",
+    "target": "struct:1c8d98fa3bc515c71e3b7706aac50e26"
   },
   {
     "col": 40,
@@ -787,9 +833,8 @@
     "kind": "instantiates",
     "line": 15,
     "metadata": {
-      "confidence": 0.7,
-      "framework": "go",
-      "resolvedBy": "framework"
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
     },
     "provenance": null,
     "source": "function:207fddb9f2ee9a4411fbcefb730ff29a",
@@ -861,7 +906,7 @@
     "kind": "calls",
     "line": 8,
     "metadata": {
-      "confidence": 0.5,
+      "confidence": 0.9,
       "resolvedBy": "exact-match"
     },
     "provenance": null,
@@ -921,9 +966,8 @@
     "kind": "instantiates",
     "line": 19,
     "metadata": {
-      "confidence": 0.7,
-      "framework": "go",
-      "resolvedBy": "framework"
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
     },
     "provenance": null,
     "source": "function:f8f21c17f8656f84fc213474805a9ec3",

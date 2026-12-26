@@ -29,12 +29,14 @@
 
 use crate::context::{DEFAULT_CACHE_LIMIT, order_candidates};
 use crate::import_resolver;
+use crate::js_class_expressions::ClassExpressions;
 use crate::package_manifests::{ManifestScope, read_manifest_scope};
 use crate::path_aliases::{AliasMap, load_directory_aliases, load_project_aliases};
 use crate::pathutil;
 use crate::source_facts::SourceFacts;
-use crate::types::{GoModule, ImportMapping, ReExport, ResolutionContext};
+use crate::types::{GoModule, ImportMapping, ReExport, RefView, ResolutionContext};
 use crate::workspace_packages::{WorkspacePackages, load_workspace_packages};
+use codegraph_core::file_class::{is_manual_mock_path, is_test_path};
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use codegraph_store::Store;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -45,9 +47,31 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::sync::atomic::AtomicUsize;
 
 /// Edge-adjacency for [`SnapshotResolutionContext::get_supertypes`]: source
-/// node id → its `implements`/`extends` `(target_id, kind)` pairs, in the
-/// store's row order within each kind (Implements queried before Extends).
-pub type EdgeAdjacency = Arc<HashMap<String, Vec<(String, EdgeKind)>>>;
+/// node id → its `implements`/`extends` edges, in the store's row order
+/// within each kind (Implements queried before Extends).
+pub type EdgeAdjacency = Arc<HashMap<String, Vec<AdjacentEdge>>>;
+
+/// One `implements`/`extends` edge of an [`EdgeAdjacency`]: its target, its
+/// kind, and the line and column its clause writes it at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdjacentEdge {
+    pub target: String,
+    pub kind: EdgeKind,
+    pub line: Option<i64>,
+    pub col: Option<i64>,
+}
+
+impl AdjacentEdge {
+    /// The adjacency entry of `edge`.
+    pub fn of(edge: &codegraph_core::types::Edge) -> Self {
+        Self {
+            target: edge.target.clone(),
+            kind: edge.kind,
+            line: edge.line,
+            col: edge.col,
+        }
+    }
+}
 
 /// One single-flight value plus the access bit used by the bounded clock cache.
 struct MemoEntry<V> {
@@ -211,10 +235,22 @@ struct SnapshotCaches {
     swift_tables: OnceLock<Arc<crate::swift_type_visibility::SwiftTables>>,
     objc_tables: OnceLock<Arc<crate::objc_scope::ObjcTables>>,
     go_tables: OnceLock<Arc<crate::go_packages::GoTables>>,
+    rust_tables: OnceLock<Arc<crate::rust_modules::RustTables>>,
     solidity_tables: OnceLock<Arc<crate::solidity_scope::SolidityTables>>,
     route_tables: OnceLock<Arc<crate::frameworks::route_href::RouteTables>>,
     /// The Cargo workspace's crates for the run (W7-19h).
     cargo_workspace_crates: OnceLock<Arc<crate::frameworks::cargo_workspace::CrateMap>>,
+    /// The lookups of the run's mockless twin
+    /// ([`ResolutionContext::mockless_view`]): `None` when the project
+    /// indexes no manual mock.
+    mockless: OnceLock<Option<Arc<HiddenSnapshot>>>,
+    /// The graph's named class expressions for the run (upstream #2499),
+    /// read from the whole snapshot whichever twin asks.
+    class_expressions: OnceLock<Option<Arc<ClassExpressions>>>,
+    /// The lookups of this context's class-expression-free twin
+    /// ([`ResolutionContext::class_expression_free_view`]), which hides the
+    /// mocks too when this context does.
+    class_expression_free: OnceLock<Option<Arc<HiddenSnapshot>>>,
     #[cfg(test)]
     counters: SnapshotCacheCounters,
 }
@@ -252,9 +288,13 @@ impl SnapshotCaches {
             swift_tables: OnceLock::new(),
             objc_tables: OnceLock::new(),
             go_tables: OnceLock::new(),
+            rust_tables: OnceLock::new(),
             solidity_tables: OnceLock::new(),
             route_tables: OnceLock::new(),
             cargo_workspace_crates: OnceLock::new(),
+            mockless: OnceLock::new(),
+            class_expressions: OnceLock::new(),
+            class_expression_free: OnceLock::new(),
             #[cfg(test)]
             counters: SnapshotCacheCounters::default(),
         }
@@ -287,6 +327,109 @@ struct NodeSnapshot {
     rust_crates: Arc<crate::rust_scope::RustCrates>,
 }
 
+/// The lookups a twin answers from before its [`NodeSnapshot`]: for each
+/// name, lower name, qualified name and kind a hidden node has, the
+/// snapshot's list without the hidden nodes, in its order, and for each file
+/// holding a hidden class expression its nodes without them. Every other
+/// key has no hidden node, so the snapshot's own list answers it. A
+/// mockless twin (upstream #2790) hides the nodes of manual mocks
+/// (`__mocks__/`); a class-expression-free twin (upstream #2499) the classes
+/// named class expressions declare and their members, and the mocks too
+/// when the context it is made from hides them.
+struct HiddenSnapshot {
+    /// Whether the manual mocks' nodes are hidden.
+    hides_mocks: bool,
+    /// The class expressions hidden, when they are.
+    class_expressions: Option<Arc<ClassExpressions>>,
+    by_name: HashMap<String, Vec<Arc<Node>>>,
+    by_lower_name: HashMap<String, Vec<Arc<Node>>>,
+    by_qualified_name: HashMap<String, Vec<Arc<Node>>>,
+    by_kind: HashMap<NodeKind, Vec<Arc<Node>>>,
+    by_file_path: HashMap<String, Vec<Arc<Node>>>,
+    /// The twin's run caches: every table it derives reads its lookups, so
+    /// none is shared with the whole graph's.
+    caches: Arc<SnapshotCaches>,
+}
+
+impl HiddenSnapshot {
+    /// The lookups over `snapshot` without the manual mocks' nodes (when
+    /// `hides_mocks`) and `class_expressions`' classes and members, `None`
+    /// when it holds no such node.
+    fn of(
+        snapshot: &NodeSnapshot,
+        hides_mocks: bool,
+        class_expressions: Option<Arc<ClassExpressions>>,
+    ) -> Option<Self> {
+        let hidden = |node: &Node| {
+            (hides_mocks && is_manual_mock_path(&node.file_path))
+                || class_expressions
+                    .as_deref()
+                    .is_some_and(|expressions| expressions.hides(node))
+        };
+        fn without<K: Clone + Eq + std::hash::Hash>(
+            table: &mut HashMap<K, Vec<Arc<Node>>>,
+            key: &K,
+            source: &HashMap<K, Vec<Arc<Node>>>,
+            hidden: &dyn Fn(&Node) -> bool,
+        ) {
+            if !table.contains_key(key) {
+                let mut nodes = source.get(key).cloned().unwrap_or_default();
+                nodes.retain(|node| !hidden(node));
+                table.insert(key.clone(), nodes);
+            }
+        }
+        let mut view = Self {
+            hides_mocks,
+            class_expressions: class_expressions.clone(),
+            by_name: HashMap::new(),
+            by_lower_name: HashMap::new(),
+            by_qualified_name: HashMap::new(),
+            by_kind: HashMap::new(),
+            by_file_path: HashMap::new(),
+            caches: Arc::new(SnapshotCaches::new()),
+        };
+        let mut any = false;
+        for (file, nodes) in &snapshot.by_file_path {
+            let mocks = hides_mocks && is_manual_mock_path(file);
+            let expressions = class_expressions
+                .as_deref()
+                .is_some_and(|expressions| expressions.holds_file(file));
+            if !mocks && !expressions {
+                continue;
+            }
+            if expressions {
+                without(
+                    &mut view.by_file_path,
+                    file,
+                    &snapshot.by_file_path,
+                    &hidden,
+                );
+            }
+            for node in nodes {
+                if !hidden(node) {
+                    continue;
+                }
+                any = true;
+                without(&mut view.by_name, &node.name, &snapshot.by_name, &hidden);
+                without(
+                    &mut view.by_lower_name,
+                    &node.name.to_lowercase(),
+                    &snapshot.by_lower_name,
+                    &hidden,
+                );
+                without(
+                    &mut view.by_qualified_name,
+                    &node.qualified_name,
+                    &snapshot.by_qualified_name,
+                    &hidden,
+                );
+                without(&mut view.by_kind, &node.kind, &snapshot.by_kind, &hidden);
+            }
+        }
+        any.then_some(view)
+    }
+}
+
 /// A `Sync`, immutable [`ResolutionContext`] over a precomputed [`NodeSnapshot`]
 /// plus a per-chunk [`EdgeAdjacency`] map.
 ///
@@ -307,6 +450,16 @@ pub struct SnapshotResolutionContext {
     /// The project's custom Lua module loaders and roots
     /// ([`Self::with_lua_loaders`]); none by default.
     lua_loaders: Arc<codegraph_extract::LuaLoaders>,
+    /// The lookups this context answers from first: a mockless or
+    /// class-expression-free twin's ([`ResolutionContext::mockless_view`],
+    /// [`ResolutionContext::class_expression_free_view`]), `None` otherwise.
+    hidden: Option<Arc<HiddenSnapshot>>,
+    /// This context's mockless twin, built the first time a reference from
+    /// code that is no test asks for it in a project with manual mocks.
+    twin: OnceLock<Box<SnapshotResolutionContext>>,
+    /// This context's class-expression-free twin, built the first time a
+    /// reference outside the class expressions asks.
+    class_expression_twin: OnceLock<Box<SnapshotResolutionContext>>,
 }
 
 impl SnapshotResolutionContext {
@@ -464,7 +617,66 @@ impl SnapshotResolutionContext {
             max_file_size: codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
             edges: Arc::new(HashMap::new()),
             lua_loaders: codegraph_extract::LuaLoaders::empty(),
+            hidden: None,
+            twin: OnceLock::new(),
+            class_expression_twin: OnceLock::new(),
         })
+    }
+
+    /// The twin [`ResolutionContext::mockless_view`] and
+    /// [`ResolutionContext::class_expression_free_view`] answer with: this
+    /// context over `hidden`'s lookups and caches. Written out field by
+    /// field: a new setting must say whether the twin keeps it.
+    fn hidden_twin(&self, hidden: &Arc<HiddenSnapshot>) -> Self {
+        Self {
+            snapshot: Arc::clone(&self.snapshot),
+            caches: Arc::clone(&hidden.caches),
+            max_file_size: self.max_file_size,
+            edges: Arc::clone(&self.edges),
+            lua_loaders: Arc::clone(&self.lua_loaders),
+            hidden: Some(Arc::clone(hidden)),
+            twin: OnceLock::new(),
+            class_expression_twin: OnceLock::new(),
+        }
+    }
+
+    /// The graph's named class expressions, `None` when it has none: read
+    /// from the whole snapshot, so every twin finds the same.
+    fn class_expressions(&self) -> Option<Arc<ClassExpressions>> {
+        self.caches
+            .class_expressions
+            .get_or_init(|| {
+                let classes: Vec<Arc<Node>> = self
+                    .snapshot
+                    .by_kind
+                    .get(&NodeKind::Class)
+                    .map(|classes| {
+                        classes
+                            .iter()
+                            .filter(|class| {
+                                crate::js_class_expressions::is_class_expression_ref_language(
+                                    class.language,
+                                )
+                            })
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ClassExpressions::of(
+                    &classes,
+                    |file| {
+                        self.snapshot
+                            .by_file_path
+                            .get(file)
+                            .cloned()
+                            .unwrap_or_default()
+                    },
+                    |name| self.snapshot.by_name.get(name).cloned().unwrap_or_default(),
+                    |file| self.source_facts(file),
+                )
+                .map(Arc::new)
+            })
+            .clone()
     }
 
     fn read_file_cached(&self, file_path: &str) -> Option<Arc<str>> {
@@ -487,6 +699,9 @@ impl SnapshotResolutionContext {
     /// it from the live store before each chunk's parallel resolve (T4).
     pub fn set_edge_adjacency(&mut self, edges: EdgeAdjacency) {
         self.edges = edges;
+        // A twin built before holds the old adjacency.
+        self.twin = OnceLock::new();
+        self.class_expression_twin = OnceLock::new();
     }
 
     /// A clone sharing the same WHOLE-RUN node snapshot but carrying `edges` as
@@ -499,6 +714,9 @@ impl SnapshotResolutionContext {
             max_file_size: self.max_file_size,
             edges,
             lua_loaders: Arc::clone(&self.lua_loaders),
+            hidden: self.hidden.clone(),
+            twin: OnceLock::new(),
+            class_expression_twin: OnceLock::new(),
         }
     }
 
@@ -507,6 +725,7 @@ impl SnapshotResolutionContext {
     /// [`crate::context::StoreResolutionContext::with_lua_loaders`] does.
     #[must_use]
     pub fn with_lua_loaders(mut self, lua_loaders: Arc<codegraph_extract::LuaLoaders>) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.lua_loaders = lua_loaders;
         self
     }
@@ -516,6 +735,7 @@ impl SnapshotResolutionContext {
     /// first read: per-chunk clones share one file cache.
     #[must_use]
     pub fn with_max_file_size(mut self, max_file_size: u64) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.max_file_size = max_file_size;
         self
     }
@@ -542,6 +762,13 @@ impl ResolutionContext for SnapshotResolutionContext {
     }
 
     fn get_nodes_in_file_shared(&self, file_path: &str) -> Vec<Arc<Node>> {
+        if let Some(nodes) = self
+            .hidden
+            .as_ref()
+            .and_then(|h| h.by_file_path.get(file_path))
+        {
+            return nodes.clone();
+        }
         self.snapshot
             .by_file_path
             .get(file_path)
@@ -557,6 +784,9 @@ impl ResolutionContext for SnapshotResolutionContext {
     }
 
     fn get_nodes_by_name_shared(&self, name: &str) -> Vec<Arc<Node>> {
+        if let Some(nodes) = self.hidden.as_ref().and_then(|h| h.by_name.get(name)) {
+            return nodes.clone();
+        }
         self.snapshot.by_name.get(name).cloned().unwrap_or_default()
     }
 
@@ -568,6 +798,13 @@ impl ResolutionContext for SnapshotResolutionContext {
     }
 
     fn get_nodes_by_qualified_name_shared(&self, qualified_name: &str) -> Vec<Arc<Node>> {
+        if let Some(nodes) = self
+            .hidden
+            .as_ref()
+            .and_then(|h| h.by_qualified_name.get(qualified_name))
+        {
+            return nodes.clone();
+        }
         self.snapshot
             .by_qualified_name
             .get(qualified_name)
@@ -583,6 +820,9 @@ impl ResolutionContext for SnapshotResolutionContext {
     }
 
     fn get_nodes_by_kind_shared(&self, kind: NodeKind) -> Vec<Arc<Node>> {
+        if let Some(nodes) = self.hidden.as_ref().and_then(|h| h.by_kind.get(&kind)) {
+            return nodes.clone();
+        }
         self.snapshot
             .by_kind
             .get(&kind)
@@ -681,6 +921,13 @@ impl ResolutionContext for SnapshotResolutionContext {
     }
 
     fn get_nodes_by_lower_name_shared(&self, lower_name: &str) -> Vec<Arc<Node>> {
+        if let Some(nodes) = self
+            .hidden
+            .as_ref()
+            .and_then(|h| h.by_lower_name.get(lower_name))
+        {
+            return nodes.clone();
+        }
         self.snapshot
             .by_lower_name
             .get(lower_name)
@@ -738,11 +985,11 @@ impl ResolutionContext for SnapshotResolutionContext {
             let Some(adjacency) = self.edges.get(&tn.id) else {
                 continue;
             };
-            for (target_id, edge_kind) in adjacency {
-                if !matches!(edge_kind, EdgeKind::Implements | EdgeKind::Extends) {
+            for edge in adjacency {
+                if !matches!(edge.kind, EdgeKind::Implements | EdgeKind::Extends) {
                     continue;
                 }
-                if let Some(target) = self.snapshot.by_id.get(target_id) {
+                if let Some(target) = self.snapshot.by_id.get(&edge.target) {
                     if !target.name.is_empty() && target.name != type_name {
                         supertypes.insert(target.name.clone());
                     }
@@ -750,6 +997,53 @@ impl ResolutionContext for SnapshotResolutionContext {
             }
         }
         supertypes.into_iter().collect()
+    }
+
+    fn reads_supertype_nodes(&self) -> bool {
+        true
+    }
+
+    fn get_supertype_nodes(&self, id: &str) -> Vec<Arc<Node>> {
+        let Some(adjacency) = self.edges.get(id) else {
+            return Vec::new();
+        };
+        let mut edges: Vec<&AdjacentEdge> = adjacency
+            .iter()
+            .filter(|edge| matches!(edge.kind, EdgeKind::Implements | EdgeKind::Extends))
+            .collect();
+        // In the order the clauses write them (the store context's order).
+        edges.sort_by(|a, b| {
+            (a.line, a.col, &a.target, a.kind.as_str()).cmp(&(
+                b.line,
+                b.col,
+                &b.target,
+                b.kind.as_str(),
+            ))
+        });
+        edges
+            .iter()
+            .filter_map(|edge| self.snapshot.by_id.get(&edge.target).cloned())
+            .collect()
+    }
+
+    fn reads_superclass_nodes(&self) -> bool {
+        true
+    }
+
+    fn get_superclass_nodes(&self, id: &str) -> Vec<Arc<Node>> {
+        let Some(adjacency) = self.edges.get(id) else {
+            return Vec::new();
+        };
+        let mut edges: Vec<&AdjacentEdge> = adjacency
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Extends)
+            .collect();
+        // In the order the clause writes them (the store context's order).
+        edges.sort_by(|a, b| (a.line, a.col, &a.target).cmp(&(b.line, b.col, &b.target)));
+        edges
+            .iter()
+            .filter_map(|edge| self.snapshot.by_id.get(&edge.target).cloned())
+            .collect()
     }
 
     fn get_import_mappings(&self, file_path: &str, language: Language) -> Vec<ImportMapping> {
@@ -923,6 +1217,14 @@ impl ResolutionContext for SnapshotResolutionContext {
         )
     }
 
+    fn rust_tables(&self) -> Arc<crate::rust_modules::RustTables> {
+        Arc::clone(
+            self.caches
+                .rust_tables
+                .get_or_init(|| Arc::new(crate::rust_modules::RustTables::new())),
+        )
+    }
+
     fn solidity_tables(&self) -> Arc<crate::solidity_scope::SolidityTables> {
         Arc::clone(
             self.caches
@@ -972,6 +1274,62 @@ impl ResolutionContext for SnapshotResolutionContext {
                 .name_matcher_tables
                 .get_or_init(|| Arc::new(crate::name_matcher::NameMatcherTables::new())),
         )
+    }
+
+    fn mockless_view(&self, from_file: &str) -> Option<&dyn ResolutionContext> {
+        if self.hidden.is_some() {
+            return None;
+        }
+        let hidden = self
+            .caches
+            .mockless
+            .get_or_init(|| HiddenSnapshot::of(&self.snapshot, true, None).map(Arc::new))
+            .as_ref()?;
+        if is_test_path(from_file) {
+            return None;
+        }
+        Some(
+            self.twin
+                .get_or_init(|| Box::new(self.hidden_twin(hidden)))
+                .as_ref(),
+        )
+    }
+
+    fn class_expression_free_view(&self, reference: &RefView) -> Option<&dyn ResolutionContext> {
+        if self
+            .hidden
+            .as_ref()
+            .is_some_and(|hidden| hidden.class_expressions.is_some())
+            || !crate::js_class_expressions::is_class_expression_ref_language(reference.language)
+        {
+            return None;
+        }
+        let expressions = self.class_expressions()?;
+        if !expressions.hides_from(reference) {
+            return None;
+        }
+        let hides_mocks = self
+            .hidden
+            .as_ref()
+            .is_some_and(|hidden| hidden.hides_mocks);
+        let hidden = self
+            .caches
+            .class_expression_free
+            .get_or_init(|| {
+                HiddenSnapshot::of(&self.snapshot, hides_mocks, Some(expressions)).map(Arc::new)
+            })
+            .as_ref()?;
+        Some(
+            self.class_expression_twin
+                .get_or_init(|| Box::new(self.hidden_twin(hidden)))
+                .as_ref(),
+        )
+    }
+
+    fn hidden_class_expressions(&self) -> Option<Arc<ClassExpressions>> {
+        self.hidden
+            .as_ref()
+            .and_then(|hidden| hidden.class_expressions.clone())
     }
 
     fn manifest_scope(&self, dir: &str) -> Arc<ManifestScope> {
@@ -1044,15 +1402,13 @@ impl ResolutionContext for SnapshotResolutionContext {
 /// before each chunk's parallel resolve so [`SnapshotResolutionContext::get_supertypes`]
 /// sees the same edges the store context would.
 pub fn build_edge_adjacency(store: &Store) -> anyhow::Result<EdgeAdjacency> {
-    let mut adjacency: HashMap<String, Vec<(String, EdgeKind)>> = HashMap::new();
+    let mut adjacency: HashMap<String, Vec<AdjacentEdge>> = HashMap::new();
     // Two graph-wide indexed queries replace two queries PER NODE. Query kinds
     // in this order to preserve the old adjacency ordering exactly.
     for edge_kind in [EdgeKind::Implements, EdgeKind::Extends] {
         for edge in store.edges_by_kind(edge_kind)? {
-            adjacency
-                .entry(edge.source)
-                .or_default()
-                .push((edge.target, edge.kind));
+            let entry = AdjacentEdge::of(&edge);
+            adjacency.entry(edge.source).or_default().push(entry);
         }
     }
     Ok(Arc::new(adjacency))
@@ -1638,8 +1994,13 @@ mod tests {
 
         let adjacency = build_edge_adjacency(&store).unwrap();
         assert_eq!(
-            adjacency.get("child").unwrap(),
-            &vec![
+            adjacency
+                .get("child")
+                .unwrap()
+                .iter()
+                .map(|edge| (edge.target.clone(), edge.kind))
+                .collect::<Vec<_>>(),
+            vec![
                 ("implemented".to_string(), EdgeKind::Implements),
                 ("extended".to_string(), EdgeKind::Extends),
             ]

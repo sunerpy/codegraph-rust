@@ -12,6 +12,7 @@ use crate::name_matcher::{
 };
 use crate::path_aliases::apply_aliases;
 use crate::pathutil;
+use crate::rust_modules::USE_TREE_MAX_DEPTH;
 use crate::source_facts::SourceFacts;
 use crate::types::{ImportMapping, ReExport, RefView, ResolutionContext, ResolvedBy, ResolvedRef};
 use crate::workspace_packages::resolve_workspace_import;
@@ -992,11 +993,13 @@ fn extract_python_imports(content: &str) -> Vec<ImportMapping> {
 /// which the path alone doesn't settle: `k8s.io/api/core/v1` is package `v1`,
 /// while `go.yaml.in/yaml/v3` and `gopkg.in/yaml.v3` are `yaml` and
 /// `github.com/mattn/go-sqlite3` is `sqlite3`. So an unaliased import keeps its
-/// last path element and also takes the name goimports assumes for the path,
-/// unless another of the file's imports is bound to that name or a second one
-/// assumes it too. Only the import section is read, without its comments: a
-/// word in one is no name (`"fmt" // for printing` named the next import
-/// `printing`), and an import spelled in a comment or a later string is none.
+/// last path element, unless another of the file's imports is given that
+/// name explicitly (upstream #2660), and also takes the name goimports
+/// assumes for the path, unless another of the file's imports is bound to
+/// that name or a second one assumes it too. Only the import section is read,
+/// without its comments: a word in one is no name (`"fmt" // for printing`
+/// named the next import `printing`), and an import spelled in a comment or a
+/// later string is none.
 fn extract_go_imports(content: &str) -> Vec<ImportMapping> {
     static SINGLE_RE: OnceLock<Regex> = OnceLock::new();
     static BLOCK_RE: OnceLock<Regex> = OnceLock::new();
@@ -1034,13 +1037,25 @@ fn extract_go_imports(content: &str) -> Vec<ImportMapping> {
         is_default: false,
         is_namespace: true,
     };
+    // Go binds a name to one import of a file, so a name another import is
+    // given explicitly is not an unaliased import's: etcd's benchmark tool
+    // has `"github.com/cheggaaa/pb/v3"` (package pb) beside `v3
+    // "go.etcd.io/etcd/client/v3"`, and listed first, pb took every `v3.`
+    // (upstream #2660).
+    let explicit: BTreeSet<&str> = specs
+        .iter()
+        .filter_map(|&(name, _)| name.filter(|name| !matches!(*name, "." | "_")))
+        .collect();
     // A dot import (`. "pkg"`) binds no name of its own; it stays listed under
     // its last path element.
     let mut mappings: Vec<ImportMapping> = specs
         .iter()
-        .map(|&(name, source)| match name {
-            Some(name) if name != "." => mapping(name, source),
-            _ => mapping(source.rsplit('/').next().unwrap_or(source), source),
+        .filter_map(|&(name, source)| match name {
+            Some(name) if name != "." => Some(mapping(name, source)),
+            _ => {
+                let last = source.rsplit('/').next().unwrap_or(source);
+                (!explicit.contains(last)).then(|| mapping(last, source))
+            }
         })
         .collect();
     let bound: BTreeSet<String> = mappings.iter().map(|m| m.local_name.clone()).collect();
@@ -1303,45 +1318,106 @@ fn strip_js_comments(content: &str) -> String {
 /// groups (`use a::{b, c::d}`), `as` aliases, and `self`; a glob (`use a::*`)
 /// binds no nameable symbol and is skipped rather than guessed at.
 ///
+/// A line that starts with `use` or `pub use` is read declaration by
+/// declaration, as Rust reads them: each tree ends at its own `;`, the first
+/// outside its braces, and a `use` right after that `;` is read on its own;
+/// anything else after it ends the line's reading. A tree whose braces don't
+/// pair, or whose groups nest deeper than `USE_TREE_MAX_DEPTH` (64), binds
+/// nothing, and nothing after it on its line is read.
+///
 /// Paths are returned verbatim so the caller decides locality — this function has
 /// no notion of in-repo.
 pub fn extract_rust_use_bindings(content: &str) -> Vec<(String, String)> {
+    #[cfg(test)]
+    crate::rust_modules::tests::GATE_READS.with(|reads| reads.set(reads.get() + 1));
     let mut out = Vec::new();
     for raw in content.lines() {
-        let line = raw.trim();
-        let Some(rest) = line
+        let mut line = raw.trim();
+        while let Some(rest) = line
             .strip_prefix("pub use ")
             .or_else(|| line.strip_prefix("use "))
-        else {
-            continue;
-        };
-        let body = rest.trim().trim_end_matches(';').trim();
-        if body.is_empty() {
-            continue;
+        {
+            let Some((tree, after)) = split_rust_use_tree(rest) else {
+                break;
+            };
+            let body = tree.trim();
+            if !body.is_empty() {
+                expand_rust_use_tree(&mut String::new(), body, &mut out);
+            }
+            let Some(after) = after else {
+                break;
+            };
+            line = after.trim_start();
         }
-        expand_rust_use_tree("", body, &mut out);
     }
     out
 }
 
-/// Expand one `use` tree body under `prefix`, appending each `(local_name, path)`.
-fn expand_rust_use_tree(prefix: &str, body: &str, out: &mut Vec<(String, String)>) {
+/// The `use` tree `text` starts with, up to the `;` that ends it (the first
+/// outside its braces), and what follows that `;`; the whole of `text` when
+/// no `;` ends the tree. `None` when its braces don't pair: a `}` that closes
+/// nothing, or a `{` left open; and when its groups nest deeper than
+/// [`USE_TREE_MAX_DEPTH`], which [`expand_rust_use_tree`] would enter one
+/// call deeper each.
+fn split_rust_use_tree(text: &str) -> Option<(&str, Option<&str>)> {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'{' if depth == USE_TREE_MAX_DEPTH => return None,
+            b'{' => depth += 1,
+            b'}' => depth = depth.checked_sub(1)?,
+            b';' if depth == 0 => return Some((&text[..at], Some(&text[at + 1..]))),
+            _ => {}
+        }
+    }
+    (depth == 0).then_some((text, None))
+}
+
+/// The offset of the `}` that closes the `{` at `open` in `text`.
+fn rust_use_group_close(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate().skip(open) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Expand one `use` tree body under `prefix`, appending each `(local_name, path)`,
+/// and leave `prefix` as it was. Each group is one call deeper, so a tree
+/// [`split_rust_use_tree`] gives takes at most [`USE_TREE_MAX_DEPTH`].
+fn expand_rust_use_tree(prefix: &mut String, body: &str, out: &mut Vec<(String, String)>) {
     let body = body.trim();
     if body.is_empty() {
         return;
     }
     // A brace group splits into its members, each re-expanded under the prefix
-    // that precedes the brace.
+    // that precedes the brace. The group is the tree's last part: one that
+    // never closes, or a brace after its `}`, makes no tree, and binds
+    // nothing.
     if let Some(open) = body.find('{') {
         let head = body[..open].trim().trim_end_matches("::").trim();
-        let Some(close) = body.rfind('}') else {
+        let Some(close) = rust_use_group_close(body, open) else {
             return;
         };
-        let inner = &body[open + 1..close];
-        let nested_prefix = join_rust_path(prefix, head);
-        for member in split_top_level_commas(inner) {
-            expand_rust_use_tree(&nested_prefix, &member, out);
+        if body[close + 1..].contains(['{', '}']) {
+            return;
         }
+        let inner = &body[open + 1..close];
+        let outer = prefix.len();
+        push_rust_path(prefix, head);
+        for member in split_top_level_commas(inner) {
+            expand_rust_use_tree(prefix, &member, out);
+        }
+        prefix.truncate(outer);
         return;
     }
     if body.ends_with('*') {
@@ -1374,6 +1450,17 @@ fn join_rust_path(prefix: &str, segment: &str) -> String {
         (true, _) => segment.to_string(),
         (false, true) => prefix.to_string(),
         (false, false) => format!("{prefix}::{segment}"),
+    }
+}
+
+/// [`join_rust_path`] in place: `path` becomes the join of itself and
+/// `segment`.
+fn push_rust_path(path: &mut String, segment: &str) {
+    if path.is_empty() {
+        path.push_str(segment);
+    } else if !segment.is_empty() {
+        path.push_str("::");
+        path.push_str(segment);
     }
 }
 
@@ -1452,6 +1539,14 @@ pub fn is_bound_to_out_of_repo_module(
     }
 
     if reference.language == Language::Rust {
+        // The file's bindings, read once for it: each distinct path that
+        // binds the head, as a read of its `use` lines per reference finds.
+        if let Some(facts) = context.source_facts(&reference.file_path) {
+            return facts
+                .rust_use_paths(head)
+                .iter()
+                .any(|path| rust_use_path_is_out_of_repo(path, reference, context));
+        }
         let Some(content) = context.read_file(&reference.file_path) else {
             return false;
         };
@@ -1650,14 +1745,15 @@ pub fn extract_re_exports(content: &str, language: Language) -> Vec<ReExport> {
     }
 
     // CommonJS (upstream #2189): `exports.setCharset = function setCharset(…)`,
-    // `module.exports.x = impl`, and `module.exports = { parse, format:
-    // formatDate }`.
+    // `module.exports.x = impl`, a named class expression, `exports.Router =
+    // class Router {…}` (upstream #2499), and `module.exports = { parse,
+    // format: formatDate }`.
     static CJS_MEMBER_RE: OnceLock<Regex> = OnceLock::new();
     static CJS_OBJECT_RE: OnceLock<Regex> = OnceLock::new();
     static CJS_ENTRY_RE: OnceLock<Regex> = OnceLock::new();
     let cjs_member_re = CJS_MEMBER_RE.get_or_init(|| {
         Regex::new(
-            r"(?m)^[ \t]*(?:module\.)?exports\.([A-Za-z_$][0-9A-Za-z_$]*)\s*=\s*(?:(?:async\s+)?function\s*\*?\s*([A-Za-z_$][0-9A-Za-z_$]*)\s*\(|([A-Za-z_$][0-9A-Za-z_$]*)\s*;?[ \t]*$)",
+            r"(?m)^[ \t]*(?:module\.)?exports\.([A-Za-z_$][0-9A-Za-z_$]*)\s*=\s*(?:(?:async\s+)?function\s*\*?\s*([A-Za-z_$][0-9A-Za-z_$]*)\s*\(|class\s+([A-Za-z_$][0-9A-Za-z_$]*)|([A-Za-z_$][0-9A-Za-z_$]*)\s*;?[ \t]*$)",
         )
         .expect("commonjs member export")
     });
@@ -1670,7 +1766,11 @@ pub fn extract_re_exports(content: &str, language: Language) -> Vec<ReExport> {
             .expect("commonjs object entry")
     });
     for caps in cjs_member_re.captures_iter(content) {
-        let local = caps.get(2).or_else(|| caps.get(3));
+        // `class extends Base` names no class.
+        if caps.get(3).is_some_and(|name| name.as_str() == "extends") {
+            continue;
+        }
+        let local = caps.get(2).or_else(|| caps.get(3)).or_else(|| caps.get(4));
         if let Some(local) = local {
             out.push(ReExport::CommonJsAlias {
                 exported_name: caps[1].to_string(),
@@ -2027,10 +2127,14 @@ pub fn resolve_via_import(
             context,
         )
         && file != reference.file_path
+        // The file's own node, read by its path: an import that names a
+        // manual mock's path (`import x from './__mocks__/uuid'` in a setup
+        // file) links the mock, which the mockless view's lookups by name
+        // leave out (upstream #2790).
         && let Some(file_node) = context
-            .get_nodes_by_name_shared(pathutil::basename(&file))
+            .get_nodes_in_file_shared(&file)
             .into_iter()
-            .find(|n| n.kind == NodeKind::File && n.file_path == file)
+            .find(|n| n.kind == NodeKind::File)
     {
         return Some(ResolvedRef::new(
             reference.clone(),
@@ -2152,7 +2256,7 @@ pub fn resolve_via_import(
         ));
     }
 
-    let imports = context.get_import_mappings(&reference.file_path, reference.language);
+    let imports = context.get_import_mappings_shared(&reference.file_path, reference.language);
     if imports.is_empty() && !context.is_file_readable(&reference.file_path) {
         return None;
     }
@@ -2239,7 +2343,7 @@ pub fn resolve_via_import(
     }
 
     // Generic: reference name matches an import (import-resolver.ts:1272-1306).
-    for imp in &imports {
+    for imp in imports.iter() {
         if imp.local_name == reference.reference_name
             || reference
                 .reference_name
@@ -3041,8 +3145,10 @@ fn find_exported_symbol(
 /// recovered ONLY from the value's OWN declaration lines in the exporting file
 /// (the shared #1108 pattern table), so a same-named local elsewhere in that
 /// file cannot donate a type. The member is then resolved AND VALIDATED on that
-/// type by [`resolve_method_on_type`], so a failed inference or a type that does
-/// not declare the member returns `None` and the caller keeps its existing
+/// type by [`resolve_method_on_type`] (an ES module's value by
+/// [`crate::name_matcher::resolve_method_on_imported_value`], which walks no
+/// supertype where the edges are read), so a failed inference or a type that
+/// does not declare the member returns `None` and the caller keeps its existing
 /// constant edge — never a fabricated one. Calls only: a plain member READ still
 /// references the value.
 fn resolve_imported_instance_member(
@@ -3067,31 +3173,43 @@ fn resolve_imported_instance_member(
     // patterns for its name again (W7-24 cost, OD-B73).
     let facts = context.source_facts(&value.file_path)?;
     let declared = facts.value_declared_types(&value.id, |facts| declared_types_of(value, facts));
+    let es_value = is_esm_import_language(value.language);
     for (written, type_name) in declared.iter() {
-        // Several classes may share the name. The value's file says which
-        // one: the class it imports under that name, or else the one it
-        // declares (upstream #2644, OD-B57).
-        let declaring = is_esm_import_language(value.language).then(|| {
-            ts_imported_type_file(
+        let resolved = if es_value {
+            // Several classes may share the name. The value's file says which
+            // one: the class it imports under that name, or else the one it
+            // declares (upstream #2644, OD-B57).
+            let declaring = ts_imported_type_file(
                 written,
                 &value.file_path,
                 value.language,
                 reference,
                 context,
             )
-            .unwrap_or_else(|| value.file_path.clone())
-        });
-        if let Some(resolved) = resolve_method_on_type(
-            type_name,
-            member,
-            reference,
-            context,
-            0.85,
-            ResolvedBy::InstanceMethod,
-            declaring.as_deref(),
-            0,
-        ) {
-            return Some(resolved);
+            .unwrap_or_else(|| value.file_path.clone());
+            crate::name_matcher::resolve_method_on_imported_value(
+                type_name,
+                member,
+                reference,
+                context,
+                0.85,
+                ResolvedBy::InstanceMethod,
+                Some(&declaring),
+            )
+        } else {
+            resolve_method_on_type(
+                type_name,
+                member,
+                reference,
+                context,
+                0.85,
+                ResolvedBy::InstanceMethod,
+                None,
+                0,
+            )
+        };
+        if resolved.is_some() {
+            return resolved;
         }
     }
     None
@@ -3240,8 +3358,12 @@ fn find_go_package_member(
         .get_nodes_by_name_shared(member)
         .into_iter()
         .find(|node| {
+            // A method is no member of its package: `pkg.Infof` is the
+            // package's function, never a method `(*Logger).Infof` declared
+            // beside it (upstream `90c5dc6f`).
             node.language == Language::Go
                 && node.is_exported
+                && node.kind != NodeKind::Method
                 && crate::go_packages::package_dir_of(&node.file_path) == pkg_dir
         })
         .map(|node| ResolvedRef::new(reference.clone(), node.id.clone(), 0.9, ResolvedBy::Import))
@@ -3750,46 +3872,17 @@ fn find_python_module_file(
         .map(|n| n.file_path.clone())
 }
 
-/// Rust qualified path `A::B::C` → leaf `C` in the file the module prefix
-/// `A::B` resolves to. Ports `resolveRustPathReference`.
+/// Rust qualified path `A::B::C` → the item module `A::B` holds by the name
+/// `C`, walking the crate's modules as Rust does from the one the path is
+/// written in (upstream #3014 `resolveRustPathReference`,
+/// [`crate::rust_modules::path_target`]). `None` when the prefix is no module
+/// path the project holds (`Widget::new`: `Widget` is a struct), so
+/// associated-function calls and variant paths fall through untouched.
 fn resolve_rust_path_reference(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<ResolvedRef> {
-    let segments: Vec<&str> = reference
-        .reference_name
-        .split("::")
-        .filter(|s| !s.is_empty())
-        .collect();
-    if segments.len() < 2 {
-        return None;
-    }
-    let leaf = *segments.last()?;
-    let mod_segs = &segments[..segments.len() - 1];
-
-    let file = resolve_rust_module_file(mod_segs, &reference.file_path, context)?;
-    if file == reference.file_path {
-        return None;
-    }
-    let target = context
-        .get_nodes_in_file_shared(&file)
-        .into_iter()
-        .find(|n| {
-            n.name == leaf
-                && matches!(
-                    n.kind,
-                    NodeKind::Function
-                        | NodeKind::Struct
-                        | NodeKind::Union
-                        | NodeKind::Enum
-                        | NodeKind::Trait
-                        | NodeKind::TypeAlias
-                        | NodeKind::Constant
-                        | NodeKind::Method
-                        | NodeKind::Class
-                        | NodeKind::Interface
-                )
-        })?;
+    let target = crate::rust_modules::path_target(reference, context)?;
     Some(ResolvedRef::new(
         reference.clone(),
         target.id.clone(),
@@ -4229,6 +4322,145 @@ mod tests {
         assert!(
             !bindings.iter().any(|(l, _)| l == "*"),
             "a glob must not produce a binding: {bindings:?}"
+        );
+    }
+
+    fn owned_bindings(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(local, path)| ((*local).to_string(), (*path).to_string()))
+            .collect()
+    }
+
+    /// A `use` ends at its own `;`, as Rust reads one: what follows on its
+    /// line is no part of its tree, and a `use` after it is read on its own.
+    /// The second and third lines are two of this repository's test-source
+    /// lines, whose strings write `\n` between a `use` and more text.
+    #[test]
+    fn rust_use_bindings_end_each_use_at_its_semicolon() {
+        let cases: [(&str, &[(&str, &str)]); 7] = [
+            (
+                "use m::{b, c}; fn f() { b(); c(); }",
+                &[("b", "m::b"), ("c", "m::c")],
+            ),
+            (
+                "     use prelude::{take as consume, Guard};\\npub fn work() {\\n    consume();\\n}\\n\\",
+                &[("consume", "prelude::take"), ("Guard", "prelude::Guard")],
+            ),
+            (
+                "                 use std::io::x;\\npub use crate::{first}::*;\\npub use crate::{second}::*;\\n\\",
+                &[("x", "std::io::x")],
+            ),
+            ("use a::{b}; struct S {}", &[("b", "a::b")]),
+            ("use a::b; use c::d;", &[("b", "a::b"), ("d", "c::d")]),
+            (
+                "pub use a::b; use c::{d, e as f}; fn g() {}",
+                &[("b", "a::b"), ("d", "c::d"), ("f", "c::e")],
+            ),
+            ("use a::{b} /* x */; // }", &[("b", "a::b")]),
+        ];
+        for (line, want) in cases {
+            assert_eq!(
+                extract_rust_use_bindings(line),
+                owned_bindings(want),
+                "{line:?}"
+            );
+        }
+        // Code after the `;` that is no `use` ends the line's reading.
+        assert_eq!(
+            extract_rust_use_bindings("use a::b; fn f() {} use c::d;"),
+            owned_bindings(&[("b", "a::b")])
+        );
+    }
+
+    /// A tree whose braces don't pair binds nothing: a `}` before its `{`, a
+    /// `{` that never closes, a `}` that closes nothing before the `;`, even
+    /// one in a comment.
+    #[test]
+    fn rust_use_bindings_bind_nothing_from_braces_that_dont_pair() {
+        for line in [
+            "use a::{b, c;",
+            "use a::b};",
+            "use {",
+            "use }",
+            "use a::}b{;",
+            "use a::{b, {c};",
+            "pub use a::{b}}; use c::d;",
+            "use {a}{b};",
+            "use a::{b} /* } */;",
+        ] {
+            assert_eq!(extract_rust_use_bindings(line), Vec::new(), "{line:?}");
+        }
+    }
+
+    /// No line of `use` tree pieces makes the reader panic, whatever their
+    /// order: names (one non-ASCII), `::`, braces, commas, `;`, globs, `as`,
+    /// `self`, whitespace and quotes.
+    #[test]
+    fn rust_use_bindings_never_panic_on_generated_use_lines() {
+        let pieces = [
+            "use ", "pub use ", "use", "a", "b2", "_c", "\u{e9}", "\u{540d}", "::", "{", "}", ",",
+            ";", "*", " as ", "as", "self", "super", " ", "\t", "\"", "'", "r#", "$crate",
+        ];
+        let mut seed: u64 = 0x5eed_1340;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..100_000 {
+            let mut line = ["use ", "pub use ", ""][next() % 3].to_string();
+            for _ in 0..next() % 16 {
+                line.push_str(pieces[next() % pieces.len()]);
+            }
+            let read = std::panic::catch_unwind(|| extract_rust_use_bindings(&line));
+            assert!(read.is_ok(), "{line:?}");
+        }
+    }
+
+    /// A `use` line whose tree nests `depth` groups: `use a::{a::{…x}…};`.
+    fn nested_use_line(depth: usize) -> String {
+        format!("use {}x{};", "a::{".repeat(depth), "}".repeat(depth))
+    }
+
+    /// A `use` tree 30,000 groups deep, as deep as the extractor's own
+    /// deep-nesting contract (codegraph-extract/tests/deep_nesting.rs), is
+    /// read on a 1 MiB stack, in code and on a line of a string, which this
+    /// reader reads as written. It binds nothing; the file's other `use`
+    /// binds.
+    #[test]
+    fn rust_use_bindings_read_a_tree_30000_groups_deep_on_a_small_stack() {
+        let deep = nested_use_line(30_000);
+        let files = [
+            format!("use crate::m::b;\n{deep}\npub fn g() {{}}\n"),
+            format!("use crate::m::b;\npub const T: &str = r#\"\n{deep}\n\"#;\npub fn g() {{}}\n"),
+        ];
+        let read = std::thread::Builder::new()
+            .name("deep-use-tree".to_string())
+            .stack_size(1024 * 1024)
+            .spawn(move || files.map(|file| extract_rust_use_bindings(&file)))
+            .expect("spawn a 1 MiB thread")
+            .join()
+            .expect("a deep use tree is read without overflowing the stack");
+        for bindings in read {
+            assert_eq!(bindings, owned_bindings(&[("b", "crate::m::b")]));
+        }
+    }
+
+    /// A tree 64 groups deep binds; one 65 deep binds nothing, as one whose
+    /// braces don't pair, and nothing after it on its line is read.
+    #[test]
+    fn rust_use_bindings_read_a_tree_to_64_groups_deep() {
+        let path = format!("{}x", "a::".repeat(64));
+        assert_eq!(
+            extract_rust_use_bindings(&nested_use_line(64)),
+            owned_bindings(&[("x", &path)])
+        );
+        assert_eq!(extract_rust_use_bindings(&nested_use_line(65)), Vec::new());
+        assert_eq!(
+            extract_rust_use_bindings(&format!("{} use c::d;", nested_use_line(65))),
+            Vec::new()
         );
     }
 
@@ -4752,6 +4984,24 @@ import * as ns from './baz';
         assert_eq!(find("el").exported_name, "$el");
     }
 
+    /// Upstream #2499: `exports.Store = class StoreImpl {…}` re-exports the
+    /// class under the member's name; `class extends Base` names none.
+    #[test]
+    fn extract_re_exports_reads_a_commonjs_member_export_of_a_class_expression() {
+        let content = "exports.Store = class StoreImpl {\n  static open() {}\n};\nmodule.exports.Plain = class extends Base {};\n";
+        let aliases: Vec<(String, String)> = extract_re_exports(content, Language::JavaScript)
+            .into_iter()
+            .filter_map(|rex| match rex {
+                ReExport::CommonJsAlias {
+                    exported_name,
+                    original_name,
+                } => Some((exported_name, original_name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(aliases, [("Store".to_string(), "StoreImpl".to_string())]);
+    }
+
     #[test]
     fn extract_re_exports_reads_commonjs_export_aliases() {
         let content = "exports.setCharset = function setCharset(type) { return type; };\nmodule.exports.alias = impl;\nexports.default = formatDate;\nmodule.exports = { parse, format: formatDate };\n";
@@ -4931,6 +5181,42 @@ const { x, y: z } = require('./other');
                 "yaml <- gopkg.in/yaml.v3",
                 "yaml.v3 <- gopkg.in/yaml.v3",
             ]
+        );
+    }
+
+    /// Upstream #2660: an import named explicitly owns its name, so an
+    /// unaliased import whose last element is that name, or a dot import's,
+    /// is listed only under the name goimports assumes for it, whichever
+    /// import comes first; a blank import owns no name.
+    #[test]
+    fn a_go_import_named_explicitly_owns_its_name() {
+        let etcd = [
+            "pb <- github.com/cheggaaa/pb/v3",
+            "v3 <- go.etcd.io/etcd/client/v3",
+        ];
+        assert_eq!(
+            go_import_names(
+                "package cmd\n\nimport (\n\t\"github.com/cheggaaa/pb/v3\"\n\n\tv3 \"go.etcd.io/etcd/client/v3\"\n)\n"
+            ),
+            etcd
+        );
+        assert_eq!(
+            go_import_names(
+                "package cmd\n\nimport (\n\tv3 \"go.etcd.io/etcd/client/v3\"\n\t\"github.com/cheggaaa/pb/v3\"\n)\n"
+            ),
+            etcd
+        );
+        assert_eq!(
+            go_import_names(
+                "package watch\n\nimport (\n\t\"math/rand/v2\"\n\n\tv2 \"example.com/app/site/v2\"\n)\n"
+            ),
+            ["rand <- math/rand/v2", "v2 <- example.com/app/site/v2"]
+        );
+        assert_eq!(
+            go_import_names(
+                "package p\n\nimport (\n\t. \"github.com/onsi/ginkgo/v2\"\n\tv2 \"example.com/app/site/v2\"\n\t_ \"example.com/app/v2\"\n)\n"
+            ),
+            ["_ <- example.com/app/v2", "v2 <- example.com/app/site/v2"]
         );
     }
 
@@ -5344,6 +5630,7 @@ export default defaultTarget;
             workspace_packages: Some(WorkspacePackages {
                 by_name,
                 entry_by_name: BTreeMap::new(),
+                refused_by_name: BTreeMap::new(),
             }),
             ..Default::default()
         };
@@ -5802,6 +6089,7 @@ export default defaultTarget;
             workspace_packages: Some(WorkspacePackages {
                 by_name,
                 entry_by_name: BTreeMap::new(),
+                refused_by_name: BTreeMap::new(),
             }),
             ..Default::default()
         };

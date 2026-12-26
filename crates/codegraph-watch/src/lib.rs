@@ -13,6 +13,7 @@ pub mod drupal_refs;
 mod git;
 pub mod git_pending;
 pub mod go_heads;
+mod godot_addons;
 pub mod java_heads;
 pub mod kotlin_surfaces;
 pub mod laravel_routes;
@@ -35,6 +36,7 @@ pub mod rn_bridges;
 mod route_modules;
 pub mod ruby_heads;
 pub mod rust_crate_roots;
+pub mod rust_modules;
 pub mod rust_receivers;
 pub mod scala_surfaces;
 pub mod shopify_themes;
@@ -49,6 +51,8 @@ pub mod vapor_routes;
 mod watcher;
 mod worktree;
 
+#[cfg(feature = "test-hooks")]
+pub use cpp_dependents::budget::test_hooks as cpp_lane_hooks;
 pub use git::{
     DEFAULT_SYNC_HOOKS, GitHookName, GitHookResult, GitTracking, git_command, git_tracks,
     hide_console_window, install_git_sync_hooks, is_git_repo, is_sync_hook_installed,

@@ -482,6 +482,26 @@
   {
     "candidates": null,
     "col": 27,
+    "file_path": "go/refresh/refresh.go",
+    "from_node_id": "struct:306ad387530d1e49ad70e35ee0097658",
+    "language": "go",
+    "line": 15,
+    "reference_kind": "references",
+    "reference_name": "Context"
+  },
+  {
+    "candidates": null,
+    "col": 27,
+    "file_path": "go/refresh/refresh.go",
+    "from_node_id": "struct:9913848e6f980d5dd318f7e9c0c30431",
+    "language": "go",
+    "line": 10,
+    "reference_kind": "references",
+    "reference_name": "Context"
+  },
+  {
+    "candidates": null,
+    "col": 27,
     "file_path": "js/src/Counter.tsx",
     "from_node_id": "function:33d9d8364fb2a1c7aabe3039389f7a9c",
     "language": "tsx",
@@ -738,6 +758,16 @@
     "line": 14,
     "reference_kind": "calls",
     "reference_name": "commit"
+  },
+  {
+    "candidates": null,
+    "col": 6,
+    "file_path": "python/tasks.py",
+    "from_node_id": "variable:45295958f5a8ac0c2718c2762ebd3f5f",
+    "language": "python",
+    "line": 3,
+    "reference_kind": "calls",
+    "reference_name": "Celery"
   },
   {
     "candidates": null,

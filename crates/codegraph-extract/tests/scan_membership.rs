@@ -364,3 +364,229 @@ fn membership_rejects_every_name_the_walk_skips() {
         "the walk yields only the name it can store"
     );
 }
+
+/// Writes `relative`'s `.git` file holding `contents`.
+fn git_file(root: &Path, relative: &str, contents: &str) {
+    let dir = root.join(relative);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(".git"), contents).unwrap();
+}
+
+/// Asserts that the scan keeps exactly `kept` of `kept` and `dropped`, and
+/// that `scan_membership` agrees with it on each.
+#[track_caller]
+fn assert_kept(root: &Path, kept: &[&str], dropped: &[&str]) {
+    let options = ExtractOptions::default();
+    let scanned = scan_project(root, &options).expect("scan");
+    let mut wrong = Vec::new();
+    for (files, want) in [(kept, true), (dropped, false)] {
+        for file in files {
+            let in_scan = scanned.iter().any(|f| f == file);
+            let admitted = scan_membership(root, &options, file, false) == Membership::Admitted;
+            if (in_scan, admitted) != (want, want) {
+                wrong.push(format!(
+                    "{file}: scan={in_scan} membership={admitted}, want {want}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}\nscanned: {scanned:#?}");
+}
+
+/// Upstream #848 and #945 (`multi-repo-workspace.test.ts`): a linked
+/// worktree nested in the project is a second working view of a repository,
+/// so the scan skips it whole: its `.git` file names a gitdir under
+/// `.git/worktrees/<name>`, or under `.git/modules/<module>/worktrees/<name>`
+/// for a submodule's worktree, with either separator and a drive prefix. A
+/// submodule's own checkout and an embedded clone are other code and stay.
+#[test]
+fn a_linked_worktree_nested_in_the_project_is_skipped() {
+    let root = sandbox("nested-worktree");
+    let gitdir = |tail: &str| format!("gitdir: {}/{tail}\n", root.display());
+    touch(&root, "src/a.ts");
+    touch(&root, "wt/src/a.ts");
+    git_file(&root, "wt", &gitdir(".git/worktrees/wt"));
+    touch(&root, ".claude/worktrees/feature/src/a.ts");
+    git_file(
+        &root,
+        ".claude/worktrees/feature",
+        &gitdir(".git/worktrees/feature"),
+    );
+    touch(&root, ".worktrees/common-feature/lib.ts");
+    git_file(
+        &root,
+        ".worktrees/common-feature",
+        &gitdir(".git/modules/common/worktrees/common-feature"),
+    );
+    touch(&root, "win/back/a.ts");
+    git_file(
+        &root,
+        "win/back",
+        "gitdir: C:\\work\\repo\\.git\\worktrees\\back\r\n",
+    );
+    touch(&root, "win/drive/a.ts");
+    git_file(
+        &root,
+        "win/drive",
+        "gitdir: C:/work/repo/.git/worktrees/drive\n",
+    );
+    touch(&root, "other/a.ts");
+    git_file(
+        &root,
+        "other",
+        "gitdir: /elsewhere/repo/.git/worktrees/other\n",
+    );
+    // A submodule's checkout, an embedded clone, and pointers that name no
+    // worktree.
+    touch(&root, "common/lib.ts");
+    git_file(&root, "common", "gitdir: ../.git/modules/common\n");
+    touch(&root, "vendored/lib.ts");
+    fs::create_dir_all(root.join("vendored/.git")).unwrap();
+    touch(&root, "nested-modules/lib.ts");
+    git_file(
+        &root,
+        "nested-modules",
+        "gitdir: ../.git/modules/a/modules/b/worktrees/x\n",
+    );
+    touch(&root, "second-line/lib.ts");
+    git_file(
+        &root,
+        "second-line",
+        "# a note\ngitdir: ../.git/worktrees/second-line\n",
+    );
+    touch(&root, "worktrees-name/lib.ts");
+    git_file(&root, "worktrees-name", "gitdir: ../.git/worktrees\n");
+    touch(&root, "large/lib.ts");
+    git_file(
+        &root,
+        "large",
+        &format!("gitdir: ../.git/worktrees/large\n{}", "#".repeat(4 * 1024)),
+    );
+    assert_kept(
+        &root,
+        &[
+            "src/a.ts",
+            "common/lib.ts",
+            "vendored/lib.ts",
+            "nested-modules/lib.ts",
+            "second-line/lib.ts",
+            "worktrees-name/lib.ts",
+            "large/lib.ts",
+        ],
+        &[
+            "wt/src/a.ts",
+            ".claude/worktrees/feature/src/a.ts",
+            ".worktrees/common-feature/lib.ts",
+            "win/back/a.ts",
+            "win/drive/a.ts",
+            "other/a.ts",
+        ],
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A `.git` that is a link is never read, so the directory holding it is
+/// indexed as before, wherever the link leads.
+#[cfg(unix)]
+#[test]
+fn a_git_link_is_not_read_as_a_worktree_pointer() {
+    let root = sandbox("git-link");
+    let pointer = root.join("pointer.txt");
+    fs::write(
+        &pointer,
+        format!("gitdir: {}/.git/worktrees/wt\n", root.display()),
+    )
+    .unwrap();
+    touch(&root, "wt/src/a.ts");
+    std::os::unix::fs::symlink(&pointer, root.join("wt/.git")).unwrap();
+    assert_kept(&root, &["wt/src/a.ts"], &[]);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The git side of upstream #848 and #945: `git worktree add` under the
+/// project, and a worktree of a submodule, are skipped; the submodule's own
+/// checkout and an embedded clone are kept.
+#[test]
+fn git_worktrees_and_a_submodule_worktree_are_skipped() {
+    let git = |dir: &Path, args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command.current_dir(dir);
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CEILING_DIRECTORIES",
+        ] {
+            command.env_remove(var);
+        }
+        command
+            .args([
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "-c",
+                "protocol.file.allow=always",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    let upstream = sandbox("worktree-upstream");
+    touch(&upstream, "lib.ts");
+    let root = sandbox("worktree-host");
+    touch(&root, "src/app.ts");
+    fs::write(root.join(".gitignore"), "").unwrap();
+    if !git(&upstream, &["init", "-q"])
+        || !git(&upstream, &["add", "-A"])
+        || !git(&upstream, &["commit", "-qm", "init"])
+        || !git(&root, &["init", "-q"])
+        || !git(&root, &["add", "-A"])
+        || !git(&root, &["commit", "-qm", "init"])
+    {
+        eprintln!("git unavailable; skipped");
+        return;
+    }
+    let upstream_path = upstream.to_string_lossy().into_owned();
+    assert!(git(
+        &root,
+        &["submodule", "add", "-q", &upstream_path, "common"]
+    ));
+    assert!(git(&root, &["commit", "-qm", "submodule"]));
+    assert!(git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            ".claude/worktrees/feature",
+            "-b",
+            "feature"
+        ]
+    ));
+    assert!(git(
+        &root.join("common"),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "../.worktrees/common-feature",
+            "-b",
+            "feature"
+        ]
+    ));
+    touch(&root, "vendored/lib.ts");
+    assert!(git(&root.join("vendored"), &["init", "-q"]));
+    assert_kept(
+        &root,
+        &["src/app.ts", "common/lib.ts", "vendored/lib.ts"],
+        &[
+            ".claude/worktrees/feature/src/app.ts",
+            ".worktrees/common-feature/lib.ts",
+        ],
+    );
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&upstream);
+}

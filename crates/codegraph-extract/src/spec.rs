@@ -103,6 +103,23 @@ pub trait LanguageSpec: Sync {
         false
     }
 
+    /// Whether a docstring keeps only the comments that end on the line right
+    /// above the declaration, with the ones written on the lines just before
+    /// them (upstream `docstringSkipsDetachedComments`): a blank line ends
+    /// it, and a comment that ends on the declaration's own line documents
+    /// nothing.
+    fn docstring_skips_detached_comments(&self) -> bool {
+        false
+    }
+
+    /// Whether a docstring's text leaves out the comment directives Go tools
+    /// read, like `//go:embed static` or `//nolint:errcheck` (upstream
+    /// `docstringSkipsDirectives`). They still count as comments where the
+    /// other options decide where the docstring starts.
+    fn docstring_skips_directives(&self) -> bool {
+        false
+    }
+
     fn classify_class_node(&self, _node: Node<'_>) -> NodeKind {
         NodeKind::Class
     }

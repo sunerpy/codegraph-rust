@@ -4,10 +4,19 @@ use codegraph_core::types::{
 };
 use regex::Regex;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use crate::embedded::shared::{
-    ScriptFold, contains_edge, empty_result, fold_script_result, sfc_file_node,
+    ScriptBlock, ScriptFold, contains_edge, empty_result, extract_script_blocks,
+    fold_script_result, sfc_block_line_ranges, sfc_file_node, sfc_script_language,
 };
+
+/// `<script setup>`.
+static SETUP_ATTR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bsetup\b").expect("setup"));
+
+/// An opening or self-closing tag; a closing `</Foo>` starts with `</`.
+static TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<([A-Za-z][A-Za-z0-9_-]*)\b").expect("tag"));
 
 // Vue built-in components to skip
 fn is_vue_builtin(name: &str) -> bool {
@@ -37,13 +46,6 @@ fn kebab_to_pascal(name: &str) -> String {
             }
         })
         .collect()
-}
-
-struct ScriptBlock {
-    content: String,
-    line_offset: i64, // 0-indexed original .vue line containing content byte 0
-    is_setup: bool,
-    is_typescript: bool,
 }
 
 pub struct VueExtractor<'a> {
@@ -78,9 +80,7 @@ impl<'a> VueExtractor<'a> {
         self.nodes.push(file_node);
         self.nodes.push(component_node);
 
-        let script_blocks = self.extract_script_blocks();
-
-        for block in script_blocks {
+        for block in extract_script_blocks(self.source) {
             self.process_script_block(&block, &component_id);
         }
 
@@ -138,56 +138,21 @@ impl<'a> VueExtractor<'a> {
         }
     }
 
-    fn extract_script_blocks(&self) -> Vec<ScriptBlock> {
-        let mut blocks = Vec::new();
-        let script_regex = Regex::new(r"(?s)<script(\s[^>]*)?>(.*?)</script>").unwrap();
-        let lang_ts_regex = Regex::new(r#"lang\s*=\s*["'](ts|typescript)["']"#).unwrap();
-        let setup_regex = Regex::new(r"\bsetup\b").unwrap();
-
-        for cap in script_regex.captures_iter(self.source) {
-            let attrs = cap.get(1).map_or("", |m| m.as_str());
-            let content = cap.get(2).map_or("", |m| m.as_str());
-
-            let is_typescript = lang_ts_regex.is_match(attrs);
-            let is_setup = setup_regex.is_match(attrs);
-
-            let full_match = cap.get(0).unwrap();
-            let before_script = &self.source[..full_match.start()];
-            let script_tag_line = before_script.matches('\n').count();
-
-            let opening_tag = &full_match.as_str()[..full_match.as_str().find('>').unwrap() + 1];
-            let opening_tag_lines = opening_tag.matches('\n').count();
-
-            let content_line_offset = script_tag_line + opening_tag_lines;
-
-            blocks.push(ScriptBlock {
-                content: content.to_string(),
-                line_offset: content_line_offset as i64,
-                is_setup,
-                is_typescript,
-            });
-        }
-
-        blocks
-    }
-
     /// A script block is extracted by the TypeScript (or JavaScript)
     /// extractor, as upstream's Vue extractor delegates it (G8), and folded
     /// into the component at the block's file lines; `<script setup>` runs
     /// per component instance.
     fn process_script_block(&mut self, block: &ScriptBlock, component_id: &str) {
-        let language = if block.is_typescript {
-            Language::TypeScript
-        } else {
-            Language::JavaScript
-        };
+        let is_setup = SETUP_ATTR.is_match(&block.attrs);
+        // TypeScript, TSX or JavaScript, from the `lang` attribute.
+        let language = sfc_script_language(&block.attrs, Language::Vue);
         let mut delegated =
             crate::engine::extract_source(self.file_path, &block.content, Some(language));
         // An Options API component's functions (`methods`, `computed`,
         // `watch`, lifecycle hooks) are object-literal members the script
         // extractor leaves to the file: name each one, and hand it the calls
         // written inside it (upstream #2140).
-        if !block.is_setup {
+        if !is_setup {
             self.add_options_members(block, &mut delegated, component_id);
         }
         let mut merged = empty_result(0);
@@ -199,7 +164,7 @@ impl<'a> VueExtractor<'a> {
                 component_id,
                 line_offset: block.line_offset,
                 language: Language::Vue,
-                per_instance: block.is_setup,
+                per_instance: is_setup,
             },
         );
         self.nodes.append(&mut merged.nodes);
@@ -377,18 +342,11 @@ impl<'a> VueExtractor<'a> {
     }
 
     fn extract_template_components(&mut self, component_id: &str) {
-        let mut covered_ranges = Vec::new();
-        let block_regex =
-            Regex::new(r"(?s)<script(\s[^>]*)?>.*?</script>|<style(\s[^>]*)?>.*?</style>").unwrap();
-
-        for mat in block_regex.find_iter(self.source) {
-            let start_line = self.source[..mat.start()].matches('\n').count();
-            let end_line = start_line + mat.as_str().matches('\n').count();
-            covered_ranges.push((start_line, end_line));
-        }
+        // `<script>` / `<style>` bodies are no markup; a self-closing
+        // `<script … />` covers nothing.
+        let covered_ranges = sfc_block_line_ranges(self.source);
 
         let lines: Vec<&str> = self.source.split('\n').collect();
-        let tag_regex = Regex::new(r"<([A-Za-z][A-Za-z0-9_-]*)\b").unwrap();
 
         for (line_idx, line) in lines.iter().enumerate() {
             if covered_ranges
@@ -398,7 +356,7 @@ impl<'a> VueExtractor<'a> {
                 continue;
             }
 
-            for cap in tag_regex.captures_iter(line) {
+            for cap in TAG.captures_iter(line) {
                 let raw = cap.get(1).unwrap().as_str();
                 let component_name = if raw.chars().next().unwrap().is_uppercase() {
                     raw.to_string()
@@ -505,5 +463,169 @@ mod tests {
             .iter()
             .find(|r| r.reference_kind == EdgeKind::References && r.reference_name == "Transition");
         assert!(transition.is_none());
+    }
+
+    fn extract(file_path: &str, source: &str) -> ExtractionResult {
+        crate::engine::extract_source(file_path, source, None)
+    }
+
+    fn start_line(result: &ExtractionResult, name: &str) -> Option<i64> {
+        result
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .map(|node| node.start_line)
+    }
+
+    fn has_ref(result: &ExtractionResult, kind: EdgeKind, name: &str, line: i64) -> bool {
+        result.unresolved_references.iter().any(|reference| {
+            reference.reference_kind == kind
+                && reference.reference_name == name
+                && reference.line == line
+        })
+    }
+
+    fn calls(result: &ExtractionResult, name: &str, line: i64) -> bool {
+        has_ref(result, EdgeKind::Calls, name, line)
+    }
+
+    fn renders(result: &ExtractionResult, name: &str, line: i64) -> bool {
+        has_ref(result, EdgeKind::References, name, line)
+    }
+
+    fn has_node(result: &ExtractionResult, kind: NodeKind, name: &str) -> bool {
+        result
+            .nodes
+            .iter()
+            .any(|node| node.kind == kind && node.name == name)
+    }
+
+    /// Upstream `vue-self-closing-script.test.ts` (`de0a4eb3`, #3070): a
+    /// `<script src="./legacy.js" />` has no body, and the `<script setup>`
+    /// after it is read on its own.
+    #[test]
+    fn a_self_closing_script_does_not_swallow_the_script_setup_after_it() {
+        let result = extract(
+            "src/components/Page.vue",
+            "<template>\n  <p>{{ formatDate(date) }}</p>\n  <Header />\n</template>\n<script src=\"./legacy.js\" />\n<script setup>\nconst ready = true;\nfunction go() { return helper(); }\n</script>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert_eq!(start_line(&result, "ready"), Some(7));
+        assert_eq!(start_line(&result, "go"), Some(8));
+        assert!(calls(&result, "helper", 8));
+        assert!(calls(&result, "formatDate", 2));
+        assert!(renders(&result, "Header", 3));
+    }
+
+    /// Upstream `vue-self-closing-script.test.ts`: the template between a
+    /// self-closing script and the next block keeps its calls and components.
+    #[test]
+    fn a_self_closing_script_keeps_the_template_it_comes_before() {
+        let result = extract(
+            "src/components/First.vue",
+            "<script src=\"./legacy.js\" />\n<template>\n  <p>{{ formatDate(date) }}</p>\n  <Header />\n</template>\n<script setup>\nconst ready = true;\n</script>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert_eq!(start_line(&result, "ready"), Some(7));
+        assert!(calls(&result, "formatDate", 3));
+        assert!(renders(&result, "Header", 4));
+    }
+
+    /// Upstream `vue-self-closing-script.test.ts`: a self-closing script's
+    /// attributes are template markup, so a call in them is read.
+    #[test]
+    fn a_call_in_a_self_closing_scripts_attributes_is_read() {
+        let result = extract(
+            "src/components/Post.vue",
+            "<template>\n  <article>\n    <script type=\"application/ld+json\" :innerHTML=\"toJsonLd(post)\" />\n    <p>{{ formatDate(post.date) }}</p>\n    <Header />\n  </article>\n</template>\n<script setup>\nconst ready = true;\n</script>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert_eq!(start_line(&result, "ready"), Some(9));
+        assert!(calls(&result, "toJsonLd", 3));
+        assert!(calls(&result, "formatDate", 4));
+        assert!(renders(&result, "Header", 5));
+    }
+
+    /// Upstream `vue-self-closing-script.test.ts`: a block ends at a closing
+    /// tag written with a space, `</script >`.
+    #[test]
+    fn a_block_ends_at_a_closing_tag_written_with_a_space() {
+        let result = extract(
+            "src/components/Spaced.vue",
+            "<template>\n  <p>{{ formatDate(date) }}</p>\n</template>\n<script setup>\nconst ready = true;\n</script >\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert_eq!(start_line(&result, "ready"), Some(5));
+        assert!(calls(&result, "formatDate", 2));
+    }
+
+    /// A self-closing `<style />` has no body either: the template after it
+    /// keeps its components and its calls.
+    #[test]
+    fn a_self_closing_style_does_not_hide_the_template_after_it() {
+        let result = extract(
+            "src/components/Styled.vue",
+            "<style src=\"./theme.css\" />\n<template>\n  <p>{{ formatDate(date) }}</p>\n  <Header />\n</template>\n<style>.a { color: red; }</style>\n",
+        );
+        assert!(calls(&result, "formatDate", 3));
+        assert!(renders(&result, "Header", 4));
+    }
+
+    /// A self-closing script is no block: a component with nothing else holds
+    /// only its file and its component.
+    #[test]
+    fn a_self_closing_script_alone_is_no_block() {
+        let result = extract(
+            "src/components/Only.vue",
+            "<script src=\"./legacy.js\" />\n<template><p /></template>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        let kinds: Vec<NodeKind> = result.nodes.iter().map(|node| node.kind).collect();
+        assert_eq!(kinds, [NodeKind::File, NodeKind::Component]);
+    }
+
+    /// Upstream `vue-tsx-script.test.ts` (`9ee6718a`, #2824): `lang="tsx"` is
+    /// read with the TSX grammar, which keeps a script's types and its JSX.
+    #[test]
+    fn a_tsx_script_keeps_its_types_and_its_jsx() {
+        let result = extract(
+            "src/Tsx.vue",
+            "<script setup lang=\"tsx\">\ninterface Props { label: string }\nconst el = <div>{format(1)}</div>;\n</script>\n",
+        );
+        assert_eq!(result.errors, Vec::<String>::new());
+        assert!(has_node(&result, NodeKind::Interface, "Props"));
+        assert!(has_node(&result, NodeKind::Constant, "el"));
+        assert!(calls(&result, "format", 3));
+    }
+
+    /// A Vue block's JSX tags are no references, a `lang="tsx"` block's
+    /// included, as for a JavaScript block (KNOWN_DIFFS "JSX render"):
+    /// upstream folds a block into the component and reads no tag of it.
+    #[test]
+    fn a_tsx_scripts_jsx_tags_are_no_references() {
+        let result = extract(
+            "src/Badges.vue",
+            "<script setup lang=\"tsx\">\nconst el = <Badge label=\"x\" />;\n</script>\n",
+        );
+        assert!(has_node(&result, NodeKind::Constant, "el"));
+        assert!(
+            !result
+                .unresolved_references
+                .iter()
+                .any(|reference| reference.reference_name == "Badge"),
+            "{:?}",
+            result.unresolved_references
+        );
+    }
+
+    /// The `lang` attribute is read as written, as upstream's `TS_LANG_ATTR`
+    /// reads it: `LANG="TS"` is JavaScript, which reads no interface.
+    #[test]
+    fn an_uppercase_lang_attribute_is_javascript() {
+        let result = extract(
+            "src/Upper.vue",
+            "<script setup LANG=\"TS\">\ninterface Shape { n: number }\n</script>\n",
+        );
+        assert!(!has_node(&result, NodeKind::Interface, "Shape"));
     }
 }

@@ -15,8 +15,9 @@ readme = "../../README.md"
 
 [features]
 # Test seams for dependents' test builds (e.g. publishing a watcher health
-# without a running watcher). NEVER enabled in the shipped binary.
-test-hooks = []
+# without a running watcher), and the resolver's step count the C/C++ lane
+# tests read. NEVER enabled in the shipped binary.
+test-hooks = ["codegraph-resolve/test-hooks"]
 
 [dependencies]
 serde = { workspace = true }

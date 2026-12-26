@@ -29,14 +29,12 @@ pub struct LineIndex {
 }
 
 impl LineIndex {
-    /// Index every `\n` in `text`.
+    /// Index every `\n` in `text`, found by the standard library's byte
+    /// search rather than one byte at a time: every file a pass reads is
+    /// indexed.
     pub fn new(text: &str) -> Self {
         Self {
-            newlines: text
-                .bytes()
-                .enumerate()
-                .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset))
-                .collect(),
+            newlines: text.match_indices('\n').map(|(offset, _)| offset).collect(),
             len: text.len(),
         }
     }
@@ -165,6 +163,12 @@ pub struct SourceFacts {
     awaited_raw_names: OnceLock<HashSet<String>>,
     awaited_index: OnceLock<Arc<AwaitedIndex>>,
     rust_use_scopes: OnceLock<crate::rust_lexical::RustUseScopes>,
+    rust_layout: OnceLock<Arc<crate::rust_modules::RustLayout>>,
+    /// Each name the file's `use` lines bind, as the out-of-repo gate reads
+    /// them ([`crate::import_resolver::extract_rust_use_bindings`]) → the
+    /// distinct paths that bind it, in the order they come.
+    rust_use_paths: OnceLock<HashMap<String, Vec<String>>>,
+    rust_scopes: OnceLock<Arc<crate::rust_bindings::RustScopes>>,
     /// What the file's `use` items bring in, read against the crates of the
     /// pass that first asked.
     rust_uses: OnceLock<(
@@ -176,6 +180,11 @@ pub struct SourceFacts {
     python_file_scan: OnceLock<Arc<crate::python_globals::PythonFileScan>>,
     python_name_scans: Mutex<HashMap<String, Arc<crate::python_globals::NameScan>>>,
     python_globals: Mutex<HashMap<String, Arc<crate::python_globals::GlobalMemo>>>,
+    python_call_globals: OnceLock<Arc<crate::python_globals::CallGlobals>>,
+    python_module_aliases: OnceLock<Arc<crate::python_globals::ModuleAliases>>,
+    python_namespace_writes: OnceLock<Arc<crate::python_globals::NamespaceWrites>>,
+    python_import_bindings: OnceLock<Arc<HashSet<String>>>,
+    python_base_lists: Mutex<HashMap<String, Arc<crate::python_base_list::BaseList>>>,
     python_plugged_modules: OnceLock<Vec<String>>,
     python_fixture_types: Mutex<HashMap<String, Option<String>>>,
     minified_script: OnceLock<bool>,
@@ -187,11 +196,19 @@ pub struct SourceFacts {
     cpp_template_parameters: Mutex<HashMap<String, Arc<BTreeSet<String>>>>,
     cpp_class_bases: Mutex<HashMap<String, Arc<Vec<String>>>>,
     cpp_usings: OnceLock<Arc<Vec<crate::cpp_supertypes::CppUsing>>>,
+    cpp_non_code: OnceLock<Arc<crate::cpp_receivers::CppNonCode>>,
     java_file_scope: OnceLock<Arc<crate::java_scope::JavaFileScope>>,
     java_heads: Mutex<HashMap<String, Arc<crate::java_scope::JavaHead>>>,
     kotlin_file_scope: OnceLock<Arc<crate::kotlin_scope::KotlinFileScope>>,
     kotlin_brace_frames: OnceLock<Arc<Vec<crate::kotlin_scope::BraceFrame>>>,
     go_scope_index: OnceLock<Arc<crate::go_scope::GoScopeIndex>>,
+    /// The code the Go scope index reads ([`crate::go_scope::go_scope_code`]),
+    /// made to answer [`Self::go_local_decl`] before the index is read and
+    /// kept until the index takes it.
+    go_scope_code: Mutex<Option<String>>,
+    /// Whether that code may declare a parameter or local of a name
+    /// ([`crate::go_scope::go_text_may_declare`]), by name.
+    go_may_declare: Mutex<HashMap<String, bool>>,
     scala_imports: OnceLock<Arc<crate::scala_scope::ScalaImports>>,
     scala_holder_package: OnceLock<Option<String>>,
     scala_package_object_package: OnceLock<Option<String>>,
@@ -199,6 +216,7 @@ pub struct SourceFacts {
     dart_code: OnceLock<Arc<crate::dart_chains::DartCode>>,
     dart_local_scopes: OnceLock<Arc<crate::dart_local_scope::DartLocalScopes>>,
     erlang_imports: OnceLock<Arc<Vec<crate::erlang_imports::ErlangImport>>>,
+    ts_global_scope: OnceLock<Arc<crate::ts_global_scope::GlobalScopeScan>>,
 }
 
 impl SourceFacts {
@@ -226,12 +244,20 @@ impl SourceFacts {
             awaited_raw_names: OnceLock::new(),
             awaited_index: OnceLock::new(),
             rust_use_scopes: OnceLock::new(),
+            rust_layout: OnceLock::new(),
+            rust_use_paths: OnceLock::new(),
+            rust_scopes: OnceLock::new(),
             rust_uses: OnceLock::new(),
             python_from_imports: OnceLock::new(),
             python_module_symbols: Mutex::new(HashMap::new()),
             python_file_scan: OnceLock::new(),
             python_name_scans: Mutex::new(HashMap::new()),
             python_globals: Mutex::new(HashMap::new()),
+            python_call_globals: OnceLock::new(),
+            python_module_aliases: OnceLock::new(),
+            python_namespace_writes: OnceLock::new(),
+            python_import_bindings: OnceLock::new(),
+            python_base_lists: Mutex::new(HashMap::new()),
             python_plugged_modules: OnceLock::new(),
             python_fixture_types: Mutex::new(HashMap::new()),
             minified_script: OnceLock::new(),
@@ -243,11 +269,14 @@ impl SourceFacts {
             cpp_template_parameters: Mutex::new(HashMap::new()),
             cpp_class_bases: Mutex::new(HashMap::new()),
             cpp_usings: OnceLock::new(),
+            cpp_non_code: OnceLock::new(),
             java_file_scope: OnceLock::new(),
             java_heads: Mutex::new(HashMap::new()),
             kotlin_file_scope: OnceLock::new(),
             kotlin_brace_frames: OnceLock::new(),
             go_scope_index: OnceLock::new(),
+            go_scope_code: Mutex::new(None),
+            go_may_declare: Mutex::new(HashMap::new()),
             scala_imports: OnceLock::new(),
             scala_holder_package: OnceLock::new(),
             scala_package_object_package: OnceLock::new(),
@@ -255,6 +284,7 @@ impl SourceFacts {
             dart_code: OnceLock::new(),
             dart_local_scopes: OnceLock::new(),
             erlang_imports: OnceLock::new(),
+            ts_global_scope: OnceLock::new(),
         }
     }
 
@@ -291,6 +321,16 @@ impl SourceFacts {
         )
     }
 
+    /// Where the TS/JS file declares into the global scope (upstream
+    /// `scanGlobalScope`, #2726), read once.
+    pub(crate) fn ts_global_scope(&self) -> Arc<crate::ts_global_scope::GlobalScopeScan> {
+        Arc::clone(
+            self.ts_global_scope.get_or_init(|| {
+                Arc::new(crate::ts_global_scope::GlobalScopeScan::of(&self.source))
+            }),
+        )
+    }
+
     /// Whether a Rust `use` item visible at byte `offset` names `name` or is a
     /// glob (KEEP-RUST, P15 R4); see [`crate::rust_lexical::RustUseScopes`]. The
     /// file's `use` items are scanned once, on first ask.
@@ -301,6 +341,42 @@ impl SourceFacts {
     fn rust_use_scopes(&self) -> &crate::rust_lexical::RustUseScopes {
         self.rust_use_scopes
             .get_or_init(|| crate::rust_lexical::RustUseScopes::scan(&self.source))
+    }
+
+    /// The Rust file's `use`s by scope, inline modules and module
+    /// declarations, read once (upstream #3014 `rustUsesOf`).
+    pub(crate) fn rust_layout(&self) -> Arc<crate::rust_modules::RustLayout> {
+        Arc::clone(
+            self.rust_layout
+                .get_or_init(|| Arc::new(crate::rust_modules::RustLayout::read(&self.source))),
+        )
+    }
+
+    /// The distinct paths the file's `use` lines bind `name` to, as the
+    /// out-of-repo gate reads them, read once for the whole file.
+    pub(crate) fn rust_use_paths(&self, name: &str) -> &[String] {
+        self.rust_use_paths
+            .get_or_init(|| {
+                let mut paths: HashMap<String, Vec<String>> = HashMap::new();
+                let mut seen: HashSet<(String, String)> = HashSet::new();
+                for (local, path) in crate::import_resolver::extract_rust_use_bindings(&self.source)
+                {
+                    if seen.insert((local.clone(), path.clone())) {
+                        paths.entry(local).or_default().push(path);
+                    }
+                }
+                paths
+            })
+            .get(name)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The Rust file's local bindings, read once (upstream `rust-scopes.ts`).
+    pub(crate) fn rust_scopes(&self) -> Arc<crate::rust_bindings::RustScopes> {
+        Arc::clone(
+            self.rust_scopes
+                .get_or_init(|| Arc::new(crate::rust_bindings::RustScopes::read(&self.source))),
+        )
     }
 
     /// What the file's `use` items bring in, outside crates told apart by
@@ -603,6 +679,58 @@ impl SourceFacts {
         )
     }
 
+    /// The module globals of this Python file a call can go through, and its
+    /// declarations by position; `build` runs once.
+    pub(crate) fn python_call_globals(
+        &self,
+        build: impl FnOnce() -> crate::python_globals::CallGlobals,
+    ) -> Arc<crate::python_globals::CallGlobals> {
+        Arc::clone(self.python_call_globals.get_or_init(|| Arc::new(build())))
+    }
+
+    /// The spellings this Python file's imports bind each project module to;
+    /// `read` runs once.
+    pub(crate) fn python_module_aliases(
+        &self,
+        read: impl FnOnce() -> crate::python_globals::ModuleAliases,
+    ) -> Arc<crate::python_globals::ModuleAliases> {
+        Arc::clone(self.python_module_aliases.get_or_init(|| Arc::new(read())))
+    }
+
+    /// What this Python file writes through its module's namespace dict;
+    /// `read` runs once.
+    pub(crate) fn python_namespace_writes(
+        &self,
+        read: impl FnOnce() -> crate::python_globals::NamespaceWrites,
+    ) -> Arc<crate::python_globals::NamespaceWrites> {
+        Arc::clone(
+            self.python_namespace_writes
+                .get_or_init(|| Arc::new(read())),
+        )
+    }
+
+    /// The names this Python file's import statements bind, however they are
+    /// written; `read` runs once.
+    pub(crate) fn python_import_bindings(
+        &self,
+        read: impl FnOnce(&Self) -> HashSet<String>,
+    ) -> Arc<HashSet<String>> {
+        Arc::clone(
+            self.python_import_bindings
+                .get_or_init(|| Arc::new(read(self))),
+        )
+    }
+
+    /// The base list of the Python class whose lines are `key`
+    /// (`first:last`), read once ([`crate::python_base_list`]).
+    pub(crate) fn python_base_list(
+        &self,
+        key: &str,
+        read: impl FnOnce(&Self) -> crate::python_base_list::BaseList,
+    ) -> Arc<crate::python_base_list::BaseList> {
+        keyed_memo(&self.python_base_lists, key, || Arc::new(read(self)))
+    }
+
     /// The memoised answers about the module global `id` this file declares.
     pub(crate) fn python_global_memo(&self, id: &str) -> Arc<crate::python_globals::GlobalMemo> {
         Arc::clone(
@@ -690,6 +818,15 @@ impl SourceFacts {
         Arc::clone(self.cpp_usings.get_or_init(|| Arc::new(read(&self.source))))
     }
 
+    /// The column ranges of a C or C++ file that are no code across lines
+    /// ([`crate::cpp_receivers::CppNonCode`]), read once.
+    pub(crate) fn cpp_non_code(&self) -> Arc<crate::cpp_receivers::CppNonCode> {
+        Arc::clone(
+            self.cpp_non_code
+                .get_or_init(|| Arc::new(crate::cpp_receivers::CppNonCode::read(&self.source))),
+        )
+    }
+
     /// The package and imports of a Java file (upstream #2126, #2236), read
     /// once.
     pub(crate) fn java_file_scope(&self) -> Arc<crate::java_scope::JavaFileScope> {
@@ -772,10 +909,63 @@ impl SourceFacts {
     /// The blocks and the parameter and local declarations of a Go file
     /// (upstream #2448 `goScopeIndex`), read once.
     pub(crate) fn go_scope_index(&self) -> Arc<crate::go_scope::GoScopeIndex> {
-        Arc::clone(
-            self.go_scope_index
-                .get_or_init(|| Arc::new(crate::go_scope::GoScopeIndex::read(&self.source))),
-        )
+        Arc::clone(self.go_scope_index.get_or_init(|| {
+            let code = self
+                .go_scope_code
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .unwrap_or_else(|| crate::go_scope::go_scope_code(&self.source));
+            Arc::new(crate::go_scope::GoScopeIndex::from_blanked(code))
+        }))
+    }
+
+    /// The Go parameter or local `name` in scope at `line` and `column`
+    /// ([`crate::go_scope::GoScopeIndex::local_decl`]). Until the scope
+    /// index is read, a name the code declares nowhere
+    /// ([`crate::go_scope::go_text_may_declare`]) is none without reading it.
+    pub(crate) fn go_local_decl(
+        &self,
+        name: &str,
+        line: i64,
+        column: i64,
+    ) -> Option<crate::go_scope::GoDecl> {
+        if self.go_scope_index.get().is_none() && !self.go_may_declare(name) {
+            return None;
+        }
+        self.go_scope_index().local_decl(name, line, column)
+    }
+
+    /// [`crate::go_scope::go_text_may_declare`] over the scope index's code,
+    /// once per name.
+    fn go_may_declare(&self, name: &str) -> bool {
+        if let Some(&known) = self
+            .go_may_declare
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+        {
+            return known;
+        }
+        let may = {
+            let mut code = self
+                .go_scope_code
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match (code.as_deref(), self.go_scope_index.get()) {
+                (Some(code), _) => crate::go_scope::go_text_may_declare(code, name),
+                (None, Some(index)) => crate::go_scope::go_text_may_declare(index.code(), name),
+                (None, None) => crate::go_scope::go_text_may_declare(
+                    code.insert(crate::go_scope::go_scope_code(&self.source)),
+                    name,
+                ),
+            }
+        };
+        self.go_may_declare
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(name.to_string(), may);
+        may
     }
 
     /// The C# namespace blocks and `using` directives of the raw source,
@@ -1057,6 +1247,32 @@ mod tests {
             }
             assert_eq!(index.raw_line(text, split.len()), None);
         }
+    }
+
+    /// A long text's newlines, which the byte search finds a word at a
+    /// time, are every `\n` byte: line runs of every length up to past a
+    /// word, with multi-byte characters and `\r` beside them.
+    #[test]
+    fn line_index_finds_every_newline_of_a_long_text() {
+        let mut text = String::new();
+        for run in 0..200usize {
+            for at in 0..run % 37 {
+                text.push(match at % 5 {
+                    0 => 'é',
+                    1 => '\r',
+                    2 => '中',
+                    _ => 'x',
+                });
+            }
+            text.push('\n');
+        }
+        let index = LineIndex::new(&text);
+        let split: Vec<&str> = text.split('\n').collect();
+        assert_eq!(index.raw_line_count(), split.len());
+        for (i, segment) in split.iter().enumerate() {
+            assert_eq!(index.raw_line(&text, i), Some(*segment), "raw {i}");
+        }
+        assert_eq!(index.line_count(), text.lines().count());
     }
 
     #[test]

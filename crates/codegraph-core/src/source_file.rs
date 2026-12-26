@@ -53,28 +53,50 @@ pub enum SourceText {
     /// An MPEG transport stream named `.ts`: video, not source.
     MpegTransportStream,
     /// A file that is there but could not be read (its mode, a directory's
-    /// on its path, or another process's lock refused it): the kind of the
-    /// error stands in for its content. No reader here returns it; an
+    /// on its path, or another process's lock refused it): why the read
+    /// failed stands in for its content. No reader here returns it; an
     /// indexing pass records a failed read as it ([`Self::of_failed_read`]),
     /// so the file keeps a row without content until a read succeeds.
-    Unreadable(io::ErrorKind),
+    Unreadable(ReadFailure),
+}
+
+/// Why a file that is there could not be read ([`SourceText::Unreadable`]):
+/// the kind of the error, and the code the operating system gave it, which
+/// tells apart the failures whose kind Rust does not name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadFailure {
+    /// The kind of the error.
+    pub kind: io::ErrorKind,
+    /// The operating system's code for the error
+    /// ([`io::Error::raw_os_error`]); `None` for an error it did not report.
+    pub raw_os_error: Option<i32>,
+}
+
+impl ReadFailure {
+    /// The failure `error` reports.
+    pub fn of(error: &io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            raw_os_error: error.raw_os_error(),
+        }
+    }
 }
 
 impl SourceText {
     /// What an indexing pass records of a source file whose read failed with
-    /// `error`: [`Self::Unreadable`] when the file is there but could not be
-    /// read, and `None` when the path names no regular file the scan admits,
-    /// which then has no row, as a deleted file has none: the file is gone
-    /// (removed, or a directory on its path replaced by a file), the path is
-    /// a link that loops, or it is no regular file once opened (refused with
-    /// `InvalidInput` here).
+    /// `error`: [`Self::Unreadable`], with the error's kind and OS code, when
+    /// the file is there but could not be read, and `None` when the path
+    /// names no regular file the scan admits, which then has no row, as a
+    /// deleted file has none: the file is gone (removed, or a directory on
+    /// its path replaced by a file), the path is a link that loops, or it
+    /// is no regular file once opened (refused with `InvalidInput` here).
     pub fn of_failed_read(error: &io::Error) -> Option<Self> {
         match error.kind() {
             io::ErrorKind::NotFound
             | io::ErrorKind::NotADirectory
             | io::ErrorKind::InvalidInput => None,
             _ if is_link_loop(error) => None,
-            kind => Some(Self::Unreadable(kind)),
+            _ => Some(Self::Unreadable(ReadFailure::of(error))),
         }
     }
 
@@ -1360,7 +1382,11 @@ mod tests {
             io::ErrorKind::WouldBlock,
             io::ErrorKind::Other,
         ] {
-            assert_eq!(failed(kind), Some(SourceText::Unreadable(kind)), "{kind:?}");
+            let unreadable = SourceText::Unreadable(ReadFailure {
+                kind,
+                raw_os_error: None,
+            });
+            assert_eq!(failed(kind), Some(unreadable), "{kind:?}");
         }
         let dir = temp_dir("failed-read");
         let missing = read_source_file(&dir.join("missing.ts"), "missing.ts", 64).unwrap_err();
@@ -1383,11 +1409,49 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// Two failed reads whose kind Rust does not name are told apart by the
+    /// code the operating system gave each: a failure keeps it.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_failed_read_keeps_the_code_the_os_gave_it() {
+        // An I/O error and a missing device on Unix, a sharing and a lock
+        // violation on Windows: codes std decodes to no kind of its own.
+        #[cfg(unix)]
+        let (one, other) = (
+            rustix::io::Errno::IO.raw_os_error(),
+            rustix::io::Errno::NXIO.raw_os_error(),
+        );
+        #[cfg(windows)]
+        let (one, other) = (32, 33);
+        let error = io::Error::from_raw_os_error;
+        assert_eq!(
+            error(one).kind(),
+            error(other).kind(),
+            "{} and {} have one kind",
+            error(one),
+            error(other)
+        );
+        let failed = |code: i32| SourceText::of_failed_read(&error(code));
+        assert!(
+            matches!(failed(one), Some(SourceText::Unreadable(_))),
+            "{:?}",
+            failed(one)
+        );
+        assert_ne!(
+            failed(one),
+            failed(other),
+            "only the OS code tells them apart"
+        );
+    }
+
     /// An unreadable file records no hash input and an empty content hash,
     /// which no content hashes to; a text and a size stamp record their hash.
     #[test]
     fn an_unreadable_file_records_an_empty_content_hash() {
-        let unreadable = SourceText::Unreadable(io::ErrorKind::PermissionDenied);
+        let unreadable = SourceText::Unreadable(ReadFailure {
+            kind: io::ErrorKind::PermissionDenied,
+            raw_os_error: None,
+        });
         assert_eq!(unreadable.hash_input(), None);
         assert_eq!(unreadable.content_hash(), Some(String::new()));
         assert_ne!(hash_content(""), "", "an empty file still hashes");

@@ -798,8 +798,8 @@ pub(crate) fn tracked_change(
     reread: bool,
 ) -> Option<PendingChange> {
     let failed = |error: &std::io::Error| match SourceText::of_failed_read(error) {
-        Some(SourceText::Unreadable(kind))
-            if codegraph_extract::engine::records_read_failure(stored, kind) =>
+        Some(SourceText::Unreadable(failure))
+            if codegraph_extract::engine::records_read_failure(stored, failure) =>
         {
             None
         }
@@ -1190,7 +1190,12 @@ fn open_sync_writer(paths: &IndexPaths, cancel: Option<&SyncCancellation>) -> Re
     let cancelled = || cancel.is_some_and(SyncCancellation::is_cancelled);
     let lease = IndexLease::acquire_or_create_exclusive(paths, deadline, cancelled)?;
     match Store::open_for_write(paths, lease, StoreWritePurpose::IncrementalSync)? {
-        StoreWriteOpen::Current(store) => Ok(SyncWriter::Incremental(store)),
+        StoreWriteOpen::Current(store) => {
+            // The sync's closing TRUNCATE checkpoint folds what it writes; no
+            // auto-checkpoint before it copies pages the sync writes again.
+            store.defer_wal_checkpoints_to_valve()?;
+            Ok(SyncWriter::Incremental(store))
+        }
         StoreWriteOpen::FullRebuildRequired(authorization) => {
             Ok(SyncWriter::MigrationRequired(authorization))
         }
@@ -1387,6 +1392,9 @@ fn sync_paths_with_store(
     // And for the Rust files writing a path receiver whose type came or
     // went: every Rust file is re-resolved once (W4-RS-03).
     let rust_bootstrap = crate::rust_receivers::needs_bootstrap(store)?;
+    // And for the Rust names whose reach other files' module structure
+    // decides: every Rust file is re-resolved once (upstream #3014).
+    let rust_modules_bootstrap = crate::rust_modules::needs_bootstrap(store)?;
     // And for the PHP files whose calls walk other files' class heads:
     // every PHP file is re-resolved once (W4-PHP-01).
     let php_bootstrap = crate::php_heads::needs_bootstrap(store)?;
@@ -1501,6 +1509,24 @@ fn sync_paths_with_store(
     if tests::FAIL_AFTER_SHOPIFY_REFRESH.with(std::cell::Cell::get) {
         bail!("injected sync failure after the theme lane's refresh");
     }
+    // A `project.godot` that came or went moves the `addons/` beside it in
+    // or out of scope (OD-B17): its files join the paths, which the pass
+    // below keeps or drops as the scan would.
+    paths.extend(crate::godot_addons::files_beside_changed_projects(
+        store,
+        project_root,
+        &policy,
+        requested.iter().map(String::as_str),
+    )?);
+    // A nested `.git` file that came, went or changed may make the folder
+    // holding it a linked worktree, pruned whole, or no longer one (upstream
+    // #848, #945): its files join the paths the same way.
+    paths.extend(crate::godot_addons::files_below_changed_git_pointers(
+        store,
+        project_root,
+        &policy,
+        requested.iter().map(String::as_str),
+    )?);
     // The project's custom Lua loaders and module roots (#1617), compared
     // with the settings the index records before anything changes, once
     // every marker the first change withdraws is read: new settings
@@ -1590,6 +1616,7 @@ fn sync_paths_with_store(
         || go_bootstrap
         || solidity_bootstrap
         || rust_bootstrap
+        || rust_modules_bootstrap
         || php_bootstrap
         || class_heads_bootstrap
         || case_bootstrap
@@ -1768,6 +1795,7 @@ fn sync_paths_with_store(
             store,
             scope,
             &reindexed,
+            stored_refs_marker.is_some(),
             &mut changed_names,
             &mut dependent_sites,
             &mut dependent_fallbacks,
@@ -1872,20 +1900,81 @@ fn sync_paths_with_store(
             &reindexed,
             cpp_bootstrap,
         )?;
-        for file in changed_names.cpp.dependent_files(
+        // The C/C++ lanes' work, limited in proportion to what they read: past
+        // it, every file a change may reach goes whole.
+        let cpp_budget = changed_names.cpp.budget();
+        let cpp = changed_names.cpp.dependent_files(
             store,
             project_root,
             scope.options.max_file_size,
             &reindexed,
             cpp_bootstrap,
             &namespaces.names,
-        )? {
-            dependent_sites.remove(&file);
-            dependent_fallbacks.insert(file);
+            // As `cpp_declared_type_sites` reads a file's sites.
+            &|file: &str| {
+                stored_refs_marker.is_some()
+                    && !resolver.framework_extraction_reads_other_files(file)
+            },
+        )?;
+        for file in &cpp.files {
+            dependent_sites.remove(file);
+            dependent_fallbacks.insert(file.clone());
         }
+        // And the references a type that came or went may reach as a
+        // declared type or a base, at their sites.
+        cpp_declared_type_sites(
+            project_root,
+            store,
+            scope,
+            &resolver,
+            &cpp,
+            stored_refs_marker.is_some(),
+            &mut dependent_sites,
+            &mut dependent_fallbacks,
+        )?;
+        // And the parked calls of a method a class gained whose receivers
+        // may be typed with that class, however many share its name's tail.
+        for (file, sites) in &cpp.gained_sites {
+            if !is_stored_form(file) {
+                continue;
+            }
+            for site in sites {
+                merge_dependent_site(
+                    &mut dependent_sites,
+                    &mut dependent_fallbacks,
+                    FileReferenceSite {
+                        file_path: file.clone(),
+                        site: Some(site.clone()),
+                    },
+                );
+            }
+        }
+        let lanes = cpp_budget.summary();
+        tracing::debug!(
+            work = lanes.work,
+            read = lanes.input,
+            limit = lanes.limit,
+            peak_per_mille = lanes.peak,
+            spent = lanes.spent,
+            spent_in = lanes.spent_in,
+            by_memory = lanes.by_memory,
+            probes = lanes.probes,
+            grown = lanes.grown,
+            grown_per_mille = lanes.grown_peak,
+            watermark = lanes.watermark,
+            whole = cpp.files.len(),
+            "C/C++ lanes' work budget"
+        );
+        #[cfg(test)]
+        crate::cpp_dependents::tests::LAST_BUDGET.with(|last| {
+            last.set(Some((lanes.work, lanes.input, lanes.limit, lanes.spent_in)));
+        });
+        drop(cpp_budget);
         // What Java resolution in an unchanged file read from a changed
         // file: the heads its scope walks pass through, the packages its
-        // imports are from (W4-JVM-01).
+        // imports are from (W4-JVM-01), and the namesakes the heads' names
+        // mean, whose moves re-resolve the references inside the types
+        // walking past them, at their sites.
         let java = crate::java_heads::java_refresh(
             store,
             project_root,
@@ -1899,6 +1988,17 @@ fn sync_paths_with_store(
             dependent_sites.remove(file);
             dependent_fallbacks.insert(file.clone());
         }
+        java_span_sites(
+            project_root,
+            store,
+            scope,
+            &resolver,
+            &java.spans,
+            &reindexed,
+            stored_refs_marker.is_some(),
+            &mut dependent_sites,
+            &mut dependent_fallbacks,
+        )?;
         // And Kotlin's: the heads its walks pass through, the receivers its
         // lambdas run on, the project-wide receiver types and a Gradle
         // script's owners (W4-JVM-03).
@@ -2068,11 +2168,21 @@ fn sync_paths_with_store(
             &changed_names.go,
             &reindexed,
             &changed_names.removed_files,
+            stored_refs_marker.is_some(),
             go_bootstrap,
         )?;
         for file in &go.files {
             dependent_sites.remove(file);
             dependent_fallbacks.insert(file.clone());
+        }
+        // And the calls waiting for a method a type came to declare or no
+        // longer declares, at their sites (upstream #2489, #2706).
+        for affected in &go.sites {
+            merge_dependent_site(
+                &mut dependent_sites,
+                &mut dependent_fallbacks,
+                affected.clone(),
+            );
         }
         changed_names.note_all(go.names.iter().cloned());
         // And what a PHP call through `$this`, `self`, `static` or `parent`,
@@ -2105,11 +2215,33 @@ fn sync_paths_with_store(
             }
         }
         changed_names.note_all(php.names.iter().cloned());
+        // The names the Python import statements that came or went bind or
+        // re-export, read over the store holding the new files: the
+        // importers' names they move (touched below), and the classes a
+        // call through a module instance reads through them (the class-head
+        // lane).
+        let mut python_reexported = BTreeSet::new();
+        if !changed_names.python_imports.is_empty() {
+            let context = codegraph_resolve::StoreResolutionContext::new(
+                store,
+                project_root.to_string_lossy(),
+            )
+            .with_max_file_size(scope.options.max_file_size);
+            for (file, statement) in &changed_names.python_imports {
+                python_reexported.extend(
+                    codegraph_resolve::import_resolver::python_reexported_names(
+                        file, statement, &context,
+                    ),
+                );
+            }
+        }
         // What a call through a class name reads of the heads its walk climbs
         // (upstream #2180, W5-07): the edges to the methods the walk through a
         // changed head can reach re-resolve at their sites, in either file, and
-        // the calls parked through a receiver below it are retried.
-        let class_heads = crate::class_heads::class_head_refresh(
+        // the calls parked through a receiver below it are retried. The
+        // dependents' moved `extends` edges are compared below, once every
+        // lane has sent its files whole.
+        let mut class_heads = crate::class_heads::class_head_refresh(
             store,
             project_root,
             scope.options.max_file_size,
@@ -2117,28 +2249,29 @@ fn sync_paths_with_store(
             &reindexed,
             &changed_names.removed_files,
             class_heads_bootstrap,
+            stored_refs_marker.is_some(),
+            &python_reexported,
+            &resolver,
+            &|path: &str| {
+                class_head_dependent_refs(
+                    project_root,
+                    store,
+                    scope,
+                    &resolver,
+                    stored_refs_marker.is_some(),
+                    path,
+                )
+            },
         )?;
-        for file in &class_heads.files {
-            dependent_sites.remove(file);
-            dependent_fallbacks.insert(file.clone());
-        }
-        for affected in &class_heads.sites {
-            merge_dependent_site(
-                &mut dependent_sites,
-                &mut dependent_fallbacks,
-                affected.clone(),
-            );
-        }
-        let head_target_names: Vec<String> = class_heads.names.iter().cloned().collect();
-        for affected in store
-            .reference_sites_of_edges_to_named_targets(&head_target_names)?
-            .into_iter()
-            .chain(store.reference_sites_of_same_file_edges_to_named_targets(&head_target_names)?)
-        {
-            if !reindexed.contains(&affected.file_path) {
-                merge_dependent_site(&mut dependent_sites, &mut dependent_fallbacks, affected);
-            }
-        }
+        merge_class_head_sites(
+            store,
+            &class_heads.files,
+            &class_heads.sites,
+            &class_heads.names,
+            &reindexed,
+            &mut dependent_sites,
+            &mut dependent_fallbacks,
+        )?;
         // What a bare Dart call reads of the class heads of a changed file's
         // types, and a core method name of an extension's `on` type
         // (W4-DART-01).
@@ -2216,6 +2349,16 @@ fn sync_paths_with_store(
                 );
             }
         }
+        dart_private_sites(
+            project_root,
+            store,
+            scope,
+            &resolver,
+            &dart_libraries.private_sites,
+            stored_refs_marker.is_some(),
+            &mut dependent_sites,
+            &mut dependent_fallbacks,
+        )?;
         changed_names.note_all(dart_libraries.names.iter().cloned());
         // What a later link of a Dart call chain in an unchanged file read of
         // a changed file's declarations, or of a library's visibility: by the
@@ -2395,20 +2538,34 @@ fn sync_paths_with_store(
         }
         // What a changed Python import statement re-exports moves for its
         // module's importers without any node of those names changing.
-        if !changed_names.python_imports.is_empty() {
-            let context = codegraph_resolve::StoreResolutionContext::new(
-                store,
-                project_root.to_string_lossy(),
-            )
-            .with_max_file_size(scope.options.max_file_size);
-            let mut reexported = Vec::new();
-            for (file, statement) in &changed_names.python_imports {
-                reexported.extend(codegraph_resolve::import_resolver::python_reexported_names(
-                    file, statement, &context,
-                ));
-            }
-            changed_names.note_any(reexported);
+        changed_names.note_any(python_reexported.iter().cloned());
+        // What a Rust name reaches through other files' `use`s, `mod`s and
+        // inline modules moved: the names whose reach moved are touched, a
+        // rename's with its item's, and the module-path references parked on
+        // them re-resolve at their sites (upstream #3014).
+        let rust_modules = crate::rust_modules::rust_module_refresh(
+            store,
+            project_root,
+            scope.options.max_file_size,
+            &changed_names.rust_modules,
+            &changed_names.any,
+            &reindexed,
+            &changed_names.added_files,
+            &changed_names.removed_files,
+            rust_modules_bootstrap,
+        )?;
+        for file in &rust_modules.files {
+            dependent_sites.remove(file);
+            dependent_fallbacks.insert(file.clone());
         }
+        for affected in &rust_modules.sites {
+            merge_dependent_site(
+                &mut dependent_sites,
+                &mut dependent_fallbacks,
+                affected.clone(),
+            );
+        }
+        changed_names.note_any(rust_modules.names.iter().cloned());
         let name_list: Vec<String> = changed_names.any.iter().cloned().collect();
         for affected in store.reference_sites_of_edges_to_named_targets(&name_list)? {
             if !reindexed.contains(&affected.file_path) {
@@ -2826,6 +2983,61 @@ fn sync_paths_with_store(
             &mut dependent_sites,
             &mut dependent_fallbacks,
         )?;
+        // So does a TS/JS type's `extends` edge that moves in a dependent the
+        // sync re-resolves whole, though no head changed: the importers of a
+        // barrel that moved, of a file that now answers a parked import
+        // (#2392) or comes ahead of a resolved one's answer (W7-27), of an
+        // edited module's unresolved binding (#2450). Every lane above has
+        // sent its files whole by now, and none of the dependents' edges has
+        // gone yet; the files the moved types' sites send whole are compared
+        // in turn, until none joins.
+        loop {
+            let dependent_refs = |path: &str| {
+                class_head_dependent_refs(
+                    project_root,
+                    store,
+                    scope,
+                    &resolver,
+                    stored_refs_marker.is_some(),
+                    path,
+                )
+            };
+            let Some(spread) = class_heads.compare_dependents(
+                store,
+                &changed_names.class_heads,
+                &dependent_fallbacks,
+                &dependent_sites,
+                &reindexed,
+                &changed_names.removed_files,
+                &resolver,
+                &dependent_refs,
+                stored_refs_marker.is_some(),
+            )?
+            else {
+                break;
+            };
+            merge_class_head_sites(
+                store,
+                &BTreeSet::new(),
+                &spread.sites,
+                &spread.names,
+                &reindexed,
+                &mut dependent_sites,
+                &mut dependent_fallbacks,
+            )?;
+        }
+        // No lane sends a file whole past this point: a lane that sends one
+        // goes above, where its supertype edges are compared. The refresh
+        // below still re-resolves whole a site dependent whose site matches
+        // no stored reference (`needs_fallback`); its `extends` target moves
+        // only with an import answer that moved, whose lane sent the file
+        // whole above, or with a name the changed files' rows and the moved
+        // types already retry.
+        let dependent_fallbacks = dependent_fallbacks;
+        debug_assert!(
+            class_heads.compared_every(&dependent_fallbacks),
+            "a file went whole after the class-head lane compared the dependents"
+        );
         let (mut scope_sites, fallback_files) = refresh_dependent_refs(
             project_root,
             store,
@@ -2839,6 +3051,10 @@ fn sync_paths_with_store(
             &cross_file,
         )?;
         scope_sites.extend(cross_file_applied.inserted_sites);
+        // The C# references parked on a member that came, went or changed
+        // are retried where they wait, each alone: they are parked, so
+        // nothing of their sites is replaced first.
+        scope_sites.extend(csharp.sites.iter().cloned());
         let mut scope_files = reindexed.clone();
         scope_files.extend(fallback_files);
         #[cfg(test)]
@@ -2906,6 +3122,7 @@ fn sync_paths_with_store(
         swift.write_rows(store)?;
         objc.write_rows(store)?;
         go.write_rows(store)?;
+        rust_modules.write_rows(store)?;
         php.write_rows(store)?;
         class_heads.write_rows(store)?;
         terraform.write_rows(store)?;
@@ -2931,6 +3148,7 @@ fn sync_paths_with_store(
         crate::objc_heads::write_marker(store)?;
         crate::go_heads::write_marker(store)?;
         crate::rust_receivers::write_marker(store)?;
+        crate::rust_modules::write_marker(store)?;
         crate::php_heads::write_marker(store)?;
         crate::class_heads::write_marker(store)?;
         crate::terraform_wiring::write_marker(store)?;
@@ -2953,6 +3171,11 @@ fn sync_paths_with_store(
             &scope.framework,
             stored_refs_marker.as_deref(),
         )?;
+    } else {
+        // Nothing moved, yet a folder a workspace glob's walk lists may have
+        // come or gone and named no member: the row that lists it is
+        // written as a fresh index writes it, and no file re-resolves.
+        control.write_trigger_rows(store)?;
     }
     // A sync with nothing to resolve spent its time on the files alone.
     let rest = lap.take();
@@ -3101,6 +3324,211 @@ fn binding_names_at(
         }
     }
     Some(names)
+}
+
+/// Send the references the Java head lane retries to their sites: in each
+/// file of `spans`, those whose line lies in one of its spans, the lines of
+/// a type whose ancestor walk moved, since a Java site reads the types
+/// around it by line. They are read from the store while its references
+/// are (`stored_refs`), else from the file's extraction. A file the sync
+/// re-extracted, or one going whole already, is skipped, as is one gone or
+/// unreadable since: its own sync refreshes it.
+#[allow(clippy::too_many_arguments)]
+fn java_span_sites(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    resolver: &ReferenceResolver,
+    spans: &BTreeMap<String, Vec<(i64, i64)>>,
+    reindexed: &HashSet<String>,
+    stored_refs: bool,
+    dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    dependent_fallbacks: &mut BTreeSet<String>,
+) -> Result<()> {
+    for (file, lines) in spans {
+        if reindexed.contains(file)
+            || dependent_fallbacks.contains(file)
+            // A stored row outside the root is never probed (S1f).
+            || !is_stored_form(file)
+            || !project_root.join(file).exists()
+        {
+            continue;
+        }
+        let sites = if stored_refs {
+            store.stored_ref_sites_in_lines(file, lines)?
+        } else {
+            let Some(refs) = extract_dependent_refs(project_root, file, scope, resolver) else {
+                continue;
+            };
+            refs.iter()
+                .filter(|reference| {
+                    lines
+                        .iter()
+                        .any(|(first, last)| (*first..=*last).contains(&reference.line))
+                })
+                .map(|reference| ReferenceSite {
+                    from_node_id: reference.from_node_id.clone(),
+                    line: reference.line,
+                    col: reference.col,
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        for site in sites {
+            merge_dependent_site(
+                dependent_sites,
+                dependent_fallbacks,
+                FileReferenceSite {
+                    file_path: file.clone(),
+                    site: Some(site),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The Dart library lane's private sites (upstream #2832): in each unchanged
+/// file that stays in a library whose files changed, the references that
+/// name one of the `_name`s the files that joined or left it declare,
+/// retried at their sites. They are read from the file's stored references
+/// while those are its extraction's (the stored-references marker holds and
+/// no framework's extraction of it reads other files), else from its
+/// extraction, as `refresh_dependent_refs` reads a dependent's. A file going
+/// whole already is skipped, as is one gone, unreadable or outside the root:
+/// its own sync refreshes it.
+#[allow(clippy::too_many_arguments)]
+fn dart_private_sites(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    resolver: &ReferenceResolver,
+    files: &BTreeMap<String, BTreeSet<String>>,
+    stored_refs: bool,
+    dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    dependent_fallbacks: &mut BTreeSet<String>,
+) -> Result<()> {
+    for (file, names) in files {
+        if dependent_fallbacks.contains(file)
+            // A stored row outside the root is never probed (S1f).
+            || !is_stored_form(file)
+            || !project_root.join(file).exists()
+        {
+            continue;
+        }
+        // Every name in `names` starts with `_`, so a reference naming one
+        // holds a `_`: the stored rows are filtered in SQLite first.
+        let refs = if stored_refs && !resolver.framework_extraction_reads_other_files(file) {
+            store.stored_refs_of_file_holding(file, "_")?
+        } else {
+            let Some(refs) = extract_dependent_refs(project_root, file, scope, resolver) else {
+                continue;
+            };
+            refs
+        };
+        for reference in refs {
+            if crate::dart_libraries::names_one_of(&reference.reference_name, names) {
+                merge_dependent_site(
+                    dependent_sites,
+                    dependent_fallbacks,
+                    FileReferenceSite {
+                        file_path: file.clone(),
+                        site: Some(ReferenceSite {
+                            from_node_id: reference.from_node_id,
+                            line: reference.line,
+                            col: reference.col,
+                        }),
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The C/C++ declared-type lane's sites: in each file it names, the
+/// references that may read a type that came or went
+/// ([`crate::cpp_dependents::CppDependents::may_change`]), from the
+/// file's stored references while the stored-references marker holds
+/// (W5-09e) and from its extraction otherwise. A file going whole is
+/// skipped.
+#[allow(clippy::too_many_arguments)]
+fn cpp_declared_type_sites(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    resolver: &ReferenceResolver,
+    cpp: &crate::cpp_dependents::CppDependents,
+    stored_refs: bool,
+    dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    dependent_fallbacks: &mut BTreeSet<String>,
+) -> Result<()> {
+    let told = crate::cpp_dependents::budget::within(|| -> Result<()> {
+        for file in cpp.reads.keys() {
+            if dependent_fallbacks.contains(file)
+                // A stored row outside the root is never probed (S1f).
+                || !is_stored_form(file)
+                || !project_root.join(file).exists()
+            {
+                continue;
+            }
+            let refs = if stored_refs && !resolver.framework_extraction_reads_other_files(file) {
+                store.stored_ref_names_of_file(file)?
+            } else {
+                let Some(refs) = extract_dependent_refs(project_root, file, scope, resolver) else {
+                    continue;
+                };
+                refs.into_iter()
+                    .map(|reference| codegraph_store::queries::StoredRefName {
+                        site: ReferenceSite {
+                            from_node_id: reference.from_node_id,
+                            line: reference.line,
+                            col: reference.col,
+                        },
+                        reference_name: reference.reference_name,
+                        reference_kind: reference.reference_kind,
+                    })
+                    .collect()
+            };
+            crate::cpp_dependents::budget::read(refs.len());
+            let nodes =
+                cpp.text_nodes(store, file, crate::cpp_dependents::from_nodes(store, file)?)?;
+            for reference in refs {
+                if cpp.may_change(
+                    file,
+                    &nodes,
+                    &reference.reference_name,
+                    reference.reference_kind,
+                    nodes[0].by_id.get(&reference.site.from_node_id),
+                    reference.site.line,
+                ) {
+                    merge_dependent_site(
+                        dependent_sites,
+                        dependent_fallbacks,
+                        FileReferenceSite {
+                            file_path: file.clone(),
+                            site: Some(reference.site),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
+    });
+    match told {
+        Ok(told) => told,
+        // Past the lanes' budget: every file the lane names goes whole.
+        Err(crate::cpp_dependents::budget::Spent) => {
+            for file in cpp.reads.keys() {
+                if is_stored_form(file) && project_root.join(file).exists() {
+                    dependent_sites.remove(file);
+                    dependent_fallbacks.insert(file.clone());
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Lane B's sites (W7-31): for each importer with a binding into a module
@@ -3278,13 +3706,15 @@ fn refresh_dependent_refs(
             },
         };
         let sites = dependent_sites.get(&relative);
+        // Each site is looked up among the references' coordinates, and each
+        // reference among the sites', so a file refreshed at many sites costs
+        // about as many steps as it has sites and references.
         let needs_fallback = fallback_files.contains(&relative)
             || sites.is_some_and(|sites| {
-                sites.iter().any(|site| {
-                    !refs
-                        .iter()
-                        .any(|reference| reference_matches_site(reference, site))
-                })
+                let at: HashSet<(&str, i64, i64)> = refs.iter().map(reference_coordinate).collect();
+                sites
+                    .iter()
+                    .any(|site| !at.contains(&site_coordinate(site)))
             });
         #[cfg(test)]
         tests::note_dependent_refresh(&relative, from_store(&relative), needs_fallback);
@@ -3322,15 +3752,14 @@ fn refresh_dependent_refs(
         if site_set.is_empty() {
             continue;
         }
+        let wanted: HashSet<(&str, i64, i64)> = site_set.iter().map(site_coordinate).collect();
         let selected = refs
             .into_iter()
-            .filter(|reference| {
-                site_set
-                    .iter()
-                    .any(|site| reference_matches_site(reference, site))
-            })
+            .filter(|reference| wanted.contains(&reference_coordinate(reference)))
             .collect::<Vec<_>>();
         let site_list = site_set.iter().cloned().collect::<Vec<_>>();
+        #[cfg(test)]
+        tests::note_dependent_sites(&relative, site_list.len());
         replacements.push(ResolutionReplacement::Sites {
             sites: site_list,
             refs: selected,
@@ -3375,13 +3804,76 @@ fn extract_dependent_refs(
     Some(refs)
 }
 
-fn reference_matches_site(
-    reference: &codegraph_core::types::UnresolvedRef,
-    site: &ReferenceSite,
-) -> bool {
-    reference.from_node_id == site.from_node_id
-        && reference.line == site.line
-        && reference.col == site.col
+/// A reference's source and coordinate, as a [`ReferenceSite`] holds them.
+fn reference_coordinate(reference: &codegraph_core::types::UnresolvedRef) -> (&str, i64, i64) {
+    #[cfg(test)]
+    tests::note_site_match_steps(1);
+    (
+        reference.from_node_id.as_str(),
+        reference.line,
+        reference.col,
+    )
+}
+
+/// A site's source and coordinate ([`reference_coordinate`]).
+fn site_coordinate(site: &ReferenceSite) -> (&str, i64, i64) {
+    #[cfg(test)]
+    tests::note_site_match_steps(1);
+    (site.from_node_id.as_str(), site.line, site.col)
+}
+
+/// Send what the class-head lane calls for to the dependents: the `files`
+/// it gives whole, the references it retries at their `sites`, and the
+/// edges to the methods of its `names`, at their sites, cross-file and
+/// same-file, in the files the sync did not re-extract.
+fn merge_class_head_sites(
+    store: &Store,
+    files: &BTreeSet<String>,
+    sites: &[FileReferenceSite],
+    names: &BTreeSet<String>,
+    reindexed: &HashSet<String>,
+    dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    dependent_fallbacks: &mut BTreeSet<String>,
+) -> Result<()> {
+    for file in files {
+        dependent_sites.remove(file);
+        dependent_fallbacks.insert(file.clone());
+    }
+    for affected in sites {
+        merge_dependent_site(dependent_sites, dependent_fallbacks, affected.clone());
+    }
+    let names: Vec<String> = names.iter().cloned().collect();
+    for affected in store
+        .reference_sites_of_edges_to_named_targets(&names)?
+        .into_iter()
+        .chain(store.reference_sites_of_same_file_edges_to_named_targets(&names)?)
+    {
+        if !reindexed.contains(&affected.file_path) {
+            merge_dependent_site(dependent_sites, dependent_fallbacks, affected);
+        }
+    }
+    Ok(())
+}
+
+/// A whole-file dependent's references, as [`refresh_dependent_refs`]
+/// reads them: its stored ones while the marker holds (`stored_refs`) and
+/// no framework's extraction of it reads other files, else its extraction;
+/// `None` for one gone, unreadable or not in stored form.
+fn class_head_dependent_refs(
+    project_root: &Path,
+    store: &Store,
+    scope: &ProjectScope,
+    resolver: &ReferenceResolver,
+    stored_refs: bool,
+    path: &str,
+) -> Result<Option<Vec<codegraph_core::types::UnresolvedRef>>> {
+    if !is_stored_form(path) {
+        return Ok(None);
+    }
+    if stored_refs && !resolver.framework_extraction_reads_other_files(path) {
+        return Ok(Some(store.stored_refs_of_file(path)?));
+    }
+    Ok(extract_dependent_refs(project_root, path, scope, resolver))
 }
 
 fn merge_dependent_site(
@@ -3718,8 +4210,8 @@ fn sync_one(
     // `upstream extraction/index.ts:1326-1337,1465-1483`. A file that still
     // cannot be read is unchanged while its row records the same failure.
     let unchanged = |file: &FileRecord| match &source {
-        SourceText::Unreadable(kind) => {
-            codegraph_extract::engine::records_read_failure(file, *kind)
+        SourceText::Unreadable(failure) => {
+            codegraph_extract::engine::records_read_failure(file, *failure)
         }
         _ => file.content_hash == content_hash,
     };
@@ -3931,9 +4423,12 @@ fn remove_tracked_file(
         .swift
         .note(store, relative, &old_nodes, None)?;
     changed_names.objc.note(store, relative, None)?;
-    changed_names.go.note(store, relative, None)?;
+    changed_names.go.note(store, relative, &old_nodes, None)?;
+    changed_names.rust_modules.note(store, relative, None)?;
     changed_names.php.note(store, relative, &old_nodes, None)?;
-    changed_names.class_heads.note(store, relative, None)?;
+    changed_names
+        .class_heads
+        .note(store, relative, &old_nodes, None)?;
     changed_names.terraform.note(store, relative, None)?;
     changed_names.lua.note(store, relative, None)?;
     changed_names.dart.note(store, relative, None)?;
@@ -4153,12 +4648,16 @@ fn note_python_fixture_readers(
 /// the modules it declares or can write a global of are read: the
 /// unresolved method values through a global the type can now come from are
 /// retried by name, and the resolved ones through any global it had are
-/// refreshed by site, in the module and in its importers.
+/// refreshed by site, in the module and in its importers. So are the calls
+/// through such a global in its own module (upstream #2608), resolved or
+/// not, at their sites ([`crate::class_heads::python_global_call_sites`]).
+#[allow(clippy::too_many_arguments)]
 fn note_python_global_readers(
     project_root: &Path,
     store: &Store,
     scope: &ProjectScope,
     reindexed: &HashSet<String>,
+    stored_refs: bool,
     changed_names: &mut ChangedNames,
     dependent_sites: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
     dependent_fallbacks: &mut BTreeSet<String>,
@@ -4198,6 +4697,14 @@ fn note_python_global_readers(
             }
             if globals.is_empty() {
                 continue;
+            }
+            if !reindexed.contains(&module) {
+                sites.extend(crate::class_heads::python_global_call_sites(
+                    store,
+                    &module,
+                    &typable,
+                    stored_refs,
+                )?);
             }
             readers.insert(module.clone());
             let readers: Vec<String> = readers
@@ -4400,6 +4907,12 @@ fn reextract_into_store(
     changed_names.go.note(
         store,
         relative,
+        &old_nodes,
+        Some((file.language, source, &result.nodes)),
+    )?;
+    changed_names.rust_modules.note(
+        store,
+        relative,
         Some((file.language, source, &result.nodes)),
     )?;
     changed_names.php.note(
@@ -4411,6 +4924,7 @@ fn reextract_into_store(
     changed_names.class_heads.note(
         store,
         relative,
+        &old_nodes,
         Some((file.language, source, &result.nodes)),
     )?;
     changed_names.terraform.note(
@@ -4676,6 +5190,10 @@ struct ChangedNames {
     /// CamelCase path receiver of such a name is the project's or an outside
     /// type by it (W4-RS-03).
     rust_receiver_types: BTreeSet<String>,
+    /// What the changed files held that a Rust name in other files reads of
+    /// their module structure: `use`s, `mod`s, inline modules (upstream
+    /// #3014).
+    rust_modules: crate::rust_modules::RustModuleChanges,
     /// What the changed files held that a PHP call in other files reads:
     /// class, trait, interface and enum heads (W4-PHP-01).
     php: crate::php_heads::PhpChanges,
@@ -4786,6 +5304,7 @@ impl ChangedNames {
             crate::objc_heads::withdraw_marker(store)?;
             crate::go_heads::withdraw_marker(store)?;
             crate::rust_receivers::withdraw_marker(store)?;
+            crate::rust_modules::withdraw_marker(store)?;
             crate::php_heads::withdraw_marker(store)?;
             crate::class_heads::withdraw_marker(store)?;
             crate::terraform_wiring::withdraw_marker(store)?;
@@ -5014,25 +5533,32 @@ impl ChangedNames {
 
     /// Record each name whose nodes differ between `before` and `after` as a ref
     /// outside the file sees them, comparing the two sides as multisets of
-    /// [`candidate_key`]s.
+    /// [`candidate_key`]s, each with what scopes its node ([`ScopeHolders`])
+    /// and, for a Java type, whether its owner is a type
+    /// ([`ScopeHolders::owner_is_type`]).
     fn note_candidates(&mut self, before: &[Node], after: &[Node]) {
         // No resolution reads a Dart import node (W4-DART-02; see
         // `reextract_into_store`): an edited directive touches nothing by its
         // URI.
         let candidate =
             |node: &&Node| !(node.language == Language::Dart && node.kind == NodeKind::Import);
-        let mut keys: BTreeMap<&str, (Vec<String>, Vec<String>)> = BTreeMap::new();
+        type Keyed = Vec<(String, Holders, Option<bool>)>;
+        let mut keys: BTreeMap<&str, (Keyed, Keyed)> = BTreeMap::new();
+        let holders = ScopeHolders::new(before);
         for node in before.iter().filter(candidate) {
-            keys.entry(&node.name)
-                .or_default()
-                .0
-                .push(candidate_key(node));
+            keys.entry(&node.name).or_default().0.push((
+                candidate_key(node),
+                holders.around(node),
+                holders.owner_is_type(node),
+            ));
         }
+        let holders = ScopeHolders::new(after);
         for node in after.iter().filter(candidate) {
-            keys.entry(&node.name)
-                .or_default()
-                .1
-                .push(candidate_key(node));
+            keys.entry(&node.name).or_default().1.push((
+                candidate_key(node),
+                holders.around(node),
+                holders.owner_is_type(node),
+            ));
         }
         let mut touched: HashSet<&str> = HashSet::new();
         for (name, (mut old, mut new)) in keys {
@@ -5094,6 +5620,132 @@ impl ChangedNames {
     }
 }
 
+/// How many steps out through a node's qualified name the nearest function
+/// or method of its file whose lines hold it sits, and the nearest Java
+/// field or constant or Kotlin or Scala field, constant or variable: what
+/// `candidate_scope` (`codegraph-resolve`) reads to keep a node from a ref in
+/// another file, which no [`candidate_key`] records. A class a property's
+/// initializer declares keeps its key when a type of the same name takes
+/// its lines (`static Runnable built = () -> { class L {} }` →
+/// `static class built { class L {} }`), and only this pair moves.
+type Holders = (Option<usize>, Option<usize>);
+
+/// One file's functions, methods and JVM properties by qualified name, and
+/// its nodes but namespaces and files by qualified name.
+struct ScopeHolders<'a> {
+    by_qualified: HashMap<&'a str, Vec<&'a Node>>,
+    named: HashMap<&'a str, Vec<&'a Node>>,
+}
+
+impl<'a> ScopeHolders<'a> {
+    fn new(nodes: &'a [Node]) -> Self {
+        let mut by_qualified: HashMap<&str, Vec<&Node>> = HashMap::new();
+        let mut named: HashMap<&str, Vec<&Node>> = HashMap::new();
+        for node in nodes {
+            if is_callable(node) || is_jvm_property(node) {
+                by_qualified
+                    .entry(node.qualified_name.as_str())
+                    .or_default()
+                    .push(node);
+            }
+            if !matches!(node.kind, NodeKind::Namespace | NodeKind::File) {
+                named
+                    .entry(node.qualified_name.as_str())
+                    .or_default()
+                    .push(node);
+            }
+        }
+        Self {
+            by_qualified,
+            named,
+        }
+    }
+
+    /// For a Java class, interface or enum, whether the node of its owner's
+    /// qualified name that owns it is a Java type, chosen as `owner_in_file`
+    /// (`codegraph-resolve`) chooses: the one whose span, lines and columns,
+    /// holds it, a Java type first; with none, a Java type of that name, else
+    /// the first by line. Whether a bare name reaches a Java type nested in
+    /// its file turns on this alone, which neither its [`candidate_key`] nor
+    /// its [`Holders`] records: a class moving at its line between an enum
+    /// constant's body and a nested type of the constant's name
+    /// (`built { class L { } }, X; interface built { }` →
+    /// `built { }, X; interface built { class L { } }`) changes only this.
+    fn owner_is_type(&self, node: &Node) -> Option<bool> {
+        if node.language != Language::Java || !is_java_type(node) {
+            return None;
+        }
+        let (owner, _) = node.qualified_name.rsplit_once("::")?;
+        let holds = |holder: &Node| {
+            (holder.start_line, holder.start_column) <= (node.start_line, node.start_column)
+                && (node.end_line, node.end_column) <= (holder.end_line, holder.end_column)
+        };
+        self.named
+            .get(owner)?
+            .iter()
+            .min_by(|a, b| {
+                (!holds(a), !is_java_type(a), a.start_line, &a.id).cmp(&(
+                    !holds(b),
+                    !is_java_type(b),
+                    b.start_line,
+                    &b.id,
+                ))
+            })
+            .map(|owner| is_java_type(owner))
+    }
+
+    /// The [`Holders`] of `node`, walking out through its qualified name as
+    /// `lexical_scope_of` and `property_scope_of` do.
+    fn around(&self, node: &Node) -> Holders {
+        let (mut callable, mut property) = (None, None);
+        let mut qualified = node.qualified_name.as_str();
+        let mut steps = 0;
+        while let Some((up, _)) = qualified.rsplit_once("::") {
+            qualified = up;
+            steps += 1;
+            for holder in self.by_qualified.get(qualified).into_iter().flatten() {
+                if holder.start_line <= node.start_line && holder.end_line >= node.end_line {
+                    if is_callable(holder) {
+                        callable.get_or_insert(steps);
+                    } else {
+                        property.get_or_insert(steps);
+                    }
+                }
+            }
+            if callable.is_some() && property.is_some() {
+                break;
+            }
+        }
+        (callable, property)
+    }
+}
+
+fn is_callable(node: &Node) -> bool {
+    matches!(node.kind, NodeKind::Function | NodeKind::Method)
+}
+
+/// A Java class, interface or enum, as `is_java_type_kind`
+/// (`codegraph-resolve`) reads its kind.
+fn is_java_type(node: &Node) -> bool {
+    matches!(
+        node.kind,
+        NodeKind::Class | NodeKind::Interface | NodeKind::Enum
+    )
+}
+
+/// A JVM declaration whose initializer the extractor walks with it on the
+/// stack, as `is_jvm_property` (`codegraph-resolve`) reads it.
+fn is_jvm_property(node: &Node) -> bool {
+    match node.language {
+        Language::Java => matches!(node.kind, NodeKind::Field | NodeKind::Constant),
+        Language::Kotlin | Language::Scala => matches!(
+            node.kind,
+            NodeKind::Field | NodeKind::Constant | NodeKind::Variable
+        ),
+        _ => false,
+    }
+}
+
 /// Whether C# `source` may declare an extension method: a parameter list
 /// that opens with a `this` parameter, attributes allowed before it
 /// (`IsEnum(this Type type)`). Over-approximates (`if (this is X)`), which
@@ -5138,9 +5790,20 @@ fn positioned_candidate_keys(nodes: &[Node]) -> BTreeMap<&str, Vec<String>> {
 /// A node as a ref in ANOTHER file sees it during resolution: every field but
 /// its id, its position and its timestamp. Two nodes with equal keys are
 /// interchangeable candidates for such a ref wherever they sit in their own
-/// file, since name matching reads a candidate's line only when the candidate
-/// shares the ref's file. A node that cannot be serialized keys by its id, so a
-/// move still counts as a change.
+/// file but for what holds them. For a ref in another file, name matching
+/// reads a candidate's position only to find the nodes of the candidate's
+/// file that hold it: the nearest function, method or JVM property whose
+/// lines hold it, which can scope it ([`Holders`], which
+/// [`ChangedNames::note_candidates`] reads apart), and, for a nested Java
+/// type, the node of its owner's qualified name whose span, lines and
+/// columns, holds it, which decides whether it is nested (`owner_in_file`,
+/// `codegraph-resolve`): a same-named type that opens on its line after it
+/// (`built { class L { } }, X; interface built { }`) does not hold it. Which
+/// same-named node comes first is never read. A class moving at its line
+/// between an enum constant's body and such a type moves neither key nor
+/// [`Holders`], only whether its owner is a type, which
+/// [`ScopeHolders::owner_is_type`] records apart. A node that cannot be
+/// serialized keys by its id, so a move still counts as a change.
 pub(crate) fn candidate_key(node: &Node) -> String {
     let mut key = node.clone();
     key.id.clear();
@@ -5253,6 +5916,14 @@ pub(crate) mod tests {
         /// How the syncs on this thread refreshed each dependent file.
         static DEPENDENT_REFRESHES: std::cell::RefCell<Vec<DependentRefresh>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// How many sites the syncs on this thread refreshed in each
+        /// dependent file they refreshed at its sites.
+        static DEPENDENT_SITES: std::cell::RefCell<Vec<(String, usize)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// The steps the dependents' refresh on this thread took matching
+        /// references to their sites: a comparison of one reference with one
+        /// site, or one site key held or looked up.
+        static SITE_MATCH_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// What lane B (W7-31) did with each importer on this thread: the
         /// number of sites it selected, or `None` when the importer went
         /// whole.
@@ -5268,6 +5939,94 @@ pub(crate) mod tests {
         /// `destinations` when a dependent's navigation calls were.
         static NAVIGATION_STEPS: std::cell::RefCell<Vec<&'static str>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// The package and import names the Java head lane read from the
+        /// scopes of the files writing a moved name on this thread, each
+        /// time it hashed one or built its keys.
+        static JAVA_WRITER_SCOPE_NAMES: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+        /// The writer scope keys sets the Java head lane holds on this
+        /// thread, and the most it held at once.
+        static JAVA_WRITER_KEYS: std::cell::Cell<(usize, usize)> =
+            const { std::cell::Cell::new((0, 0)) };
+        /// The stored Java head rows the syncs on this thread read with
+        /// their scopes.
+        static JAVA_SCOPED_ROWS_READ: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+        /// The Java types of seed names the Java head lane holds on this
+        /// thread, each name's before and after the changes, and the most
+        /// it held at once.
+        static JAVA_NAMESAKES_HELD: std::cell::Cell<(usize, usize)> =
+            const { std::cell::Cell::new((0, 0)) };
+        /// The writer scope keys the Java head lane kept on this thread for
+        /// comparing meanings, summed over the writer files.
+        static JAVA_WRITER_KEYS_KEPT: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    pub(crate) fn note_java_writer_keys_kept(keys: usize) {
+        JAVA_WRITER_KEYS_KEPT.with(|kept| kept.set(kept.get() + keys));
+    }
+
+    /// The writer scope keys kept since the last call.
+    fn take_java_writer_keys_kept() -> usize {
+        JAVA_WRITER_KEYS_KEPT.with(|kept| kept.replace(0))
+    }
+
+    pub(crate) fn note_java_namesakes_built(types: usize) {
+        JAVA_NAMESAKES_HELD.with(|held| {
+            let (alive, most) = held.get();
+            held.set((alive + types, most.max(alive + types)));
+        });
+    }
+
+    pub(crate) fn note_java_namesakes_dropped(types: usize) {
+        JAVA_NAMESAKES_HELD.with(|held| {
+            let (alive, most) = held.get();
+            held.set((alive - types, most));
+        });
+    }
+
+    /// The most seed name types held at once since the last call.
+    fn take_java_namesakes_held_at_once() -> usize {
+        JAVA_NAMESAKES_HELD.with(|held| held.replace((0, 0)).1)
+    }
+
+    pub(crate) fn note_java_scoped_row_read() {
+        JAVA_SCOPED_ROWS_READ.with(|read| read.set(read.get() + 1));
+    }
+
+    /// The stored rows read with their scopes since the last call.
+    fn take_java_scoped_rows_read() -> usize {
+        JAVA_SCOPED_ROWS_READ.with(|read| read.replace(0))
+    }
+
+    pub(crate) fn note_java_writer_keys_built() {
+        JAVA_WRITER_KEYS.with(|keys| {
+            let (alive, most) = keys.get();
+            keys.set((alive + 1, most.max(alive + 1)));
+        });
+    }
+
+    pub(crate) fn note_java_writer_keys_dropped(sets: usize) {
+        JAVA_WRITER_KEYS.with(|keys| {
+            let (alive, most) = keys.get();
+            keys.set((alive - sets, most));
+        });
+    }
+
+    /// The most writer scope keys sets held at once since the last call.
+    fn take_java_writer_keys_held_at_once() -> usize {
+        JAVA_WRITER_KEYS.with(|keys| keys.replace((0, 0)).1)
+    }
+
+    pub(crate) fn note_java_writer_scope(scope: &codegraph_resolve::java_scope::HeadScope) {
+        let names = 1 + scope.single.len() + scope.demand.len();
+        JAVA_WRITER_SCOPE_NAMES.with(|read| read.set(read.get() + names));
+    }
+
+    /// The writer scope names read since the last call.
+    fn take_java_writer_scope_names() -> usize {
+        JAVA_WRITER_SCOPE_NAMES.with(|read| read.replace(0))
     }
 
     pub(crate) fn note_navigation(step: &'static str) {
@@ -5318,6 +6077,29 @@ pub(crate) mod tests {
                 whole,
             });
         });
+    }
+
+    pub(crate) fn note_dependent_sites(file: &str, sites: usize) {
+        DEPENDENT_SITES.with(|noted| noted.borrow_mut().push((file.to_string(), sites)));
+    }
+
+    /// The sites refreshed in each dependent file since the last call.
+    fn take_dependent_sites() -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        for (file, sites) in DEPENDENT_SITES.with(|noted| std::mem::take(&mut *noted.borrow_mut()))
+        {
+            *out.entry(file).or_default() += sites;
+        }
+        out
+    }
+
+    pub(crate) fn note_site_match_steps(steps: usize) {
+        SITE_MATCH_STEPS.with(|taken| taken.set(taken.get() + steps));
+    }
+
+    /// The site matching steps since the last call.
+    fn take_site_match_steps() -> usize {
+        SITE_MATCH_STEPS.with(|taken| taken.replace(0))
     }
 
     /// The dependent refreshes since the last call, sorted by file.
@@ -5653,6 +6435,29 @@ pub(crate) mod tests {
             _outside: outside,
             expected,
         }
+    }
+
+    /// An incremental sync's writer auto-checkpoints at the WAL valve, in
+    /// pages, not every 1000 pages: the sync's closing TRUNCATE checkpoint
+    /// folds what it writes. No test of this crate sets `CODEGRAPH_NO_WAL_DEFER`.
+    #[test]
+    fn an_incremental_sync_writer_defers_auto_checkpoints_to_the_valve() {
+        let dir = TestDir::new("sync-wal-defer");
+        let paths = index_paths(dir.path()).unwrap();
+        let SyncWriter::Incremental(store) = open_sync_writer(&paths, None).unwrap() else {
+            panic!("a published Current namespace opens for an incremental sync");
+        };
+        let pragma = |name: &str| -> i64 {
+            store
+                .connection()
+                .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                .unwrap()
+        };
+        let valve_pages = i64::try_from(codegraph_store::wal_valve_threshold_bytes()).unwrap()
+            / pragma("page_size");
+        assert_eq!(pragma("wal_autocheckpoint"), valve_pages.max(1000));
+        assert_eq!(pragma("synchronous"), 1, "synchronous stays NORMAL");
+        store.finish_current_mutation().unwrap();
     }
 
     /// Whatever order the probes finish in, the full inventory must report
@@ -7300,6 +8105,787 @@ pub(crate) mod tests {
         assert_eq!(edge_projection(&db), expected);
     }
 
+    /// A sync of an index whose Java marker is current re-resolves only
+    /// what its lanes call for: the marker is read before the sync's first
+    /// change withdraws it, so an unrelated edit re-resolves no other Java
+    /// file, and an edge a test removed by hand from one stays removed.
+    #[test]
+    fn a_java_sync_with_the_marker_current_re_resolves_no_unrelated_file() {
+        let version = Some(crate::java_heads::VERSION.to_string());
+        let dir = TestDir::new("java-heads-current");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            JAVA_ROOT,
+            JAVA_OTHER,
+            JAVA_BASE_ROOT,
+            JAVA_CHILD,
+            JAVA_SPARE,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        assert_eq!(java_marker(&db), version);
+        let rows = head_rows(&db);
+        {
+            let store = Store::open(&db).unwrap();
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'calls' AND target = (SELECT id FROM nodes \
+                     WHERE name = 'assist' AND qualified_name = 'app::Root::assist')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the call edge removed by hand");
+        }
+        let without = edge_projection(&db);
+        write_files(dir.path(), &[JAVA_SPARE_EDITED]);
+        sync_changed_paths(dir.path(), &db, ["src/app/Spare.java"]).unwrap();
+        assert_eq!(java_marker(&db), version);
+        assert_eq!(head_rows(&db), rows);
+        assert!(
+            !edge_projection(&db)
+                .iter()
+                .any(|edge| edge.contains("Child::go -[calls]-> src/app/Root.java")),
+            "an unrelated edit re-resolved Child.java: {:#?}",
+            edge_projection(&db)
+        );
+        assert_eq!(
+            edge_projection(&db)
+                .into_iter()
+                .filter(|edge| !edge.contains("Spare"))
+                .collect::<Vec<_>>(),
+            without
+                .into_iter()
+                .filter(|edge| !edge.contains("Spare"))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    const JAVA_TB_OWN: (&str, &str) = (
+        "src/o/Own.java",
+        "package o;\n\npublic class Own {\n    public interface Reader {\n    }\n}\n",
+    );
+    const JAVA_TB_A_TOP: (&str, &str) = (
+        "src/a/Top.java",
+        "package a;\n\nimport o.Own;\n\npublic class Top extends Own {\n}\n",
+    );
+    /// A headless `Top` of no package read in package `zz`: its text block
+    /// holds a line `package zz;`.
+    const JAVA_TB_TOP: (&str, &str) = (
+        "src/n/Top.java",
+        "public class Top {\n    String s = \"\"\"\n        package zz;\n        \"\"\";\n}\n",
+    );
+    const JAVA_TB_TOP_PLAIN: (&str, &str) = (
+        "src/n/Top.java",
+        "public class Top {\n    String s = \"\"\"\n        pack zz;\n        \"\"\";\n}\n",
+    );
+    const JAVA_TB_MID: (&str, &str) = ("src/Mid.java", "public class Mid extends Top {\n}\n");
+    const JAVA_TB_ANON: (&str, &str) = (
+        "src/Anon.java",
+        "public class Anon {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n}\n",
+    );
+
+    /// An index whose Java head rows are of the previous version, which
+    /// recorded no file's package as resolution reads it, rebuilds them on
+    /// its next sync: the edit that moves the package a headless namesake is
+    /// read in (a text block's `package zz;` line going) ends where a fresh
+    /// index does, the anonymous class no longer inheriting `Own`'s `Reader`.
+    #[test]
+    fn an_index_of_java_head_rows_recording_no_read_package_rebuilds_them() {
+        let version = Some(crate::java_heads::VERSION.to_string());
+        let dir = TestDir::new("java-heads-read-package");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            JAVA_TB_OWN,
+            JAVA_TB_A_TOP,
+            JAVA_TB_TOP,
+            JAVA_TB_MID,
+            JAVA_TB_ANON,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        assert_eq!(java_marker(&db), version);
+        assert!(
+            edge_projection(&db)
+                .iter()
+                .any(|edge| edge.contains("<Mid$anon@3>::r -[references]-> src/o/Own.java")),
+            "the anonymous class inherits `Reader` while `Top` is read in `zz`"
+        );
+        // The rows a previous version wrote: none records a read package.
+        {
+            let store = Store::open(&db).unwrap();
+            for (key, value) in head_rows(&db) {
+                if value.contains("read_package") {
+                    store.delete_project_metadata(&key).unwrap();
+                }
+            }
+            store
+                .set_project_metadata(crate::java_heads::VERSION_KEY, "2")
+                .unwrap();
+        }
+        write_files(dir.path(), &[JAVA_TB_TOP_PLAIN]);
+        sync_changed_paths(dir.path(), &db, ["src/n/Top.java"]).unwrap();
+        assert_eq!(java_marker(&db), version);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "java-heads-read-package-fresh",
+                &[
+                    JAVA_TB_OWN,
+                    JAVA_TB_A_TOP,
+                    JAVA_TB_TOP_PLAIN,
+                    JAVA_TB_MID,
+                    JAVA_TB_ANON
+                ]
+            )
+        );
+    }
+
+    /// The files a sync refreshed whole, and those it refreshed at sites.
+    fn whole_and_site_refreshes() -> (Vec<String>, Vec<String>) {
+        let (whole, sites): (Vec<_>, Vec<_>) = take_dependent_refreshes()
+            .into_iter()
+            .partition(|refresh| refresh.whole);
+        (
+            whole.into_iter().map(|refresh| refresh.file).collect(),
+            sites.into_iter().map(|refresh| refresh.file).collect(),
+        )
+    }
+
+    const JAVA_TOKEN: (&str, &str) = (
+        "src/app/Token.java",
+        "package app;\n\npublic class Token<T> {\n    public Object type() { return null; }\n}\n",
+    );
+    const JAVA_TOKEN_RENAMED: (&str, &str) = (
+        "src/app/Token.java",
+        "package app;\n\npublic class TokenRenamed<T> {\n    public Object type() { return null; }\n}\n",
+    );
+    const JAVA_TOKEN_SUB: (&str, &str) = (
+        "src/app/Sub.java",
+        "package app;\n\npublic class Sub extends Token<String> {\n    void go() {\n        type();\n    }\n}\n",
+    );
+    const JAVA_TOKEN_USE: (&str, &str) = (
+        "src/app/Use.java",
+        "package app;\n\npublic class Use {\n    Object make() {\n        return new Token<String>() { }.type();\n    }\n\n    void other() {\n        make();\n    }\n}\n",
+    );
+
+    /// A Java type whose head names nothing contributes no name to an
+    /// ancestor walk, so renaming one moves no walk of the anonymous classes
+    /// instantiating it, or of its subclasses: the sync sends the anonymous
+    /// class's file nowhere whole (its references to the renamed type still
+    /// go back by site; the subclass's file goes whole by the class-head
+    /// lane, W5-07, whose seed the renamed type is) and ends where a fresh
+    /// index does.
+    #[test]
+    fn a_headless_java_type_renamed_sends_no_anonymous_class_file_whole() {
+        let dir = TestDir::new("java-headless-renamed");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [JAVA_TOKEN, JAVA_TOKEN_SUB, JAVA_TOKEN_USE];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_dependent_refreshes();
+        write_files(dir.path(), &[JAVA_TOKEN_RENAMED]);
+        sync_changed_paths(dir.path(), &db, ["src/app/Token.java"]).unwrap();
+        let (whole, _) = whole_and_site_refreshes();
+        assert!(
+            !whole.iter().any(|file| file == "src/app/Use.java"),
+            "files sent whole: {whole:?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "java-headless-renamed-fresh",
+                &[JAVA_TOKEN_RENAMED, JAVA_TOKEN_SUB, JAVA_TOKEN_USE]
+            )
+        );
+        write_files(dir.path(), &[JAVA_TOKEN]);
+        sync_changed_paths(dir.path(), &db, ["src/app/Token.java"]).unwrap();
+        let (whole, _) = whole_and_site_refreshes();
+        assert!(
+            !whole.iter().any(|file| file == "src/app/Use.java"),
+            "files sent whole: {whole:?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "java-headless-renamed-back-fresh",
+                &[JAVA_TOKEN, JAVA_TOKEN_SUB, JAVA_TOKEN_USE]
+            )
+        );
+    }
+
+    const JAVA_NS_OWN: (&str, &str) = (
+        "src/o/Own.java",
+        "package o;\n\npublic class Own {\n    public interface Reader {\n    }\n}\n",
+    );
+    const JAVA_NS_A_TOP: (&str, &str) = (
+        "src/a/Top.java",
+        "package a;\n\nimport o.Own;\n\npublic class Top extends Own {\n}\n",
+    );
+    const JAVA_NS_B_TOP: (&str, &str) = ("src/b/Top.java", "package b;\n\npublic class Top {\n}\n");
+    const JAVA_NS_MID: (&str, &str) = (
+        "src/c/Mid.java",
+        "package c;\n\npublic class Mid extends Top {\n}\n",
+    );
+    const JAVA_NS_MID_IMPORTING: (&str, &str) = (
+        "src/c/Mid.java",
+        "package c;\n\nimport a.Top;\n\npublic class Mid extends Top {\n}\n",
+    );
+    /// The anonymous class instantiating `Mid` reads the nested `Reader`;
+    /// `other` and `helper` are outside it.
+    const JAVA_NS_LEAF: (&str, &str) = (
+        "src/g/Leaf.java",
+        "package g;\n\nimport c.Mid;\n\npublic class Leaf {\n    Object make() {\n        return new Mid() {\n            Reader r() { return null; }\n        };\n    }\n\n    void other() {\n        helper();\n    }\n\n    void helper() { }\n}\n",
+    );
+    const JAVA_NS_C_TOP: (&str, &str) = ("src/c/Top.java", "package c;\n\npublic class Top {\n}\n");
+    const JAVA_NS_D_TOP: (&str, &str) = ("src/d/Top.java", "package d;\n\npublic class Top {\n}\n");
+
+    /// A headless `Top` appearing in `Mid`'s package narrows what `Mid`'s
+    /// `Top` means, so the anonymous class instantiating `Mid` loses `Own`'s
+    /// `Reader`: the sync re-resolves the references inside the types whose
+    /// walks pass `Mid`'s head, at their sites, so an edge outside them that
+    /// a test removed by hand stays removed. (`Mid`'s file and the other
+    /// `Top`s' go whole by the class-head lane, W5-07, whose seed the new
+    /// `Top` is.)
+    #[test]
+    fn a_headless_java_namesake_narrowing_a_head_re_resolves_the_sites_inside_its_dependents() {
+        let dir = TestDir::new("java-headless-narrows");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            JAVA_NS_OWN,
+            JAVA_NS_A_TOP,
+            JAVA_NS_B_TOP,
+            JAVA_NS_MID,
+            JAVA_NS_LEAF,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let removed = "src/g/Leaf.java:g::Leaf::other -[calls]-> src/g/Leaf.java:g::Leaf::helper";
+        {
+            let store = Store::open(&db).unwrap();
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'calls' AND target = (SELECT id FROM nodes \
+                     WHERE qualified_name = 'g::Leaf::helper')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the call edge removed by hand");
+        }
+        take_dependent_refreshes();
+        write_files(dir.path(), &[JAVA_NS_C_TOP]);
+        sync_changed_paths(dir.path(), &db, ["src/c/Top.java"]).unwrap();
+        let (whole, sites) = whole_and_site_refreshes();
+        assert!(
+            !whole.iter().any(|file| file == "src/g/Leaf.java"),
+            "files sent whole: {whole:?}"
+        );
+        assert!(
+            sites.iter().any(|file| file == "src/g/Leaf.java"),
+            "the anonymous class's sites: {sites:?}"
+        );
+        let fresh = fresh_edges(
+            "java-headless-narrows-fresh",
+            &[
+                JAVA_NS_OWN,
+                JAVA_NS_A_TOP,
+                JAVA_NS_B_TOP,
+                JAVA_NS_MID,
+                JAVA_NS_LEAF,
+                JAVA_NS_C_TOP,
+            ],
+        );
+        assert!(
+            fresh.iter().any(|edge| edge.starts_with(removed)),
+            "{fresh:#?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh
+                .into_iter()
+                .filter(|edge| !edge.starts_with(removed))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A headless `Top` appearing in a package no head writing `Top` reaches
+    /// moves no written name's meaning (`Mid` imports `a.Top`), so the Java
+    /// head lane re-resolves nothing: the anonymous class's file is not
+    /// refreshed at all. (`Mid`'s file and the other `Top`s' go whole by the
+    /// class-head lane, W5-07, whose seed the new `Top` is.)
+    #[test]
+    fn a_headless_java_namesake_out_of_every_heads_reach_re_resolves_no_dependent() {
+        let dir = TestDir::new("java-headless-out-of-reach");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            JAVA_NS_OWN,
+            JAVA_NS_A_TOP,
+            JAVA_NS_B_TOP,
+            JAVA_NS_MID_IMPORTING,
+            JAVA_NS_LEAF,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_dependent_refreshes();
+        write_files(dir.path(), &[JAVA_NS_D_TOP]);
+        sync_changed_paths(dir.path(), &db, ["src/d/Top.java"]).unwrap();
+        let (whole, sites) = whole_and_site_refreshes();
+        assert!(
+            !whole
+                .iter()
+                .chain(&sites)
+                .any(|file| file == "src/g/Leaf.java"),
+            "the anonymous class's file was refreshed: whole {whole:?}, sites {sites:?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "java-headless-out-of-reach-fresh",
+                &[
+                    JAVA_NS_OWN,
+                    JAVA_NS_A_TOP,
+                    JAVA_NS_B_TOP,
+                    JAVA_NS_MID_IMPORTING,
+                    JAVA_NS_LEAF,
+                    JAVA_NS_D_TOP,
+                ]
+            )
+        );
+    }
+
+    const JAVA_TOKEN_USE_HELPER: (&str, &str) = (
+        "src/app/Use.java",
+        "package app;\n\npublic class Use {\n    Object make() {\n        return new Token<String>() {\n            void m() {\n                helper();\n            }\n\n            Use owner() { return null; }\n        };\n    }\n\n    void helper() { }\n}\n",
+    );
+
+    /// Renaming a headless type moves no name a head writes in the
+    /// anonymous classes instantiating it, so the Java head lane re-resolves
+    /// nothing inside them: a type reference in one's body that a test
+    /// removed by hand stays removed (the references to the renamed type go
+    /// back by site). The anonymous class loses its resolved supertype,
+    /// though, which moves where a bare call in it stops
+    /// ([`codegraph_resolve::enclosing_members`]): its calls are retried,
+    /// and one removed by hand comes back.
+    #[test]
+    fn a_headless_java_type_renamed_re_resolves_only_the_calls_inside_its_anonymous_classes() {
+        let dir = TestDir::new("java-headless-renamed-inside");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [JAVA_TOKEN, JAVA_TOKEN_USE_HELPER];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let removed = "src/app/Use.java:app::Use::make::<Token$anon@5>::owner -[references]-> src/app/Use.java:app::Use ";
+        let call = "src/app/Use.java:app::Use::make::<Token$anon@5>::m -[calls]-> src/app/Use.java:app::Use::helper";
+        for edge in [removed, call] {
+            assert!(
+                edge_projection(&db)
+                    .iter()
+                    .any(|held| held.starts_with(edge)),
+                "{edge}: {:#?}",
+                edge_projection(&db)
+            );
+        }
+        {
+            let store = Store::open(&db).unwrap();
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'calls' AND target = (SELECT id FROM nodes \
+                     WHERE qualified_name = 'app::Use::helper')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the call edge removed by hand");
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'references' AND source = (SELECT id FROM nodes \
+                     WHERE qualified_name = 'app::Use::make::<Token$anon@5>::owner')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the type reference removed by hand");
+        }
+        write_files(dir.path(), &[JAVA_TOKEN_RENAMED]);
+        sync_changed_paths(dir.path(), &db, ["src/app/Token.java"]).unwrap();
+        let fresh = fresh_edges(
+            "java-headless-renamed-inside-fresh",
+            &[JAVA_TOKEN_RENAMED, JAVA_TOKEN_USE_HELPER],
+        );
+        for edge in [removed, call] {
+            assert!(
+                fresh.iter().any(|held| held.starts_with(edge)),
+                "{fresh:#?}"
+            );
+        }
+        assert_eq!(
+            edge_projection(&db),
+            fresh
+                .into_iter()
+                .filter(|edge| !edge.starts_with(removed))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A head's meaning that moves only among types whose heads write
+    /// nothing moves no walk: once the text block's package line goes,
+    /// `Mid` in package `zz` means both headless `Top`s instead of the one
+    /// read in `zz`, and the Java head lane re-resolves nothing inside the
+    /// anonymous class instantiating `Mid`, so a call there that a test
+    /// removed by hand stays removed.
+    #[test]
+    fn a_java_meaning_moving_among_headless_types_re_resolves_nothing() {
+        let dir = TestDir::new("java-headless-meaning");
+        let db = default_db_path(dir.path()).unwrap();
+        let b_top = ("src/b/Top.java", "package b;\n\npublic class Top {\n}\n");
+        let mid = (
+            "src/zz/Mid.java",
+            "package zz;\n\npublic class Mid extends Top {\n}\n",
+        );
+        let leaf = (
+            "src/g/Leaf.java",
+            "package g;\n\nimport zz.Mid;\n\npublic class Leaf {\n    Object make() {\n        return new Mid() {\n            void m() {\n                helper();\n            }\n        };\n    }\n\n    void helper() { }\n}\n",
+        );
+        let initial = [b_top, JAVA_TB_TOP, mid, leaf];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let removed = "src/g/Leaf.java:g::Leaf::make::<Mid$anon@7>::m -[calls]-> src/g/Leaf.java:g::Leaf::helper";
+        assert!(
+            edge_projection(&db)
+                .iter()
+                .any(|edge| edge.starts_with(removed)),
+            "{:#?}",
+            edge_projection(&db)
+        );
+        {
+            let store = Store::open(&db).unwrap();
+            let dropped = store
+                .connection()
+                .execute(
+                    "DELETE FROM edges WHERE kind = 'calls' AND target = (SELECT id FROM nodes \
+                     WHERE qualified_name = 'g::Leaf::helper')",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(dropped, 1, "the call edge removed by hand");
+        }
+        write_files(dir.path(), &[JAVA_TB_TOP_PLAIN]);
+        sync_changed_paths(dir.path(), &db, ["src/n/Top.java"]).unwrap();
+        let fresh = fresh_edges(
+            "java-headless-meaning-fresh",
+            &[b_top, JAVA_TB_TOP_PLAIN, mid, leaf],
+        );
+        assert!(
+            fresh.iter().any(|edge| edge.starts_with(removed)),
+            "{fresh:#?}"
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh
+                .into_iter()
+                .filter(|edge| !edge.starts_with(removed))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A headless file declaring again every name the heads of two files
+    /// of many on-demand imports extend changes the types of each name, so
+    /// the Java head lane asks, for each name, what its writers' scopes
+    /// mean by it. It reads each writer file's package and imports a fixed
+    /// number of times however many of the names its heads write: here
+    /// once, for that file's scope keys.
+    #[test]
+    fn a_java_namesake_change_reads_each_writer_scope_a_fixed_number_of_times() {
+        const IMPORTS: usize = 2_000;
+        const NAMES: usize = 300;
+        const WRITERS: usize = 2;
+        const READS_PER_SCOPE: usize = 1;
+        let declaring = |package: &str| {
+            let mut text = format!("package {package};\n\n");
+            for j in 0..NAMES {
+                text.push_str(&format!("class N{j} {{\n}}\n"));
+            }
+            text
+        };
+        let writing = |file: usize| {
+            let mut text = format!("package q{file};\n\n");
+            for k in 0..IMPORTS {
+                text.push_str(&format!("import z{k}.*;\n"));
+            }
+            text.push('\n');
+            for j in 0..NAMES {
+                text.push_str(&format!("class C{j} extends N{j} {{\n}}\n"));
+            }
+            text
+        };
+        let (a, b, x) = (declaring("a"), declaring("b"), declaring("x"));
+        let writers: Vec<(String, String)> = (0..WRITERS)
+            .map(|file| (format!("src/q{file}/Big.java"), writing(file)))
+            .collect();
+        let mut initial = vec![
+            ("src/a/All.java", a.as_str()),
+            ("src/b/All.java", b.as_str()),
+        ];
+        initial.extend(
+            writers
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        let dir = TestDir::new("java-namesake-writer-scopes");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        let added = ("src/x/All.java", x.as_str());
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        let read = take_java_writer_scope_names();
+        let bound = READS_PER_SCOPE * WRITERS * (1 + IMPORTS);
+        assert!(
+            read > 0 && read <= bound,
+            "writer scope names read: {read}, bound {bound}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-writer-scopes-fresh", &initial)
+        );
+    }
+
+    /// A headless file declaring again the name the heads of many files,
+    /// each in its own package with its own on-demand imports, extend
+    /// changes that name's types, so the Java head lane asks what each
+    /// writer file's scope means by it. It holds the keys of one writer
+    /// scope at a time, however many distinct scopes write the name.
+    #[test]
+    fn a_java_namesake_change_holds_one_writer_scopes_keys_at_a_time() {
+        const WRITERS: usize = 40;
+        const IMPORTS: usize = 30;
+        const HELD_AT_ONCE: usize = 1;
+        let writing = |file: usize| {
+            let mut text = format!("package q{file};\n\n");
+            for k in 0..IMPORTS {
+                text.push_str(&format!("import z{file}_{k}.*;\n"));
+            }
+            text.push_str(&format!("\nclass C{file} extends N0 {{\n}}\n"));
+            text
+        };
+        let writers: Vec<(String, String)> = (0..WRITERS)
+            .map(|file| (format!("src/q{file}/W.java"), writing(file)))
+            .collect();
+        let mut initial = vec![
+            ("src/a/All.java", "package a;\n\nclass N0 {\n}\n"),
+            ("src/b/All.java", "package b;\n\nclass N0 {\n}\n"),
+        ];
+        initial.extend(
+            writers
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        let dir = TestDir::new("java-namesake-writer-keys");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        take_java_writer_keys_held_at_once();
+        let added = ("src/x/All.java", "package x;\n\nclass N0 {\n}\n");
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        assert!(take_java_writer_scope_names() > 0, "no writer scope read");
+        let held = take_java_writer_keys_held_at_once();
+        assert!(
+            held <= HELD_AT_ONCE,
+            "writer scope keys sets held at once: {held}, bound {HELD_AT_ONCE}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-writer-keys-fresh", &initial)
+        );
+    }
+
+    /// A headless file declaring again the name the heads of two files
+    /// extend changes that name's types, so the Java head lane reads what
+    /// those files' scopes mean by it. Beside the changed file's own old
+    /// row, it reads only those two stored rows with their scopes, however
+    /// many other files' heads name something under their own imports.
+    #[test]
+    fn a_java_namesake_change_reads_only_the_writer_rows_with_their_scopes() {
+        const WRITERS: usize = 2;
+        const OTHERS: usize = 60;
+        const IMPORTS: usize = 30;
+        let file = |package: &str, owner: &str, class: &str, base: &str| {
+            let mut text = format!("package {package};\n\n");
+            for k in 0..IMPORTS {
+                text.push_str(&format!("import {owner}{k}.*;\n"));
+            }
+            text.push_str(&format!("\nclass {class} extends {base} {{\n}}\n"));
+            text
+        };
+        let mut files: Vec<(String, String)> = (0..WRITERS)
+            .map(|w| {
+                (
+                    format!("src/q{w}/W.java"),
+                    file(&format!("q{w}"), &format!("z{w}_"), &format!("C{w}"), "N0"),
+                )
+            })
+            .collect();
+        files.extend((0..OTHERS).map(|u| {
+            (
+                format!("src/r{u}/O.java"),
+                file(
+                    &format!("r{u}"),
+                    &format!("y{u}_"),
+                    &format!("D{u}"),
+                    "Base",
+                ),
+            )
+        }));
+        let mut initial = vec![
+            ("src/a/All.java", "package a;\n\nclass N0 {\n}\n"),
+            ("src/b/All.java", "package b;\n\nclass N0 {\n}\n"),
+        ];
+        initial.extend(
+            files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        let dir = TestDir::new("java-namesake-scoped-rows");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        take_java_scoped_rows_read();
+        let added = ("src/x/All.java", "package x;\n\nclass N0 {\n}\n");
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        assert!(take_java_writer_scope_names() > 0, "no writer scope read");
+        let read = take_java_scoped_rows_read();
+        let bound = WRITERS + 1;
+        assert!(
+            read <= bound,
+            "stored rows read with their scopes: {read}, bound {bound}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-scoped-rows-fresh", &initial)
+        );
+    }
+
+    /// A headless file declaring again the name the heads of many files
+    /// extend changes that name's types, so the Java head lane asks what
+    /// each writer file's scope means by it. Each file has many on-demand
+    /// imports of its own and one of the package declaring the name; of
+    /// each file's keys the lane keeps only that one, the only one a part
+    /// of the name can be seen through, however many the file has.
+    #[test]
+    fn a_java_namesake_change_keeps_only_the_writer_keys_a_part_is_seen_through() {
+        const WRITERS: usize = 40;
+        const IMPORTS: usize = 30;
+        const SEEN_PER_WRITER: usize = 1;
+        let writing = |file: usize| {
+            let mut text = format!("package q{file};\n\nimport a.*;\n");
+            for k in 0..IMPORTS {
+                text.push_str(&format!("import z{file}_{k}.*;\n"));
+            }
+            text.push_str(&format!("\nclass C{file} extends N0 {{\n}}\n"));
+            text
+        };
+        let writers: Vec<(String, String)> = (0..WRITERS)
+            .map(|file| (format!("src/q{file}/W.java"), writing(file)))
+            .collect();
+        let mut initial = vec![
+            ("src/a/All.java", "package a;\n\nclass N0 {\n}\n"),
+            ("src/b/All.java", "package b;\n\nclass N0 {\n}\n"),
+        ];
+        initial.extend(
+            writers
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str())),
+        );
+        let dir = TestDir::new("java-namesake-writer-keys-kept");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        take_java_writer_keys_kept();
+        let added = ("src/x/All.java", "package x;\n\nclass N0 {\n}\n");
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        assert!(take_java_writer_scope_names() > 0, "no writer scope read");
+        let kept = take_java_writer_keys_kept();
+        let bound = SEEN_PER_WRITER * WRITERS;
+        assert!(
+            kept > 0 && kept <= bound,
+            "writer scope keys kept: {kept}, bound {bound}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-writer-keys-kept-fresh", &initial)
+        );
+    }
+
+    /// A headless file declaring again every name the heads of two files
+    /// extend, each name already declared in three packages, changes the
+    /// types of each name, so the Java head lane compares what both
+    /// writer files mean by each name before and after. It holds one
+    /// name's types at a time, however many names the two files write.
+    #[test]
+    fn a_java_namesake_change_holds_one_names_types_at_a_time() {
+        const PACKAGES: usize = 3;
+        const NAMES: usize = 200;
+        const WRITERS: usize = 2;
+        let declaring = |package: &str| {
+            let mut text = format!("package {package};\n\n");
+            for j in 0..NAMES {
+                text.push_str(&format!("class N{j} {{\n}}\n"));
+            }
+            text
+        };
+        let writing = |file: usize| {
+            let mut text = format!("package q{file};\n\nimport p0.*;\n\n");
+            for j in 0..NAMES {
+                text.push_str(&format!("class C{j} extends N{j} {{\n}}\n"));
+            }
+            text
+        };
+        let declared: Vec<(String, String)> = (0..PACKAGES)
+            .map(|p| (format!("src/p{p}/All.java"), declaring(&format!("p{p}"))))
+            .collect();
+        let writers: Vec<(String, String)> = (0..WRITERS)
+            .map(|file| (format!("src/q{file}/Big.java"), writing(file)))
+            .collect();
+        let mut initial: Vec<(&str, &str)> = declared
+            .iter()
+            .chain(&writers)
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let dir = TestDir::new("java-namesake-types-held");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        take_java_writer_scope_names();
+        take_java_namesakes_held_at_once();
+        let x = declaring("x");
+        let added = ("src/x/All.java", x.as_str());
+        write_files(dir.path(), &[added]);
+        sync_changed_paths(dir.path(), &db, [added.0]).unwrap();
+        assert!(take_java_writer_scope_names() > 0, "no writer scope read");
+        let held = take_java_namesakes_held_at_once();
+        let bound = PACKAGES + (PACKAGES + 1);
+        assert!(
+            held > 0 && held <= bound,
+            "seed name types held at once: {held}, bound {bound}"
+        );
+        initial.push(added);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("java-namesake-types-held-fresh", &initial)
+        );
+    }
+
     fn kotlin_marker(db: &Path) -> Option<String> {
         Store::open(db)
             .unwrap()
@@ -7792,8 +9378,67 @@ pub(crate) mod tests {
         write_files(dir.path(), &[CSHARP_SPARE_EDITED]);
         sync_changed_paths(dir.path(), &db, ["src/Lib/Spare.cs"]).unwrap();
         assert_eq!(csharp_marker(&db), version);
-        assert_eq!(csharp_rows(&db), rows);
+        // The edit gave `Spare` a method, which a row records; every other
+        // row is rebuilt as it was.
+        let (spare, rebuilt): (Vec<_>, Vec<_>) = csharp_rows(&db)
+            .into_iter()
+            .partition(|(key, _)| key == "csharp_surface:src/Lib/Spare.cs");
+        assert_eq!(rebuilt, rows);
+        assert!(
+            matches!(spare.as_slice(), [(_, row)] if row.contains("\"Count\"")),
+            "{spare:#?}"
+        );
         assert_eq!(edge_projection(&db), expected);
+    }
+
+    const CSHARP_WORKER_EMPTY: (&str, &str) = (
+        "src/App/Worker.cs",
+        "namespace App\n{\n    public class Worker\n    {\n    }\n}\n",
+    );
+    const CSHARP_WORKER_RUNS: (&str, &str) = (
+        "src/App/Worker.cs",
+        "namespace App\n{\n    public class Worker\n    {\n        public void Run() { }\n    }\n}\n",
+    );
+    const CSHARP_WORKER_USES: (&str, &str) = (
+        "src/App/Consumer.cs",
+        "using System.Threading.Tasks;\n\nnamespace App\n{\n    public class Consumer\n    {\n        public Task Start(Worker worker) => Task.Run(worker.Run);\n\n        public void Go(Worker worker) { worker.Run(); }\n    }\n}\n",
+    );
+
+    /// A C# method that comes wakes the references parked on its name in
+    /// unchanged files (a method group `worker.Run`, a call `worker.Run()`)
+    /// one by one, however many share the name: none of those files is
+    /// re-resolved whole, and the graph is a fresh index's.
+    #[test]
+    fn a_csharp_method_that_comes_retries_the_parked_references_alone() {
+        let (dir, db) = fully_indexed(
+            "csharp-method-rows",
+            &[CSHARP_WORKER_EMPTY, CSHARP_WORKER_USES],
+        );
+        take_dependent_refreshes();
+
+        write_files(dir.path(), &[CSHARP_WORKER_RUNS]);
+        sync_changed_paths(dir.path(), &db, ["src/App/Worker.cs"]).unwrap();
+        let whole: Vec<DependentRefresh> = take_dependent_refreshes()
+            .into_iter()
+            .filter(|refresh| refresh.whole)
+            .collect();
+        assert_eq!(whole, [], "no file is re-resolved whole");
+        let edges = edge_projection(&db);
+        assert_eq!(
+            edges,
+            fresh_edges(
+                "csharp-method-rows-fresh",
+                &[CSHARP_WORKER_RUNS, CSHARP_WORKER_USES]
+            )
+        );
+        for from in ["Consumer::Start", "Consumer::Go"] {
+            assert!(
+                edges
+                    .iter()
+                    .any(|edge| edge.contains(from) && edge.contains("App::Worker::Run")),
+                "{from}: {edges:#?}"
+            );
+        }
     }
 
     fn member_marker(db: &Path) -> Option<String> {
@@ -8530,6 +10175,89 @@ pub(crate) mod tests {
         }
     }
 
+    fn swift_head_rows(db: &Path) -> Vec<(String, String)> {
+        Store::open(db)
+            .unwrap()
+            .project_metadata_with_prefix(
+                codegraph_resolve::swift_type_visibility::HEAD_ROW_KEY_PREFIX,
+            )
+            .unwrap()
+    }
+
+    /// A Swift head row's supertypes are those of the type's own header
+    /// (upstream #3213): an index whose marker is the version before, with
+    /// the row that version wrote for a type naming no supertype of its own
+    /// (its nested class's superclass read as its own), rebuilds every row on
+    /// its next sync, an unrelated edit, as a fresh index writes them.
+    #[test]
+    fn an_index_at_the_previous_swift_head_version_rebuilds_its_rows() {
+        let base = (
+            "Sources/App/Base.swift",
+            "class Base {\n    enum State { case idle }\n}\n",
+        );
+        let screen = (
+            "Sources/App/Screen.swift",
+            "struct Screen {\n    class Helper: Base {}\n\n    var state: State?\n}\n",
+        );
+        let dir = TestDir::new("swift-heads-previous-version");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [base, screen, SWIFT_SPARE];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let rows = swift_head_rows(&db);
+        let screen_row = |rows: &[(String, String)]| {
+            rows.iter()
+                .find(|(key, _)| key.ends_with(screen.0))
+                .and_then(|(_, value)| {
+                    codegraph_resolve::swift_type_visibility::HeadRow::decode(value)
+                })
+                .expect("Screen.swift's row")
+        };
+        let own = screen_row(&rows);
+        let screen_entry = own
+            .entries
+            .iter()
+            .find(|entry| entry.qualified_name == "Screen")
+            .expect("Screen's entry")
+            .clone();
+        assert!(
+            screen_entry.supertypes.is_empty(),
+            "Screen's header names no supertype: {screen_entry:?}"
+        );
+        {
+            let mut stale = own.clone();
+            for entry in &mut stale.entries {
+                if entry.qualified_name == "Screen" {
+                    entry.supertypes = vec!["Base".to_string()];
+                }
+            }
+            let store = Store::open(&db).unwrap();
+            store
+                .set_project_metadata(
+                    &codegraph_resolve::swift_type_visibility::head_row_key(screen.0),
+                    &stale.encode(),
+                )
+                .unwrap();
+            store
+                .set_project_metadata(crate::swift_heads::VERSION_KEY, "2")
+                .unwrap();
+        }
+        write_files(dir.path(), &[SWIFT_SPARE_EDITED]);
+        sync_changed_paths(dir.path(), &db, [SWIFT_SPARE_EDITED.0]).unwrap();
+        assert_eq!(
+            swift_marker(&db),
+            Some(crate::swift_heads::VERSION.to_string())
+        );
+        assert_eq!(swift_head_rows(&db), rows);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "swift-heads-previous-version-fresh",
+                &[base, screen, SWIFT_SPARE_EDITED]
+            )
+        );
+    }
+
     fn objc_marker(db: &Path) -> Option<String> {
         Store::open(db)
             .unwrap()
@@ -8843,6 +10571,306 @@ pub(crate) mod tests {
         assert_eq!(edge_projection(&db), expected);
     }
 
+    /// `files` subclass files, each declaring six classes below `Base` with
+    /// `calls` calls to their own methods and one to `Base`'s; the first
+    /// `pings` classes of the first file also call `self.ping()`.
+    fn wide_subclass_files(files: usize, calls: usize, pings: usize) -> Vec<(String, String)> {
+        (0..files)
+            .map(|file| {
+                let mut text = String::from("from pkg.base import Base\n");
+                for class in 0..6 {
+                    text.push_str(&format!("\n\nclass S{file}x{class}(Base):\n"));
+                    for call in 0..calls {
+                        text.push_str(&format!(
+                            "    def own{call}(self):\n        return {call}\n\n"
+                        ));
+                    }
+                    text.push_str("    def work(self):\n");
+                    for call in 0..calls {
+                        text.push_str(&format!("        self.own{call}()\n"));
+                    }
+                    if file == 0 && class < pings {
+                        text.push_str("        self.ping()\n");
+                    }
+                    text.push_str("        return self.helper()\n");
+                }
+                (format!("pkg/sub{file}.py"), text)
+            })
+            .collect()
+    }
+
+    const PY_WIDE_FIRST: (&str, &str) = (
+        "pkg/first.py",
+        "class First:\n    def ping(self):\n        return 1\n",
+    );
+    const PY_WIDE_BASE: (&str, &str) = (
+        "pkg/base.py",
+        "from pkg.first import First\n\n\nclass Base:\n    def helper(self):\n        return 2\n",
+    );
+    const PY_WIDE_BASE_ON_FIRST: (&str, &str) = (
+        "pkg/base.py",
+        "from pkg.first import First\n\n\nclass Base(First):\n    def helper(self):\n        return 2\n",
+    );
+
+    /// A base inherited by the classes of many files gains a base of its own
+    /// (a netbox `TestCase`): only the calls named like what the gained base
+    /// brings may move, and the sync retries those at their sites. The sites
+    /// it refreshes in the subclass files grow with those calls, one each,
+    /// not with the other calls the subclasses make, and no subclass file
+    /// goes whole; the index ends where a fresh one does.
+    #[test]
+    fn a_base_gained_above_many_subclasses_retries_the_calls_it_may_answer_alone() {
+        let mut refreshed: Vec<((usize, usize), usize)> = Vec::new();
+        for (calls, pings) in [(4, 1), (24, 1), (4, 3)] {
+            let name = format!("python-wide-base-{calls}-{pings}");
+            let dir = TestDir::new(&name);
+            let db = default_db_path(dir.path()).unwrap();
+            let subs = wide_subclass_files(8, calls, pings);
+            let mut initial: Vec<(&str, &str)> = vec![PY_WIDE_FIRST, PY_WIDE_BASE];
+            initial.extend(
+                subs.iter()
+                    .map(|(path, text)| (path.as_str(), text.as_str())),
+            );
+            write_files(dir.path(), &initial);
+            sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+            take_dependent_refreshes();
+            take_dependent_sites();
+            write_files(dir.path(), &[PY_WIDE_BASE_ON_FIRST]);
+            sync_changed_paths(dir.path(), &db, [PY_WIDE_BASE_ON_FIRST.0]).unwrap();
+            let (whole, _) = whole_and_site_refreshes();
+            assert!(
+                !whole.iter().any(|file| file.starts_with("pkg/sub")),
+                "{calls} calls, {pings} pings: files sent whole: {whole:?}"
+            );
+            let sites: usize = take_dependent_sites()
+                .iter()
+                .filter(|(file, _)| file.starts_with("pkg/sub"))
+                .map(|(_, sites)| sites)
+                .sum();
+            refreshed.push(((calls, pings), sites));
+            let mut after: Vec<(&str, &str)> = vec![PY_WIDE_FIRST, PY_WIDE_BASE_ON_FIRST];
+            after.extend(
+                subs.iter()
+                    .map(|(path, text)| (path.as_str(), text.as_str())),
+            );
+            assert_eq!(
+                edge_projection(&db),
+                fresh_edges(&format!("{name}-fresh"), &after),
+                "{calls} calls, {pings} pings"
+            );
+        }
+        let [(_, few), (_, many_calls), (_, more_pings)] = refreshed[..] else {
+            unreachable!()
+        };
+        // Six times as many other calls: the same sites.
+        assert_eq!(many_calls, few, "{refreshed:?}");
+        // Two more calls the gained base answers: two more sites.
+        assert_eq!(more_pings, few + 2, "{refreshed:?}");
+    }
+
+    const TS_BARREL_X: (&str, &str) = ("src/x.ts", "export interface X {\n  m(): string;\n}\n");
+    const TS_BARREL_Y: (&str, &str) = ("src/y.ts", "export interface Y {\n  m(): string;\n}\n");
+    const TS_BARREL_NAMES_X: (&str, &str) =
+        ("src/names.ts", "export { X as First } from \"./x\";\n");
+    const TS_BARREL_NAMES_Y: (&str, &str) =
+        ("src/names.ts", "export { Y as First } from \"./y\";\n");
+    const TS_BARREL_Z: (&str, &str) = (
+        "src/z.ts",
+        "import { First } from \"./names\";\n\nexport interface Z extends First {}\n",
+    );
+    const TS_BARREL_W: (&str, &str) = (
+        "src/w.ts",
+        "import { Z } from \"./z\";\n\nexport class W implements Z {\n  run() {\n    return this.m();\n  }\n}\n",
+    );
+    const TS_BARREL_OTHER: (&str, &str) = (
+        "src/other.ts",
+        "export class Other {\n  ping() {\n    return 1;\n  }\n}\n",
+    );
+    const TS_BARREL_BASE: (&str, &str) = (
+        "src/base.ts",
+        "import { Other } from \"./other\";\n\nexport class Base {}\n",
+    );
+    const TS_BARREL_BASE_ON_OTHER: (&str, &str) = (
+        "src/base.ts",
+        "import { Other } from \"./other\";\n\nexport class Base extends Other {}\n",
+    );
+    const TS_BARREL_KID: (&str, &str) = (
+        "src/kid.ts",
+        "import { Base } from \"./base\";\n\nexport class Kid extends Base {\n  run() {\n    return this.ping();\n  }\n}\n",
+    );
+
+    /// One sync both gives a base class a base of its own and moves a
+    /// barrel's re-export, so the importer of the barrel is re-resolved
+    /// whole and its type's supertype moves: the walks of the calls on the
+    /// caller's own class read the changed files' part once, however many
+    /// times the dependents are compared, and the index ends where a fresh
+    /// one does.
+    #[test]
+    fn a_sync_reads_the_changed_files_part_of_the_walks_once() {
+        let dir = TestDir::new("ts-walks-changed-part-once");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [
+            TS_BARREL_X,
+            TS_BARREL_Y,
+            TS_BARREL_NAMES_X,
+            TS_BARREL_Z,
+            TS_BARREL_W,
+            TS_BARREL_OTHER,
+            TS_BARREL_BASE,
+            TS_BARREL_KID,
+        ];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        crate::class_heads::take_walk_changed_parts();
+        write_files(dir.path(), &[TS_BARREL_NAMES_Y, TS_BARREL_BASE_ON_OTHER]);
+        sync_changed_paths(
+            dir.path(),
+            &db,
+            [TS_BARREL_NAMES_Y.0, TS_BARREL_BASE_ON_OTHER.0],
+        )
+        .unwrap();
+        assert_eq!(crate::class_heads::take_walk_changed_parts(), 1);
+        let after = [
+            TS_BARREL_X,
+            TS_BARREL_Y,
+            TS_BARREL_NAMES_Y,
+            TS_BARREL_Z,
+            TS_BARREL_W,
+            TS_BARREL_OTHER,
+            TS_BARREL_BASE_ON_OTHER,
+            TS_BARREL_KID,
+        ];
+        let synced = edge_projection(&db);
+        assert!(
+            synced
+                .iter()
+                .any(|edge| edge.contains("run -[calls]-> src/y.ts:Y::m")),
+            "{synced:#?}"
+        );
+        assert_eq!(
+            synced,
+            fresh_edges("ts-walks-changed-part-once-fresh", &after)
+        );
+    }
+
+    const TS_SWAP_NAMES_XY: (&str, &str) = (
+        "src/names.ts",
+        "export { X as First } from \"./x\";\nexport { Y as Second } from \"./y\";\n",
+    );
+    const TS_SWAP_NAMES_YX: (&str, &str) = (
+        "src/names.ts",
+        "export { Y as First } from \"./y\";\nexport { X as Second } from \"./x\";\n",
+    );
+    const PY_REEXPORT_A: (&str, &str) = ("pkg/a.py", "class Base:\n    pass\n");
+    const PY_REEXPORT_B: (&str, &str) = ("pkg/b.py", "class Base:\n    pass\n");
+    const PY_REEXPORT_FROM_A: (&str, &str) = ("pkg/__init__.py", "from pkg.a import Base\n");
+    const PY_REEXPORT_FROM_B: (&str, &str) = ("pkg/__init__.py", "from pkg.b import Base\n");
+
+    /// `count` interfaces, each extending the barrel's `First` and `Second`
+    /// in that order.
+    fn ts_barrel_extenders(count: usize) -> String {
+        let mut text = String::from("import { First, Second } from \"./names\";\n");
+        for index in 0..count {
+            text.push_str(&format!(
+                "\nexport interface Z{index} extends First, Second {{}}\n"
+            ));
+        }
+        text
+    }
+
+    /// `count` classes on the package's `Base`.
+    fn py_reexport_users(count: usize) -> String {
+        let mut text = String::from("from pkg import Base\n");
+        for index in 0..count {
+            text.push_str(&format!("\n\nclass U{index}(Base):\n    pass\n"));
+        }
+        text
+    }
+
+    /// Index `initial` (`full`: a full index, whose stored references stand
+    /// in for an unchanged file's), sync `edit`, and count the steps that
+    /// found the moved types' declarations (whole, at sites); the index ends
+    /// where a fresh one does.
+    fn moved_declaration_steps(
+        name: &str,
+        initial: &[(&str, &str)],
+        edit: (&str, &str),
+        full: bool,
+    ) -> (usize, usize) {
+        let (dir, db) = if full {
+            fully_indexed(name, initial)
+        } else {
+            let dir = TestDir::new(name);
+            let db = default_db_path(dir.path()).unwrap();
+            write_files(dir.path(), initial);
+            sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+            (dir, db)
+        };
+        crate::class_heads::take_moved_declaration_steps();
+        write_files(dir.path(), &[edit]);
+        sync_changed_paths(dir.path(), &db, [edit.0]).unwrap();
+        let steps = crate::class_heads::take_moved_declaration_steps();
+        let after: Vec<(&str, &str)> = initial
+            .iter()
+            .map(|file| if file.0 == edit.0 { edit } else { *file })
+            .collect();
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(&format!("{name}-fresh"), &after),
+            "{name}"
+        );
+        steps
+    }
+
+    /// Every type of one file moves its supertypes: a barrel swaps the two
+    /// names its interfaces extend (the file is compared whole), or a
+    /// package re-exports another base for its classes under a full index
+    /// (the file is compared at its sites). Finding the moved types' declarations takes
+    /// steps in proportion to the file's types, about twice the steps for
+    /// twice the types.
+    #[test]
+    fn finding_the_moved_types_declarations_grows_with_a_files_types() {
+        let mut steps: Vec<(usize, usize, usize)> = Vec::new();
+        for count in [40, 80] {
+            let extenders = ts_barrel_extenders(count);
+            let (whole, _) = moved_declaration_steps(
+                &format!("ts-moved-declarations-{count}"),
+                &[
+                    TS_BARREL_X,
+                    TS_BARREL_Y,
+                    TS_SWAP_NAMES_XY,
+                    ("src/zs.ts", extenders.as_str()),
+                ],
+                TS_SWAP_NAMES_YX,
+                false,
+            );
+            let users = py_reexport_users(count);
+            let (_, sites) = moved_declaration_steps(
+                &format!("py-moved-declarations-{count}"),
+                &[
+                    PY_REEXPORT_A,
+                    PY_REEXPORT_B,
+                    PY_REEXPORT_FROM_A,
+                    ("pkg/users.py", users.as_str()),
+                ],
+                PY_REEXPORT_FROM_B,
+                true,
+            );
+            steps.push((count, whole, sites));
+        }
+        for &(count, whole, sites) in &steps {
+            // Each moved type's declaration is found, in steps in proportion
+            // to the file's types.
+            assert!((count..=3 * count).contains(&whole), "{steps:?}");
+            assert!((count..=3 * count).contains(&sites), "{steps:?}");
+        }
+        let [(_, whole, sites), (_, doubled_whole, doubled_sites)] = steps[..] else {
+            unreachable!()
+        };
+        assert!(2 * doubled_whole <= 5 * whole, "{steps:?}");
+        assert!(2 * doubled_sites <= 5 * sites, "{steps:?}");
+    }
+
     fn class_heads_marker(db: &Path) -> Option<String> {
         Store::open(db)
             .unwrap()
@@ -8989,6 +11017,187 @@ pub(crate) mod tests {
         assert_eq!(class_heads_marker(&db), version);
         assert_eq!(class_head_rows(&db), rows);
         assert_eq!(edge_projection(&db), expected);
+    }
+
+    /// A Python entry of a class-head row records the base list read whole
+    /// (`27c904b0`): an index whose marker is the version before, whose row
+    /// for a wrapped list holds no base (as the three-line reading wrote
+    /// it), rebuilds every row on its next sync, with an unrelated edit, so
+    /// a later sync that re-resolves the call through the class reads its
+    /// base, as a fresh index does.
+    #[test]
+    fn an_index_at_the_previous_class_head_version_rebuilds_its_python_rows() {
+        let base = (
+            "pkg/base.py",
+            "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n",
+        );
+        let base_edited = (
+            "pkg/base.py",
+            "class Base:\n    @classmethod\n    def create(cls):\n        return cls()\n\n    def extra(self):\n        return 1\n",
+        );
+        let child = (
+            "pkg/child.py",
+            "from pkg.base import Base\n\n\nclass Child(\n    Base,\n):\n    pass\n",
+        );
+        let service = (
+            "pkg/service.py",
+            "from pkg.child import Child\n\n\ndef make():\n    return Child.create()\n",
+        );
+        let dir = TestDir::new("class-heads-previous-version");
+        let db = default_db_path(dir.path()).unwrap();
+        let initial = [base, child, service, PY_SPARE];
+        write_files(dir.path(), &initial);
+        sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+        let rows = class_head_rows(&db);
+        {
+            let store = Store::open(&db).unwrap();
+            let stale = crate::class_heads::HeadsRow {
+                entries: vec![crate::class_heads::HeadEntry {
+                    language: codegraph_core::types::Language::Python,
+                    name: "Child".to_string(),
+                    heads: Vec::new(),
+                }],
+            };
+            store
+                .set_project_metadata(&crate::class_heads::row_key(child.0), &stale.encode())
+                .unwrap();
+            store
+                .set_project_metadata(crate::class_heads::VERSION_KEY, "2")
+                .unwrap();
+        }
+        write_files(dir.path(), &[PY_SPARE_EDITED]);
+        sync_changed_paths(dir.path(), &db, [PY_SPARE_EDITED.0]).unwrap();
+        assert_eq!(
+            class_heads_marker(&db),
+            Some(crate::class_heads::VERSION.to_string())
+        );
+        assert_eq!(class_head_rows(&db), rows);
+
+        write_files(dir.path(), &[base_edited]);
+        sync_changed_paths(dir.path(), &db, [base_edited.0]).unwrap();
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "class-heads-previous-version-fresh",
+                &[base_edited, child, service, PY_SPARE_EDITED]
+            )
+        );
+        assert!(
+            edge_projection(&db)
+                .iter()
+                .any(|edge| edge
+                    .starts_with("pkg/service.py:make -[calls]-> pkg/base.py:Base::create")),
+            "{:#?}",
+            edge_projection(&db)
+        );
+    }
+
+    /// Upstream #2608: under the marker a full index wrote, a sync that gives
+    /// a class the method an unchanged module calls through its module-level
+    /// instance re-resolves that module from its stored references, at the
+    /// sites of the calls through the instance, not whole: its other calls
+    /// are not resolved again however many there are. With the stored
+    /// references not standing in, the module goes whole.
+    #[test]
+    fn a_class_gaining_a_method_re_resolves_only_the_calls_through_its_instances() {
+        let mut module = String::from(
+            "from scene import SceneService\n\n_svc = SceneService()\n\n\ndef remove(obj):\n    _svc.delete(obj)\n\n\ndef noise():\n",
+        );
+        for index in 0..200 {
+            module.push_str(&format!("    helper{index}({index})\n"));
+        }
+        let scene = (
+            "scene.py",
+            "class SceneService:\n    def purge(self):\n        return 1\n",
+        );
+        let scene_gains = (
+            "scene.py",
+            "class SceneService:\n    def purge(self):\n        return 1\n\n    def delete(self, obj):\n        return obj\n",
+        );
+        let reaches = |db: &Path| {
+            edge_projection(db).iter().any(|edge| {
+                edge.starts_with("svc.py:remove -[calls]-> scene.py:SceneService::delete")
+            })
+        };
+
+        let (dir, db) = fully_indexed("python-instance-call-sites", &[scene, ("svc.py", &module)]);
+        take_dependent_refreshes();
+        write_files(dir.path(), &[scene_gains]);
+        sync_changed_paths(dir.path(), &db, ["scene.py"]).unwrap();
+        assert!(reaches(&db), "{:#?}", edge_projection(&db));
+        assert_eq!(take_dependent_refreshes(), [refresh("svc.py", true, false)]);
+
+        let dir = TestDir::new("python-instance-call-sites-unstored");
+        let db = default_db_path(dir.path()).unwrap();
+        write_files(dir.path(), &[scene, ("svc.py", &module)]);
+        sync_changed_paths(dir.path(), &db, ["scene.py", "svc.py"]).unwrap();
+        assert_eq!(stored_refs_marker(&db), None);
+        take_dependent_refreshes();
+        write_files(dir.path(), &[scene_gains]);
+        sync_changed_paths(dir.path(), &db, ["scene.py"]).unwrap();
+        assert!(reaches(&db), "{:#?}", edge_projection(&db));
+        assert_eq!(take_dependent_refreshes(), [refresh("svc.py", false, true)]);
+    }
+
+    /// Upstream `cd04b21a`: a Python base's type argument is no supertype,
+    /// so a class-head row records `Repo(Base[User])` as `Base` alone. An
+    /// edit of the type argument alone (`Base[User]` to `Base[Account]`)
+    /// changes no row, so the sync re-resolves the files with an edge into
+    /// the edited one (`class Child(Repo)`) and no file a walk through its
+    /// head reaches: the class-name call through the subclass, in a module
+    /// with no edge into the edited file, is not resolved again, and stays
+    /// where a fresh index puts it.
+    #[test]
+    fn a_python_type_argument_edit_re_resolves_no_class_name_call_below_it() {
+        let base = (
+            "pkg/base.py",
+            "class Base:\n    @classmethod\n    def load(cls):\n        return cls()\n",
+        );
+        let models = (
+            "pkg/models.py",
+            "class User:\n    @classmethod\n    def save(cls):\n        return 1\n\n\nclass Account:\n    @classmethod\n    def save(cls):\n        return 2\n",
+        );
+        let repo = (
+            "pkg/repo.py",
+            "from pkg.base import Base\nfrom pkg.models import Account, User\n\n\nclass Repo(Base[User]):\n    pass\n",
+        );
+        let repo_edited = (
+            "pkg/repo.py",
+            "from pkg.base import Base\nfrom pkg.models import Account, User\n\n\nclass Repo(Base[Account]):\n    pass\n",
+        );
+        let child = (
+            "pkg/child.py",
+            "from pkg.repo import Repo\n\n\nclass Child(Repo):\n    pass\n",
+        );
+        let caller = (
+            "pkg/caller.py",
+            "from pkg.child import Child\n\n\ndef load():\n    return Child.load()\n\n\ndef save():\n    return Child.save()\n",
+        );
+        let files = [base, models, repo, child, caller];
+        let (dir, db) = fully_indexed("python-type-argument-edit", &files);
+        let rows = class_head_rows(&db);
+        take_dependent_refreshes();
+        write_files(dir.path(), &[repo_edited]);
+        sync_changed_paths(dir.path(), &db, [repo.0]).unwrap();
+        assert_eq!(
+            take_dependent_refreshes(),
+            [refresh("pkg/child.py", true, false)]
+        );
+        assert_eq!(class_head_rows(&db), rows);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "python-type-argument-edit-fresh",
+                &[base, models, repo_edited, child, caller]
+            )
+        );
+        assert!(
+            edge_projection(&db).iter().any(
+                |edge| edge.starts_with("pkg/caller.py:load -[calls]-> pkg/base.py:Base::load")
+            ),
+            "{:#?}",
+            edge_projection(&db)
+        );
     }
 
     fn metadata(db: &Path, key: &str) -> Option<String> {
@@ -9842,7 +12051,9 @@ pub(crate) mod tests {
 
     /// Rewrite the `js` control row of the index at `db` as an older engine
     /// wrote it: each file input that has a digest, by the sha256 of the
-    /// file's whole text.
+    /// file's whole text. A [`crate::control_inputs::TRIGGER`] and the
+    /// workspace member map are no file's digest, and an older engine wrote
+    /// them as this one does.
     fn write_whole_text_js_row(root: &Path, db: &Path) {
         let key = crate::control_inputs::ControlKind::Js.row_key();
         let store = Store::open(db).unwrap();
@@ -9852,7 +12063,12 @@ pub(crate) mod tests {
             .expect("the JS row");
         let mut row: BTreeMap<String, Option<String>> = serde_json::from_str(&row).unwrap();
         for (input, digest) in &mut row {
-            if digest.is_none() || input.starts_with("dir:") || Path::new(input).is_absolute() {
+            if digest.is_none()
+                || digest.as_deref() == Some(crate::control_inputs::TRIGGER)
+                || input == crate::control_inputs::WORKSPACE_MEMBERS_KEY
+                || input.starts_with("dir:")
+                || Path::new(input).is_absolute()
+            {
                 continue;
             }
             let text = fs::read(root.join(input)).unwrap();
@@ -12310,6 +14526,93 @@ pub(crate) mod tests {
         assert_eq!(edge_projection(&db), expected);
     }
 
+    const DART_PRIVATE_PUBSPEC: (&str, &str) = ("pubspec.yaml", "name: app\n");
+    const DART_PRIVATE_LIBRARY: (&str, &str) = (
+        "lib/feature.dart",
+        "part 'use.dart';\npart 'quiet.dart';\npart 'extra.dart';\n",
+    );
+    const DART_PRIVATE_LIBRARY_LEFT: (&str, &str) =
+        ("lib/feature.dart", "part 'use.dart';\npart 'quiet.dart';\n");
+    const DART_PRIVATE_USE: (&str, &str) = (
+        "lib/use.dart",
+        "part of 'feature.dart';\n\nint run() => _helper();\n\nint other() => 1;\n",
+    );
+    const DART_PRIVATE_QUIET: (&str, &str) = (
+        "lib/quiet.dart",
+        "part of 'feature.dart';\n\nint quiet() => other();\n",
+    );
+    const DART_PRIVATE_EXTRA: (&str, &str) = (
+        "lib/extra.dart",
+        "part of 'feature.dart';\n\nint _helper() => 2;\n",
+    );
+
+    /// Upstream #2832: a part leaving its library re-resolves whole, a part
+    /// that stays has its references to the private names the leaving part
+    /// declares retried at their sites, and a part that stays and names none
+    /// of them is left alone, in both directions; each sync ends where a
+    /// fresh index does. The staying parts' references are read from their
+    /// extraction after a sync into an empty index, and from the store after
+    /// a full index (W5-09e).
+    #[test]
+    fn a_part_leaving_its_library_retries_only_the_calls_to_its_private_names() {
+        let initial = [
+            DART_PRIVATE_PUBSPEC,
+            DART_PRIVATE_LIBRARY,
+            DART_PRIVATE_USE,
+            DART_PRIVATE_QUIET,
+            DART_PRIVATE_EXTRA,
+        ];
+        let synced = {
+            let dir = TestDir::new("dart-private-sites");
+            write_files(dir.path(), &initial);
+            let db = default_db_path(dir.path()).unwrap();
+            sync_changed_paths(dir.path(), &db, initial.iter().map(|(path, _)| *path)).unwrap();
+            (dir, db)
+        };
+        let indexed = fully_indexed("dart-private-sites-stored", &initial);
+        for (kind, (dir, db)) in [("extracted", synced), ("stored", indexed)] {
+            for (library, fresh) in [
+                (DART_PRIVATE_LIBRARY_LEFT, "dart-private-sites-left"),
+                (DART_PRIVATE_LIBRARY, "dart-private-sites-back"),
+            ] {
+                take_dependent_refreshes();
+                write_files(dir.path(), &[library]);
+                sync_changed_paths(dir.path(), &db, ["lib/feature.dart"]).unwrap();
+                let (whole, sites) = whole_and_site_refreshes();
+                assert!(
+                    whole.iter().any(|file| file == "lib/extra.dart"),
+                    "{kind} {fresh}: files sent whole: {whole:?}"
+                );
+                assert!(
+                    !whole.iter().any(|file| file == "lib/use.dart")
+                        && sites.iter().any(|file| file == "lib/use.dart"),
+                    "{kind} {fresh}: files sent whole: {whole:?}, at sites: {sites:?}"
+                );
+                assert!(
+                    !whole
+                        .iter()
+                        .chain(&sites)
+                        .any(|file| file == "lib/quiet.dart"),
+                    "{kind} {fresh}: files sent whole: {whole:?}, at sites: {sites:?}"
+                );
+                assert_eq!(
+                    edge_projection(&db),
+                    fresh_edges(
+                        fresh,
+                        &[
+                            DART_PRIVATE_PUBSPEC,
+                            library,
+                            DART_PRIVATE_USE,
+                            DART_PRIVATE_QUIET,
+                            DART_PRIVATE_EXTRA,
+                        ]
+                    ),
+                    "{kind} {fresh}"
+                );
+            }
+        }
+    }
+
     /// W4-DART-02: a marker still current over a row that cannot be read
     /// rebuilds the rows and re-resolves every Dart file in a sync with
     /// nothing changed; a rebuild stopping once the old rows are purged and
@@ -12403,6 +14706,241 @@ pub(crate) mod tests {
         "h/spare.go",
         "package h\n\ntype spare struct {\n\tcount int\n}\n",
     );
+
+    /// The Go lane reads its marker before a sync's first change withdraws
+    /// it: an ordinary edit with the marker current re-reads only the
+    /// changed file's head row and leaves every other file's as stored,
+    /// where a bootstrap would rebuild them all (memory: a marker read after
+    /// the withdrawal bootstraps every sync, and the convergence matrix stays
+    /// green).
+    #[test]
+    fn an_ordinary_go_sync_rebuilds_no_other_files_head_row() {
+        let dir = TestDir::new("go-heads-no-bootstrap");
+        let db = default_db_path(dir.path()).unwrap();
+        let files = [GO_MOD, GO_BASE, GO_SERVER_BASE, GO_RUN, GO_SPARE];
+        write_files(dir.path(), &files);
+        sync_changed_paths(dir.path(), &db, files.iter().map(|(path, _)| *path)).unwrap();
+        assert_eq!(go_marker(&db), Some(crate::go_heads::VERSION.to_string()));
+        let planted = codegraph_resolve::go_packages::head_row_key(GO_BASE.0);
+        Store::open(&db)
+            .unwrap()
+            .set_project_metadata(&planted, "{\"entries\":[]}")
+            .unwrap();
+        write_files(dir.path(), &[GO_SPARE_EDITED]);
+        sync_changed_paths(dir.path(), &db, [GO_SPARE_EDITED.0]).unwrap();
+        let rows = go_rows(&db);
+        assert!(
+            rows.iter()
+                .any(|(key, value)| key == &planted && value == "{\"entries\":[]}"),
+            "{rows:#?}"
+        );
+    }
+
+    /// A tree where `owners` types of package `h` gain a method `Describe`
+    /// in one new file, beside `files` files of `calls` parked
+    /// `nI.Describe()` calls each that no type reaches, and one call through
+    /// a parameter of the first type: the steps the method-set retry takes
+    /// for the sync that adds the methods, and that call's edges after it.
+    fn go_method_set_retry_steps(
+        owners: usize,
+        files: usize,
+        calls: usize,
+    ) -> (usize, Vec<String>) {
+        let dir = TestDir::new(&format!("go-mset-steps-{owners}"));
+        let db = default_db_path(dir.path()).unwrap();
+        let mut types = String::from("package h\n");
+        let mut methods = String::from("package h\n");
+        for owner in 0..owners {
+            types.push_str(&format!("\ntype T{owner} struct{{}}\n"));
+            methods.push_str(&format!("\nfunc (t *T{owner}) Describe() {{}}\n"));
+        }
+        let mut written: Vec<(String, String)> = vec![
+            (GO_MOD.0.to_string(), GO_MOD.1.to_string()),
+            ("h/types.go".to_string(), types),
+            (
+                "h/use.go".to_string(),
+                "package h\n\nfunc Use(t *T0) {\n\tt.Describe()\n}\n".to_string(),
+            ),
+        ];
+        for file in 0..files {
+            let mut body = format!("package noise\n\nfunc f{file}() {{\n");
+            for _ in 0..calls {
+                body.push_str(&format!("\tn{file}.Describe()\n"));
+            }
+            body.push_str("}\n");
+            written.push((format!("noise/n{file}.go"), body));
+        }
+        let files_ref: Vec<(&str, &str)> = written
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        write_files(dir.path(), &files_ref);
+        sync_changed_paths(dir.path(), &db, files_ref.iter().map(|(path, _)| *path)).unwrap();
+        write_files(dir.path(), &[("h/describe.go", methods.as_str())]);
+        crate::go_heads::take_steps();
+        sync_changed_paths(dir.path(), &db, ["h/describe.go"]).unwrap();
+        let steps = crate::go_heads::take_steps();
+        let calls = edge_projection(&db)
+            .into_iter()
+            .filter(|edge| edge.starts_with("h/use.go:Use -[calls]->"))
+            .map(|edge| edge.split(' ').take(3).collect::<Vec<_>>().join(" "))
+            .collect();
+        (steps, calls)
+    }
+
+    /// The method-set retry reads the types that came to declare a method
+    /// together, once, so each parked call of its name is tested once: twice
+    /// the types for the same 600 calls (more than the name lane's ceiling
+    /// of 500) is not twice the steps, and the one call a type reaches
+    /// links.
+    #[test]
+    fn the_go_method_set_retry_tests_each_waiting_call_once_however_many_types_gain_the_method() {
+        let (few, few_calls) = go_method_set_retry_steps(6, 20, 30);
+        let (many, many_calls) = go_method_set_retry_steps(12, 20, 30);
+        eprintln!("method-set retry steps: {few} for 6 types, {many} for 12");
+        assert_eq!(
+            few_calls,
+            ["h/use.go:Use -[calls]-> h/describe.go:T0::Describe"]
+        );
+        assert_eq!(many_calls, few_calls);
+        assert!(few >= 600, "{few} steps for 600 waiting calls");
+        assert!(
+            many * 4 < few * 5,
+            "twice the owners took {many} steps against {few}"
+        );
+    }
+
+    /// A tree where type `T0` of package `h` gains a method `Describe` in one
+    /// new file, beside two files that name `T0` and park `receivers` calls
+    /// `vF_I.Describe()` each, every one through a receiver of its own name,
+    /// and one call through a parameter of `T0`: the steps the method-set
+    /// retry takes for the sync that adds the method, the reads of a file's
+    /// waiting calls it makes and the sites it gives.
+    fn go_method_set_retry_reads(receivers: usize) -> (usize, usize, usize) {
+        let dir = TestDir::new(&format!("go-mset-reads-{receivers}"));
+        let db = default_db_path(dir.path()).unwrap();
+        let mut written: Vec<(String, String)> = vec![
+            (GO_MOD.0.to_string(), GO_MOD.1.to_string()),
+            (
+                "h/types.go".to_string(),
+                "package h\n\ntype T0 struct{}\n".to_string(),
+            ),
+            (
+                "h/use.go".to_string(),
+                "package h\n\nfunc Use(t *T0) {\n\tt.Describe()\n}\n".to_string(),
+            ),
+        ];
+        for file in 0..2 {
+            let mut body = format!(
+                "package noise\n\nimport \"example.com/app/h\"\n\nvar _ h.T0\n\nfunc f{file}() {{\n"
+            );
+            for receiver in 0..receivers {
+                body.push_str(&format!("\tv{file}_{receiver}.Describe()\n"));
+            }
+            body.push_str("}\n");
+            written.push((format!("noise/n{file}.go"), body));
+        }
+        let files_ref: Vec<(&str, &str)> = written
+            .iter()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .collect();
+        write_files(dir.path(), &files_ref);
+        sync_changed_paths(dir.path(), &db, files_ref.iter().map(|(path, _)| *path)).unwrap();
+        write_files(
+            dir.path(),
+            &[("h/describe.go", "package h\n\nfunc (t *T0) Describe() {}\n")],
+        );
+        crate::go_heads::take_steps();
+        crate::go_heads::take_row_reads();
+        crate::go_heads::take_waiting_sites();
+        sync_changed_paths(dir.path(), &db, ["h/describe.go"]).unwrap();
+        (
+            crate::go_heads::take_steps(),
+            crate::go_heads::take_row_reads(),
+            crate::go_heads::take_waiting_sites(),
+        )
+    }
+
+    /// The method-set retry reads a file's waiting calls once, for all the
+    /// names it decides call by call: two files of calls through receivers
+    /// of as many names, all retried as their files name the type, take one
+    /// read each beside the parameter call's file, however many names they
+    /// hold, and twice the calls take about twice the steps.
+    #[test]
+    fn the_go_method_set_retry_reads_a_files_waiting_calls_once_however_many_names_they_have() {
+        let (steps, reads, sites) = go_method_set_retry_reads(150);
+        let (steps_twice, reads_twice, sites_twice) = go_method_set_retry_reads(300);
+        eprintln!(
+            "method-set retry: {steps} steps, {reads} reads for 150 names a file; \
+             {steps_twice} steps, {reads_twice} reads for 300"
+        );
+        assert_eq!(sites, 2 * 150 + 1);
+        assert_eq!(sites_twice, 2 * 300 + 1);
+        assert_eq!(reads, 3, "{reads} reads of 3 files' waiting calls");
+        assert_eq!(
+            reads_twice, 3,
+            "{reads_twice} reads of 3 files' waiting calls"
+        );
+        assert!(steps >= 300, "{steps} steps for 300 waiting calls");
+        assert!(
+            steps_twice * 10 <= steps * 21,
+            "twice the calls took {steps_twice} steps against {steps}"
+        );
+    }
+
+    /// A call written through an import of a package from outside the
+    /// project (testify's `assert.Equal`) never reaches a project method,
+    /// so the method-set retry leaves every one of them parked, however
+    /// many there are and though their file names the type that gains the
+    /// method; the call through a parameter of that type is retried and
+    /// links.
+    #[test]
+    fn the_go_method_set_retry_leaves_calls_through_an_outside_package_parked() {
+        let dir = TestDir::new("go-mset-outside");
+        let db = default_db_path(dir.path()).unwrap();
+        let mut test_file = String::from(
+            "package m\n\nimport (\n\t\"testing\"\n\n\t\"github.com/stretchr/testify/assert\"\n)\n\nfunc TestUser(t *testing.T) {\n\tvar u UserInfo\n\t_ = u\n",
+        );
+        for _ in 0..600 {
+            test_file.push_str("\tassert.Equal(t, 1, 1)\n");
+        }
+        test_file.push_str("}\n");
+        let files = [
+            GO_MOD,
+            ("m/user.go", "package m\n\ntype UserInfo struct{}\n"),
+            (
+                "m/check.go",
+                "package m\n\nfunc check(u *UserInfo) {\n\tu.Equal(1)\n}\n",
+            ),
+            ("m/user_test.go", test_file.as_str()),
+        ];
+        write_files(dir.path(), &files);
+        sync_changed_paths(dir.path(), &db, files.iter().map(|(path, _)| *path)).unwrap();
+        write_files(
+            dir.path(),
+            &[(
+                "m/equal.go",
+                "package m\n\nfunc (u UserInfo) Equal(v any) bool { return false }\n",
+            )],
+        );
+        crate::go_heads::take_waiting_sites();
+        sync_changed_paths(dir.path(), &db, ["m/equal.go"]).unwrap();
+        assert_eq!(crate::go_heads::take_waiting_sites(), 1);
+        let edges = edge_projection(&db);
+        assert!(
+            edges
+                .iter()
+                .any(|edge| edge
+                    .starts_with("m/check.go:check -[calls]-> m/equal.go:UserInfo::Equal")),
+            "{edges:#?}"
+        );
+        assert!(
+            !edges
+                .iter()
+                .any(|edge| edge.starts_with("m/user_test.go:TestUser -[calls]-> m/equal.go")),
+            "{edges:#?}"
+        );
+    }
 
     /// W4-GO-01: a sync failing after its mutations leaves the Go marker
     /// away, so the next sync, with nothing changed or with an unrelated
@@ -13092,6 +15630,1066 @@ pub(crate) mod tests {
         );
     }
 
+    /// What a sync's C/C++ lanes did on one shape: the steps their tests
+    /// count and the bytes they keep ([`crate::cpp_dependents::tests::take_steps`],
+    /// [`crate::cpp_dependents::tests::take_kept`]), the kept bytes alone, the
+    /// bytes the gained-method lane held of its classes' files and its keys
+    /// ([`crate::cpp_dependents::tests::take_gained_held`]), the bytes the
+    /// declared-type lane's file-level test held of where its texts write the
+    /// tested names ([`crate::cpp_dependents::tests::take_declared_held`]), what their work
+    /// budget recorded, `(work, read, limit, the lane that passed it)` (none in a
+    /// build without one), what the index holds of the shape (each file's bytes and nodes,
+    /// every edge and waiting reference), its largest file, and whether the
+    /// synced edges are a fresh index's.
+    struct LaneRun {
+        counted: u64,
+        kept: u64,
+        held: u64,
+        text_held: u64,
+        budget: Option<(u64, u64, u64, u32)>,
+        input: u64,
+        largest: u64,
+        converges: bool,
+    }
+
+    /// The work the C/C++ lanes may do for each byte, node or reference they
+    /// read, and besides.
+    const LANE_WORK_PER_INPUT: u64 = 64;
+    const LANE_WORK_FLOOR: u64 = 1 << 20;
+
+    type Files = Vec<(String, String)>;
+
+    /// The sizes of the shapes the lanes stop at their budget on: the
+    /// smallest each takes more steps at than the limit of what its index
+    /// holds, without a budget.
+    const LANE_SIZES: [usize; 7] = [2000, 250, 1000, 1000, 125, 250, 1000];
+
+    /// Indexes `before`, then makes each edit of `edits` in turn (a file
+    /// written, or removed for `None`) and syncs the paths it names: what the
+    /// lanes did in each sync.
+    fn lane_runs(
+        name: &str,
+        before: &Files,
+        edits: &[Vec<(String, Option<String>)>],
+    ) -> Vec<LaneRun> {
+        let dir = TestDir::new(name);
+        let db = default_db_path(dir.path()).unwrap();
+        let mut tree: BTreeMap<String, String> = before.iter().cloned().collect();
+        fn as_strs(files: &[(String, String)]) -> Vec<(&str, &str)> {
+            files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect()
+        }
+        write_files(dir.path(), &as_strs(before));
+        sync_changed_paths(
+            dir.path(),
+            &db,
+            before.iter().map(|(path, _)| path.as_str()),
+        )
+        .unwrap();
+        let mut runs = Vec::new();
+        for (at, edit) in edits.iter().enumerate() {
+            crate::cpp_dependents::tests::take_steps();
+            crate::cpp_dependents::tests::take_kept();
+            crate::cpp_dependents::tests::take_gained_held();
+            crate::cpp_dependents::tests::take_declared_held();
+            crate::cpp_dependents::tests::LAST_BUDGET.with(|last| last.set(None));
+            for (path, text) in edit {
+                match text {
+                    Some(text) => {
+                        write_files(dir.path(), &[(path.as_str(), text.as_str())]);
+                        tree.insert(path.clone(), text.clone());
+                    }
+                    None => {
+                        fs::remove_file(dir.path().join(path)).unwrap();
+                        tree.remove(path);
+                    }
+                }
+            }
+            sync_changed_paths(dir.path(), &db, edit.iter().map(|(path, _)| path.as_str()))
+                .unwrap();
+            let kept = u64::try_from(crate::cpp_dependents::tests::take_kept()).unwrap();
+            let counted = u64::try_from(crate::cpp_dependents::tests::take_steps()).unwrap() + kept;
+            let gained_held =
+                u64::try_from(crate::cpp_dependents::tests::take_gained_held()).unwrap();
+            let text_held =
+                u64::try_from(crate::cpp_dependents::tests::take_declared_held()).unwrap();
+            let budget = crate::cpp_dependents::tests::LAST_BUDGET.with(std::cell::Cell::get);
+            let store = Store::open(&db).unwrap();
+            let files = store.all_files().unwrap();
+            let held = |count: i64| u64::try_from(count.max(0)).unwrap();
+            let input = files
+                .iter()
+                .map(|file| held(file.size) + held(file.node_count))
+                .sum::<u64>()
+                + held(store.counts().unwrap().edge_count)
+                + held(store.unresolved_refs_count().unwrap());
+            let largest = files.iter().map(|file| held(file.size)).max().unwrap_or(0);
+            drop(store);
+            let after: Files = tree
+                .iter()
+                .map(|(path, text)| (path.clone(), text.clone()))
+                .collect();
+            let converges = edge_projection(&db)
+                == fresh_edges(&format!("{name}-fresh-{at}"), &as_strs(&after));
+            runs.push(LaneRun {
+                counted,
+                kept,
+                held: gained_held,
+                text_held,
+                budget,
+                input,
+                largest,
+                converges,
+            });
+        }
+        runs
+    }
+
+    /// [`lane_runs`] of one edit writing `edit`.
+    fn lane_run(name: &str, before: &Files, edit: &Files) -> LaneRun {
+        let edit = edit
+            .iter()
+            .map(|(path, text)| (path.clone(), Some(text.clone())))
+            .collect();
+        lane_runs(name, before, &[edit]).remove(0)
+    }
+
+    /// That the lanes' work stayed within their budget: past its limit by one
+    /// charge at most (a text's bytes), the limit [`LANE_WORK_PER_INPUT`]
+    /// times what they read and [`LANE_WORK_FLOOR`], and what they read no
+    /// more than four times what the index holds. A build with no budget
+    /// records none: what its tests count is held to the limit of what the
+    /// index holds.
+    #[track_caller]
+    fn assert_lanes_within_budget(name: &str, run: &LaneRun) {
+        let (work, read, limit, _) = run.budget.unwrap_or((
+            run.counted,
+            run.input,
+            LANE_WORK_PER_INPUT * run.input + LANE_WORK_FLOOR,
+            0,
+        ));
+        assert!(
+            work >= run.counted,
+            "{name}: the budget counted {work}, less than the {} steps and bytes kept",
+            run.counted
+        );
+        assert!(
+            read <= 4 * run.input,
+            "{name}: the lanes read {read} of an index holding {}",
+            run.input
+        );
+        assert!(
+            limit <= LANE_WORK_PER_INPUT * read + LANE_WORK_FLOOR,
+            "{name}: a limit of {limit} for {read} read"
+        );
+        assert!(
+            work <= limit + run.largest,
+            "{name}: {work} of work ({} steps and bytes kept) past the limit {limit} for {read} \
+             read (the index holds {})",
+            run.counted,
+            run.input
+        );
+    }
+
+    /// [`assert_lanes_within_budget`], the lanes stopping at the limit in the
+    /// lane `lane` (1: the one telling the files and sites, 2: the one
+    /// telling the sites of the declared-type lane's files) and the change's
+    /// files going whole, as a fresh index resolves them.
+    #[track_caller]
+    fn assert_lanes_fell_back_in(name: &str, run: &LaneRun, lane: u32) {
+        assert_lanes_within_budget(name, run);
+        assert_eq!(
+            run.budget.map(|budget| budget.3),
+            Some(lane),
+            "{name}: the lane that passed the budget"
+        );
+        assert!(
+            run.converges,
+            "{name}: the synced edges are not a fresh index's"
+        );
+    }
+
+    #[track_caller]
+    fn assert_lanes_fell_back(name: &str, run: &LaneRun) {
+        assert_lanes_fell_back_in(name, run, 1);
+    }
+
+    fn files(files: &[(&str, String)]) -> Files {
+        files
+            .iter()
+            .map(|(path, text)| ((*path).to_string(), text.clone()))
+            .collect()
+    }
+
+    /// `g::C0` gains `M_j`, as do `extra` classes `C_j_t` of each of `sets`
+    /// sets; `derived` classes `D_i` derive from `C0` in `d.h`.
+    fn gained_sets(sets: usize, extra: usize, derived: usize) -> (Files, Files) {
+        let mut before = String::from("namespace g {\nstruct C0 { void N(); };\n");
+        let mut after = String::from("namespace g {\nstruct C0 { void N();\n");
+        for j in 0..sets {
+            after.push_str(&format!("  void M{j:06}() {{}}\n"));
+        }
+        after.push_str("};\n");
+        for j in 0..sets {
+            for t in 0..extra {
+                before.push_str(&format!("struct C{j:06}_{t} {{ void N(); }};\n"));
+                after.push_str(&format!(
+                    "struct C{j:06}_{t} {{ void N(); void M{j:06}() {{}} }};\n"
+                ));
+            }
+        }
+        before.push_str("}\n");
+        after.push_str("}\n");
+        let mut d = String::from("#include \"g.h\"\nnamespace g {\n");
+        for i in 0..derived {
+            d.push_str(&format!("struct D{i:06} : C0 {{}};\n"));
+        }
+        d.push_str("}\n");
+        (
+            files(&[
+                ("g.h", before),
+                ("d.h", d),
+                (
+                    "walk.cc",
+                    "#include \"d.h\"\nvoid Walk() {\n}\n".to_string(),
+                ),
+            ]),
+            files(&[("g.h", after)]),
+        )
+    }
+
+    fn aliases_writing_many_targets(n: usize) -> (Files, Files) {
+        let k = n / 2;
+        let mut targets: String = (0..32).map(|w| format!("struct B{w} {{}};\n")).collect();
+        for i in 0..k {
+            targets.push_str(&format!("namespace a{i:06}{{class Iterator{{}};}}\n"));
+        }
+        let words: Vec<String> = (0..32).map(|w| format!("B{w}")).collect();
+        let aliases: String = (0..(k / 4).max(1))
+            .map(|i| format!("typedef Iterator<{}> A{i:06};\n", words.join(",")))
+            .collect();
+        let before = files(&[
+            ("new.h", "// none yet\n".to_string()),
+            ("a.h", aliases),
+            (
+                "walk.cc",
+                "#include \"a.h\"\nvoid Walk() {\n}\n".to_string(),
+            ),
+        ]);
+        (before, files(&[("new.h", targets)]))
+    }
+
+    /// The C/C++ lanes stop at their work budget, and the files the change
+    /// may reach go whole, where telling their references apart costs a
+    /// product of two inputs: an alias's owner spelling told for each other
+    /// target name the alias writes over every target path it ends.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_aliases_writing_many_target_names() {
+        let (before, after) = aliases_writing_many_targets(LANE_SIZES[0]);
+        let run = lane_run("cpp-budget-own32", &before, &after);
+        assert_lanes_fell_back("aliases writing 32 target names", &run);
+    }
+
+    fn sets_of_five(n: usize) -> (Files, Files) {
+        gained_sets(n, 4, n)
+    }
+
+    /// As above: sets of five classes gaining methods, each sharing a class
+    /// many classes derive from.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_sets_of_five_gained_classes() {
+        let (before, after) = sets_of_five(LANE_SIZES[1]);
+        let run = lane_run("cpp-budget-gshare5", &before, &after);
+        assert_lanes_fell_back("sets of five classes", &run);
+    }
+
+    fn few_sets_of_five(n: usize) -> (Files, Files) {
+        gained_sets((n / 32).max(1), 4, n)
+    }
+
+    /// As above: few sets of five, with many classes deriving from the
+    /// class they share.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_few_sets_of_five_over_many_derived() {
+        let (before, after) = few_sets_of_five(LANE_SIZES[2]);
+        let run = lane_run("cpp-budget-gshare5m", &before, &after);
+        assert_lanes_fell_back("few sets of five, many derived", &run);
+    }
+
+    fn class_sets_reading_one_file(n: usize) -> (Files, Files) {
+        let sets = (n / 16).max(1);
+        let mut before = String::from("namespace g {\nstruct C0 { void N(); };\n}\n");
+        let mut after = String::from("namespace g {\nstruct C0 { void N();\n");
+        for j in 0..sets {
+            after.push_str(&format!("  void M{j:06}() {{}}\n"));
+        }
+        after.push_str("};\n}\n");
+        for j in 0..sets {
+            before.push_str(&format!(
+                "namespace h{j:06} {{ struct C {{ void N(); }}; }}\n"
+            ));
+            after.push_str(&format!(
+                "namespace h{j:06} {{ struct C {{ void N(); void M{j:06}() {{}} }}; }}\n"
+            ));
+        }
+        let mut aliases = String::from("#include \"g.h\"\n");
+        let mut walk = String::from("#include \"a.h\"\nvoid Walk() {\n");
+        for i in 0..n {
+            aliases.push_str(&format!("typedef g::C0 A{i:06};\n"));
+            walk.push_str(&format!("  A{i:06}* a{i:06} = nullptr;\n"));
+        }
+        for j in 0..sets {
+            walk.push_str(&format!("  a000000->M{j:06}();\n"));
+        }
+        walk.push_str("}\n");
+        let before = files(&[("g.h", before), ("a.h", aliases), ("walk.cc", walk)]);
+        (before, files(&[("g.h", after)]))
+    }
+
+    /// As above: many class sets reading one file's lines that write a name
+    /// their shared closure opens.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_many_class_sets_reading_one_file() {
+        let (before, after) = class_sets_reading_one_file(LANE_SIZES[3]);
+        let run = lane_run("cpp-budget-sets2", &before, &after);
+        assert_lanes_fell_back("class sets reading one file", &run);
+    }
+
+    fn sets_joined_loosely(n: usize) -> (Files, Files) {
+        let mut before = String::from("namespace g {\nstruct C0 { void N(); };\n");
+        let mut after = String::from("namespace g {\nstruct C0 { void N();\n");
+        for i in 0..n {
+            after.push_str(&format!("  void M{i:06}() {{}}\n"));
+        }
+        after.push_str("};\n");
+        let mut names = String::from("#include \"g.h\"\nnamespace h {\n");
+        for i in 0..n {
+            before.push_str(&format!("struct C{i:06} : C0 {{ void N(); }};\n"));
+            after.push_str(&format!(
+                "struct C{i:06} : C0 {{ void N(); void M{i:06}() {{}} }};\n"
+            ));
+            names.push_str(&format!("struct C{i:06} {{}};\n"));
+        }
+        before.push_str("}\n");
+        after.push_str("}\n");
+        let bases: Vec<String> = (0..n).map(|i| format!("h::C{i:06}")).collect();
+        names.push_str(&format!("}}\nstruct E : {} {{}};\n", bases.join(", ")));
+        for i in 0..n {
+            names.push_str(&format!("struct F{i:06} : E {{}};\n"));
+        }
+        let before = files(&[
+            ("g.h", before),
+            ("h.h", names),
+            (
+                "walk.cc",
+                "#include \"h.h\"\nvoid Walk() {\n}\n".to_string(),
+            ),
+        ]);
+        (before, files(&[("g.h", after)]))
+    }
+
+    /// As above: each set's other class with a namesake whose base joins it
+    /// loosely.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_sets_joined_loosely() {
+        let (before, after) = sets_joined_loosely(LANE_SIZES[4]);
+        let run = lane_run("cpp-budget-gsharel", &before, &after);
+        assert_lanes_fell_back("sets joined loosely", &run);
+    }
+
+    fn chain_of_gained_classes(n: usize) -> (Files, Files) {
+        let mut before = String::from("namespace g {\nstruct C000000 { void N(); };\n");
+        let mut after =
+            String::from("namespace g {\nstruct C000000 { void N(); void M000000() {} };\n");
+        for i in 1..n {
+            before.push_str(&format!(
+                "struct C{i:06} : C{:06} {{ void N(); }};\n",
+                i - 1
+            ));
+            after.push_str(&format!(
+                "struct C{i:06} : C{:06} {{ void N(); void M{i:06}() {{}} }};\n",
+                i - 1
+            ));
+        }
+        before.push_str("}\n");
+        after.push_str("}\n");
+        let before = files(&[
+            ("g.h", before),
+            (
+                "walk.cc",
+                "#include \"g.h\"\nvoid Walk() {\n}\n".to_string(),
+            ),
+        ]);
+        (before, files(&[("g.h", after)]))
+    }
+
+    /// As above: a chain of classes each gaining its own method.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_a_chain_of_gained_classes() {
+        let (before, after) = chain_of_gained_classes(LANE_SIZES[5]);
+        let run = lane_run("cpp-budget-gchain", &before, &after);
+        assert_lanes_fell_back("a chain of gained classes", &run);
+    }
+
+    fn namesakes_each_gaining(n: usize) -> (Files, Files) {
+        let k = n / 2;
+        let mut before = String::new();
+        let mut after = String::new();
+        let mut aliases = String::from("#include \"g.h\"\n");
+        for i in 0..k {
+            before.push_str(&format!(
+                "namespace e{i:06} {{\nclass Iterator {{ public: void N(); }};\n}}\n"
+            ));
+            after.push_str(&format!(
+                "namespace e{i:06} {{\nclass Iterator {{ public: void N(); void M{i:06}() {{}} }};\n}}\n"
+            ));
+            aliases.push_str(&format!("typedef Iterator A{i:06};\n"));
+        }
+        let before = files(&[
+            ("g.h", before),
+            ("a.h", aliases),
+            (
+                "walk.cc",
+                "#include \"a.h\"\nvoid Walk() {\n}\n".to_string(),
+            ),
+        ]);
+        (before, files(&[("g.h", after)]))
+    }
+
+    /// As above: classes of one name each gaining its own method, with many
+    /// aliases of the name.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_on_namesakes_each_gaining_a_method() {
+        let (before, after) = namesakes_each_gaining(LANE_SIZES[6]);
+        let run = lane_run("cpp-budget-gnamesakes", &before, &after);
+        assert_lanes_fell_back("namesakes each gaining a method", &run);
+    }
+
+    /// A chain of classes whose last's base changes: the names lane closes
+    /// the class over every class deriving from it by its base's name, in
+    /// proportion to the bases, however long the chain. `C_i` derives from
+    /// `C_{i+1}`, so the bases in name order reach one more class each time
+    /// they are read.
+    #[test]
+    fn the_cpp_names_lane_closes_a_chain_of_derived_classes_in_proportion_to_its_bases() {
+        let counted = |n: usize| {
+            let chain = |last: &str| {
+                let mut text = String::from("struct BaseA {};\nstruct BaseB {};\n");
+                for at in 0..n - 1 {
+                    text.push_str(&format!("struct C{at:06} : C{:06} {{}};\n", at + 1));
+                }
+                text.push_str(&format!("struct C{:06} : {last} {{}};\n", n - 1));
+                text
+            };
+            let before = files(&[
+                ("g.h", chain("BaseA")),
+                (
+                    "walk.cc",
+                    "#include \"g.h\"\nvoid Walk() {\n}\n".to_string(),
+                ),
+            ]);
+            let run = lane_run(
+                &format!("cpp-budget-classfix-{n}"),
+                &before,
+                &files(&[("g.h", chain("BaseB"))]),
+            );
+            assert!(
+                run.converges,
+                "{n} classes: the synced edges are not a fresh index's"
+            );
+            run.counted
+        };
+        let (half, whole) = (counted(500), counted(1_000));
+        assert!(
+            whole <= half * 5 / 2,
+            "{half} steps and bytes kept for a chain of 500 classes, {whole} for 1000"
+        );
+    }
+
+    /// A header's classes all go and as many others come: the names lane
+    /// tells which of the types came and which went in proportion to them,
+    /// however many there are. Each `a_i::Iterator` goes and each
+    /// `b_i::Iterator` comes, every one of the same name.
+    #[test]
+    fn the_cpp_names_lane_tells_the_types_that_came_and_went_in_proportion_to_them() {
+        let counted = |n: usize| {
+            let classes = |space: &str| -> String {
+                (0..n)
+                    .map(|at| format!("namespace {space}{at:06}{{class Iterator{{}};}}\n"))
+                    .collect()
+            };
+            let before = files(&[
+                ("new.h", classes("a")),
+                (
+                    "walk.cc",
+                    "#include \"new.h\"\nvoid Walk() {\n}\n".to_string(),
+                ),
+            ]);
+            let run = lane_run(
+                &format!("cpp-budget-types-{n}"),
+                &before,
+                &files(&[("new.h", classes("b"))]),
+            );
+            assert_lanes_within_budget(&format!("{n} types going and {n} coming"), &run);
+            assert!(
+                run.converges,
+                "{n} types: the synced edges are not a fresh index's"
+            );
+            run.counted
+        };
+        let (half, whole) = (counted(1_000), counted(2_000));
+        assert!(
+            whole <= half * 5 / 2,
+            "{half} steps and bytes kept for 1000 types going and 1000 coming, {whole} for 2000"
+        );
+    }
+
+    /// Every node, edge, waiting reference and file row of `db` but the
+    /// times, each as a line, sorted.
+    fn graph_rows(db: &Path) -> Vec<String> {
+        let store = Store::open(db).unwrap();
+        let mut rows = Vec::new();
+        for query in [
+            "SELECT 'node ' || id || ' ' || kind || ' ' || qualified_name || ' ' || file_path || ' ' \
+             || start_line || ':' || start_column || '-' || end_line || ':' || end_column || ' ' \
+             || COALESCE(signature, '') FROM nodes",
+            "SELECT 'edge ' || source || ' ' || target || ' ' || kind || ' ' || COALESCE(line, '') \
+             || ':' || COALESCE(col, '') || ' ' || COALESCE(metadata, '') || ' ' \
+             || COALESCE(provenance, '') FROM edges",
+            "SELECT 'ref ' || from_node_id || ' ' || reference_name || ' ' || reference_kind || ' ' \
+             || line || ':' || col || ' ' || COALESCE(candidates, '') || ' ' || file_path || ' ' \
+             || language || ' ' || COALESCE(reference_subkind, '') FROM unresolved_refs",
+            "SELECT 'file ' || path || ' ' || content_hash || ' ' || language || ' ' || size || ' ' \
+             || COALESCE(node_count, '') FROM files",
+        ] {
+            let mut stmt = store.connection().prepare(query).unwrap();
+            let found: Vec<String> = stmt
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows.extend(found);
+        }
+        rows.sort_unstable();
+        rows
+    }
+
+    /// Past their memory watermark the C/C++ lanes stop as they do past
+    /// their budget, and the sync gives the graph it gives within it, a
+    /// fresh index's: a class comes into `ns::inner` (or goes) whose lack of
+    /// `Next` an unchanged `walk.cc` reaches through an alias another header
+    /// writes there, past the sync's retry by a name's tail. Each way is
+    /// synced with the watermark at nothing, where the lanes stop at the
+    /// first reading, and with it off.
+    #[test]
+    fn the_cpp_lanes_give_the_same_graph_past_their_memory_watermark() {
+        use crate::cpp_dependents::budget;
+        let mut noise = String::from("def noise():\n");
+        for index in 0..600 {
+            noise.push_str(&format!("    o{index}.Iterator()\n    p{index}.Next()\n"));
+        }
+        let inner = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+        let base = [
+            ("glob.h", "class Iterator {\n public:\n  void Next() {}\n};\n".to_string()),
+            ("alias.h", "#include \"glob.h\"\nnamespace ns {\nnamespace inner {\ntypedef Iterator It;\n}  // namespace inner\n}  // namespace ns\n".to_string()),
+            ("walk.cc", "#include \"alias.h\"\nvoid Walk() {\n  ns::inner::It* it = nullptr;\n  it->Next();\n}\n".to_string()),
+            ("noise.py", noise),
+        ];
+        let reaches = |rows: &[String]| {
+            rows.iter()
+                .any(|row| row.starts_with("walk.cc:Walk -[calls]-> glob.h:Iterator::Next"))
+        };
+        for comes in [true, false] {
+            let way = if comes { "comes" } else { "goes" };
+            let mut before: Vec<(&str, String)> = base.to_vec();
+            if !comes {
+                before.push(("ns/inner/iter2.h", inner.to_string()));
+            }
+            let run = |label: &str, mode: Option<budget::Mode>| {
+                let dir = TestDir::new(&format!("cpp-watermark-{way}-{label}"));
+                let db = default_db_path(dir.path()).unwrap();
+                let files: Vec<(&str, &str)> = before
+                    .iter()
+                    .map(|(path, text)| (*path, text.as_str()))
+                    .collect();
+                write_files(dir.path(), &files);
+                sync_changed_paths(dir.path(), &db, files.iter().map(|(path, _)| *path)).unwrap();
+                if comes {
+                    write_files(dir.path(), &[("ns/inner/iter2.h", inner)]);
+                } else {
+                    fs::remove_file(dir.path().join("ns/inner/iter2.h")).unwrap();
+                }
+                budget::set_mode(mode);
+                let synced = sync_changed_paths(dir.path(), &db, ["ns/inner/iter2.h"]);
+                budget::set_mode(None);
+                synced.unwrap();
+                let summary = budget::last().expect("the sync summed up its lanes");
+                (graph_rows(&db), edge_projection(&db), summary)
+            };
+            let (past, past_edges, stopped) = run("past", Some(budget::Mode::Fixed(0)));
+            let (within, within_edges, ran) = run("within", None);
+            assert!(
+                stopped.spent && stopped.by_memory && stopped.spent_in == 1,
+                "{way}: the lanes did not stop at a watermark of nothing: {stopped:?}"
+            );
+            assert!(
+                !ran.spent,
+                "{way}: the lanes stopped with the watermark off: {ran:?}"
+            );
+            assert_eq!(
+                past, within,
+                "{way}: the graphs past and within the watermark differ"
+            );
+            let mut after: Vec<(&str, String)> = base.to_vec();
+            if comes {
+                after.push(("ns/inner/iter2.h", inner.to_string()));
+            }
+            let after: Vec<(&str, &str)> = after
+                .iter()
+                .map(|(path, text)| (*path, text.as_str()))
+                .collect();
+            let fresh = fresh_edges(&format!("cpp-watermark-{way}-fresh"), &after);
+            assert_eq!(
+                past_edges, fresh,
+                "{way}: past the watermark the edges are not a fresh index's"
+            );
+            assert_eq!(
+                within_edges, fresh,
+                "{way}: within it the edges are not a fresh index's"
+            );
+            assert_eq!(
+                reaches(&fresh),
+                !comes,
+                "{way}: the walker's call of the global `Next` is not as the change makes it"
+            );
+        }
+    }
+
+    /// A class declared in many files gains many methods: the gained-method
+    /// lane keeps the class's files once for all the methods, reads a file
+    /// by the class's identity rather than by those files, and counts what it
+    /// keeps, so what it holds grows with the methods and the files rather
+    /// than with their product. `g::C0` is declared in each of `n / 2`
+    /// headers `d/f_i.h` and gains `n / 2` methods in `g.h`; no call waits.
+    ///
+    /// At `N` = 100 a copy of the class's files for each method still holds
+    /// about ten times what the budget counts as kept.
+    #[test]
+    fn the_cpp_gained_lane_keeps_a_class_files_once_for_all_its_methods() {
+        const N: usize = 100;
+        let held = |n: usize| {
+            let k = n / 2;
+            let mut before: Files = vec![(
+                "g.h".to_string(),
+                "namespace g {\nstruct C0 { void N(); };\n}\n".to_string(),
+            )];
+            for i in 0..k {
+                before.push((
+                    format!("d/f{i:06}.h"),
+                    "namespace g { struct C0 { void N(); }; }\n".to_string(),
+                ));
+            }
+            before.push((
+                "walk.cc".to_string(),
+                "#include \"g.h\"\nvoid Walk() {\n}\n".to_string(),
+            ));
+            let mut after = String::from("namespace g {\nstruct C0 { void N();\n");
+            for j in 0..k {
+                after.push_str(&format!("  void M{j:06}() {{}}\n"));
+            }
+            after.push_str("};\n}\n");
+            let run = lane_run(
+                &format!("cpp-budget-gained-files-{n}"),
+                &before,
+                &files(&[("g.h", after)]),
+            );
+            let name = format!("{k} methods of a class {k} headers declare");
+            assert_lanes_within_budget(&name, &run);
+            assert!(
+                run.converges,
+                "{name}: the synced edges are not a fresh index's"
+            );
+            assert!(
+                run.kept >= run.held,
+                "{name}: the budget counted {} bytes kept, less than the {} the gained-method lane \
+                 holds of its classes' files and its keys",
+                run.kept,
+                run.held
+            );
+            run.held
+        };
+        let (half, whole) = (held(N), held(2 * N));
+        assert!(
+            whole <= half * 5 / 2,
+            "the gained-method lane holds {half} bytes of files and keys for {} methods of a \
+             class {} headers declare, {whole} for {} of one {} declare",
+            N / 2,
+            N / 2,
+            N,
+            N
+        );
+    }
+
+    /// Many types come or go and many files write one of them: the
+    /// declared-type lane's file-level test keeps, for each text it reads,
+    /// where the text writes the names it writes, and counts what it keeps,
+    /// so what it holds grows with the files and the names rather than with
+    /// their product. `g.h` declares `g::C0` and `n / 2` classes `g::E_j`,
+    /// each of `n / 2` headers `d/f_i.h` declares `g::C0` too, and `g.h`
+    /// goes (or comes): every header writes one of the `n / 2 + 1` names
+    /// tested.
+    ///
+    /// At `N` = 100 a slot for every tested name in each text still holds about
+    /// ten times what the budget counts as kept.
+    #[test]
+    fn the_cpp_declared_lane_keeps_what_a_text_writes_of_the_names_it_tests() {
+        const N: usize = 100;
+        let held = |n: usize, goes: bool| {
+            let k = n / 2;
+            let mut g = String::from("namespace g {\nstruct C0 { void N(); };\n");
+            for j in 0..k {
+                g.push_str(&format!("struct E{j:06} {{ void N(); }};\n"));
+            }
+            g.push_str("}\n");
+            let mut headers: Files = (0..k)
+                .map(|i| {
+                    (
+                        format!("d/f{i:06}.h"),
+                        "namespace g { struct C0 { void N(); }; }\n".to_string(),
+                    )
+                })
+                .collect();
+            headers.push((
+                "walk.cc".to_string(),
+                "#include \"d/f000000.h\"\nvoid Walk() {\n}\n".to_string(),
+            ));
+            let (before, edit) = if goes {
+                let mut before = headers;
+                before.push(("g.h".to_string(), g));
+                (before, vec![("g.h".to_string(), None)])
+            } else {
+                (headers, vec![("g.h".to_string(), Some(g))])
+            };
+            let way = if goes { "goes" } else { "comes" };
+            let run = lane_runs(&format!("cpp-budget-texts-{way}-{n}"), &before, &[edit]).remove(0);
+            let name = format!("g.h {way} with {} names {k} headers write one of", k + 1);
+            assert_lanes_within_budget(&name, &run);
+            assert!(
+                run.converges,
+                "{name}: the synced edges are not a fresh index's"
+            );
+            assert!(
+                run.text_held > 0 && run.kept >= run.text_held,
+                "{name}: the budget counted {} bytes kept, less than the {} the declared-type \
+                 lane's file-level test holds of where its texts write the names",
+                run.kept,
+                run.text_held
+            );
+            (run.text_held, run.counted)
+        };
+        for goes in [true, false] {
+            let way = if goes { "goes" } else { "comes" };
+            let (half, whole) = (held(N, goes), held(2 * N, goes));
+            assert!(
+                whole.0 <= half.0 * 5 / 2,
+                "g.h {way}: the file-level test holds {} bytes of where {} headers write {} names, \
+                 {} for {} and {}",
+                half.0,
+                N / 2,
+                N / 2 + 1,
+                whole.0,
+                N,
+                N + 1
+            );
+            assert!(
+                whole.1 <= half.1 * 5 / 2,
+                "g.h {way}: {} steps and bytes kept for {} headers and {} names, {} for {} and {}",
+                half.1,
+                N / 2,
+                N / 2 + 1,
+                whole.1,
+                N,
+                N + 1
+            );
+        }
+    }
+
+    /// As above with the files many and the methods few: `g::C0` is declared
+    /// in each of `HEADERS` headers and gains two methods, so what the lane
+    /// keeps is the class's files, more than 50 bytes a header, which the
+    /// budget counts as kept.
+    ///
+    /// At 500 headers the class's files not counted, or copied for each method,
+    /// still leave the budget counting less than the lane holds.
+    #[test]
+    fn the_cpp_gained_lane_counts_the_files_of_a_class_it_keeps() {
+        const HEADERS: usize = 500;
+        let mut before: Files = vec![(
+            "g.h".to_string(),
+            "namespace g {\nstruct C0 { void N(); };\n}\n".to_string(),
+        )];
+        for i in 0..HEADERS {
+            before.push((
+                format!("d/f{i:06}.h"),
+                "namespace g { struct C0 { void N(); }; }\n".to_string(),
+            ));
+        }
+        before.push((
+            "walk.cc".to_string(),
+            "#include \"g.h\"\nvoid Walk() {\n}\n".to_string(),
+        ));
+        let after = "namespace g {\nstruct C0 { void N();\n  void Ma() {}\n  void Mb() {}\n};\n}\n";
+        let run = lane_run(
+            "cpp-budget-gained-many-files",
+            &before,
+            &files(&[("g.h", after.to_string())]),
+        );
+        let name = format!("two methods of a class {HEADERS} headers declare");
+        let name = name.as_str();
+        assert_lanes_within_budget(name, &run);
+        assert!(
+            run.converges,
+            "{name}: the synced edges are not a fresh index's"
+        );
+        assert!(
+            run.held > 50 * HEADERS as u64 && run.kept >= run.held,
+            "{name}: the budget counted {} bytes kept, less than the {} the gained-method lane holds \
+             of its classes' files and its keys",
+            run.kept,
+            run.held
+        );
+    }
+
+    /// As above, past the files the change reaches: a class `q::T` lacking
+    /// `Next` goes, and a walker 250 namespaces deep in `q` calls `Next`
+    /// through `T*` in each of its 1200 functions, which the global `T`
+    /// answers then, so the lanes pass their budget telling its sites, each
+    /// site's lookups reading the 250 scopes around it. No node of the calls'
+    /// name goes and no edge of theirs points into the file, and calls of
+    /// `Next` past the sync's retry by a name's tail leave the walker's calls
+    /// to the lanes.
+    #[test]
+    fn the_cpp_lanes_stop_at_their_budget_telling_sites_deep_in_namespaces() {
+        let mut walker = format!(
+            "#include \"glob.h\"\n#include \"near.h\"\nnamespace {} {{\n",
+            vec!["q"; 250].join("::")
+        );
+        for at in 0..1200 {
+            walker.push_str(&format!("void a{at}(){{T*b;b->Next();}}\n"));
+        }
+        walker.push_str("}\n");
+        let mut noise = String::from("def noise():\n");
+        for at in 0..600 {
+            noise.push_str(&format!("    o{at}.T()\n    p{at}.Next()\n"));
+        }
+        let before = files(&[
+            (
+                "glob.h",
+                "class T { public: void Next() {} };\n".to_string(),
+            ),
+            (
+                "near.h",
+                "namespace q {\nclass T { public: void Prev() {} };\n}  // namespace q\n"
+                    .to_string(),
+            ),
+            ("walk.cc", walker),
+            ("noise.py", noise),
+        ]);
+        let run = lane_run(
+            "cpp-budget-deepsites",
+            &before,
+            &files(&[("near.h", "// none now\n".to_string())]),
+        );
+        assert_lanes_fell_back_in("sites deep in namespaces", &run, 2);
+    }
+
+    /// A small tree written as rocksdb writes its classes: a slice, a status,
+    /// an iterator interface and a database with its implementation, read
+    /// through declared, held and `auto` receivers, aliases and bases.
+    fn rocksdb_shaped() -> Files {
+        files(&[
+            (
+                "include/rocksdb/slice.h",
+                "#pragma once\n#include <string>\nnamespace rocksdb {\nclass Slice {\n public:\n  \
+                 Slice() : data_(\"\"), size_(0) {}\n  const char* data() const { return data_; }\n  \
+                 size_t size() const { return size_; }\n  bool empty() const { return size_ == 0; }\n  \
+                 std::string ToString() const { return std::string(data_, size_); }\n\n private:\n  \
+                 const char* data_;\n  size_t size_;\n};\ntypedef Slice Key;\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "include/rocksdb/status.h",
+                "#pragma once\nnamespace rocksdb {\nclass Status {\n public:\n  bool ok() const { return \
+                 code_ == 0; }\n  static Status OK() { return Status(); }\n  bool IsNotFound() const { \
+                 return code_ == 1; }\n\n private:\n  int code_ = 0;\n};\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "include/rocksdb/iterator.h",
+                "#pragma once\n#include \"rocksdb/slice.h\"\n#include \"rocksdb/status.h\"\nnamespace \
+                 rocksdb {\nclass Iterator {\n public:\n  virtual ~Iterator() {}\n  virtual bool Valid() \
+                 const = 0;\n  virtual void SeekToFirst() = 0;\n  virtual void Next() = 0;\n  virtual \
+                 Slice key() const = 0;\n  virtual Status status() const = 0;\n};\n}  // namespace \
+                 rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "include/rocksdb/db.h",
+                "#pragma once\n#include <string>\n#include \"rocksdb/iterator.h\"\nnamespace rocksdb {\n\
+                 class DB {\n public:\n  virtual ~DB() {}\n  virtual Status Get(const Slice& key, \
+                 std::string* value) = 0;\n  virtual Iterator* NewIterator() = 0;\n};\n}  // namespace \
+                 rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "db/db_impl.h",
+                "#pragma once\n#include <memory>\n#include <vector>\n#include \"rocksdb/db.h\"\nnamespace \
+                 rocksdb {\nclass DBImpl : public DB {\n public:\n  Status Get(const Slice& key, \
+                 std::string* value) override;\n  Iterator* NewIterator() override;\n  void \
+                 Scan(std::vector<Slice>* keys);\n\n private:\n  Slice name_;\n  \
+                 std::unique_ptr<Iterator> cursor_;\n};\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "db/db_impl.cc",
+                "#include \"db/db_impl.h\"\n#include \"db/db_iter.h\"\nnamespace rocksdb {\nStatus \
+                 DBImpl::Get(const Slice& key, std::string* value) {\n  if (key.empty()) {\n    return \
+                 Status::OK();\n  }\n  *value = key.ToString();\n  Status s = Status::OK();\n  if \
+                 (!s.ok()) {\n    return s;\n  }\n  return s;\n}\n\nIterator* DBImpl::NewIterator() { \
+                 return new DBIter(); }\n\nvoid DBImpl::Scan(std::vector<Slice>* keys) {\n  \
+                 std::unique_ptr<Iterator> it(NewIterator());\n  for (it->SeekToFirst(); it->Valid(); \
+                 it->Next()) {\n    keys->push_back(it->key());\n  }\n  for (auto& k : *keys) {\n    \
+                 k.size();\n  }\n  cursor_->Next();\n  name_.data();\n}\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "db/db_iter.h",
+                "#pragma once\n#include \"rocksdb/iterator.h\"\nnamespace rocksdb {\nclass DBIter : \
+                 public Iterator {\n public:\n  bool Valid() const override { return valid_; }\n  void \
+                 SeekToFirst() override;\n  void Next() override;\n  Slice key() const override { return \
+                 key_; }\n  Status status() const override { return status_; }\n\n private:\n  bool \
+                 valid_ = false;\n  Slice key_;\n  Status status_;\n};\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "db/db_iter.cc",
+                "#include \"db/db_iter.h\"\nnamespace rocksdb {\nvoid DBIter::SeekToFirst() {\n  valid_ \
+                 = !key_.empty();\n}\n\nvoid DBIter::Next() {\n  Key k = key_;\n  valid_ = k.size() > \
+                 0;\n  status_.ok();\n}\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "table/block.cc",
+                "#include \"rocksdb/slice.h\"\n#include \"rocksdb/status.h\"\nnamespace rocksdb {\nint \
+                 BlockSize(const Slice* s, Status* st) {\n  if (!st->ok()) {\n    return 0;\n  }\n  \
+                 return static_cast<int>(s->size());\n}\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "r2probe/probe.h",
+                "namespace rocksdb {\nclass R2Probe {\n public:\n  void Prev() {}\n};\n}  // namespace \
+                 rocksdb\n"
+                    .to_string(),
+            ),
+            (
+                "r2probe/use.cc",
+                "#include <memory>\n#include \"r2probe/probe.h\"\nnamespace rocksdb {\nint \
+                 UseDeclared(R2Probe* probe) {\n  return probe->size();\n}\nint UseHeld() {\n  \
+                 std::unique_ptr<R2Probe> probe;\n  return probe->size();\n}\n}  // namespace rocksdb\n"
+                    .to_string(),
+            ),
+        ])
+    }
+
+    /// The C/C++ lanes stay within their work budget on the edits the lanes'
+    /// performance is measured by on rocksdb (a method added to the class the
+    /// most files include, classes of its names coming in other namespaces
+    /// and going, a class of the most mentioned name coming, a probe class
+    /// gaining a method its parked calls wait for, a comment), each made and
+    /// taken back on a tree written as rocksdb writes its classes: no file
+    /// goes whole for the budget, and each sync leaves a fresh index's edges.
+    #[test]
+    fn the_cpp_lanes_stay_within_their_budget_on_a_rocksdb_shaped_tree() {
+        let before = rocksdb_shaped();
+        let text = |path: &str| -> String {
+            before
+                .iter()
+                .find(|(file, _)| file == path)
+                .map(|(_, text)| text.clone())
+                .unwrap()
+        };
+        let edit = |path: &str, old: &str, new: &str| -> Vec<(String, Option<String>)> {
+            let original = text(path);
+            assert_eq!(original.matches(old).count(), 1, "{old:?} in {path}");
+            vec![(path.to_string(), Some(original.replacen(old, new, 1)))]
+        };
+        let back = |path: &str| vec![(path.to_string(), Some(text(path)))];
+        let probe = |namespace: &str, classes: &[&str]| -> Vec<(String, Option<String>)> {
+            let mut header = format!("namespace rocksdb {{\nnamespace {namespace} {{\n");
+            for class in classes {
+                header.push_str(&format!(
+                    "class {class} {{\n public:\n  void R2Probe() {{}}\n}};\n"
+                ));
+            }
+            header.push_str("}\n}\n");
+            vec![("db/r2_probe.h".to_string(), Some(header))]
+        };
+        let gone = vec![("db/r2_probe.h".to_string(), None)];
+        let slice = "include/rocksdb/slice.h";
+        let edits = vec![
+            edit(
+                slice,
+                " public:\n",
+                " public:\n  int get() const { return 0; }\n",
+            ),
+            back(slice),
+            probe(
+                "r2probe",
+                &["Slice", "Status", "Options", "Iterator", "Env", "DB"],
+            ),
+            gone.clone(),
+            probe("blob_db", &["Slice"]),
+            gone.clone(),
+            probe("log", &["Slice"]),
+            gone,
+            edit(
+                "table/block.cc",
+                "namespace rocksdb {\n",
+                "namespace rocksdb {\nnamespace cgprobe {\nclass Slice {\n public:\n  void Probe() \
+                 {}\n};\n}  // namespace cgprobe\n",
+            ),
+            back("table/block.cc"),
+            edit(
+                "r2probe/probe.h",
+                "  void Prev() {}\n",
+                "  void Prev() {}\n  int size() const { return 0; }\n",
+            ),
+            back("r2probe/probe.h"),
+            edit(
+                "db/db_iter.cc",
+                "namespace rocksdb {\n",
+                "// a comment\nnamespace rocksdb {\n",
+            ),
+            back("db/db_iter.cc"),
+        ];
+        let runs = lane_runs("cpp-budget-rocksdb-shaped", &before, &edits);
+        for (at, run) in runs.iter().enumerate() {
+            let name = format!("edit {at}");
+            assert_lanes_within_budget(&name, run);
+            assert_eq!(
+                run.budget.map(|budget| budget.3),
+                Some(0),
+                "{name}: the lane that passed the budget"
+            );
+            assert!(
+                run.converges,
+                "{name}: the synced edges are not a fresh index's"
+            );
+        }
+    }
+
     #[test]
     fn unchanged_file_hash_is_not_reindexed() {
         let dir = TestDir::new("watch-skip");
@@ -13317,6 +16915,243 @@ pub(crate) mod tests {
             )
         );
         assert_eq!(stored_refs_marker(&db), marker, "the marker is back");
+    }
+
+    const CPP_DB_ITERATOR: (&str, &str) = (
+        "db/iterator.h",
+        "namespace db {\nclass Iterator {\n public:\n  void Next() {}\n  void Seek() {}\n};\n}  // namespace db\n",
+    );
+    const CPP_DB_SCAN: (&str, &str) = (
+        "db/scan.cc",
+        "#include \"db/iterator.h\"\nnamespace db {\nvoid Scan(Iterator* it) {\n  it->Next();\n}\nvoid Count(int n) {\n  Scan(nullptr);\n}\n}  // namespace db\n",
+    );
+    const CPP_DB_SEEK: (&str, &str) = (
+        "db/table/seek.cc",
+        "#include \"db/iterator.h\"\nnamespace db {\nnamespace table {\nvoid Seek(Iterator* iter) {\n  iter->Seek();\n}\n}  // namespace table\n}  // namespace db\n",
+    );
+    const CPP_DB_LOG: (&str, &str) = (
+        "util/log.cc",
+        "// Logs each Iterator step.\nvoid Flush() {}\nvoid Log() {\n  Flush();\n}\n",
+    );
+    const CPP_DB_TABLE_ITERATOR: (&str, &str) = (
+        "db/table/iterator.h",
+        "namespace db {\nnamespace table {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace table\n}  // namespace db\n",
+    );
+
+    /// A class added under a type name unchanged C/C++ files write
+    /// re-resolves, in each of them, the calls through a receiver declared
+    /// with that name, at their sites, read from the stored references: a
+    /// file that writes the name only in a comment, or calls nothing through
+    /// such a receiver, is left alone, and no file goes whole.
+    #[test]
+    fn a_class_added_under_a_written_type_name_re_resolves_its_receivers_at_their_sites() {
+        let files = [CPP_DB_ITERATOR, CPP_DB_SCAN, CPP_DB_SEEK, CPP_DB_LOG];
+        let (dir, db) = fully_indexed("cpp-declared-sites", &files);
+        take_dependent_refreshes();
+
+        write_files(dir.path(), &[CPP_DB_TABLE_ITERATOR]);
+        sync_changed_paths(dir.path(), &db, ["db/table/iterator.h"]).unwrap();
+
+        assert_eq!(
+            take_dependent_refreshes(),
+            [
+                refresh("db/scan.cc", true, false),
+                refresh("db/table/seek.cc", true, false)
+            ]
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "cpp-declared-sites-fresh",
+                &[
+                    CPP_DB_ITERATOR,
+                    CPP_DB_SCAN,
+                    CPP_DB_SEEK,
+                    CPP_DB_LOG,
+                    CPP_DB_TABLE_ITERATOR
+                ]
+            )
+        );
+    }
+
+    /// A dependent refreshed at many sites matches its references to them
+    /// once each: a file of twice the receivers of a type a using-directive
+    /// may now bring, each called through, costs at most 5/2 of the matching
+    /// steps and a few steps a receiver, and the graph is still a fresh
+    /// index's.
+    #[test]
+    fn a_dependent_refreshed_at_many_sites_matches_each_reference_to_them_once() {
+        let iterator = (
+            "iterator.h",
+            "class Iterator {\n public:\n  void Next() {}\n};\n",
+        );
+        let inner = (
+            "ns/inner/iterator.h",
+            "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace inner\n}  // namespace ns\n",
+        );
+        let steps = |n: usize| {
+            let mut walk = String::from(
+                "#include \"iterator.h\"\nusing namespace ns::inner;\nvoid Walk() {\n",
+            );
+            for i in 0..n {
+                walk.push_str(&format!("  Iterator* a{i} = nullptr;\n"));
+            }
+            for i in 0..n {
+                walk.push_str(&format!("  a{i}->Next();\n"));
+            }
+            walk.push_str("}\n");
+            let files = [iterator, ("walk.cc", walk.as_str())];
+            let (dir, db) = fully_indexed(&format!("cpp-many-sites-{n}"), &files);
+            take_dependent_refreshes();
+            take_site_match_steps();
+
+            write_files(dir.path(), &[inner]);
+            sync_changed_paths(dir.path(), &db, [inner.0]).unwrap();
+
+            let steps = take_site_match_steps();
+            assert_eq!(
+                take_dependent_refreshes(),
+                [refresh("walk.cc", true, false)]
+            );
+            assert_eq!(
+                edge_projection(&db),
+                fresh_edges(
+                    &format!("cpp-many-sites-{n}-fresh"),
+                    &[iterator, ("walk.cc", walk.as_str()), inner]
+                )
+            );
+            steps
+        };
+        let (small, large) = (steps(100), steps(200));
+        assert!(small > 0, "the refresh matched no site");
+        assert!(
+            large * 2 <= small * 5 && large <= 200 * 8,
+            "{small} steps for 100 receivers, {large} for 200"
+        );
+    }
+
+    /// `refresh_dependent_refs`'s matching of a dependent's sites to its
+    /// references by coordinate ([`reference_coordinate`],
+    /// [`site_coordinate`]) answers as comparing each reference with each
+    /// site did, both whether some site holds no reference (the file then
+    /// goes whole) and which references are at the sites: 10,000 random
+    /// lists of references and sets of sites, drawn from a few sources,
+    /// lines and columns so they meet often and miss often.
+    #[test]
+    fn site_matching_by_coordinate_answers_as_comparing_each_pair() {
+        let matches = |reference: &codegraph_core::types::UnresolvedRef, site: &ReferenceSite| {
+            reference.from_node_id == site.from_node_id
+                && reference.line == site.line
+                && reference.col == site.col
+        };
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut draw = |most: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            i64::try_from(seed % most).unwrap()
+        };
+        let (mut held, mut missed, mut picked) = (0, 0, 0);
+        for _ in 0..10_000 {
+            let refs = (0..draw(12))
+                .map(|i| codegraph_core::types::UnresolvedRef {
+                    id: None,
+                    from_node_id: format!("function:{}", draw(3)),
+                    reference_name: format!("r{i}"),
+                    reference_kind: codegraph_core::types::EdgeKind::Calls,
+                    line: draw(4),
+                    col: draw(3),
+                    candidates: None,
+                    file_path: "walk.cc".to_string(),
+                    language: Language::Cpp,
+                    is_function_ref: false,
+                    reference_subkind: None,
+                })
+                .collect::<Vec<_>>();
+            let sites = (0..draw(8))
+                .map(|_| ReferenceSite {
+                    from_node_id: format!("function:{}", draw(3)),
+                    line: draw(4),
+                    col: draw(3),
+                })
+                .collect::<BTreeSet<_>>();
+            let every = sites
+                .iter()
+                .all(|site| refs.iter().any(|reference| matches(reference, site)));
+            let at = refs
+                .iter()
+                .filter(|reference| sites.iter().any(|site| matches(reference, site)))
+                .cloned()
+                .collect::<Vec<_>>();
+            // The two lookups `refresh_dependent_refs` makes: the references'
+            // coordinates held and each site's looked up, then the sites'
+            // held and each reference's looked up.
+            let coordinates: HashSet<(&str, i64, i64)> =
+                refs.iter().map(reference_coordinate).collect();
+            let falls_back = sites
+                .iter()
+                .any(|site| !coordinates.contains(&site_coordinate(site)));
+            let wanted: HashSet<(&str, i64, i64)> = sites.iter().map(site_coordinate).collect();
+            let selected = refs
+                .iter()
+                .filter(|reference| wanted.contains(&reference_coordinate(reference)))
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(falls_back, !every, "{refs:?} {sites:?}");
+            assert_eq!(selected, at, "{refs:?} {sites:?}");
+            if every {
+                held += 1;
+            } else {
+                missed += 1;
+            }
+            picked += at.len();
+        }
+        assert!(
+            held > 1_000 && missed > 1_000 && picked > 2_000,
+            "{held} {missed} {picked}"
+        );
+    }
+
+    /// A class gaining a method re-resolves, at their sites and from the
+    /// stored references, the parked calls of its name through receivers
+    /// that may be typed with it: a call through another class's receiver,
+    /// and a file calling only through such receivers, are left alone.
+    #[test]
+    fn a_method_a_class_gains_re_resolves_the_parked_calls_through_its_receivers() {
+        let foo = (
+            "foo.h",
+            "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n};\n}  // namespace ns\n",
+        );
+        let bar = (
+            "bar.h",
+            "namespace ns {\nclass Bar {\n public:\n  void Prev() {}\n};\n}  // namespace ns\n",
+        );
+        let walk = (
+            "walk.cc",
+            "#include \"foo.h\"\n#include \"bar.h\"\nnamespace ns {\nvoid Walk(Foo* f, Bar* b) {\n  f->Next();\n  b->Next();\n}\n}  // namespace ns\n",
+        );
+        let other = (
+            "other.cc",
+            "#include \"bar.h\"\nnamespace ns {\nvoid Other(Bar* b) {\n  b->Next();\n}\n}  // namespace ns\n",
+        );
+        let gained = (
+            "foo.h",
+            "namespace ns {\nclass Foo {\n public:\n  void Prev() {}\n  void Next() {}\n};\n}  // namespace ns\n",
+        );
+        let (dir, db) = fully_indexed("cpp-gained-method", &[foo, bar, walk, other]);
+        take_dependent_refreshes();
+
+        write_files(dir.path(), &[gained]);
+        sync_changed_paths(dir.path(), &db, ["foo.h"]).unwrap();
+
+        assert_eq!(
+            take_dependent_refreshes(),
+            [refresh("walk.cc", true, false)]
+        );
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("cpp-gained-method-fresh", &[gained, bar, walk, other])
+        );
     }
 
     /// W5-09e: with no marker, or one a full index did not write for these
@@ -14094,6 +17929,127 @@ pub(crate) mod tests {
                 "unrelated unresolved row {before_name} must retain row identity"
             );
         }
+    }
+
+    /// A body edit of one Rust file leaves the Rust module lane nothing to
+    /// do for another: the unrelated file's parked references keep their
+    /// rows. A lane that read its marker after the first change would send
+    /// every Rust file whole (upstream #3014's lane).
+    #[test]
+    fn rust_module_lane_leaves_an_unrelated_rust_file_alone_on_a_body_edit() {
+        let dir = TestDir::new("watch-rust-modules-narrow");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "mod a;\nmod b;\n").unwrap();
+        fs::write(
+            dir.path().join("src/a.rs"),
+            "pub fn x() -> u8 {\n    1\n}\n",
+        )
+        .unwrap();
+        let mut b = String::from("use crate::a::x;\n\npub fn consume() {\n");
+        for index in 0..200 {
+            b.push_str(&format!("    missing_{index:03}();\n"));
+        }
+        b.push_str("}\n");
+        fs::write(dir.path().join("src/b.rs"), b).unwrap();
+        let db = default_db_path(dir.path()).unwrap();
+        sync_changed_paths(
+            dir.path(),
+            &db,
+            ["Cargo.toml", "src/lib.rs", "src/a.rs", "src/b.rs"],
+        )
+        .unwrap();
+        let parked = |db: &Path| -> Vec<(String, i64)> {
+            let store = Store::open(db).unwrap();
+            let mut stmt = store
+                .connection()
+                .prepare(
+                    "SELECT reference_name, id FROM unresolved_refs \
+                     WHERE file_path = 'src/b.rs' AND reference_name LIKE 'missing_%' \
+                     ORDER BY reference_name, id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = parked(&db);
+        assert_eq!(before.len(), 200, "the fixture parks 200 calls");
+        fs::write(
+            dir.path().join("src/a.rs"),
+            "pub fn x() -> u8 {\n    2\n}\n",
+        )
+        .unwrap();
+        sync_changed_paths(dir.path(), &db, ["src/a.rs"]).unwrap();
+        assert_eq!(parked(&db), before, "src/b.rs was re-resolved");
+    }
+
+    /// A `use` from the standard library walks no module of the project:
+    /// one a sync adds (`use std::io;`) touches nothing a project module of
+    /// that name (`src/io.rs`) passes on, so the module paths parked on
+    /// those names stay as they are.
+    #[test]
+    fn rust_module_lane_leaves_a_project_namesake_of_a_std_module_alone() {
+        let dir = TestDir::new("watch-rust-modules-std");
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src/lib.rs"), "mod io;\nmod b;\nmod c;\n").unwrap();
+        let mut io = String::new();
+        let mut b = String::from("pub fn consume() {\n");
+        for index in 0..200 {
+            io.push_str(&format!("pub fn helper_{index:03}() {{}}\n"));
+            b.push_str(&format!("    crate::nowhere::helper_{index:03}();\n"));
+        }
+        b.push_str("}\n");
+        fs::write(dir.path().join("src/io.rs"), io).unwrap();
+        fs::write(dir.path().join("src/b.rs"), b).unwrap();
+        fs::write(dir.path().join("src/c.rs"), "pub fn run() {}\n").unwrap();
+        let db = default_db_path(dir.path()).unwrap();
+        sync_changed_paths(
+            dir.path(),
+            &db,
+            [
+                "Cargo.toml",
+                "src/lib.rs",
+                "src/io.rs",
+                "src/b.rs",
+                "src/c.rs",
+            ],
+        )
+        .unwrap();
+        let parked = |db: &Path| -> Vec<(String, i64)> {
+            let store = Store::open(db).unwrap();
+            let mut stmt = store
+                .connection()
+                .prepare(
+                    "SELECT reference_name, id FROM unresolved_refs \
+                     WHERE file_path = 'src/b.rs' AND reference_name LIKE 'crate::nowhere::%' \
+                     ORDER BY reference_name, id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = parked(&db);
+        assert_eq!(before.len(), 200, "the fixture parks 200 module paths");
+        fs::write(
+            dir.path().join("src/c.rs"),
+            "use std::io;\n\npub fn run() {}\n",
+        )
+        .unwrap();
+        sync_changed_paths(dir.path(), &db, ["src/c.rs"]).unwrap();
+        assert_eq!(parked(&db), before, "src/b.rs was re-resolved");
     }
 
     #[test]

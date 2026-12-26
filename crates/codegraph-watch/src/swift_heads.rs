@@ -45,7 +45,7 @@ use codegraph_store::Store;
 /// Metadata key present when no sync left a Swift dependent unrefreshed.
 pub const VERSION_KEY: &str = "swift_heads_version";
 /// Value of [`VERSION_KEY`].
-pub const VERSION: &str = "2";
+pub const VERSION: &str = "3";
 
 /// `source`'s head row, `None` when it records nothing: a file that is no
 /// Swift file, declares no type, or is not text.

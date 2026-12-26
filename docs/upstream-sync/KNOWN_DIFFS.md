@@ -73,6 +73,25 @@ colby behaviors are intentionally NOT ported in v1:
   which would name fastapi-realworld's routes `POST /users/login` and the
   like; that is row 70 of the 2026-10-22 audit, a PORT row left to the next
   round (`frameworks/python.rs`).
+- **Python calls through a class name (#1935)** — colby's `e043efbc` binds
+  a Python call through a class name, `Logger.log()`, or through a receiver
+  named after a class, `logger.log()`, to that class itself: its own method,
+  else the nearest one a declared supertype has, a factory base's class
+  included; a class declared inside a function is named only there; and
+  production code never names a test suite's class. Here both strategies
+  take the first method of the class's file whose qualified name contains
+  the class's name, and a receiver named after a class walks no supertype
+  (`find_method_in_class`, `name_matcher.rs`): `Logger.log()` and
+  `logger.log()` take `FileLogger::log`, `Form.is_valid()` on
+  `Form(BaseForm)` takes `AdminForm::is_valid`, `manager.get_queryset()` on
+  `Manager(BaseManager.from_queryset(QuerySet))` takes
+  `CurrentSiteManager::get_queryset` and `manager.filter()` reaches nothing,
+  and `File.write(…)` reaches the `File` a test method declares in its body.
+  The factory base itself is read for the class-name walk, module instances
+  and method values ("Python base lists" under KEEP-RUST). This is the
+  Python half of row 71 of the 2026-10-22 audit, left to the next round;
+  `pr1935_python_owner_class_cases_pin_the_unported_class_name_strategy`
+  (`crates/codegraph-cli/tests/probes/py_bases.rs`) pins today's edges.
 - **`candidates` on framework references** — colby's Astro endpoint and
   Next.js route-handler references carry `candidates: [method]`, which no
   resolution step reads. A framework reference here carries none (`RefView`
@@ -95,25 +114,24 @@ colby behaviors are intentionally NOT ported in v1:
   (`crates/codegraph-resolve/src/synthesis/`); the others draw no edge here
   yet. colby reads no Expo Router `<Link href>`, `<Redirect href>` or
   `Stack.Screen` name either (`frameworks/expo-router.ts`, "Not covered
-  yet"). The link passes keep `b635dd46`'s view of their inputs:
-  #2769's escaping of a wrapper's name in the React Router prefilter, and
-  #2484's `unittests/` and `*_unittest(s)/` test directories, are PORT rows
-  of the 2026-10-22 audit, left to the next round. Two colby readings are
+  yet"). Two colby readings are
   ported as they behave: a Next.js `href={{ pathname }}` names nothing, as
   colby's sticky key, started at an offset of the whole source in a slice
   that starts there, never matches; and an Expo helper is the one function
   of its name in the navigation's file, else the project's, colby's step
   between them reading an import mapping's `resolvedPath`, which nothing
-  sets. The ported passes and the merge keep `b635dd46`'s view of Jest/Vitest
-  manual mocks: #2790's skip of a `__mocks__/` handler for production code
-  is a PORT row of the 2026-10-22 audit, left with the rest of that row to
-  the next round. The C++ override pass is `b635dd46`'s too: #2609's skip of
+  sets. The C++ override pass is `b635dd46`'s: #2609's skip of
   a member template's explicit specialization, which shares the template's
-  name, is a PORT row of the same audit, left with its extraction half. A
-  TypeScript abstract method and an ArkTS interface's method
-  signature are no nodes here (#2653, a PORT row of the same audit, and the
-  ArkTS spec's missing `method_signature`), so a call through either reaches
-  no implementation.
+  name, is a PORT row of the same audit, left with its extraction half. An
+  ArkTS interface's method signature is no node here (the ArkTS spec's
+  missing `method_signature`), so a call through it reaches no
+  implementation, and an ArkTS interface's `extends` clause yields no
+  supertype: #2726 reads the clause here for TypeScript and TSX only, where
+  upstream reads it in every grammar that has it, the ArkTS one included.
+  An ArkTS typed call takes neither #2726's method from its type's own
+  supertypes nor its walk by name along classes only, both of which
+  upstream applies to ArkTS: an ArkTS `struct` component would lose the walk
+  by name it has today.
 - **Razor `@using` cascade resolution** — `resolveRazorUsing` / `getRazorUsings`
   (`index.ts:1116-1158`), tied to the Razor framework layer.
 
@@ -142,8 +160,8 @@ and ambiguous receiver shapes remain unresolved.
 
 15 of the 17 supported languages produce edge sets BYTE-IDENTICAL to colby 1.0.1
 for the function_ref feature (TS/JS/TSX/JSX, Python, Go, Rust, C, C++, Java,
-Kotlin, Ruby, PHP, C#, Swift, Scala, Lua/Luau). The following two carry minor,
-pre-existing grammar-modeling divergences ORTHOGONAL to function_ref:
+Kotlin, Ruby, PHP, C#, Swift, Scala, Lua/Luau). Dart carries a minor,
+pre-existing grammar-modeling divergence ORTHOGONAL to function_ref:
 
 - **Dart** — colby's Dart extractor sets `functionTypes: ['function_signature']`,
   so its generic walker descends into a `function_declaration`'s body at FILE
@@ -153,20 +171,17 @@ pre-existing grammar-modeling divergences ORTHOGONAL to function_ref:
   enclosing-function fnRef edge. This is a function-node-modeling difference that
   predates function_ref; forcing the duplicate would require remodeling Dart
   function extraction (regression risk on existing Dart goldens).
-- **Pascal** — in `tree-sitter-pascal` a `defProc` nests the `declProc` header and
-  the `block` body as SIBLINGS, and `PascalSpec` has no `resolve_body` override
-  that reaches the sibling block, so procedure bodies are not walked under the
-  procedure's node-stack scope. A `@Handler` callback inside a procedure body is
-  therefore attributed to the FILE node rather than the enclosing procedure
-  (colby attributes it to the procedure). This is the same pre-existing
-  body-resolution limitation that leaves the port's regular Pascal in-body
-  `calls` edges unextracted — orthogonal to function_ref. colby left them
-  unextracted too at 1.0.1, but it now walks a routine's body under the routine
-  (G19 of the 2026-10-22 audit; rows 3 and 8 of
-  [`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md)).
 
-Neither is a Tier-3 allowlist rule on the validated mini golden (mini is
-TS/Python with no callbacks); they are recorded here as scoped follow-ups.
+Pascal differed here until a routine's body was walked under the routine (G19
+of the 2026-10-22 audit; rows 3 and 8 of
+[`V1_6_4_AUDIT_2026-11-28.md`](V1_6_4_AUDIT_2026-11-28.md)): in
+`tree-sitter-pascal` a `defProc` nests the `declProc` header and the `block`
+body as siblings, and the walker now reads that `block` under the routine's
+node, so a `@Handler` callback inside a procedure body is attributed to the
+procedure, as colby attributes it.
+
+It is not a Tier-3 allowlist rule on the validated mini golden (mini is
+TS/Python with no callbacks); it is recorded here as a scoped follow-up.
 
 ## Task 22 — MCP tool output (Tier-2 text-formatting differences)
 
@@ -177,8 +192,8 @@ text-formatting / relevance-ordering differences. Six of the eight shared tools 
 `codegraph_callees`, `codegraph_impact`, `codegraph_node` symbol+file modes,
 `codegraph_files` tree/flat/grouped) are byte-identical; the diffs below are
 confined to `codegraph_explore` and `codegraph_status`, apart from the
-`files` entries below (`codegraph_files`, the file view of `codegraph_node` and
-CLI `files --json`) in cases the mini golden does not hold.
+`files` entries below (`codegraph_files` and CLI `files --json`) in cases the
+mini golden does not hold.
 
 - **`codegraph_explore` follows colby's gather, ranking, Flow spine and
   skeletons, with these differences of mechanism.** The port gathers the
@@ -275,14 +290,12 @@ CLI `files --json`) in cases the mini golden does not hold.
   - The low-value files (the hard filter drops them, and a link into one
     through an end the query did not name goes last) are colby's #2557
     reading, ported: the engine's wide test predicate, a singular
-    `__test__/`, and `icon`, `icons` and `i18n` as whole words. Where the
-    port's narrow half of that predicate (`is_test_path`) still differs from
-    colby's `isTestPath`, explore differs with it: the port has no rule for
-    unit-test folders, which colby reads as tests: a `unittests/` folder
-    (LLVM's, Breakpad's) and one named `<name>_unittest/`, `<name>-unittest/`,
-    `<name>_unittests/` or `<name>-unittests/` (glog's `dcheck_unittest/`).
-    A harness there with no test-like name stays in the answer. A bare
-    `unittest/` is no test folder to either.
+    `__test__/`, and `icon`, `icons` and `i18n` as whole words. The narrow
+    half of that predicate (`is_test_path`) reads colby's unit-test folders
+    (#2484) as `isTestPath` does: a `unittests/` folder (LLVM's, Breakpad's)
+    and one named `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/`
+    or `<name>-unittests/` (glog's `dcheck_unittest/`). A bare `unittest/` is
+    no test folder to either.
   - The blast radius's Rust test reading (#3265, #3343) parses a caller's
     file, and the parent module files that declare it, only when the file is
     inside the project, matches the index and is at most 256 KiB. colby too
@@ -433,21 +446,6 @@ CLI `files --json`) in cases the mini golden does not hold.
     staleness banner. So a one-symbol query whose definition's file changed,
     which both hand to the ranked answer, is refused by colby and answered by
     the port.
-- **The test-file marks of `files` and of the file view, and the default test
-  reading of `affected`, read no unit-test folder as tests (`b6ea6179`,
-  `532a3657`).** The `isTest` of CLI `files --json`, its `--tests` and
-  `--no-tests` filters, the `· test file` in the header of the file view of
-  `codegraph node` and `codegraph_node`, and the tests CLI `affected` selects
-  without `--filter` read the port's `is_test_path`
-  (`crates/codegraph-core/src/file_class.rs`), where colby's read `isTestPath`.
-  As under `codegraph_explore` above, the port has no rule for colby's
-  unit-test folders (#2484): a file under `unittests/` or under a folder named
-  `<name>_unittest/`, `<name>-unittest/`, `<name>_unittests/` or
-  `<name>-unittests/`, whose own name does not read as a test, is no test file
-  to the port and one to colby. So colby's `affected` selects such a file as a
-  test and its walk stops there, where the port's walk goes on through it
-  ([CLI reference](../cli.md#codegraph-files--list-indexed-files),
-  [`affected`](../cli.md#the-default-test-reading)).
 - **`codegraph_files` refuses a format it does not know (`17d5426d`).** An
   absent, `null` or empty `format` is the tree to both. Any other value that is
   not one of the four format names, a number or a boolean included, is an
@@ -500,10 +498,13 @@ CLI `files --json`) in cases the mini golden does not hold.
   each); the port reads fixed `.git` names and compares a worktree's `gitdir:`
   line with the index root's git directory as a path, never opening what it
   names. The port also says nothing when the index holds files under the
-  worktree's folder (a worktree the main checkout does not ignore is indexed
-  with it), where colby warns. A layout this reading cannot tell from another
-  repository, such as a `.git` that is a link, counts as a repository of its
-  own: no warning, and for an explicit `projectPath` the not-indexed error
+  worktree's folder, where colby warns; indexing skips a nested worktree whose
+  `gitdir:` runs through `.git/worktrees/` whatever the ignore settings, so the
+  index holds such files only for a worktree made another way, such as with
+  `--separate-git-dir`, that the main checkout does not ignore. A layout this
+  reading cannot tell from another repository, such as a `.git` that is a link,
+  counts as a repository of its own: no warning, and for an explicit
+  `projectPath` the not-indexed error
   when the index holds none of its files. So does a worktree nested in an
   index root that is itself a linked worktree of a common directory not named
   `.git` or `*.git`: the root's `.git` file names `<common>/worktrees/<name>`,
@@ -841,9 +842,63 @@ to match.
   and it refuses two guesses the port still makes, a self-less associated
   function reached through method syntax and a by-name guess into an `impl` of
   an outside trait unless the receiver is named after the type (`be3a0e08`,
-  row 273).
+  row 273). A call written in an expression macro's arguments (`format!`,
+  `assert_eq!`, `vec!`, #3384) is named as the same call outside a macro, so
+  it keeps the port's receiver naming, not colby's longer chains
+  (`lang/rust_macro_calls.rs`).
 - **Untyped Python method values (#2218, OD-8).** `self.store.fetch` stays
   unresolved even when one project method bears the name (`member_value.rs`).
+- **Python calls through module-level instances (#2608, KEEP-RUST).** A call
+  through a module-level instance of its own file (`_svc.delete(obj)` after
+  `_svc = SceneService()`) reaches the class's method only when every binding
+  of the instance in its module is a whole constructor call and the bindings
+  and production writes construct one class (`python_globals.rs`). Colby also
+  types an instance by an annotation over another value (`_svc: Service =
+  make()`) or one bound to `None` and rebound under `global`, and one several
+  classes construct by the nearest declaration they share. Colby reads the
+  bases through the class file's imports and an attribute or property of the
+  member at each class it walks. The port reads each base as the file of the
+  class naming it binds the name (an import of it, else the one class of the
+  name the file declares; a dotted base whose root an import binds, as that
+  import reaches it, nothing when it leaves the project; `import a.b` binds
+  `a` but reaches only the names under `a.b`, so `pkg.Base` after `import
+  pkg.mod` gives nothing; an import the file's import table does not record,
+  such as a later module of `import os, logging.handlers`, an `import` under
+  `try:` or after `;`, or a name after a backslash continuation, binds its
+  names all the same and, as which module it reaches is not read, gives
+  nothing, except that a plain name the file also declares a class of, such
+  as a fallback `class Handler` under `except ImportError:`, is that class,
+  while after a recorded `from logging import Handler` the same fallback
+  gives nothing) and an attribute of the member at each class it
+  walks, as colby does; it also takes the one project class of a name nothing
+  in that file binds, leaves the call untyped where several modules declare
+  such a name or two bases give different methods (colby follows its walk's
+  order), and reads a property on the method it finds. Where the
+  instance types nothing, colby goes on to name matching and the port to its
+  receiver words (above). The port reads each instance across its module once,
+  so a module holding more than 64 module-level variables built by a
+  constructor-like call or bound first in a `__main__` block types no call
+  through any of them; colby has no such bound. The commit's method-value half (a nested `def` or
+  `class` of the name shadowing the global, a class without the member leaving
+  the value unknown) is not taken: a method value through a module global keeps
+  its earlier reading (`member_value.rs`).
+- **Python base lists (#3001, #3000, #2998, #3105, #1935; KEEP-RUST).** A
+  class's base list is read as colby's `pythonBaseList` reads it, to the `)`
+  that closes it and past a PEP 695 type parameter list, with these
+  differences (`python_base_list.rs`). Strings are blanked as well as
+  comments, so a `#` or a bracket in a string neither ends nor opens
+  anything, and a backslash continuation, before the list or inside it, is
+  white space; a head over 16 KiB reads as having no bases. Each top-level
+  item is read by its shape, where colby's word reading takes every word of
+  the list: a subscript of a subscript (`Base[int][str]`) or any other
+  computed base gives the walk no supertype; a factory base (`X.f(A, key=B)`)
+  gives `X` and its positional name arguments only; a call of a plain name
+  gives its positional name arguments and not the function
+  (`with_metaclass(Meta, Base)` gives `Meta` and `Base`, colby's also
+  `with_metaclass`). The bases a call through an instance or a method value
+  reads (`member_value::python_bases`) take a factory base's class and
+  arguments too, as the class-name walk does; colby's `pythonBases` takes
+  none.
 - **C# extension methods (W3-05c, owner 2026-10-11, OD-8).** A call on an
   outside type reaches the one project extension method in scope that takes it
   as `this` (`csharp_extensions.rs`). colby resolved no extension method when
@@ -854,6 +909,52 @@ to match.
   an overload. The premise of this entry no longer holds; the port's rule covers
   outside and keyword-typed receivers and wants one candidate (v1.6.4 audit rows
   202, 229 and 288, `PARTIAL`).
+- **A C# method group's member is looked up as C# looks it up (#3391).** A
+  method group through a receiver (`Task.Run(worker.Run)`, `Action a =
+  v.Value;`) is walked from the receiver's type through its bases, by name, up
+  to 40 types, to the nearest level where a type declares the member's name:
+  a method there is the group; a property, field, constant or event there
+  hides every method of the name its bases declare, and the value links
+  nothing. Past the receiver's own type a class or struct walks its base
+  classes only, as a class's members are its own and its base classes', and
+  an interface its base interfaces; an explicit interface implementation
+  (`int IA.Level`, `void IFoo.Stop()`) is no member of its type by its name,
+  so a method group, a call through a typed receiver and a `this.` or `base.`
+  call on the type reach the member its base classes declare, before any
+  interface it lists, as C# binds them
+  (colby's `resolveMethodOnType` takes the explicit implementation the type
+  declares). Of namesake receiver types in
+  different namespaces the one the file sees is walked when it sees exactly
+  one; otherwise each is, and a value member any of them declares at a level
+  hides (fail closed), as namesake bases at deeper levels also are. This is
+  C#'s member lookup and hiding through inheritance
+  ([§12.5](https://learn.microsoft.com/dotnet/csharp/language-reference/language-specification/expressions#125-member-lookup),
+  [§7.6.2.3](https://learn.microsoft.com/dotnet/csharp/language-reference/language-specification/basic-concepts#7623-hiding-through-inheritance)).
+  colby's `matchCsharpMethodGroup` hands the type to `resolveMethodOnType`,
+  which takes a method the type declares, else one of its supertypes', and
+  reads no property, field or event: on newtonsoft-large (`Src`, 4e13299d)
+  colby 1.6.4 links 55 property reads (`v.Value`, `property.Value`), on a
+  `JValue` or `JProperty` whose `Value` property hides it, to `JToken`'s
+  `Value(key)` method, where the port links none. An event has no node, so
+  the port reads it from the declaring type's source, and each C# file's
+  surface row records the file's properties, fields, constants and events for
+  sync
+  (`csharp_calls.rs`, `csharp_types.rs`, `csharp_surfaces.rs`; probes
+  `pr3391_a_property_hiding_a_base_method_is_no_method_group` and
+  `pr3391_the_nearest_declaring_type_decides_a_method_group`, sync cases
+  `csharp_hiding_property_leaves_past_the_tail_ceiling`,
+  `csharp_hiding_property_appears_past_the_tail_ceiling`,
+  `csharp_derived_method_hides_a_base_property_past_the_tail_ceiling`,
+  `csharp_derived_method_leaves_a_base_property_past_the_tail_ceiling`,
+  `csharp_hiding_event_leaves_past_the_tail_ceiling`,
+  `csharp_hiding_event_appears`, and for the class-only walk, explicit
+  implementations and namesakes the probes
+  `pr3391_a_class_method_group_reads_the_class_and_its_base_classes` and
+  `pr3391_an_explicit_interface_implementation_is_no_member_by_its_name` and
+  the sync cases
+  `csharp_hiding_property_becomes_an_explicit_implementation_past_the_tail_ceiling`
+  and
+  `csharp_explicit_implementation_becomes_a_hiding_property_past_the_tail_ceiling`).
 - **A test's NestJS bootstrap (W7-02b).** A `NestFactory.create` in a test
   file (an e2e spec) with no `src/` segment above it belongs to the directory
   above its test folder, else the one holding it, and within one app the
@@ -1058,12 +1159,42 @@ to match.
   else; colby takes the first variable or constant of the name anywhere in
   node order, so `$page` from `$app/stores` reached any project `page`
   (`svelte.rs`).
-- **A capitalized call in a Svelte app (W7-12).** A component call binds the
-  one component of its name in the calling file's directory or below, else
-  the one of the project; several in the directory, or several in the
-  project and none there, is none. colby takes the first component under the
-  directory's path prefix, so `src/ui/List.svelte` reached a `Card` in
-  `src/ui-kit/` (`svelte.rs`).
+- **A component's own blocks after a self-closing `<script />` (#2989,
+  #3070, OD-C74).** What a Svelte instance `<script>` or a Vue `<script setup>`
+  declares is the component's own, and the blocks are the `<script>`
+  elements the extractors read, in any case: a self-closing
+  `<script src=… />` opens none. colby's `isSfcPrivate` reads lines, and
+  opens a block at such a tag that runs to the next `</script>`, so the
+  `<script setup>` after a `<script src="./legacy.js" />`, which the
+  extractors read on their own since `61776927` and `de0a4eb3`, would be a
+  plain, exportable script whose functions another file reaches by name,
+  and a Svelte `<script module>` after a self-closing head script would be
+  private. The same element reading opens a block whose opening tag spans
+  several lines (`<script\n  lang="ts"\n>`) and a `<script>` that follows
+  `</script>` on the same line; colby's line reader opens neither, so it
+  judges their declarations private, while here a plain or module script
+  written that way stays exportable (`sfc_scripts.rs`).
+- **A component name with several definitions in one folder (W7-12,
+  #3020).** The React, Vue, Astro and Svelte component resolvers bind the
+  one definition of the name in the referencing file's folder or a folder
+  below it, the folder compared whole, else (React) the one in a component
+  folder, else the one of the project. Several in one of these tiers link
+  none, whichever the index lists first: a name a file uses goes on to name
+  matching, and a React Router route's layout, which no name match follows,
+  stays unresolved (a layout the route file declares itself binds before the
+  tiers, next entry); colby takes the first of the folder's, and of React's
+  component folders (`component_folder.rs`, `react.rs`, `vue.rs`,
+  `astro.rs`, `svelte.rs`).
+- **The layout a React Router route file declares itself (W7-12).** A
+  route's layout the route file does not import is, after a module-level
+  value of the name, the function, class or component the route file
+  declares at its top level, the first by position, as the file's tags take
+  it; a name the file declares only as something else (a type alias, an
+  enum) is no other file's component, and only a name it does not declare
+  goes to the component tiers. colby's `layoutComponent` hands such a name
+  to `resolveComponent`, whose folder tier takes the first definition the
+  index lists, so a route file's own `Shell` lost to a `Shell` in
+  `src/components/` that the index listed first (`react.rs`).
 - **A tag imported from a module that exports no component under its name
   (W7-09e).** A JSX tag imported from a module of the project renders what
   the module exports under the name, as colby's (#2563); when the module
@@ -1075,11 +1206,11 @@ to match.
   middleware, controller and service patterns and Astro's component names
   resolve only through their one candidate: two declarations of a middleware
   name in the reference's file, two methods whose paths name the controller or
-  the service, or two components of the name whose paths start with the
-  file's directory answer nothing, and the reference goes on to import and
-  name resolution as if the framework were not detected. colby takes the first
-  in its store's order, so its edge follows the order the files were indexed
-  in (`express.rs`, `astro.rs`).
+  the service, or two components of the name in the file's folder answer
+  nothing, and the reference goes on to import and name resolution as if the
+  framework were not detected. colby takes the first in its store's order, so
+  its edge follows the order the files were indexed in (`express.rs`,
+  `astro.rs`).
 - **Express middleware without its suffix (W7-19a).** colby's middleware
   resolution falls back to the name without a `Middleware` suffix when no
   declaration carries the whole name. The port does not: a whole name passes
@@ -1251,6 +1382,106 @@ to match.
   class name that declares the field gives the same value; several values
   leave it the name its file gives it. colby takes the first such class in
   its store's order (`frameworks/aspnet.rs`).
+- **An ASP.NET route takes a base's template only from the one class of its
+  name (#3389).** A controller with no `[Route]` of its own takes the
+  templates of the nearest base class that declares any; one declared in
+  another file is followed from file to file, five files at most, and each
+  base on the way is read only when exactly one C# class has its name
+  (partial declarations count as several). A name several classes share, or
+  a chain that reaches no template, leaves the route the name its own file
+  gives it, and a sync gives that name back when the base goes. colby takes
+  the first class of the name that gives a template, in its store's order,
+  and its sync keeps the last name. Such a route is named without the
+  controller's `[Area]` until its base is read, as colby names it once the
+  base is read; colby's extraction keeps the area, so only an action
+  template that itself writes `[area]` under a base colby never finds reads
+  differently (`frameworks/aspnet.rs`, `frameworks/aspnet_routes.rs`).
+- **An ASP.NET base `[Route]` that is no literal names no route in its own
+  file but leaves a controller in another file its own name (#3389, as
+  colby).** A controller with no `[Route]` of its own whose nearest base
+  declares templates, none of them a string literal (`[Route(Routes.Api)]`),
+  gives no route when that base is in the controller's file, as a template
+  that is no literal gives none. When the base is in another file, the
+  controller's routes keep the names their own file gives them (`POST /`,
+  `GET /{id}`): extracting the controller's file cannot read the base, and
+  post-extraction renames a route but cannot remove one
+  (`ReferenceResolver::run_post_extract` upserts the nodes `post_extract`
+  returns). colby reads both cases the same way, and the reading before
+  #3389 read no base's template. A sync ends where a fresh index does both
+  ways: the base's template coming to name no literal, and naming one again
+  (sync cases `csharp_aspnet_base_route_template_is_no_literal` and
+  `csharp_aspnet_base_route_template_is_a_literal_again`). Leaving no route
+  across files too needs a way for post-extraction to remove a route, or a
+  pass that owns inherited routes (`frameworks/aspnet.rs`,
+  `frameworks/aspnet_routes.rs`).
+- **An ASP.NET named template is read only as a string literal (#3389).**
+  `[HttpGet(template: Routes.List)]` and
+  `[AcceptVerbs("GET", Route = Routes.List)]` give no route, as
+  `[HttpGet(Routes.List)]` gives none in both. colby reads a named argument
+  that is no literal as its text written and names the route
+  `GET /api/Users/Routes.List` (`frameworks/aspnet_routes.rs`).
+- **An ASP.NET `[controller]` reads the controller's own `[ControllerName]`
+  and drops its suffix in any case (#3389).** ASP.NET Core replaces
+  `[controller]` by `ControllerModel.ControllerName`, which
+  `DefaultApplicationModelProvider` sets from the class name less a
+  `Controller` suffix matched `OrdinalIgnoreCase` (dotnet/aspnetcore
+  `0c4e0217`, `src/Mvc/Mvc.Core/src/ApplicationModels/DefaultApplicationModelProvider.cs`),
+  and which only a convention or a model provider changes. ASP.NET Core
+  ships no `[ControllerName]`; Asp.Versioning's (dotnet/aspnet-api-versioning
+  `1a22bb42`, `ControllerNameAttribute.cs`, `ApiVersioningApplicationModelProvider.cs`)
+  sets the name from its value and is not inherited
+  (`AttributeUsage(Inherited = false)`). So a class's own
+  `[ControllerName("people")]` names `[controller]` `people`, a base's names
+  no subclass, one that is no literal gives no route whose template reads
+  `[controller]` (under a template that comes from a base in another file,
+  none but a route whose action template stands alone), and
+  `Lowercontroller` reads `Lower`. colby reads
+  the class name less a case-sensitive `Controller` and no
+  `[ControllerName]`. Not read: Asp.Versioning applies the name only to the
+  controllers its filter selects (`[ApiController]`, possibly on a base or
+  the assembly) and its default convention trims trailing digits from the
+  other names; a convention attribute of the project's own may pass to
+  subclasses (`frameworks/aspnet_routes.rs`).
+- **An ASP.NET static, abstract or generic method is no action (#3389).**
+  ASP.NET Core's `DefaultApplicationModelProvider.IsAction` (same file) takes
+  no static, abstract or generic method, so
+  `[HttpGet] public static IActionResult X()`,
+  `[HttpGet] public abstract IActionResult X()` and
+  `[HttpGet] public IActionResult X<T>()` give no route. colby takes any
+  public method (`frameworks/aspnet_routes.rs`).
+- **An ASP.NET abstract or generic class is no controller (#3389).** ASP.NET
+  Core's `ControllerFeatureProvider.IsController` (dotnet/aspnetcore
+  `0c4e0217`, `src/Mvc/Mvc.Core/src/Controllers/ControllerFeatureProvider.cs`)
+  makes no controller of an abstract class or an open generic one: the
+  controllers deriving from it serve its actions, each under its own name.
+  So an action whose innermost class says `abstract` or writes type
+  parameters (`CrudController<T>`) gives no route whose template reads
+  `[controller]`, as under a `[ControllerName]` that is no literal (under a
+  template that comes from a base in another file, none but a route whose
+  action template stands alone), and keeps one that reads none
+  (`[HttpGet("~/crud/ping")]`, a class `[Route("api/fixed")]`). Not read, so
+  no route (fail closed): the routes each deriving controller serves for
+  the base class's actions under its own name (`GET /api/Items` for
+  `ItemsController : CrudController<Item>`), and the verb attributes an
+  override takes from the method it overrides (`HttpMethodAttribute` is
+  `Inherited = true`, and `DefaultApplicationModelProvider` reads a
+  method's attributes with `GetCustomAttributes(inherit: true)`), since a
+  route is read only from the attributes written on its action. An
+  `abstract` written only on another part of a partial class is not read
+  either, so the routes of the part that does not write it are named as a
+  controller's. colby names such a route by the abstract or generic class's
+  own name (`GET /api/Crud`), and the reading before #3389 kept
+  `[controller]` as written (`frameworks/aspnet_routes.rs`).
+- **An ASP.NET inherited route's parts are read back as written (#3389).** A
+  route whose template comes from a base in another file keeps its
+  controller name, action and verb in its qualified name; post-extraction
+  reads each back as anything but a `:` or a line terminator, so
+  `[ActionName("get-items")]`, `[ControllerName("audio-files")]` and an
+  `M-SEARCH` verb are named by the base's template, and a part holding a
+  `:` or a line terminator gives no route. colby reads the controller and
+  action back only as identifiers and the verb only as capitals, and leaves
+  any other such route the name its own file gives it
+  (`frameworks/aspnet.rs`, `frameworks/aspnet_routes.rs`).
 - **SwiftUI's, UIKit's and Vapor's conventions stop at a pick that answers
   nothing (W7-19g).** Their convention rules (SwiftUI's `…View`, `…ViewModel`,
   `…Store` or `…Manager` and model; UIKit's `…ViewController`, `…View`,
@@ -1301,6 +1532,234 @@ to match.
   picomatch a Cargo workspace writes; any other form (a leading `!`, an extglob,
   a group, an escape, a POSIX class, a brace without a comma) expands to nothing
   (`frameworks/cargo_workspace.rs`).
+- **The crates a Rust `use` path reaches (#2692, #3014).** The crate graph a
+  `use` path and a module path walk is every `Cargo.toml` at or above an
+  indexed `.rs` file, the same manifests that tell the project's crates from
+  outside ones, each with the project crates its dependencies name by `path`,
+  by the workspace's `[workspace.dependencies]` or by package name. colby's
+  graph is the root package, the workspace's members and the path dependencies
+  they name. A path dependency that leaves the root is an outside crate here,
+  its manifest unread, where colby falls back to a project crate of that
+  package name; a manifest's package name is read on its `name =` line in the
+  `[package]` section, and an array table (`[[bin]]`) ends a dependency table
+  (`rust_modules.rs`).
+- **Two Rust globs bringing in one name (#2714).** Where two globs of a file
+  bring in items of one name from different files, the bare name links neither:
+  Rust refuses the ambiguity. colby keeps both in scope and lets name matching
+  pick one (`rust_modules.rs`, `rust_scope.rs`).
+- **A Rust `use` in another function's block (#3014).** Where no `use` binds a
+  bare name where it is written, colby's `rustUseItemsAt` falls back to every
+  `use` of the file, so one in a function's body binds the name in a sibling
+  function too. Here the fallback reads the module-level `use`s alone (a
+  block's `use` binds nothing outside its block), and where only a block's
+  `use` binds the name, the name is what the file's globs bring in, no other
+  file's item when the file has no glob (`rust_modules.rs`).
+- **A Rust `use` tree of any length (#3014).** colby's `use` pattern reads a
+  tree of at most 2,000 bytes, so a longer one (a re-export listing a hundred
+  names) binds nothing, and a module path through its module finds no item of
+  the names it lists. Here a tree is read to its `;` however long it is. A
+  `use` whose `;` never comes, or whose braces don't pair before it, leaves its
+  file's modules unread, so a name a `use` binds through them, a path and a
+  glob into them link nothing (`rust_modules.rs`, next entry).
+- **A Rust module that can't be told (#3014, #2714).** colby reads a module
+  whose braces don't close, or one of whose `use`s can't be read, as a walk it
+  can't follow, and falls back: a module path into it (`sync::x()` in
+  `src/a.rs`, walking to `src/a/sync.rs`) is read again as a 2015 path from
+  the crate's root (`src/sync.rs`'s `x`), a name a `use` binds through it
+  (`use crate::a::sync::x;`) is left to name matching (`rustUseItemsAt` gives
+  no ids), which reaches the same `x`, and a bare name a glob over it would
+  bring in goes to an item of another module the glob's last segment names
+  (`rustGlobCovers`, `src/other/sync.rs`'s `helper`). Here a walk that reaches
+  such a module, directly or through a module's `use`s and globs, ends with
+  nothing, as through a module that holds no such item, so no fallback links a
+  name the module never held while its braces close: a sync after the braces
+  stop or start closing touches no name that reaches those references, and
+  would keep what a fresh index drops. The fallbacks stay only where the walk
+  leaves the project or can't be followed (next entry; `rust_modules.rs`,
+  `rust_scope.rs`).
+- **A Rust walk into a module the project does not hold (#3014, #2714).**
+  colby's walk gives no module where a step names one the project does not
+  hold (`rustSubmodule` and `rustWalkModules` return `null`, name-matcher.ts
+  11684 and 11782 at `461a5d87`), and a lookup through it falls back as
+  through a module that can't be told: `rustUsePathItems` answers `null`
+  (11928, 11930), so `rustPathsItems` and `rustUseItemsAt` give no ids and
+  name matching picks the name; `rustGlobbedItems` counts a glob of such a
+  module as unknown (11895), so `rustGlobScope` goes to `rustGlobCovers`
+  (12068); and `rustPathTarget` reads the path again as a 2015 path from the
+  crate's root (12516). Here a step names nothing when its module holds no
+  module of that name (inline, or a file `name.rs` or `name/mod.rs`; in the
+  root of a binary, a test, an example, a bench, a build script or
+  `src/main.rs`, only a file the root declares by a `mod` line), binds none
+  by a `use` of its own level, and no glob of its own level brings one in,
+  and no crate has the name; a lookup through it finds nothing, as through
+  an empty module. colby's `rustSubmodule` reads every module by its file
+  alone (11684), so `use app::enc::compress;` in `src/bin/other.rs` walks
+  into `src/bin/app.rs`, another binary's root, and finds no `enc`; here
+  such a root's undeclared neighbour is no module of it, and the head falls
+  through to the crate names, where the package's own name is its library.
+  A library's modules are read by their files, as colby reads them. A glob of the step's module brings in the modules it may see
+  there (next entry). `use crate::sync::LIMIT;` with no `src/sync.rs`
+  shadows the file's own `LIMIT` and links nothing, a glob of a `sync` the
+  project does not hold brings nothing in, and `util::take()` under `use
+  crate::sync::util;` is no 2015 path to the root's `util`. So an empty
+  module file that comes or goes, a glob of a missing module that comes or
+  goes, and a module with such a glob that stops or starts closing its
+  braces change no answer for a name the module does not hold, which a sync
+  does not touch. The fallbacks stay where the walk leaves the project or
+  can't be followed: a path's head that the module the path is written in
+  takes by its own `use` from the standard library or an outside crate, or
+  that only its own glob of an outside crate may bring in (past the head,
+  and through another module's glob, such a name is no module of the
+  project, two entries below), a bare name a `use` or a glob binds through
+  a module a `#[path]` attribute names (the `use`'s own import and a module
+  path through it link nothing, three entries below), two
+  modules of one name that two globs bring in, a `crate::` with no single root (in a 2015 crate, the root a bare `use`
+  path starts from too), a `super::` above one, and a walk deeper than eight
+  steps. A file under no manifest knows no outside crate, so there a path
+  from one (`use mio::Registry;` in a copy of tokio's `src/` alone) names
+  nothing too, and its name stays unresolved rather than matched to the
+  project's own `Registry` (`rust_modules.rs`).
+- **A Rust module a glob brings in (#3334).** As colby's
+  `rustGlobbedSubmodule` (name-matcher.ts at `1ddbe699`) does for a path's
+  head, a step looks a module up through the globs of the module it is
+  looked up in, after that module's own `mod`s and named `use`s: a glob of
+  a module it is written inside (`use super::*;`) sees every module that
+  one declares or passes on, a glob of any other only what reaches the
+  module the glob is written in, as Rust's visibility does: the modules it
+  declares, the items it holds and the names its `use`s and globs pass on,
+  in turn, where they are `pub`, `pub(crate)` in the same crate,
+  `pub(super)` with the glob inside the module around them, or `pub(in
+  path)` with the glob inside the module the path names (`pub(self)` and no
+  `pub` reach no further than their module); from outside, a module whose
+  declaration doesn't reach is none and a file is a module only where the
+  module declares it so. colby reads globs for a path's
+  head alone; here a step past the head reads a glob of its module with a
+  `pub` of any form (`pub(self)` too) as well, and one with none for a path
+  written inside that module, as the entry on a module's private imports
+  says (`crate::net::gzip::write()` through net's `pub use
+  crate::store::*;`). colby walks a glob's own path without globs; here
+  that walk reads them as any step does, and the steps under way end a
+  cycle. Beside a glob that reaches an outside crate, a module a glob of
+  the project brings in is the step's, as colby's skip of the outside glob
+  gives (Rust compiles a path through the name only where the outside glob
+  brings in none of it); where none does, the name is one only an outside
+  crate may fill (next entry). A glob that can't be followed leaves the step
+  unfollowed, and two globs that bring in two modules of one name leave it
+  unfollowed, where colby takes the first (`rust_modules.rs`).
+- **A Rust lookup through a module only an outside crate may fill (#3014,
+  #3334).** colby skips a glob that reaches an outside crate when it looks
+  a module up through globs (`rustGlobbedSubmodule`, name-matcher.ts 11716
+  at `461a5d87`), and a `use` whose walk leaves the project when it looks a
+  step up (`rustSubmodule`, 11682; a step past a path's head reads no glob,
+  11783), and a walk that then finds no module is unknown: a glob of it
+  counts as unknown (`rustGlobbedItems`, 11895-11899), a `use` path through
+  it gives null (`rustUsePathItems`, 11926-11930; `rustPathsItems`, 11967),
+  so `rustUseItemsAt` gives no ids and name matching picks the name (12216,
+  12225). So `use self::b::b::x;` in `src/lib.rs`, through `pub mod b {
+  pub use b::*; pub(crate) use futures::*; }` of `src/b.rs`, links the
+  root's `fn x`, as `use crate::m::q::x;` does where `src/m.rs` holds no `q`
+  and writes `pub(crate) use futures::*;` or `use std::q;`, as `use
+  super::q::x;` in `src/m/sub.rs` does there, as `use q::x;` does in a
+  module that globs `src/m.rs` or binds `use crate::m::q;`, and as `use
+  helper::run;` does in `src/a.rs` under `use super::*;` where the root
+  writes `use futures::*;` and the project holds no `helper`. Here a name a
+  module holds only from the standard library or an outside crate (a name
+  a `use` takes from outside the project, `io` of `io::*` beside `use
+  std::io;` included, or a name nothing of the project brings in and an
+  outside crate's glob may) is no module of the project at a step past a
+  path's head, wherever the path is written, and where a glob of another
+  module would bring it in; and for a lookup through a module from outside
+  it (a path or a glob written outside the module, and in turn the modules
+  that lookup goes through), a `use` or a glob of the module whose path
+  leaves the project by such a step brings in no item of the project, as
+  one that names an outside crate brings in none. Every link above is
+  none, with the outside glob or the `use` and without it, so its coming
+  or going changes no answer in another file. The fallback stays only for
+  a path's head that the module it is written in binds so by its own `use`
+  or glob (`use futures::q;`, `use std::io;`, `use futures::*;`), for a path
+  whose head names an outside crate, and for a bare name the module's own
+  globs would bring in (the files below the module re-resolve whole when
+  such a glob comes or goes) (`rust_modules.rs`). A named `use` whose walk
+  finds no module of the project binds none, so the module's globs count
+  for its name: where `src/m.rs` writes `pub use crate::k::q;`, `src/k.rs`
+  holds no `q` and only an outside crate (`pub use futures::*;`) or std may
+  fill it, and `src/m.rs` also writes `pub use crate::c::*;`, `use
+  crate::m::q::x;` links `c::q`'s `x`, as 76bca39a does. Where the outside
+  crate does export a module `q`, that edge is wrong: Rust binds the named
+  `use` ahead of the glob, so `crate::m::q` is the outside crate's.
+- **A Rust module's private imports (OD-C120).** A path, a `use` or a glob
+  written outside a Rust module reads only the module's `use`s and globs
+  that write a `pub` of any form (`pub(crate)`, `pub(super)`, `pub(in
+  path)`, `pub(self)` too: the restricted ones are read as far as `pub`
+  reaches, wider than Rust lets them); a `use`, a rename, a group `use` or a
+  glob with none is read only by one written in the module or a module
+  inside it, as Rust keeps a private import there. So `crate::m::x()`,
+  `crate::m::zz::w()` and `use crate::m::x as mx;` outside `src/m.rs`
+  reach nothing through its `use crate::a::x;`, `use crate::a::zz;` or `use
+  crate::a::*;`, where colby links `a`'s items. colby reads them from
+  anywhere but through a glob: in `src/resolution/name-matcher.ts` at
+  `v1.6.4` (`461a5d87`), `rustModuleItems` (line 11820) skips a `use` or a
+  glob with no `pub` only for `publicOnly`, a glob's view from outside the
+  module (`rustGlobbedItems`, line 11882), so the last segment of a `use`
+  path or a module path (`rustUsePathItems`, line 11922) reads the module's
+  private `use`s and globs, and `rustSubmodule` (line 11656), which a step
+  past a path's head calls without `publicOnly` (`rustWalkModules`, line
+  11760), reads its private named `use`s; upstream `main` at `73c6cff6`
+  reads them the same (lines 11870, 11706). Its `pub` is any `pub` written,
+  `pub(self)` too (line 11069), as the port's is. The bare-name fallback
+  over a file's own `use`s and globs, of any of its inline modules, reads
+  them as colby does (`rust_modules.rs`).
+- **A Rust walk through a `#[path]` module that a glob elsewhere reaches
+  (known gap, unreleased).** A walk that reaches a module whose file a
+  `#[path]` attribute or a `cfg_attr` path sets can't be followed, whether
+  it reaches the module directly (`use crate::process::reap;` beside
+  `pub(crate) use self::imp::*;`, `crate::process::imp::reap()`) or through
+  a glob or a `use` of another module (`pub(crate) mod unix {
+  pub(crate) use super::imp::*; }` over `#[path = "unix/mod.rs"] mod
+  imp;`). A bare name a `use` or a glob binds through it (`reap()` under
+  `use crate::process::unix::reap;` or `use crate::process::unix::*;`)
+  falls back to name matching; the `use`'s own `imports` edge and a module
+  path through it (`crate::process::unix::reap()`, `unix::reap()` under
+  `use crate::process::unix;`) link nothing. 76bca39a linked the import
+  and the module path through such an inline module's glob, a real edge
+  in tokio among them: `use
+  crate::process::unix::GlobalOrphanQueue;` in `runtime/process.rs:5`
+  (`process/mod.rs` holds `pub(crate) mod unix { pub(crate) use
+  super::imp::*; }`) no longer imports `process/unix/mod.rs`'s
+  `GlobalOrphanQueue`. B-RS2 restores that edge, and must before B's
+  release. When such an attribute comes or goes, a sync
+  re-resolves every Rust file. When the edit is elsewhere (a `use`, a glob
+  or a cut `use` in another module, or a module file there that comes or
+  goes, whose walk reaches such a module, so one state's answer is the
+  fallback and the other's the walk's), a sync re-resolves only what the
+  names it touches reach, and can keep the other state's answer. The four `sync_convergence` cases that pin it are
+  ignored for B-RS2. This gap is only on the unreleased integration
+  branch: B-RS2 closes it before B's release by porting #3064 and #3184,
+  which read the file such a module names (`rust_modules.rs`,
+  `codegraph-watch` `rust_modules.rs`).
+- **Where a Rust `use` path starts, by its crate's edition (#3014).** colby
+  reads no manifest's `edition` (name-matcher.ts at `461a5d87` reads none):
+  `rustUsePathItems` walks a `use`'s path from the module the `use` is
+  written in (for the name it binds, `rustPathsItems` and `rustUseItemsAt`;
+  for a module it passes on, `rustSubmodule`; for a glob,
+  `rustGlobbedItems`), and `rustPathTarget` alone, for any path, a `use`'s
+  or not, in every edition, reads the path again from the crate's root as a
+  2015 path when that walk finds no module (12513–12518), unless the module
+  declares the head with a `#[path]`. Here the manifest decides, as Rust
+  does: in a 2015 crate (its `[package]` writes no `edition`, or `"2015"`, or
+  inherits `"2015"` from its workspace root's `[workspace.package]` through
+  `edition.workspace = true`) every bare `use` path, a binding's, a block's,
+  a glob's, a re-export's and the `use`'s own import, starts from the crate's
+  root; from 2018 on, for an `edition` no release names, for one inherited
+  from a root that writes none, and in a tree no manifest covers, it starts
+  from its module and nowhere else; a path outside a `use` starts from its
+  module in every edition; `crate::`, `self::`, `super::` and the standard
+  library's roots read as before, and a head that names an outside crate is
+  that crate's from the root too. So `use util::helper;` in `src/other.rs`
+  of a 2015 crate is the root's `util` though `other` declares one (colby
+  takes `other`'s), and in a 2021 crate whose `other` declares none it links
+  nothing (colby links the root's). A manifest's change re-resolves the
+  project's Rust files (W5-06), its `edition` included (`rust_modules.rs`).
 - **The bridge a name means (W7-21).** Where colby takes the first of the
   sorted candidates, the bridges answer only through the sole one and nothing
   when there are several, without trying the next: the Swift–Objective-C
@@ -1347,18 +1806,23 @@ to match.
   `0.95` answer for `NativeModules.Mod.m()`, which colby returns before the
   gate, is (`frameworks/react_native.rs`). The other frameworks' low
   answers in the two branches stay a difference.
-- **The single-candidate shortcut counts before the scope filters (#211).**
-  An exact-name match whose candidates the scope filters narrow to one (an
-  Objective-C message to `self` kept to its sender's hierarchy, a Swift
-  call's shape, a bare JavaScript call kept to what its file binds) scores
-  `0.4` or `0.7` when the name had several candidates before them, where
-  colby's `name-matcher.ts` at `e8ddc4e2` counts after them (11874-11884)
-  and gives the one left `0.9`, or `0.5` across languages. The count before
-  the filters keeps a filtered-out rival from turning a match the ranking
-  would decline into a `0.9` one (a GDScript `extends Node` reaching a Rust
-  `struct Node`). Counting after them moves confidences in every language
-  and the goldens, so it is left to the next round with the other audit rows
-  of OD-A1 (OD-B29, `name_matcher.rs`).
+- **A lone survivor of the scope filters where a language has no code family
+  (#211).** An exact-name match whose scope filters narrow several
+  candidates to one in another language family is declined when that
+  language or the reference's has no code family, as GDScript and the config
+  and markup formats have none, where colby's `name-matcher.ts` at
+  `461a5d87` scores the one left `0.5` (`matchByExactName`, 16107-16116).
+  colby's language gate after the pipeline judges a match only between two
+  code families, so it lets such a match through: a GDScript `extends Node`
+  would reach a Rust `struct Node` once its same-named enum entry was
+  filtered out. When both languages have a code family, Rust scores the
+  survivor `0.5` as colby does and leaves it to the same gate, which drops
+  it across two code families unless a bridge (cgo, `extern "C"`) vouches
+  for it. The decline is exact-name matching's: fuzzy matching after it can
+  still link a function, method or class survivor at `0.3`, as it could
+  when the shortcut counted before the filters. Every other survivor, and a
+  lone candidate the filters did not narrow to, score as colby's do
+  (`name_matcher.rs`).
 - **No Expo export is bridge evidence (#2032).** colby's language gate takes
   an exported Swift or Kotlin `expo-module:` node as bridge evidence for a
   web `calls` reference (`hasBridgeEvidence`, `name-matcher.ts` at
@@ -1387,6 +1851,33 @@ to match.
   scores by its words (`fooValue`), calls an instance or extension member of
   that name, or nothing, where colby's member lookup and receiver guesses take
   the constructor (`dart_members.rs`, `name_matcher.rs`).
+- **Dart library-private names (#2832).** A function, method, class or enum
+  is private to its library when its name starts with `_`. colby reads the
+  `private` its extractor sets, which for a constructor follows the name its
+  grammar's `name` field holds, the class's (`_Impl.named` is private,
+  `Pair._` is not); here a constructor's own name decides, so `Pair._` is
+  private and `_Impl.named` is not. A call from another library to either is
+  no valid Dart (`dart_libraries.rs`, `resolver.rs`). A mixin named `_…` is
+  library-private here too (it is a class node), where colby's extractor
+  marks every mixin `public`: without a pubspec, colby links a class's
+  `implements _M` or `with _M` to another library's `_M` when that one comes
+  first, and this index to its own library's.
+- **Dart extension type representations (#3406).** An extension type whose
+  header names its representation (`extension type const Meters.of(final
+  double value)`, `Token._(…)`) has that constructor as a method of the type
+  returning it, as a class's named primary constructor (`class const
+  Origin.zero(…)`) has in both indexes, so `Meters.of(…)` calls `Meters::of`.
+  colby's grammar gives the representation no name node and mints no method,
+  so the call stays unresolved there. Both name the type `Meters`.
+- **Dart constructors called with type arguments (#3406).** This grammar
+  parses `BlocProvider<T>.value(…)`, `p.Box<T>.named(…)` and `T<A>.new(…)` as
+  a constructor invocation wherever it is written, so none of colby's reading
+  of the comparisons and split lists its grammar makes of them is needed. The
+  call is recorded by its constructor's name where the type is written, the
+  chain reader typing it by the type, and the type it is called through is
+  no reference (as the class of a `new` or `const` call is not); colby
+  records `BlocProvider.value` and references `BlocProvider`
+  (`lang/dart.rs`).
 - **Import candidates are indexed files (W7-27, OD-B31).** An import, an
   include or a module path takes the first of its candidates, in colby's
   order, that the files table holds; a file over the size limit, which the
@@ -1401,13 +1892,81 @@ to match.
   macros then decide whether a call is a macro expansion. Such a file comes
   and goes without changing the index, so no sync would resolve the import
   again (`import_resolver.rs`, `c_macro_visibility.rs`).
+- **npm, Yarn and pnpm workspace members (#3351, #2638).** An entry is
+  normalized lexically before it is expanded, so `packages/*/..` names
+  `packages`, where colby walks the `..` segment as a folder name and finds no
+  member. An entry with a drive (`C:/x`, `C:x`) names no member on any host,
+  and neither does a folder at the root named like a drive
+  (`C:web`, an ordinary name on Linux and macOS), written out or found by a
+  glob: the loader applies the lexical rule the other project readers apply
+  (`pathutil::lexical_relative`), where colby on Linux and macOS takes `C:/x`
+  for a folder `C:` of the project. A glob's `?` matches one character, where
+  colby's expression matches one UTF-16 code unit, and the walk skips a folder
+  whose name the index cannot store, as the scan does (`workspace_packages.rs`).
+- **One folder and matching budget per workspace load (#2638).** One load
+  reads each workspace entry once, by its normalized text, lists each folder
+  once however many globs reach it, and reads each folder's manifest once. Its
+  globs share one budget of 10,000 distinct folders, queued in the order the
+  globs walk them, a folder counted when a walk queues it to list (a walk that
+  stops leaves what it queued unlisted, and no walk lists a folder after one
+  stops), and the load counts its work against one budget of 200,000 steps: a
+  glob matching one folder's
+  name, each place a negated glob may be at matching one folder of a member's
+  path, and an exact entry, or a `**` that matches no folder, naming its
+  folder each take one; a wildcard match takes one for each 32 of its byte
+  pairs (its segment's bytes times the name's), the first of them that step;
+  compiling a wildcard segment's expression, a positive or a negated glob's,
+  takes 500 for each 32 bytes of the segment; and probing a member folder's
+  manifest, or an ohpm member's for its `main`, takes 18, its first 4 KiB
+  included, and each further 4 KiB it reads 220. The rates follow the costs measured: the worst for a match, a
+  compile and a piece, and a small manifest's for a probe. So one load
+  compiles at most 12,800 bytes of segment and 400 expressions, matches at
+  most 6.4 million byte pairs beyond the first 32 of each match, probes at
+  most about 10,500 member manifests (each after the step that names its
+  folder) and, with ohpm members' probes, which take no such step, at most
+  11,111 manifests (200,000 / 18), and reads at most about 3.6 MiB of them
+  past their first 4 KiB, however many entries it reads, and a monorepo whose
+  members' manifests each pass 4 KiB stops at the budget after about 840
+  members (each takes 1 + 18 + 220 steps or more). A probe's first 4 KiB is
+  counted at a small manifest's rate, while 4 KiB of dense JSON, an object
+  of short keys or an array of numbers, costs a probe many times that to
+  parse, and 4 KiB of an ohpm manifest more still, its comments and
+  trailing commas stripped first. So a load that probes one such member
+  manifest through the many paths links inside the project can give it, or
+  many such ohpm manifests, each its own file (an ohpm manifest is read once
+  a load however many paths name it), does more work than its steps count.
+  A charge past those first steps is taken only when the budget holds it
+  whole; otherwise its work is not done: a walk stops there and no later
+  walk lists a folder, a folder whose negation check, probe or read the
+  budget refuses is no member, no import of an ohpm name whose `main` probe
+  or read it refuses resolves, though its folder stays a member's, and later
+  entries go on with the steps left. Once a budget
+  is spent, the walks stop where they are, as a single glob's does at its
+  folder budget, and list no more folders. A load that stops at either
+  budget makes the process warn once for each project. colby gives each glob its own budget
+  of 10,000 folders, lists a folder for each glob that reaches it and bounds
+  neither a glob's matching, a negated glob's or an exact entry's, nor its
+  compiles or manifest reads, so a root manifest that repeats `**`, lists
+  many globs, exact entries or negated globs over the same folders, or writes
+  long wildcard segments, multiplies what one load lists, matches, compiles
+  and reads, and entries that together pass either budget find members a
+  Rust load does not (`workspace_packages.rs`).
 - **ohpm workspace members (W7-24a1).** The walk for `oh-package.json5` lists
   each directory in name order, where colby reads `readdir` order, which
   decides what its directory budget cuts; it follows no link to a directory
   or a manifest; a manifest over the file-size limit is not read; and a
   manifest that does not parse once its comments and trailing commas are
   stripped reads as none, where colby's `jsonc-parser` recovers a partial
-  value (`workspace_packages.rs`).
+  value. A member's manifest is read for its `main` under the workspace
+  load's step budget, once a load for each file however many names, or paths
+  through links inside the project, point at it, where colby reads it whole
+  for each name; no import of a name whose manifest probe or read the budget
+  refuses resolves, neither the bare name nor a path into its folder, so
+  nothing is guessed there, and no shorter member's folder takes its
+  imports, while the folder, which the `file:` dependency names without the
+  read, stays a member's: the ArkUI router and emitter bridges scope its
+  files by it, and the member map's digest names it, as when the read fits
+  (`workspace_packages.rs`, `synthesis/arkui.rs`).
 - **Erlang macro uses (W7-24d, OD-B58).** A `?X` or `?X(…)` use binds only a
   `-define` of its name: the file's own, else that of the one header
   (`.hrl`) defining it. A same-named type, record or function never answers
@@ -1416,6 +1975,228 @@ to match.
   name like any other reference: on rebar3, 833 `?config(…)` uses (Common
   Test's macro, from a header outside the project) bound a vendored
   module's `-type config()` (`name_matcher.rs`).
+- **A JavaScript class's member-expression base (G26).** A JavaScript or
+  JSX class's `extends` is a reference to its base as written: a name
+  (`extends Base`) or a member expression (`extends React.Component`); a
+  call (`extends mixin(Base)`) builds a class and names none. colby reads
+  only a name there (`tree-sitter.ts`'s `class_heritage` branch takes an
+  `identifier` or a `type_identifier`), so a member-expression base is no
+  reference at all. Here it
+  resolves through the file's imports like any other reference
+  ([`languages.md`](../languages.md)): `base.Base` under
+  `import * as base from './base'` is an `extends` edge to that module's
+  `Base`. A head bound from a package (`React` from `react`), or one nothing
+  binds, leaves the reference unresolved, even when the project declares a
+  class of its last segment's name, so a React class component adds an
+  unresolved reference and no edge. It is kept because the base is the one
+  the source writes, and a member-expression base that names a project
+  module's class gets the `extends` edge colby's graph lacks (`walker.rs`).
+- **A JavaScript walk by a type's name (#2726).** A JavaScript or JSX
+  typed call whose type lacks the method climbs only edges, and only for a
+  type the call's own file writes: a typed local, a field or a `new`
+  expression. When that file declares a class or interface of the name, the
+  walk is that declaration's own (`esInheritedMethod`) and nothing else.
+  Otherwise it starts from the one class the file can see. A file that
+  imports the name sees only the class the import binds, however many
+  classes share the name, and only when that class has the name as the file
+  writes it and the call's language (an `import { Widget as W }` walks
+  nothing for `W`, and a `.jsx` file's import of a `.js` class nothing, as
+  in colby); it sees none when the import is a package's, resolves to
+  nothing or binds a function or another value. A file that declares the
+  name itself as no class sees none; any other file sees the only class of
+  the name in the call's language, and none among several. From there it
+  climbs each class's own `extends` edge, and a class whose `extends`
+  resolves to nothing ends the walk. A value imported from another module
+  or awaited from another module's function walks nothing (next entry).
+  colby falls back to `esClassSupertypes`, which unions the supertypes of
+  every class of the name at every level: a value of an imported `Widget`
+  reached another module's `Widget` base, the first by name, a `Widget`
+  imported as another module's function or declared as the file's own
+  reached the project class `Widget`'s base, a class two levels up was any
+  class of its base's name, and a known class whose bases lack the method
+  gave way to a namesake's. A `Widget` imported from a package walks
+  nothing in colby either (`tsOutsideTypeDeclaration`). Only a JavaScript
+  or JSX walk climbs this way; a TypeScript, TSX, Vue, Svelte or Astro walk
+  of a type the call's own file writes keeps colby's union
+  (`name_matcher.rs`).
+- **An imported TS/JS value, or one awaited from another module's
+  function, walks no supertype (#2641, #2644, #2726).** A typed call in
+  JavaScript, TypeScript, their JSX forms or a Vue, Svelte or Astro script
+  whose type lacks the method walks the type's supertypes only for a type
+  the call's own file writes. A value imported from another module
+  (`w.render()` on the `new Widget()` of `./m`) climbs nothing, even when
+  that module imports the class back from the call's own file, and when its
+  class lacks the method the call keeps its import edge, where colby walks
+  from the class that module's import names (the declaring file #2641 and
+  #2644 pass to `esInheritedMethod`). A value awaited from a function
+  another module declares (`const w = await make()`,
+  `make(): Promise<Widget>` imported from `./factory`) takes only a method
+  its class declares, even when the annotation names the call file's own
+  class imported back, where colby walks from the class the return
+  annotation names. Which class each has depends on the value's module or
+  the awaited function's: their imports, a barrel they import through, a
+  file that appears and answers their import, a `lib.ts` that comes ahead
+  of `lib/index.ts`, a function `Widget` added beside the value. The call's
+  file points to none of them, so an incremental sync that edits only those
+  files could not be kept equal to a fresh index. A value awaited from a
+  function the call's own file declares walks as a typed local of that file
+  does: the file's annotation and imports name its class. A method the
+  class declares itself is still reached, through the class that module
+  names. The walk stays off until a sync can follow those import answers
+  (`name_matcher.rs`).
+- **A bare Pascal call reaches a namesake its scope does not declare (known
+  gap).** A Pascal call written with its arguments and no receiver
+  (`Paint(1)`) is matched by exact name across the project, so a free
+  procedure's call reaches a method of a class its unit never names, at
+  0.9 when that method is the only node of the name. colby at `461a5d87`
+  links the same; since `8763586c` (#3471) colby links such a call only to
+  what a scope of the call declares (a `with` subject's type first, then
+  the calling routine, its class, its unit and the units it uses) and
+  leaves the rest unresolved, as upstream `main` at `73c6cff6` does. The
+  pascal golden pins one such edge: `Begins.pas`'s `Paint(1)` in `Click`
+  links `Marks.pas`'s `TEditor::Paint` (0.9, `exact-match`), where colby at
+  `73c6cff6` leaves `Paint` unresolved. Porting #3471 removes it, and the
+  pascal golden is regenerated with that port. On HeidiSQL `48aaabb0`
+  (fresh indexes before and after a routine's implementation stopped
+  making a second node, G19), 733 of the exact-match calls that rose to
+  0.9 (536 from 0.4, 197 from 0.7) reach a unit the calling file does not
+  `uses`, and no ancestor of the calling class: RTL and Windows names
+  (`Point`, `Assert`, `StringReplace`, `MulDiv`) link namesakes, most of
+  them in `VirtualTrees.FMX.pas` and `SynEditMiscProcs.pas`. Their targets
+  were the same before, at 0.4 or 0.7; they rose because the name now has
+  one node. A Pascal 0.9 says that the name has one node in the project,
+  not that its unit is visible from the call. Two limitations shared with
+  colby at `461a5d87` touch the same calls. A class or record helper's
+  methods (`TFormStyleHookHelper = class helper for TFormStyleHook`) have
+  no node: the helper's declaration makes none for them, and their dotted
+  implementations make none either, so a call to one stays unresolved (101
+  methods on HeidiSQL without any node, 97 of them helpers'). And the
+  file's routine index is built once, at its first routine body, so a
+  class declared after that is not in it: its method's body falls back to
+  the short name and goes to another class's namesake
+  (`TWideCharPropertyFiler.WriteData`'s body under
+  `TUnicodeStrings::WriteData`; 27 call lines on HeidiSQL, `walker.rs`).
+- **Pascal class heads (G20).** A class or interface head the tree reads
+  with an error names no parent, also when a comment or a `{$…}` directive
+  comes before the error: `class sealed(TBase)` (`tree-sitter-pascal` has
+  no `sealed`), `class {$IFDEF X}sealed{$ENDIF}(TBase)` and a parent list a
+  conditional splits, `class({$IFDEF X}TA{$ELSE}TB{$ENDIF})`. colby at
+  `461a5d87` names every parent `typeref` the tree still finds in such a
+  head, the first as `extends` (`extends TBase`, and `extends TB` for the
+  conditional list). An error in the class body after a clean head leaves
+  the head's parents in both. An interface head's parent is `extends`
+  (`IChild = interface(IParent)`) in the port, where colby reads parents
+  only from a class head. A generic parent is named without its type
+  arguments (`TList<Integer>` is `TList`), where colby names the parent's
+  text with them. The trade-off: the port loses a real parent where the
+  grammar misreads only a modifier (`sealed`), and in return names no
+  parent from a head the tree recovered from, such as the one branch of a
+  conditional list it happened to keep (`walker.rs`,
+  `pascal_head_reads_cleanly`, `pascal_parent_name`).
+- **A Go local named like a standard-library package whose source returns
+  an outside type (#2489).** A call through a parameter or local named like
+  a standard-library package (`log`, `context`) whose value a function of
+  the project hands out links nothing when that function's node says its
+  first result is a type from outside the project or a predeclared one,
+  read in the function's own file (`log := global.GetSlogger()` returning
+  `*zap.SugaredLogger`, `log, err := global.Open()` returning `(*zap.Logger,
+  error)`), where colby's `matchGoStdlibNamedLocalCall` still takes a method
+  of that function's package (0.8) or the project's one method of the name
+  (0.7): `log.Info(…)` reached an adapter's `Info`. The same holds for such
+  a local declared by a `var` spec that writes no type (`var log =
+  global.GetSlogger()`, in a function or a `var ( … )` group) and for a
+  generic function's instance (`log := global.Get[int]()`), and a `var`
+  spec whose value a function of a package from outside the project hands
+  out (`var log = zap.NewExample()`) links nothing, as the `:=` form already
+  did, where colby takes the project's one method of the name (0.7). A
+  result of the project's own type, a later name of the
+  declaration and a function whose result the node does not record (a
+  slice, a map) keep colby's reading, and a `var` spec still gives no
+  package to prefer, so its project result takes the project's one method
+  of the name (0.7). Not read: a value taken from a package-level variable
+  (`log := global.Slogger`) or from a method (`log := app.Logger()`). A
+  sync re-resolves the files binding such a local once the function's
+  first result, the import its qualifier is bound to, or for a bare result
+  the imports its file dot-imports, moves and may name no project type
+  before or after, or once an alias the result names, declared in another
+  file of the function's package or of a package its file dot-imports,
+  changes or becomes or stops being an alias (`go_packages.rs`,
+  `go_scope.rs`, `go_heads.rs`).
+- **A Go package name several imports are listed under.** The import
+  reader lists an unaliased import under its path's last element, so the
+  standard library's `"math/rand/v2"` (package `rand`) and the project's
+  `"example.com/app/site/v2"` are both listed under `v2`. Go binds a name to
+  one import of a file, so the name binds the one import of a project
+  package, the first when every one is from outside the project, and none
+  when two or more are the project's. The readers of a qualifier go through
+  that one answer: the package directory, the outside-package test, a
+  declared or asserted receiver's type, a package-level value's type, a
+  local's source call, a reference's qualification and the func-field
+  synthesis stage. So `op *v2.Op`, `var Default *v2.Op`, a parameter
+  `context *v2.Op`, `x.(*v2.Op).Run()` and `log := v2.NewOp()` call
+  `site/v2`'s methods, as through `site/v2` imported alone, and never
+  another package's `Op::Run`. colby takes the first import listed, the
+  standard library's as gofmt sorts them, and links nothing. Through a name
+  two of the project's imports share (Go would not compile the file),
+  nothing links, nothing is taken for a package from outside the project,
+  and no type is looked up by its name alone; an alias declared through
+  such a name reads as an alias of no project type. Four readers keep the
+  listing: the standard-library-name test asks whether any import listed
+  under the name is a project package's, which is the import it binds when
+  one is; a package-level value is not read for a name any import is
+  listed under; the Go head rows and the sync lane's result facts record
+  every import listed under a qualifier, since they are written without
+  the module table, so a change to any of them moves the entry; and the
+  synthesis stage's opaque embedding keys (implicit interfaces) read the
+  first import listed, for embeddings resolution left unresolved
+  (`go_packages.rs`).
+- **A Go receiver declared with a type whose package is known calls only
+  that package's methods.** A call or a method value through a parameter or
+  local declared with a type (`r *v2.Rand`, `req := &pb.Request{}`), the
+  receiver itself and not a field chain or an embedding, links no method
+  when the type is written through an import of a package from outside the
+  project's modules, in a project with a `go.mod`. Through a project package
+  whose indexed files declare no type of the name, it links only a method
+  the package declares on the name, as colby does first: `pb/ext.go`'s
+  `func (r *Request) Validate()` when `pb/types.pb.go`, which declares
+  `Request`, is over `max_file_size` or excluded. When the package declares
+  no method of the name on it, nothing links, where colby looks the method
+  up by the type's name across the project (`r.IntN(3)` where `site/v2` has
+  no `Rand`: `gen.Rand::IntN`; `req.Reset()`: another package's
+  `Request::Reset`). A field chain through such a receiver links nothing,
+  its struct being unread. A field
+  chain whose struct declares the field with such a type (`h.op.Run()`,
+  `type H struct{ op *v2.Op }`) and a method promoted through such an
+  embedding (`type W struct{ *v2.Op }`, then `w.Run()`) still look the
+  method up by the type's name, as colby and the port did before this
+  rule, so `site/v2` without an `Op` gives `a.Op::Run` (0.85, 0.9). A bare
+  type name, a qualifier none of the file's imports is listed under, and an
+  import the project's modules do not place but that may be the project's
+  own (a relative or `/internal/` path, any path in a project with no
+  `go.mod`) keep the lookup (`go_packages.rs`, `name_matcher.rs`,
+  `member_value.rs`).
+- **A Go local declared as an anonymous struct (#2706, upstream-equal).** Not
+  a difference from colby but a recall loss the port took with it: a call
+  through a local whose declaration writes a struct type literal (`var raw
+  struct{ rawGroup; Extra int }`, then `raw.summary()`) links nothing, as
+  colby's `goNamedType` reads no type from a type literal, where the port
+  before #2706 linked the promoted `rawGroup::summary` by name at 0.65.
+  Reading the literal's embedded fields for promoted methods is a candidate
+  for a later round (`go_packages.rs`).
+- **Swift closure overloads (#3186).** A call reads which of a type's
+  overloads takes a function only when the type declares at most 64 overloads
+  of the name in the file: each call reads every overload's parameters, so a
+  larger set is left to the label check, which keeps the ranking's pick where
+  the labels fit more than one. colby reads every set (`overloads.rs`).
+- **An explicit type argument list in a call's arguments (#2553).** Counting a
+  call's arguments to pick an overload, a `<` right after a `.` or a `::`
+  opens a template argument list as one right after a name does, so Java's
+  `put(Collections.<String, Integer>emptyMap(), 1)` passes two arguments and
+  Rust's `f(convert::<u8, u16>(x), y)` two (a half-open range's `..<` opens
+  none). colby's `splitCppTopLevel` (`cppTemplateArgumentsEnd`, #2553) opens a
+  list only after a name, for every language whose arguments it splits, and
+  splits those at their commas: the Java call counts three and picks a
+  three-parameter overload (`cpp_namespaces.rs`).
 
 ### Synthesis
 
@@ -1442,6 +2223,37 @@ to match.
   `synthesis_inputs` table is never written, so #2565's and #2688's filter
   of its rows has nothing to filter (`synthesis/mod.rs`,
   `codegraph-watch/src/sync.rs`).
+- **Jest and Vitest manual mocks (#2790).** Code that is no test resolves as
+  if no `__mocks__/` file were indexed, and the Vue template pass, the
+  emitter's handler lookup and the merge leave a mock out for it, as colby's
+  `e69546e4` does. colby's `jsxChild` filters mocks in a lookup of its own;
+  the JSX pass here draws `jsx-render` only along a `references` edge
+  resolution drew, which the mockless view already decided, so it has no rule
+  of its own. The React Native event channel shares the emitter's handler
+  lookup here (`named_handler`), so a handler name only a mock declares falls
+  back to the enclosing function, as a name no callable has does, where
+  colby's channel names the mock and its merge then drops the edge. The other
+  passes that pick a target by name (the object registry, the cross-tier and
+  link passes, and the framework passes) have no mock filter, here as in
+  colby, so a mock stays among a name's candidates, and the merge can drop an
+  edge but not supply one. When a mock re-declares a name
+  (`src/__mocks__/commands.ts` beside `src/commands.ts`) and no candidate in
+  the same file or imported by it decides, a pass that needs a single
+  candidate draws no edge from production code, where the tree without the
+  mock has one. colby's cross-tier handler lookup and Expo link helper need a
+  single candidate too, so colby draws none there either; its object registry
+  and the framework passes marked KEEP-RUST take the first candidate by path
+  instead: the edge reaches the mock, which its merge then drops, when the
+  mock sorts first, and reaches the module when the module sorts first.
+  As in colby, the view covers the lookups by name, lower name,
+  qualified name and kind (and the method and callable lookups built on
+  them), not those by file, id, file list or basename, so a Vue component
+  found by its file's basename (`resolveComponent`) and an inherited member
+  found by its class's name are read off the whole graph, and the
+  conformance pass of chained calls resolves on the whole graph; the merge
+  leaves the prerequisite steps' edges as they are
+  (`crates/codegraph-resolve/src/context.rs`, `snapshot_context.rs`,
+  `synthesis/stage.rs`).
 - **The handler a name means (W7-14).** An emitter handler named `h` is the
   one function or method `h` of the registering file, else the one of the
   project, and nothing when either has several: an ambiguous name stays
@@ -1555,8 +2367,9 @@ to match.
   name (`jsxChild`, `declaredComponent` and its local-binding and export
   lookups). The tags are the ones the syntax tree gives in tsx, jsx and
   JavaScript files (`extract_jsx_component_ref`, `walker.rs`, W7-28); a
-  Vue or Svelte `<script>` block's are none, as in colby, which folds a
-  block into its component's language and reads no tag of it. In a
+  Vue or Svelte `<script>` block's are none, a Vue `lang="tsx"` block's
+  included, as in colby, which folds a block into its component's
+  language and reads no tag of it. In a
   JavaScript file only a tag takes React's component rules (the file's
   own value, the module a project import names, a local's tag), as
   colby's Pattern 1 reads tsx and jsx references alone
@@ -1570,12 +2383,7 @@ to match.
   (`synthesis/jsx.rs`). colby's default-import fallback (#2137) takes the
   imported file's component only when that file declares exactly one; a
   default import here binds the first component the file exports
-  (`import_resolver.rs`). React's Pattern 1 takes the first component of
-  a tag's name in the file's directory (`resolve_component`,
-  `frameworks/react.rs`), so a file that declares the component itself
-  can render a namesake from another file there; colby's `jsxChild`
-  takes the file's own declaration first. This holds for tsx, jsx and
-  JavaScript tags alike and is left for the next round (OD-B67).
+  (`import_resolver.rs`).
 - **A file that drifted since it was indexed (W7-14).** The stage reads a
   file only while its size and modification time, or its content hash, are
   the ones its file row records, the MCP engine's freshness probe; a drifted
@@ -1667,13 +2475,114 @@ to match.
   none. A Swift property's type annotation is a reference too (W2-03c), which in
   `extension Socket.Option { static let none: Option = … }` reaches
   `Socket::Option`, an edge colby's graph lacks.
+- **Java record accessors (`3a93f57a`).** A record component's implicit
+  accessor carries a `record` decorator beside colby's docstring
+  `Implicit record component accessor`, as a Lombok member carries `lombok`;
+  the name-only gate reads both (`walker.rs`, `java_records.rs`). colby's
+  accessor has no decorator. A known limitation shared with colby: a value
+  reference's target keeps one id per name in a file, the last declared, as
+  colby's `fileScopeValues.set(name, id)` does, so two local records named
+  alike that each declare a same-named constant (gson `Java17RecordTest.java`'s
+  two `LocalRecord`s and `thrownException`) both read the later one
+  (`value_refs.rs`); left for a later round.
+- **JVM initializers (#1802).** A comment between a Kotlin property's `=`
+  and its initializer is skipped, so the initializer is walked; colby takes
+  the comment for the initializer and walks nothing (`walker.rs`). colby
+  builds a class for a Kotlin object expression (`object_literal`), whose
+  members are its methods, and so does the port
+  (`Tasks::job::<Runnable$anon@4>::run`); a function an accessor declares and
+  a class a lambda in the initializer declares are nodes under the property.
+  What a Java field's or constant's initializer, a Kotlin
+  property's code or a Scala value's initializer declares, and what that
+  nests (`F::r::Helper`, `Holders::built::Local::Deep`, `V::built::Loc`), is
+  reached by name only from inside the declaration's own lines
+  (`name_matcher.rs`); colby's `lexicalScopeOf` scopes a declaration only by
+  a function or method around it, so a bare name elsewhere in the file or in
+  another package reaches these. As for a type a method declares, a static
+  member of a Java local class, record or enum written through the type's
+  name (`Helper.make()`, `Rec.of()`, `FEnum.first()`), and a member of a
+  Scala value's local class or `object` written through its name
+  (`Solo.s()`), is still reached from anywhere: neither the partial match of
+  a qualified name
+  (`match_by_qualified_name`, any node whose qualified name ends with the
+  written one, as colby's `matchByQualifiedName`) nor the receiver-word guess
+  (the one method of the name, its owner sharing a word with the receiver)
+  reads a scope. A chained call or one through a typed receiver still
+  reaches the local type's members. A local `object` in a Scala value's block
+  is a module, which the scope does not cover, as one in a `def` body: a
+  `new Loc()` elsewhere, which the scoped `class Loc` no longer answers,
+  reaches a local `object Loc` of the same name. The scope is read by lines
+  alone: a same-named field or constant that shares a line with a nested type
+  (`static int built = 0; static class built { static class L { } }`)
+  confines that type's members to the line too, so `new F.built.L()` and an
+  `import p.F.built.L` elsewhere stay unresolved. Scoping the partial
+  qualified-name match, scoping a module under a JVM property and reading the
+  scope by columns are left for a later round.
+- **Java nested-type owner (#2236).** A type nested in a Java type stays
+  nested when a field, constant or method named like the owning type comes
+  before it (`int built = 0; interface built { class L { } }`): its owner is
+  the node of that qualified name whose span, lines and columns, holds it, a
+  Java type first (`owner_in_file`, `java_scope.rs`), so a class in an enum
+  constant's body keeps the constant beside a same-named type that opens on
+  its line after it (`built { class L { } }, X; interface built { }`).
+  Incremental sync touches the class's name when its owner turns between a
+  type and another node at the same lines. colby's `isJavaTypeVisible` takes
+  the first node of the name that `getNodesInFile` lists, so a constant, field
+  or method listed before the owning type makes `L` reachable by a bare
+  `new L()` from the package and from another package with no import.
 - **C/C++ alias signatures (W4-CPP-04, owner 2026-10-12, OD-8).** A
   `type_alias` node's `signature` is its declaration as written; colby records
   no aliased type (`walker.rs`).
 - **C/C++ pre-parse.** In C++ the C leading attribute macro is blanked only
   with an object-like `#define` proving it; the inline-macro pass never blanks
-  inside a string literal (colby spares raw strings only); lone macro lines are
-  blanked in C++ only (`lang/cpp.rs`, `lang/cpp_preparse.rs`).
+  inside a string literal (colby spares raw strings only). In C++ a directive
+  ending in an operator above a lone macro (`#include <…>`) still reads as
+  going on into it, where colby reads every directive as ending at its line
+  (#2709); the C++ blank of a macro opening a declaration takes such a macro
+  when a declaration follows. The lone-macro blank keeps the nearest line of
+  code above as it goes, so in C, C++ and Objective-C that pass reads a run of
+  macros alone on their lines in time in proportion to the run; colby walks
+  back from each one over the lines it has blanked, reading the run again at
+  each, to the same output. C++'s whole pre-parse still takes time in
+  proportion to the square of a run of capitalised macro lines: its leading
+  attribute blank (`blank_cpp_leading_attribute_macros`, in place since
+  v0.55.0 and shaped as colby's `blankCppLeadingAttributeMacros`) reads the
+  rest of the run again from each line it starts at. C runs the C++ blank of a
+  line-leading macro call before a declaration (#2773) with two readings that
+  were C++'s alone before: it matches a call and pairs its parentheses in code
+  only, past comments, literals and directives, where colby skips quoted text
+  only (`ATTR(x /* ) */) int h(void);` loses `ATTR(…)` here and keeps it in
+  colby); and past a call that no declaration follows it goes on after the
+  call's `)`, where colby goes on inside its arguments (a line-leading
+  `ATTR(x) int f(void);` inside a `LIST(…)` call stays here and goes in
+  colby). Both stay as C++ has them: one pass serves both languages, a
+  parenthesis in a comment or literal is no code tree-sitter reads, and the
+  scan reads a call's arguments once. As in colby, this blank also takes an
+  indented call with no `;` in a function body when the code after it starts
+  like a declaration, with a letter: redis's `GET_NUMERIC_TYPE(x)` above an
+  `if (…)` in `config.c` goes, so the functions that write it lose their
+  reference to the macro, a loss of recall colby shares. jemalloc's tests
+  write `TEST_BEGIN(test_x) {` at file scope; with the `TEST_END` above it
+  blanked, C reads a function named by its declarator, `(test_x)`, with no
+  reference to `TEST_BEGIN`, as colby does: no difference. Opening a damaged C
+  `#if` group whose branches each balance blanks the group's own directive
+  lines only, as colby does; where that leaves `#define` or `#undef` lines
+  inside an initializer list outside any group, tree-sitter-c 0.24.2 drops the
+  whole declaration, and colby, with its tree-sitter-c 0.20 WASM grammar,
+  keeps it on the same rewritten text (betaflight's `quadSpiDefaultConfig[]`
+  table in `pg/bus_quadspi.c` and the references in it go here and stay in
+  colby). The C, C++ and Objective-C rewrites ported from colby leave a span
+  as written where spaces for a character other than ASCII would move the
+  UTF-16 column of the code after it on its line: the walker reads columns
+  from the rewritten text, and colby, counting UTF-16 code units, blanks it.
+  The C return-type macro check reads the line above without its `\r` (colby's
+  `//.*$` keeps a CRLF line's comment, whose last word then reads as an open
+  declaration) and reads at most four times the text's length in all, past
+  which the C markup blank leaves the file as written. A line ended by `\r`
+  alone breaks no line for the C passes' line rules or line-leading matches,
+  where colby's multiline `^` starts a line after it (`lang/cpp.rs`,
+  `lang/cpp_preparse.rs`, `lang/c_preparse.rs`, `lang/c_statement_macros.rs`,
+  `lang/c_conditionals.rs`, `lang/foundation_enums.rs`).
 - **CFML fragments.** A `<cfscript>` or `<cfquery>` body is walked in the
   file's own tree, so its ids and columns are the file's (colby re-parses the
   text and shifts its lines); a function re-kinded as a method gets a method's
@@ -1717,19 +2626,96 @@ to match.
   `arkui_component_expression`. The extractor reads the 0.3.0 shapes and keeps
   colby's detached-chain branch, which this grammar does not produce
   (`lang/arkts.rs`, `walker.rs`).
+- **Kotlin on tree-sitter-kotlin-ng 1.1.0 (#3419, `69bbb389`).** colby moved to
+  a newer Kotlin grammar; the port stays on kotlin-ng 1.1.0 and rewrites what it
+  cannot read to same-length text before the parse: a type body opened and
+  closed on one line, an enum entry's included, ends its last member with `;`,
+  an explicit backing field's `field` and the type after it become blanks, so
+  its `= …` is the property's initializer, and a multi-dollar string loses its
+  prefix and the `$` before each `{` of a `${` in it that is text (colby reads
+  the string as written). The backing field's own type is no `references` edge
+  from the property. A class's own `open()` or `inline(…)` called at the start
+  of a statement has no such rewrite: kotlin-ng lexes the name as a modifier,
+  the class around the call is lost, and colby's Door case (`open()` and
+  `inline(1)` reached from `reopen`, `toggle` and `widen`) stays unported until
+  the grammar moves. A class written on one line reads as the same class over
+  several lines does: of two in a row whose head delegates through a constructor
+  call (`class A : B by C() { … }`), the first one's body is its class body, as
+  it is over several lines, so that class has no `calls C` for the delegation;
+  kotlin-ng's reading of the text as written took the body for `C()`'s trailing
+  lambda and gave it one. A `when` guard's condition ends at any line
+  terminator, where colby's pattern goes on past a lone `\r`, U+2028 or U+2029:
+  a guard whose `if` follows one of those keeps its bytes (`lang/kotlin.rs`).
 
 ### Scan scope
 
-- **`addons` skipped by default (Godot; W7-16c, OD-B17).** The default
-  `indexing.ignore_dirs` adds `addons`, a Godot project's vendored editor
-  plugins, to colby's default directories (with `.godot`, the engine's
-  regenerated cache). Like every entry it is a directory name skipped at any
-  depth in any project, so first-party code under a directory of that name is
-  not indexed either: a GoFrame app's addon modules (`addons/<name>/`, which
-  the GoFrame pass's addon tier tells apart) and a core directory such as
-  hotgo's `api/admin/addons/`. colby indexes them. A project re-includes them
-  with a custom `ignore_dirs` list in `.codegraph/config.toml`
-  ([`godot.md`](../godot.md); `codegraph-core/src/config.rs`).
+- **`addons` skipped by default in a Godot project (Godot; W7-16c, OD-B17).**
+  The default `indexing.ignore_dirs` adds `addons`, a Godot project's vendored
+  editor plugins, to colby's default directories (with `.godot`, the engine's
+  regenerated cache). It skips an `addons` directory only when the directory
+  holding it has a `project.godot`, at the root or in a Godot project in a
+  subfolder; any other `addons` is first-party code and is indexed, as colby
+  indexes every one: a GoFrame app's addon modules (`addons/<name>/`, which the
+  GoFrame pass's addon tier tells apart) and a core directory such as hotgo's
+  `api/admin/addons/`. A `project.godot` that arrives or goes moves the folder
+  out of or into the index on the next sync, and the watcher watches it again
+  once it is back. A custom `ignore_dirs` list in `.codegraph/config.toml`
+  replaces the defaults, this reading with them: its `addons` entry, if any, is
+  a plain name skipped everywhere ([`godot.md`](../godot.md);
+  `codegraph-core/src/config.rs` `is_godot_addons_dir`).
+- **A `.gitignore` negation keeps no default directory (upstream #2858).**
+  colby merges its default ignores with the root `.gitignore` in one matcher,
+  so a `!packages/legacy/dist/` line re-includes a `dist/` folder its defaults
+  leave out. The port's `indexing.ignore_dirs` names are a structural prune
+  the scan and the watcher apply before any pattern, so no `.gitignore` line
+  re-includes such a folder; a project indexes one with its own
+  `ignore_dirs` list. A `build` folder below `src/`, which the default prune
+  walks for its hand-written source, is the one place a `!` line keeps the
+  other files (`engine.rs` `is_build_output_below_src`,
+  [CLI reference](../cli.md#live-file-watch)).
+- **No rule above the project root (upstream #2858).** A project in a
+  subfolder of its repository reads only its own root `.gitignore` and none
+  of the repository's: colby takes the paths git ignores from
+  `git ls-files -o -i --exclude-standard --directory`, which applies the
+  repository root's `.gitignore` (`/proj/#tmp/`, `/proj/!keep/`) to the
+  project's folders. The port reads no `.gitignore` above the project root,
+  so the scan, the watcher and a full sync judge the project by files inside
+  it alone; git's answer is used only to decide whether the git fast path
+  may run (`git_pending.rs`).
+- **A linked worktree is read from the `.git` file of every directory
+  (upstream #848, #945).** colby lists a checked-out submodule's files with
+  `git ls-files --recurse-submodules` and asks `classifyGitDir` only of an
+  untracked nested repository and of a gitlink git did not expand, matching
+  the gitdir against
+  `/(^|[\\/])\.git[\\/](modules[\\/][^\\/]+[\\/])?worktrees[\\/]/`
+  anywhere in it. The port asks no git and reads the `.git` file of every
+  directory the scan and the watcher meet, so it also requires the gitdir to
+  end at the worktree's own entry, `worktrees/<name>`: a submodule checked
+  out in a project that is itself a linked worktree points at
+  `.git/worktrees/<wt>/modules/<module>`, which colby's pattern matches
+  though git lists the submodule, and the port indexes it as colby does.
+  git names a submodule's git directory by its name, by default its path,
+  so a submodule at `worktrees/two` or
+  `deps/worktrees/three` points at `.git/modules/<path>` (or
+  `.git/worktrees/<wt>/modules/<path>`), which also ends at a worktree's
+  entry. The port reads a gitdir that ends at `modules/` and then the last
+  one or more segments of the directory's project path, each compared whole,
+  as the submodule checked out there and indexes it, as colby does from
+  `ls-files`. The reading differs from colby's in three cases. A worktree
+  checked out at a path whose last segments repeat its gitdir after
+  `modules/` (the worktree `three` of the submodule `deps` checked out at
+  `deps/worktrees/three`) is indexed, where colby leaves it out. In a
+  project below its repository's root the module name is the path from the
+  repository's root, where the project's folder, not `modules`, comes before
+  the directory's project path, so a submodule whose path ends in
+  `worktrees/<name>` is skipped in a linked worktree, and in a main checkout
+  when the project sits directly below the repository's root and the
+  submodule at `worktrees/<name>`, where colby indexes it from `ls-files`.
+  A submodule whose name differs from its path (`git submodule add --name`,
+  or moved with `git mv`) and ends in `worktrees/<name>` is skipped too,
+  where colby indexes it
+  (`codegraph-core/src/config.rs` `is_linked_worktree_dir`,
+  [CLI reference](../cli.md#live-file-watch)).
 
 ### Ranking
 
@@ -1769,6 +2755,53 @@ to match.
   gitignore lines would change what the rules users have already written
   mean.
 
+- **Calls on the caller's own class (`25776014`).** A receiver-less Java or
+  Scala call and a `this.`, `self.` or `super.` call in Python, TypeScript or
+  JavaScript (Python's `cls.` too) take the own class's member, then what the
+  class inherits, then for a bare call an enclosing class's, before the
+  ranking, as colby's `matchEnclosingScopeMember` does at `461a5d87`
+  (`enclosing_members.rs`). The port climbs only the resolved `extends` and
+  `implements` edges, in the order the clauses write them; colby falls back to
+  a walk by supertype name when those edges reach nothing (Minestom's `Player
+  extends LivingEntity` resolved to a nested namesake), and the port leaves
+  the call to the ranking then. A walk by name can bind a namesake type's
+  member at 0.9 where the index holds no edge proving the inheritance; without
+  a resolved edge as evidence the port makes no new 0.9 claim, and the call
+  keeps the ranking's answer, which is no worse than before. A bare call stops
+  at a type with no resolved
+  supertype edge whose head names a supertype: the port reads the head as the
+  class-head walks do (`class_heads.rs`), where colby's pattern also takes a
+  Scala constructor's typed parameter (`class X(a: Int)`) for a base list and
+  stops there. A JS `self.` names no instance here, where colby's reads it as
+  one unless the file uses `self` only as a receiver (the browser's global);
+  a name with a non-ASCII character is not walked; and a call whose line is
+  too long around its column to read, or whose class has more supertypes than
+  the walk's budget, keeps the ranking's answer, and only the innermost scopes
+  of a very long qualified name (a package of hundreds of segments) are read,
+  where colby reads the whole line, every supertype and every scope.
+- **Python's method resolution order (`25776014`).** colby's walk takes a
+  class's supertypes breadth first in every language (`inheritedThrough`,
+  `name-matcher.ts` at `461a5d87`). Python looks `self.m` up in the class's
+  C3 method resolution order, which finishes a base's own bases before the
+  next base, so with `class C(A, B)` and `class A(X)`, both `X` and `B`
+  declaring `m`, colby binds `C`'s `self.m()` to `B.m` at 0.9 where Python
+  calls `X.m`. The port walks a Python class's supertypes in that order,
+  formed from the resolved edges at most five levels up, where colby reads
+  four, as a call through a class name reads a Python class's supertypes
+  (`enclosing_members.rs` `python_order`, `PYTHON_SUPERTYPE_LEVELS`): a
+  hierarchy five levels deep, as netbox's test classes are, has its whole
+  order formed. A class whose bases have no consistent order (Python refuses
+  to create it), whose bases lead back to a type being ordered, that has more
+  supertypes than the walk reads, or one of whose supertypes five levels up
+  has resolved bases of its own keeps the ranking's answer. The last: the
+  walk reads only five levels, and an order formed without a constraint past
+  them can put the types it read otherwise than Python does (`S(A, B)`,
+  `A(Y)`, `B(P)`, `P(Q)`, `Q(R)`, `R(D5)`, `D5(Y)`: Python's order is
+  `S A B P Q R D5 Y`, while one formed without `D5 < Y` puts `Y` before `B`),
+  so the walk does not answer through a hierarchy it reads in part, even
+  where Python would agree. Other languages keep colby's breadth-first order
+  of the four levels.
+
 ### Path order, not index order
 
 Where a walk is capped or the first declaration wins, colby reads same-named
@@ -1781,24 +2814,37 @@ openers, closers and macro aliases take the first definition in path order
 `#if` branches the first in byte order of path (colby sorted with
 `localeCompare`; since `7ff2841e` it sorts by UTF-16 code unit, which agrees
 with byte order for paths in the Basic Multilingual Plane, v1.6.4 audit row
-65). Java's ancestor walk (#2236) reads each type once, at the nearest level,
-where colby memoised a type at the depth it was first asked for and so depended
-on resolution order; a Lua module member is memoised per lookup depth for the
-same reason (`lua_scope.rs`). Since `v1.6.4` colby walks Java and C# ancestors
-to the top and memoises only finished answers (`fab65e9d`, row 213), and
-follows a Lua re-export chain to its end (`329dd12f`, row 225), so neither
-depends on resolution order any more; the port's walks stop at four ancestor
-levels and three re-export hops.
+65). Java's and C#'s ancestor questions (#2236) reach the top, as colby's walks
+do since `v1.6.4` (`fab65e9d`, row 213), and neither depends on resolution
+order: each reference site walks up from the types around it, each type once,
+only as far as the names it asks, and keeps nothing once the site is done; a
+written name's types are read once a pass, split into the parts a file can see
+them through (its package, a single-type import, an on-demand import) and
+shared by every head whose file sees them; a name no head writes is no type's
+ancestor (`name_matcher.rs`, `java_scope.rs`, `csharp_types.rs`). A
+Lua module member is memoised per lookup depth (`lua_scope.rs`), where colby
+memoised it at the depth it was first asked for; since `v1.6.4` colby follows a
+Lua re-export chain to its end (`329dd12f`, row 225), so its answer no longer
+depends on resolution order, while the port's walk stops at three re-export
+hops.
 
 ### The source as written
 
 - **Java anonymous classes.** `new LinkedTreeMapIterator<…>() { … }` has the
   type it instantiates as its supertype, so its body's calls reach the base's
-  methods; colby reads only the declaration's head (`java_scope.rs`). Since
-  `v1.6.4` colby keeps an anonymous class's written supertype path
-  (`25144678`) and walks an anonymous class's resolved supertypes from its body
-  (`25776014`), so this description of colby is probably out of date; the
-  v1.6.4 audit (rows 112 and 81) did not confirm it on upstream.
+  methods; colby's scope rule for a bare call reads only the declaration's
+  head (`java_scope.rs`). Where that rule leaves several candidates, both
+  sides then walk the anonymous class's resolved supertypes from its body
+  (`25776014`, `enclosing_members.rs`), and a bare call stops at an anonymous
+  class whose supertype the index did not resolve rather than reach the class
+  around it. An anonymous class
+  keeps its supertype's path as written (`new Api.Listener() { … }` extends
+  `Api.Listener`), as colby's has since `25144678` (row 112). An anonymous class
+  a field initializer builds is the field's (`T::anonClass::<Runnable$anon@5>`),
+  as colby's has been since #1802 (`walker.rs`). A Kotlin object expression
+  (`object : Listener { … }`) is an anonymous class too
+  (`Host::wire::<Listener$anon@12>`), and the members of either are named only
+  inside the declaration holding the class, as colby's are since `25144678`.
 - **Solidity `is` clauses.** A `//` comment drops only the rest of its line;
   colby joins the lines first, so a comment in a head drops the bases below it
   (`solidity_scope.rs`).
@@ -1937,9 +2983,11 @@ Terraform file.
 Laravel's route names need no lane: every sync recomputes them from their
 qualified names, as colby's does, so a mount that goes away is undone in
 both. ASP.NET's route names (W7-19f) need none either: every sync recomputes
-a constant route's and an endpoint group's names from their qualified
-names, and a route whose constant or group head went away gets its file's
-name back (`frameworks/aspnet.rs`), where colby's sync keeps the old name.
+a constant route's, an endpoint group's and an inherited attribute route's
+(#3389) names from their qualified names, reading the base classes'
+files again, and a route whose constant, group head or base template went
+away gets its file's name back (`frameworks/aspnet.rs`), where colby's sync
+keeps the old name.
 
 A framework that arrives or goes needs no lane either: a sync whose detection
 finds another framework set than the index's re-extracts and re-resolves every

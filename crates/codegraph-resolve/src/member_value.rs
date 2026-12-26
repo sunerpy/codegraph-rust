@@ -10,7 +10,7 @@
 //! callback edge is worse than none.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
@@ -59,6 +59,14 @@ pub(crate) fn match_member_function_ref(
             .collect();
         return unique_callable(same_name, reference, context, 0.9);
     }
+    // A C# method group through a receiver (`Task.Run(worker.Run)`, upstream
+    // #3391) is a method of the receiver's declared type, or of the type it
+    // names (`Worker.Tick`), or nothing: never one found by its name alone.
+    if reference.language == Language::CSharp {
+        return crate::csharp_calls::match_csharp_method_group(
+            receiver, member, reference, context,
+        );
+    }
     if reference.language == Language::Go {
         if let Some((base, field)) = receiver.split_once('.') {
             if base.is_empty() || field.is_empty() || field.contains('.') {
@@ -74,15 +82,58 @@ pub(crate) fn match_member_function_ref(
                 ResolvedBy::FunctionRef,
             );
         }
+        // A local bound from a type assertion takes the asserted type's
+        // method, or none the project declares (upstream #2478).
+        let decl = crate::go_packages::go_receiver_decl(receiver, reference, context);
+        if let Some(asserted) = decl.asserted {
+            return asserted.and_then(|asserted| {
+                go_method_value(
+                    &asserted.name,
+                    member,
+                    Some(&asserted.dir),
+                    reference,
+                    context,
+                )
+            });
+        }
+        // One declared as a type literal, a type from outside the project or
+        // an alias of one holds no project method to take (upstream #2706).
+        match &decl.declared {
+            Some(None) => return None,
+            Some(Some(declared))
+                if crate::go_packages::go_has_no_project_methods(declared, reference, context) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
         if let Some((type_name, written)) =
             crate::name_matcher::infer_local_receiver_declaration(receiver, reference, context)
         {
-            // The package declaring the receiver's type (upstream #2323).
-            let pkg_dir = crate::go_packages::go_declared_type_package(
+            // The package declaring the receiver's type (upstream #2323);
+            // none of the project's holds no method to take, and one whose
+            // indexed files declare no such type only the methods it
+            // declares on the name.
+            let pkg_dir = match crate::go_packages::go_declared_type_package(
                 Some(&written),
                 &reference.file_path,
                 context,
-            );
+            ) {
+                crate::go_packages::GoDeclaredPackage::Unknown => None,
+                crate::go_packages::GoDeclaredPackage::Dir(dir) => Some(dir),
+                crate::go_packages::GoDeclaredPackage::Untyped { dir, name } => {
+                    return crate::go_packages::go_untyped_receiver_method(
+                        &name,
+                        member,
+                        &dir,
+                        reference,
+                        context,
+                        0.9,
+                        ResolvedBy::FunctionRef,
+                    );
+                }
+                crate::go_packages::GoDeclaredPackage::NoProjectType => return None,
+            };
             return go_method_value(&type_name, member, pkg_dir.as_deref(), reference, context);
         }
         let types = context
@@ -302,7 +353,9 @@ pub(crate) fn python_ref_class(
     }
 }
 
-/// The classes named in a Python class's base list, resolved from its file.
+/// The classes named in a Python class's base list, read whole and
+/// without type arguments ([`crate::python_base_list`]), resolved from its
+/// file.
 pub(crate) fn python_bases(
     class: &Node,
     reference: &RefView,
@@ -311,29 +364,12 @@ pub(crate) fn python_bases(
     let Some(facts) = context.source_facts(&class.file_path) else {
         return Vec::new();
     };
-    let Some(index) = usize::try_from(class.start_line)
-        .ok()
-        .and_then(|line| line.checked_sub(1))
-    else {
-        return Vec::new();
-    };
-    if index >= facts.line_count() {
-        return Vec::new();
-    }
-    let header = facts.line(index);
-    let Some(bases) = Regex::new(r"^\s*class\s+\w+\s*\(([^)]*)\)")
-        .ok()
-        .and_then(|pattern| pattern.captures(header))
-        .and_then(|captures| captures.get(1))
-        .map(|bases| bases.as_str().to_string())
-    else {
-        return Vec::new();
-    };
+    let list = crate::python_base_list::base_list(&facts, class);
     let mut at_class = reference.clone();
     at_class.file_path = class.file_path.clone();
-    bases
-        .split(',')
-        .filter_map(|base| python_ref_class(base.trim(), &at_class, context))
+    list.bases
+        .iter()
+        .filter_map(|base| python_ref_class(&base.written, &at_class, context))
         .collect()
 }
 
@@ -397,15 +433,18 @@ pub(crate) fn python_members(
     inherited.into_values().collect()
 }
 
-fn is_python_property(node: &Node, context: &dyn ResolutionContext) -> bool {
+pub(crate) fn is_python_property(node: &Node, context: &dyn ResolutionContext) -> bool {
     if node.language != Language::Python || node.kind != NodeKind::Method {
         return false;
     }
     let Some(facts) = context.source_facts(&node.file_path) else {
         return false;
     };
-    let decorator = Regex::new(r"^\s*@(?:property|(?:functools\.)?cached_property)\s*$")
-        .expect("property decorator pattern");
+    static DECORATOR: OnceLock<Regex> = OnceLock::new();
+    let decorator = DECORATOR.get_or_init(|| {
+        Regex::new(r"^\s*@(?:property|(?:functools\.)?cached_property)\s*$")
+            .expect("property decorator pattern")
+    });
     let mut index = node.start_line - 2;
     while index >= 0 && (index as usize) < facts.line_count() {
         let line = facts.line(index as usize);
@@ -435,17 +474,29 @@ fn python_local_type(
     let facts = context.source_facts(&reference.file_path)?;
     let (code, lines) = facts.python_comment_free();
     let name = regex::escape(receiver);
-    let declaration = Regex::new(&format!(
-        r#"^\s*{name}\s*(?::\s*["']?([\w.]+)["']?)?\s*=\s*(.*)$"#
-    ))
-    .ok()?;
-    let annotation = Regex::new(&format!(r#"^\s*{name}\s*:\s*["']?([\w.]+)"#)).ok()?;
-    let constructor = Regex::new(r"^([A-Z][\w.]*)\s*\(").expect("constructor pattern");
+    // Both patterns need the line to start with the receiver's name after
+    // its indent: compiled the first time one does.
+    let mut patterns: Option<(Regex, Regex)> = None;
+    let constructor = constructor_pattern();
     let lowest = caller.as_ref().map_or(1, |caller| caller.start_line).max(1) - 1;
     let mut index = reference.line - 1;
     while index >= lowest {
         if (index as usize) < lines.line_count() {
             let line = lines.line(code, index as usize);
+            if !line.trim_start().starts_with(receiver) {
+                index -= 1;
+                continue;
+            }
+            if patterns.is_none() {
+                patterns = Some((
+                    Regex::new(&format!(
+                        r#"^\s*{name}\s*(?::\s*["']?([\w.]+)["']?)?\s*=\s*(.*)$"#
+                    ))
+                    .ok()?,
+                    Regex::new(&format!(r#"^\s*{name}\s*:\s*["']?([\w.]+)"#)).ok()?,
+                ));
+            }
+            let (declaration, annotation) = patterns.as_ref()?;
             if let Some(assigned) = declaration.captures(line) {
                 if let Some(declared) = assigned.get(1) {
                     return Some(declared.as_str().to_string());
@@ -471,6 +522,9 @@ fn python_local_type(
         index -= 1;
     }
     let signature = caller?.signature.clone()?;
+    if !annotates(&signature, receiver) {
+        return None;
+    }
     Regex::new(&format!(r#"(?-u:\b){name}\s*:\s*["']?([\w.]+)"#))
         .ok()?
         .captures(&signature)
@@ -488,19 +542,17 @@ fn python_field_type(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<String> {
+    static RECEIVER_PREFIX: OnceLock<Regex> = OnceLock::new();
     let facts = context.source_facts(&reference.file_path)?;
     let (code, lines) = facts.python_comment_free();
+    let written = field;
     let field = regex::escape(field);
-    let assignment = Regex::new(&format!(
-        r#"^\s*(?:self|cls)\.{field}\s*(?::\s*["']?([\w.]+)["']?)?\s*=\s*(.*)$"#
-    ))
-    .ok()?;
-    let annotation = Regex::new(&format!(
-        r#"^\s*(?:(?:self|cls)\.)?{field}\s*:\s*["']?([\w.]+)"#
-    ))
-    .ok()?;
-    let receiver_prefix = Regex::new(r"^\s*(?:self|cls)\.").expect("receiver prefix pattern");
-    let constructor = Regex::new(r"^([A-Z][\w.]*)\s*\(").expect("constructor pattern");
+    // Both patterns need the line to start with the field's name after its
+    // indent and `self.` or `cls.`: compiled the first time one does.
+    let mut patterns: Option<(Regex, Regex)> = None;
+    let receiver_prefix = RECEIVER_PREFIX
+        .get_or_init(|| Regex::new(r"^\s*(?:self|cls)\.").expect("receiver prefix pattern"));
+    let constructor = constructor_pattern();
     let member_prefix = format!("{}::", owner.qualified_name);
     let methods = context
         .get_nodes_in_file_shared(&reference.file_path)
@@ -526,6 +578,28 @@ fn python_field_type(
             }
         }
         let line = lines.line(code, index);
+        let indented = line.trim_start();
+        if !indented.starts_with(written)
+            && !indented
+                .strip_prefix("self.")
+                .or_else(|| indented.strip_prefix("cls."))
+                .is_some_and(|rest| rest.starts_with(written))
+        {
+            continue;
+        }
+        if patterns.is_none() {
+            patterns = Some((
+                Regex::new(&format!(
+                    r#"^\s*(?:self|cls)\.{field}\s*(?::\s*["']?([\w.]+)["']?)?\s*=\s*(.*)$"#
+                ))
+                .ok()?,
+                Regex::new(&format!(
+                    r#"^\s*(?:(?:self|cls)\.)?{field}\s*:\s*["']?([\w.]+)"#
+                ))
+                .ok()?,
+            ));
+        }
+        let (assignment, annotation) = patterns.as_ref()?;
         if (method.is_none() || receiver_prefix.is_match(line))
             && let Some(declared) = annotation
                 .captures(line)
@@ -553,6 +627,9 @@ fn python_field_type(
             && is_word(parameter)
         {
             if let Some(declared) = method.signature.as_deref().and_then(|signature| {
+                if !annotates(signature, parameter) {
+                    return None;
+                }
                 Regex::new(&format!(
                     r#"(?-u:\b){}\s*:\s*["']?([\w.]+)"#,
                     regex::escape(parameter)
@@ -573,6 +650,19 @@ fn python_field_type(
         1 => types.into_iter().next(),
         _ => Some("<ambiguous>".to_string()),
     }
+}
+
+/// Whether `text` holds `name` followed by a `:` after any whitespace, as
+/// an annotation of `name` needs.
+fn annotates(text: &str, name: &str) -> bool {
+    text.match_indices(name)
+        .any(|(at, _)| text[at + name.len()..].trim_start().starts_with(':'))
+}
+
+/// `Cls(` at the start of a value, its callee.
+fn constructor_pattern() -> &'static Regex {
+    static CONSTRUCTOR: OnceLock<Regex> = OnceLock::new();
+    CONSTRUCTOR.get_or_init(|| Regex::new(r"^([A-Z][\w.]*)\s*\(").expect("constructor pattern"))
 }
 
 fn is_word(text: &str) -> bool {

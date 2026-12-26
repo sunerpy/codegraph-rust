@@ -392,10 +392,22 @@ pub(crate) fn is_dart_constructor(node: &Node, context: &dyn ResolutionContext) 
 }
 
 /// Whether a declaration's head opens a constructor `owner.name`
-/// (`^(?:(?:const|factory|external)\s+)*owner\s*\.\s*name(?![\w$])`).
+/// (`^(?:(?:const|factory|external)\s+)*owner\s*\.\s*name(?![\w$])`), or
+/// one Dart 3.13 writes without its class (upstream #3406): a concise
+/// constructor (`^(?:(?:const|external)\s+)*(?:new|factory)\s+name(?![\w$])`)
+/// or a named primary constructor, whose method starts at `.name(` in its
+/// class's header.
 fn declares_constructor(head: &str, owner: &str, name: &str) -> bool {
+    declares_classic_constructor(head, owner, name)
+        || declares_concise_constructor(head, name)
+        || declares_primary_constructor(head, name)
+}
+
+/// `head` with each of `keywords` stripped from its start, each followed by
+/// whitespace.
+fn strip_keywords<'h>(head: &'h str, keywords: &[&str]) -> &'h str {
     let mut rest = head;
-    while let Some(after) = ["const", "factory", "external"]
+    while let Some(after) = keywords
         .iter()
         .find_map(|keyword| rest.strip_prefix(keyword))
     {
@@ -405,15 +417,42 @@ fn declares_constructor(head: &str, owner: &str, name: &str) -> bool {
         }
         rest = spaced;
     }
+    rest
+}
+
+/// Whether `rest` starts with `name` and no name character follows it.
+fn names(rest: &str, name: &str) -> bool {
+    rest.strip_prefix(name)
+        .is_some_and(|after| !after.starts_with(is_dart_name_char))
+}
+
+fn declares_classic_constructor(head: &str, owner: &str, name: &str) -> bool {
+    let rest = strip_keywords(head, &["const", "factory", "external"]);
     let Some(rest) = rest.strip_prefix(owner) else {
         return false;
     };
     let Some(rest) = rest.trim_start_matches(is_js_space).strip_prefix('.') else {
         return false;
     };
-    rest.trim_start_matches(is_js_space)
-        .strip_prefix(name)
-        .is_some_and(|after| !after.starts_with(is_dart_name_char))
+    names(rest.trim_start_matches(is_js_space), name)
+}
+
+fn declares_concise_constructor(head: &str, name: &str) -> bool {
+    let rest = strip_keywords(head, &["const", "external"]);
+    ["new", "factory"].iter().any(|keyword| {
+        rest.strip_prefix(keyword).is_some_and(|after| {
+            let spaced = after.trim_start_matches(is_js_space);
+            spaced.len() < after.len() && names(spaced, name)
+        })
+    })
+}
+
+fn declares_primary_constructor(head: &str, name: &str) -> bool {
+    head.strip_prefix('.').is_some_and(|rest| {
+        rest.trim_start_matches(is_js_space)
+            .strip_prefix(name)
+            .is_some_and(|after| after.trim_start_matches(is_js_space).starts_with('('))
+    })
 }
 
 /// Whether a member of a Dart type is reached through the type itself: a
