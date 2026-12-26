@@ -10,7 +10,9 @@
 //! - [`JsScopeFile::sites`] lists where one name is bound, each binding with
 //!   the stretch of code it holds through (upstream `jsBindingSites`): read
 //!   once per file and name, in time linear in the file's length plus the
-//!   length of each binding's body.
+//!   length of each binding's body; [`JsScopeFile::rebinding_at`] finds the
+//!   innermost parameter or `for` head binding of it that holds at a call,
+//!   in steps logarithmic in their number.
 //! - [`parameter_list_binds`] reads a parenthesized parameter list as a
 //!   balanced group, so a parameter after one typed as a function, defaulted
 //!   to one or destructured is still one (upstream #2732), in time linear in
@@ -453,6 +455,36 @@ impl Site {
             SiteKind::ImportValue | SiteKind::Function { expression: true }
         )
     }
+
+    /// Whether it rebinds the name for the code it holds through as no
+    /// node's declaration does: a parameter (an arrow's, a `catch`
+    /// clause's), a lone arrow parameter or a `for` head's declaration
+    /// (upstream `jsBindingEnclosesReference`'s parameter lists, lone
+    /// parameters and `for` heads).
+    fn rebinds(&self) -> bool {
+        matches!(
+            self.kind,
+            SiteKind::Parameter | SiteKind::LoneArrow | SiteKind::ForHead
+        )
+    }
+
+    /// Whether `offset` is in the binding as it is written or in the code
+    /// it holds through: a declaration there is inside its scope.
+    fn encloses(&self, offset: usize) -> bool {
+        self.at.min(self.from) <= offset && offset <= self.to
+    }
+}
+
+/// No [`Rebinding`] around another.
+const NO_REBINDING: usize = usize::MAX;
+
+/// A [`Site::rebinds`] binding of a name with the index, among the name's
+/// rebindings ordered by where they start holding, of the nearest one that
+/// holds where it starts ([`NO_REBINDING`] for none).
+#[derive(Debug, Clone, Copy)]
+struct Rebinding {
+    site: Site,
+    around: usize,
 }
 
 /// A JS/TS file's code and blocks for the scope readers (module docs).
@@ -462,6 +494,8 @@ pub(crate) struct JsScopeFile {
     /// Every block, in start order, the whole file first.
     blocks: Vec<Block>,
     sites: Mutex<HashMap<String, Arc<[Site]>>>,
+    /// [`Self::rebinding_at`]'s rebindings of each name, read once.
+    rebindings: Mutex<HashMap<String, Arc<[Rebinding]>>>,
     /// [`Self::top_level_namespaces`], read once.
     namespaces: OnceLock<Vec<(String, usize)>>,
 }
@@ -508,6 +542,7 @@ impl JsScopeFile {
             code,
             blocks,
             sites: Mutex::new(HashMap::new()),
+            rebindings: Mutex::new(HashMap::new()),
             namespaces: OnceLock::new(),
         })
     }
@@ -660,6 +695,75 @@ impl JsScopeFile {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .entry(name.to_string())
                 .or_insert(sites),
+        )
+    }
+
+    /// The innermost [`Site::rebinds`] binding of `name` that holds at
+    /// `offset`. The rebindings of a name are read once per file and name,
+    /// ordered by where they start holding (the longer first), each linked
+    /// to the nearest one holding where it starts; a lookup halves them for
+    /// the last one starting at or before `offset` and walks out from it
+    /// until one holds: in steps logarithmic in their number plus the
+    /// rebindings it is nested in.
+    pub(crate) fn rebinding_at(&self, name: &str, offset: usize) -> Option<Site> {
+        let rebindings = self.rebindings(name);
+        let mut index = rebindings
+            .partition_point(|rebinding| {
+                step!(1);
+                rebinding.site.from <= offset
+            })
+            .checked_sub(1)?;
+        loop {
+            step!(1);
+            let Rebinding { site, around } = rebindings[index];
+            if site.holds(offset) {
+                return Some(site);
+            }
+            if around == NO_REBINDING {
+                return None;
+            }
+            index = around;
+        }
+    }
+
+    /// [`Self::rebinding_at`]'s rebindings of `name`, read once.
+    fn rebindings(&self, name: &str) -> Arc<[Rebinding]> {
+        if let Some(known) = self
+            .rebindings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+        {
+            return Arc::clone(known);
+        }
+        let mut sites: Vec<Site> = self
+            .sites(name)
+            .iter()
+            .filter(|site| site.rebinds())
+            .copied()
+            .collect();
+        sites.sort_by_key(|site| (site.from, std::cmp::Reverse(site.to)));
+        // The rebindings still open where each starts, innermost last.
+        let mut open: Vec<usize> = Vec::new();
+        let mut rebindings = Vec::with_capacity(sites.len());
+        for (index, site) in sites.iter().enumerate() {
+            while open.last().is_some_and(|&last| sites[last].to < site.from) {
+                step!(1);
+                open.pop();
+            }
+            rebindings.push(Rebinding {
+                site: *site,
+                around: open.last().copied().unwrap_or(NO_REBINDING),
+            });
+            open.push(index);
+        }
+        let rebindings: Arc<[Rebinding]> = rebindings.into();
+        Arc::clone(
+            self.rebindings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .entry(name.to_string())
+                .or_insert(rebindings),
         )
     }
 
@@ -1020,6 +1124,14 @@ pub(crate) fn namespace_members<'f, 'n, N: Borrow<Node>>(
 /// read too, a named function or class expression holds inside itself
 /// only, and in a file the readers don't read none is left (KEEP-RUST:
 /// upstream keeps a lone nested declaration by its span).
+///
+/// Either way a parameter (an arrow's, a `catch` clause's), a lone arrow
+/// parameter or a `for` head's declaration of the name that holds at the
+/// call rebinds it there for every declaration written outside it
+/// ([`JsScopeFile::rebinding_at`]): the call is that binding's, so none of
+/// those is left, and a declaration written inside it is judged as before
+/// (KEEP-RUST: upstream's `jsDeclarationsInScope` and `innerScopeShadows`
+/// read no such binding, which no node holds).
 pub(crate) fn declarations_in_scope(
     mut candidates: Vec<Arc<Node>>,
     reference: &RefView,
@@ -1047,12 +1159,18 @@ pub(crate) fn declarations_in_scope(
         return candidates;
     };
     let sites = file.sites(&reference.reference_name);
+    let rebinding = file.rebinding_at(&reference.reference_name, at);
     let line_of = |offset: usize| {
         i64::try_from(facts.lines().line_of(offset)).map_or(i64::MAX, |line| line + 1)
     };
     candidates.retain(|node| {
         if node.file_path != reference.file_path {
             return true;
+        }
+        if let Some(rebinding) = rebinding
+            && node_offset(node, &facts).is_none_or(|offset| !rebinding.encloses(offset))
+        {
+            return false;
         }
         let Some(site) = declaration_on_line(&sites, node.start_line, line_of) else {
             return true;
@@ -1066,6 +1184,13 @@ pub(crate) fn declarations_in_scope(
         }
     });
     candidates
+}
+
+/// The byte offset in its file where `node` starts.
+fn node_offset(node: &Node, facts: &SourceFacts) -> Option<usize> {
+    let index = usize::try_from(node.start_line).ok()?.checked_sub(1)?;
+    let start = facts.lines().raw_line_start(index)?;
+    Some(start + usize::try_from(node.start_column).unwrap_or(0))
 }
 
 /// Whether `node`'s span, from its start through its end, holds the
@@ -1344,6 +1469,70 @@ mod tests {
             .find(|site| site.kind == SiteKind::ImportValue)
             .unwrap();
         assert!(!import.shadows());
+    }
+
+    #[test]
+    fn the_innermost_rebinding_that_holds_is_found() {
+        let source = "function f(xs: (() => void)[]) {\n  const resolve = 1;\n  return new Promise((resolve) => {\n    [1].forEach((resolve) => {});\n    resolve(1);\n    for (const resolve of xs) resolve();\n    try {} catch (resolve) { resolve(); }\n    xs.map(resolve => resolve());\n  });\n}\nresolve(0);\n";
+        let file = JsScopeFile::read("a.ts", source).unwrap();
+        let calls: Vec<usize> = source.match_indices("resolve(").map(|(at, _)| at).collect();
+        let kinds: Vec<Option<SiteKind>> = calls
+            .iter()
+            .map(|&call| file.rebinding_at("resolve", call).map(|site| site.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                Some(SiteKind::Parameter),
+                Some(SiteKind::ForHead),
+                Some(SiteKind::Parameter),
+                Some(SiteKind::LoneArrow),
+                None
+            ]
+        );
+        // The arrow around the call, not the closed sibling callback's.
+        let outer = file.rebinding_at("resolve", calls[0]).unwrap();
+        assert_eq!(outer.at, source.find("(resolve) =>").unwrap() + 1);
+        // A declaration written outside the binding is out of it, one
+        // written in its list or its body inside it.
+        let declared = source.find("const resolve").unwrap();
+        assert!(!outer.encloses(declared));
+        assert!(outer.encloses(outer.at));
+        assert!(outer.encloses(calls[0]));
+    }
+
+    /// Finding the innermost rebinding at each of `n` calls, among `n`
+    /// sibling callbacks' parameters of the name and `n` arrows' around
+    /// them, takes steps that grow as `n log n`, not as `n` squared.
+    #[test]
+    fn a_rebinding_is_found_by_halving() {
+        let measure = |n: usize| {
+            let source =
+                "new Promise((resolve) => { [1].forEach((resolve) => {}); resolve(1); });\n"
+                    .repeat(n);
+            let file = JsScopeFile::read("a.ts", &source).unwrap();
+            let calls: Vec<usize> = source
+                .match_indices("resolve(1)")
+                .map(|(at, _)| at)
+                .collect();
+            assert_eq!(calls.len(), n);
+            let _ = file.rebinding_at("resolve", 0);
+            reset();
+            for &call in &calls {
+                let site = file.rebinding_at("resolve", call).expect("a rebinding");
+                assert!(site.holds(call) && site.from < call);
+                assert!(source[site.at..].starts_with("resolve) => {"));
+                assert!(source[..site.at].ends_with("new Promise(("));
+            }
+            steps()
+        };
+        let small = measure(250);
+        let large = measure(4000);
+        // 16 times the calls; n log n grows about 24 times, n squared 256.
+        assert!(
+            large <= small * 32,
+            "steps grew faster than n log n: {small} for 250 calls, {large} for 4000"
+        );
     }
 
     /// The readers' steps are bounded by their input: a file of `n` lines,
