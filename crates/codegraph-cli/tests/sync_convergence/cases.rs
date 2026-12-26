@@ -8108,222 +8108,130 @@ const CPP_LOOP_OVER_ELEMENTS_HELD_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"
 const CPP_BASE_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"\n#include \"aliases.h\"\nclass D : public ns::inner::\n    Iterator {};\nvoid Walk(D* d) {\n  d->Next();\n}\n";
 // An alias whose type's qualifier ends its line.
 const CPP_USING_ALIAS_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"\n#include \"aliases.h\"\nusing It = ns::inner::\n    Iterator;\nvoid Walk() {\n  It* it = nullptr;\n  it->Next();\n}\n";
-const CPP_TYPEDEF_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"\n#include \"aliases.h\"\ntypedef ns::inner::\n    Iterator It;\nvoid Walk() {\n  It* it = nullptr;\n  it->Next();\n}\n";
+// A typedef whose type's qualifier ends its line, its alias named apart
+// from the `using` walker's.
+const CPP_TYPEDEF_PAST_A_LINE_BREAK: &str = "#include \"glob.h\"\n#include \"aliases.h\"\ntypedef ns::inner::\n    Iterator Td;\nvoid Walk() {\n  Td* it = nullptr;\n  it->Next();\n}\n";
 
-/// A class with a `Next` comes into `ns::inner`, which an unchanged
-/// walker's type names over a line break (`walker`, `caller`): the call
-/// reaches its method however many parked references share the class's and
-/// the method's tails, as on a fresh index, and the global `Iterator`'s
-/// `Next` (`global`: whether the walker reached it before) no more.
-fn cpp_qualifier_past_a_line_break_gains_a_class(
-    walker: &'static str,
-    caller: &'static str,
-    global: bool,
-) -> Case {
-    let case = Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
+/// The walkers of [`cpp_qualifiers_past_a_line_break_gain_a_class`], one
+/// shape a file: the file, its text, the node its call is made from, and
+/// whether that call reached the global `Iterator`'s `Next` before the class
+/// came. A local's held type (also through `::ni::`, and past a line comment
+/// and a blank line), a parameter's (the second one's) and a class member's
+/// (read by its inline method) are read only by joining the lines; an
+/// `auto` range-`for`'s element held by the range's declaration, a base
+/// clause, and a `using` and a `typedef` alias are guards, read without it.
+const CPP_QUALIFIERS_PAST_A_LINE_BREAK: [(&str, &str, &str, bool); 9] = [
+    (
+        "walk_local.cc",
+        CPP_LOCAL_HELD_PAST_A_LINE_BREAK,
+        "function Walk @walk_local.cc",
+        false,
+    ),
+    (
+        "walk_local_global.cc",
+        CPP_LOCAL_HELD_THROUGH_A_GLOBAL_ALIAS_PAST_A_LINE_BREAK,
+        "function Walk @walk_local_global.cc",
+        false,
+    ),
+    (
+        "walk_local_comment.cc",
+        CPP_LOCAL_HELD_PAST_A_COMMENT_AND_A_BLANK_LINE,
+        "function Walk @walk_local_comment.cc",
+        false,
+    ),
+    (
+        "walk_parameter.cc",
+        CPP_PARAMETER_HELD_PAST_A_LINE_BREAK,
+        "function Walk @walk_parameter.cc",
+        false,
+    ),
+    (
+        "walk_member.cc",
+        CPP_MEMBER_HELD_PAST_A_LINE_BREAK,
+        "method Box::Walk @walk_member.cc",
+        false,
+    ),
+    (
+        "walk_loop.cc",
+        CPP_LOOP_OVER_ELEMENTS_HELD_PAST_A_LINE_BREAK,
+        "function Walk @walk_loop.cc",
+        false,
+    ),
+    (
+        "walk_base.cc",
+        CPP_BASE_PAST_A_LINE_BREAK,
+        "function Walk @walk_base.cc",
+        false,
+    ),
+    (
+        "walk_using.cc",
+        CPP_USING_ALIAS_PAST_A_LINE_BREAK,
+        "function Walk @walk_using.cc",
+        true,
+    ),
+    (
+        "walk_typedef.cc",
+        CPP_TYPEDEF_PAST_A_LINE_BREAK,
+        "function Walk @walk_typedef.cc",
+        true,
+    ),
+];
+
+/// The files every case of [`CPP_QUALIFIERS_PAST_A_LINE_BREAK`] starts
+/// from: the global `Iterator`, the inner holder with its namespace alias,
+/// the walkers, and more parked `….Iterator` and `….Next` calls than one
+/// sync retries by a tail.
+fn cpp_qualifiers_past_a_line_break_before() -> Case {
+    let mut case = Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
         .file("glob.h", CPP_GLOBAL_ITERATOR)
-        .file("aliases.h", CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS)
-        .file("walk.cc", walker)
-        .file("noise.py", UNTYPED_PYTHON_ITERATOR_AND_NEXT_CALLS.as_str())
-        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
-        .edge_after(caller, "calls", "method ns::inner::Iterator::Next")
-        .no_edge_after(caller, "calls", "method Iterator::Next");
-    if global {
-        case.edge_before(caller, "calls", "method Iterator::Next")
-    } else {
-        case.no_edge_before(caller, "calls", "method Iterator::Next")
+        .file("aliases.h", CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS);
+    for (path, walker, _, _) in CPP_QUALIFIERS_PAST_A_LINE_BREAK {
+        case = case.file(path, walker);
     }
+    case.file("noise.py", UNTYPED_PYTHON_ITERATOR_AND_NEXT_CALLS.as_str())
 }
 
-/// [`cpp_qualifier_past_a_line_break_gains_a_class`] the other way: the
-/// class goes, and the call reaches what it reached before.
-fn cpp_qualifier_past_a_line_break_loses_a_class(
-    walker: &'static str,
-    caller: &'static str,
-    global: bool,
-) -> Case {
-    let case = Case::new(Change::AddCompetitor, &[Language::Cpp, Language::Python])
-        .file("glob.h", CPP_GLOBAL_ITERATOR)
-        .file("aliases.h", CPP_INNER_HOLDER_WITH_A_NAMESPACE_ALIAS)
-        .file("walk.cc", walker)
-        .file("noise.py", UNTYPED_PYTHON_ITERATOR_AND_NEXT_CALLS.as_str())
+/// A class with a `Next` comes into `ns::inner`, which the unchanged
+/// walkers' types name over a line break: each call reaches its method
+/// however many parked references share the class's and the method's
+/// tails, as on a fresh index, and the global `Iterator`'s `Next` no more
+/// (the aliases' calls reached it before). The base clause comes to name
+/// the class.
+pub fn cpp_qualifiers_past_a_line_break_gain_a_class() -> Case {
+    let mut case = cpp_qualifiers_past_a_line_break_before()
+        .write("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
+        .edge_after("class D", "extends", "class ns::inner::Iterator");
+    for (_, _, caller, global) in CPP_QUALIFIERS_PAST_A_LINE_BREAK {
+        case = case
+            .edge_after(caller, "calls", "method ns::inner::Iterator::Next")
+            .no_edge_after(caller, "calls", "method Iterator::Next");
+        case = if global {
+            case.edge_before(caller, "calls", "method Iterator::Next")
+        } else {
+            case.no_edge_before(caller, "calls", "method Iterator::Next")
+        };
+    }
+    case
+}
+
+/// [`cpp_qualifiers_past_a_line_break_gain_a_class`] the other way: the
+/// class goes, and each call reaches what it reached before.
+pub fn cpp_qualifiers_past_a_line_break_lose_a_class() -> Case {
+    let mut case = cpp_qualifiers_past_a_line_break_before()
         .file("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
         .remove("ns/inner/iter2.h")
-        .edge_before(caller, "calls", "method ns::inner::Iterator::Next")
-        .no_edge_before(caller, "calls", "method Iterator::Next");
-    if global {
-        case.edge_after(caller, "calls", "method Iterator::Next")
-    } else {
-        case.no_edge_after(caller, "calls", "method Iterator::Next")
+        .edge_before("class D", "extends", "class ns::inner::Iterator");
+    for (_, _, caller, global) in CPP_QUALIFIERS_PAST_A_LINE_BREAK {
+        case = case
+            .edge_before(caller, "calls", "method ns::inner::Iterator::Next")
+            .no_edge_before(caller, "calls", "method Iterator::Next");
+        case = if global {
+            case.edge_after(caller, "calls", "method Iterator::Next")
+        } else {
+            case.no_edge_after(caller, "calls", "method Iterator::Next")
+        };
     }
-}
-
-/// A local's held type.
-pub fn cpp_local_held_past_a_line_break_gains_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_gains_a_class(
-        CPP_LOCAL_HELD_PAST_A_LINE_BREAK,
-        "function Walk",
-        false,
-    )
-}
-
-/// [`cpp_local_held_past_a_line_break_gains_a_class`] the other way.
-pub fn cpp_local_held_past_a_line_break_loses_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_loses_a_class(
-        CPP_LOCAL_HELD_PAST_A_LINE_BREAK,
-        "function Walk",
-        false,
-    )
-}
-
-/// A local's held type through `::ni::`.
-pub fn cpp_local_held_through_a_global_alias_past_a_line_break_gains_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_gains_a_class(
-        CPP_LOCAL_HELD_THROUGH_A_GLOBAL_ALIAS_PAST_A_LINE_BREAK,
-        "function Walk",
-        false,
-    )
-}
-
-/// [`cpp_local_held_through_a_global_alias_past_a_line_break_gains_a_class`]
-/// the other way.
-pub fn cpp_local_held_through_a_global_alias_past_a_line_break_loses_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_loses_a_class(
-        CPP_LOCAL_HELD_THROUGH_A_GLOBAL_ALIAS_PAST_A_LINE_BREAK,
-        "function Walk",
-        false,
-    )
-}
-
-/// A local's held type past a line comment and a blank line.
-pub fn cpp_local_held_past_a_comment_and_a_blank_line_gains_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_gains_a_class(
-        CPP_LOCAL_HELD_PAST_A_COMMENT_AND_A_BLANK_LINE,
-        "function Walk",
-        false,
-    )
-}
-
-/// [`cpp_local_held_past_a_comment_and_a_blank_line_gains_a_class`] the
-/// other way.
-pub fn cpp_local_held_past_a_comment_and_a_blank_line_loses_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_loses_a_class(
-        CPP_LOCAL_HELD_PAST_A_COMMENT_AND_A_BLANK_LINE,
-        "function Walk",
-        false,
-    )
-}
-
-/// A parameter's held type.
-pub fn cpp_parameter_held_past_a_line_break_gains_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_gains_a_class(
-        CPP_PARAMETER_HELD_PAST_A_LINE_BREAK,
-        "function Walk",
-        false,
-    )
-}
-
-/// [`cpp_parameter_held_past_a_line_break_gains_a_class`] the other way.
-pub fn cpp_parameter_held_past_a_line_break_loses_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_loses_a_class(
-        CPP_PARAMETER_HELD_PAST_A_LINE_BREAK,
-        "function Walk",
-        false,
-    )
-}
-
-/// A class member's held type.
-pub fn cpp_member_held_past_a_line_break_gains_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_gains_a_class(
-        CPP_MEMBER_HELD_PAST_A_LINE_BREAK,
-        "method Box::Walk",
-        false,
-    )
-}
-
-/// [`cpp_member_held_past_a_line_break_gains_a_class`] the other way.
-pub fn cpp_member_held_past_a_line_break_loses_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_loses_a_class(
-        CPP_MEMBER_HELD_PAST_A_LINE_BREAK,
-        "method Box::Walk",
-        false,
-    )
-}
-
-/// An `auto` range-`for`'s element, held by the range's declaration.
-pub fn cpp_loop_over_elements_held_past_a_line_break_gains_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_gains_a_class(
-        CPP_LOOP_OVER_ELEMENTS_HELD_PAST_A_LINE_BREAK,
-        "function Walk",
-        false,
-    )
-}
-
-/// [`cpp_loop_over_elements_held_past_a_line_break_gains_a_class`] the
-/// other way.
-pub fn cpp_loop_over_elements_held_past_a_line_break_loses_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_loses_a_class(
-        CPP_LOOP_OVER_ELEMENTS_HELD_PAST_A_LINE_BREAK,
-        "function Walk",
-        false,
-    )
-}
-
-/// A base clause, which reaches the class's `Next` for a call through the
-/// derived class.
-pub fn cpp_base_past_a_line_break_gains_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_gains_a_class(
-        CPP_BASE_PAST_A_LINE_BREAK,
-        "function Walk",
-        false,
-    )
-    .edge_after("class D", "extends", "class ns::inner::Iterator")
-}
-
-/// [`cpp_base_past_a_line_break_gains_a_class`] the other way.
-pub fn cpp_base_past_a_line_break_loses_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_loses_a_class(
-        CPP_BASE_PAST_A_LINE_BREAK,
-        "function Walk",
-        false,
-    )
-    .edge_before("class D", "extends", "class ns::inner::Iterator")
-}
-
-/// A `using` alias's type, which reached the global `Iterator` before.
-pub fn cpp_using_alias_past_a_line_break_gains_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_gains_a_class(
-        CPP_USING_ALIAS_PAST_A_LINE_BREAK,
-        "function Walk",
-        true,
-    )
-}
-
-/// [`cpp_using_alias_past_a_line_break_gains_a_class`] the other way.
-pub fn cpp_using_alias_past_a_line_break_loses_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_loses_a_class(
-        CPP_USING_ALIAS_PAST_A_LINE_BREAK,
-        "function Walk",
-        true,
-    )
-}
-
-/// A `typedef`'s type.
-pub fn cpp_typedef_past_a_line_break_gains_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_gains_a_class(
-        CPP_TYPEDEF_PAST_A_LINE_BREAK,
-        "function Walk",
-        true,
-    )
-}
-
-/// [`cpp_typedef_past_a_line_break_gains_a_class`] the other way.
-pub fn cpp_typedef_past_a_line_break_loses_a_class() -> Case {
-    cpp_qualifier_past_a_line_break_loses_a_class(
-        CPP_TYPEDEF_PAST_A_LINE_BREAK,
-        "function Walk",
-        true,
-    )
+    case
 }
 
 const CPP_ITERATOR_WITH_CONSTRUCTORS: &str = "namespace ns {\nclass Iterator {\n public:\n  Iterator() {}\n  explicit Iterator(int n) {}\n  void Next() {}\n};\n}  // namespace ns\n";
