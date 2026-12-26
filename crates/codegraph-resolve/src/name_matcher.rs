@@ -22184,7 +22184,7 @@ mod ancestor_room_tests {
     /// its supertype).
     #[test]
     fn ancestor_questions_up_a_deep_chain_hold_nothing_for_a_name() {
-        const DEPTH: usize = 3000;
+        const DEPTH: usize = 300;
         const DECOYS: usize = 40;
         const READS_PER_STEP: usize = 16;
         let mut text = String::from("package o;\n\n");

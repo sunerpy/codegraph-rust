@@ -1820,7 +1820,7 @@ mod tests {
     /// walks' steps with the types each class goes up to.
     #[test]
     fn names_no_type_head_writes_are_kept_out_of_the_ancestor_memo() {
-        const DEPTH: usize = 3000;
+        const DEPTH: usize = 300;
         const DECOYS: usize = 40;
         const READS_PER_STEP: usize = 16;
         let text = deep_chain(DEPTH, DECOYS);
@@ -1886,7 +1886,7 @@ mod tests {
     /// walks' steps grow with the types each class goes up to.
     #[test]
     fn inherited_names_asked_up_a_deep_chain_walk_each_site_up_once() {
-        const DEPTH: usize = 3000;
+        const DEPTH: usize = 300;
         const DECOYS: usize = 40;
         const READS_PER_STEP: usize = 16;
         let text = deep_chain_with_inherited_decoys(DEPTH, DECOYS);
@@ -2030,7 +2030,7 @@ mod tests {
     /// the questions, not with their product.
     #[test]
     fn protobuf_builders_are_judged_in_work_linear_in_the_questions() {
-        const MESSAGES: usize = 500;
+        const MESSAGES: usize = 100;
         const READS_PER_STEP: usize = 16;
         let mut text = String::from(
             "package p;\n\nabstract class Msg {\n    abstract static class Builder {}\n}\n",

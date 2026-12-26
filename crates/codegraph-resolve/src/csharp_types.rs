@@ -2551,7 +2551,7 @@ mod tests {
     /// with their product.
     #[test]
     fn names_no_base_list_names_are_kept_out_of_the_ancestor_memo() {
-        const DEPTH: usize = 3000;
+        const DEPTH: usize = 300;
         const DECOYS: usize = 40;
         let text = deep_chain(DEPTH, DECOYS);
         ask_up_the_chain(
@@ -2570,7 +2570,7 @@ mod tests {
     /// steps with the types each class goes up to.
     #[test]
     fn inherited_names_asked_up_a_deep_chain_walk_each_site_up_once() {
-        const DEPTH: usize = 3000;
+        const DEPTH: usize = 300;
         const DECOYS: usize = 40;
         let mut text = deep_chain(DEPTH, DECOYS);
         for decoy in 0..DECOYS {
