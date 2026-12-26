@@ -22182,6 +22182,9 @@ mod ancestor_room_tests {
     /// for each type and question; and each class's walk steps over the
     /// types from it to the top once each, two steps a type (the type and
     /// its supertype).
+    ///
+    /// A chain of 300 is enough: a site walking up again for every name it is
+    /// asked takes about 40 times the steps' line, as it does at any depth.
     #[test]
     fn ancestor_questions_up_a_deep_chain_hold_nothing_for_a_name() {
         const DEPTH: usize = 300;

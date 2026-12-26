@@ -1818,6 +1818,9 @@ mod tests {
     /// asking one reads nothing more into the pass's ancestor memo and walks
     /// no further; the reads grow with the types and the questions, and the
     /// walks' steps with the types each class goes up to.
+    ///
+    /// A chain of 300 is enough: a name no head writes, walked up like the
+    /// others, changes the memo at the first class whatever the depth.
     #[test]
     fn names_no_type_head_writes_are_kept_out_of_the_ancestor_memo() {
         const DEPTH: usize = 300;
@@ -1884,6 +1887,9 @@ mod tests {
     /// grow with the types and the questions, not with their product; each
     /// class walks up to the top once, whichever names it asks, so the
     /// walks' steps grow with the types each class goes up to.
+    ///
+    /// A chain of 300 is enough: a site walking up again for every name it is
+    /// asked takes about 40 times the steps' line, as it does at any depth.
     #[test]
     fn inherited_names_asked_up_a_deep_chain_walk_each_site_up_once() {
         const DEPTH: usize = 300;
@@ -2028,6 +2034,10 @@ mod tests {
     /// judged against every `Builder`. The owners are the messages, whose
     /// names no head writes, and `Msg`, so the work grows with the types and
     /// the questions, not with their product.
+    ///
+    /// 100 messages are enough: a walk that goes on past the first type writing
+    /// its name, or that walks a name no head writes, takes steps at any size,
+    /// where the builders take none.
     #[test]
     fn protobuf_builders_are_judged_in_work_linear_in_the_questions() {
         const MESSAGES: usize = 100;

@@ -2549,6 +2549,9 @@ mod tests {
     /// reads nothing more into the pass's ancestor memo and walks no
     /// further, and the work grows with the types and the questions, not
     /// with their product.
+    ///
+    /// A chain of 300 is enough: a name no base list names, walked up like the
+    /// others, changes the memo at the first class whatever the depth.
     #[test]
     fn names_no_base_list_names_are_kept_out_of_the_ancestor_memo() {
         const DEPTH: usize = 300;
@@ -2568,6 +2571,9 @@ mod tests {
     /// answer. Each class walks up to the top once, whichever names it asks,
     /// so the reads grow with the types and the questions, and the walks'
     /// steps with the types each class goes up to.
+    ///
+    /// A chain of 300 is enough: a site walking up again for every name it is
+    /// asked takes about 40 times the steps' line, as it does at any depth.
     #[test]
     fn inherited_names_asked_up_a_deep_chain_walk_each_site_up_once() {
         const DEPTH: usize = 300;

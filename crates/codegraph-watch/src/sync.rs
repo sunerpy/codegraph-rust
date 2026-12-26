@@ -16273,6 +16273,9 @@ pub(crate) mod tests {
     /// keeps, so what it holds grows with the methods and the files rather
     /// than with their product. `g::C0` is declared in each of `n / 2`
     /// headers `d/f_i.h` and gains `n / 2` methods in `g.h`; no call waits.
+    ///
+    /// At `N` = 100 a copy of the class's files for each method still holds
+    /// about ten times what the budget counts as kept.
     #[test]
     fn the_cpp_gained_lane_keeps_a_class_files_once_for_all_its_methods() {
         const N: usize = 100;
@@ -16337,6 +16340,9 @@ pub(crate) mod tests {
     /// each of `n / 2` headers `d/f_i.h` declares `g::C0` too, and `g.h`
     /// goes (or comes): every header writes one of the `n / 2 + 1` names
     /// tested.
+    ///
+    /// At `N` = 100 a slot for every tested name in each text still holds about
+    /// ten times what the budget counts as kept.
     #[test]
     fn the_cpp_declared_lane_keeps_what_a_text_writes_of_the_names_it_tests() {
         const N: usize = 100;
@@ -16414,6 +16420,9 @@ pub(crate) mod tests {
     /// in each of `HEADERS` headers and gains two methods, so what the lane
     /// keeps is the class's files, more than 50 bytes a header, which the
     /// budget counts as kept.
+    ///
+    /// At 500 headers the class's files not counted, or copied for each method,
+    /// still leave the budget counting less than the lane holds.
     #[test]
     fn the_cpp_gained_lane_counts_the_files_of_a_class_it_keeps() {
         const HEADERS: usize = 500;
