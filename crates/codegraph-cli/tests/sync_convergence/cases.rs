@@ -8197,6 +8197,11 @@ fn cpp_qualifiers_past_a_line_break_before() -> Case {
 /// tails, as on a fresh index, and the global `Iterator`'s `Next` no more
 /// (the aliases' calls reached it before). The base clause comes to name
 /// the class.
+///
+/// With the declared-type lane no longer joining a declaration begun on a
+/// line above, the five walkers read only by joining keep no call of the
+/// class's `Next` in either synced index, as each did in a tree of its own,
+/// and the guards stay as they were.
 pub fn cpp_qualifiers_past_a_line_break_gain_a_class() -> Case {
     let mut case = cpp_qualifiers_past_a_line_break_before()
         .write("ns/inner/iter2.h", CPP_INNER_ITERATOR_WITH_NEXT)
