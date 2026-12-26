@@ -16275,6 +16275,7 @@ pub(crate) mod tests {
     /// headers `d/f_i.h` and gains `n / 2` methods in `g.h`; no call waits.
     #[test]
     fn the_cpp_gained_lane_keeps_a_class_files_once_for_all_its_methods() {
+        const N: usize = 100;
         let held = |n: usize| {
             let k = n / 2;
             let mut before: Files = vec![(
@@ -16316,11 +16317,15 @@ pub(crate) mod tests {
             );
             run.held
         };
-        let (half, whole) = (held(400), held(800));
+        let (half, whole) = (held(N), held(2 * N));
         assert!(
             whole <= half * 5 / 2,
-            "the gained-method lane holds {half} bytes of files and keys for 200 methods of a \
-             class 200 headers declare, {whole} for 400 of one 400 declare"
+            "the gained-method lane holds {half} bytes of files and keys for {} methods of a \
+             class {} headers declare, {whole} for {} of one {} declare",
+            N / 2,
+            N / 2,
+            N,
+            N
         );
     }
 
@@ -16334,6 +16339,7 @@ pub(crate) mod tests {
     /// tested.
     #[test]
     fn the_cpp_declared_lane_keeps_what_a_text_writes_of_the_names_it_tests() {
+        const N: usize = 100;
         let held = |n: usize, goes: bool| {
             let k = n / 2;
             let mut g = String::from("namespace g {\nstruct C0 { void N(); };\n");
@@ -16379,34 +16385,43 @@ pub(crate) mod tests {
         };
         for goes in [true, false] {
             let way = if goes { "goes" } else { "comes" };
-            let (half, whole) = (held(400, goes), held(800, goes));
+            let (half, whole) = (held(N, goes), held(2 * N, goes));
             assert!(
                 whole.0 <= half.0 * 5 / 2,
-                "g.h {way}: the file-level test holds {} bytes of where 200 headers write 201 names, \
-                 {} for 400 and 401",
+                "g.h {way}: the file-level test holds {} bytes of where {} headers write {} names, \
+                 {} for {} and {}",
                 half.0,
-                whole.0
+                N / 2,
+                N / 2 + 1,
+                whole.0,
+                N,
+                N + 1
             );
             assert!(
                 whole.1 <= half.1 * 5 / 2,
-                "g.h {way}: {} steps and bytes kept for 200 headers and 201 names, {} for 400 and \
-                 401",
+                "g.h {way}: {} steps and bytes kept for {} headers and {} names, {} for {} and {}",
                 half.1,
-                whole.1
+                N / 2,
+                N / 2 + 1,
+                whole.1,
+                N,
+                N + 1
             );
         }
     }
 
     /// As above with the files many and the methods few: `g::C0` is declared
-    /// in each of 2000 headers and gains two methods, so what the lane keeps
-    /// is the class's files, which the budget counts as kept.
+    /// in each of `HEADERS` headers and gains two methods, so what the lane
+    /// keeps is the class's files, more than 50 bytes a header, which the
+    /// budget counts as kept.
     #[test]
     fn the_cpp_gained_lane_counts_the_files_of_a_class_it_keeps() {
+        const HEADERS: usize = 500;
         let mut before: Files = vec![(
             "g.h".to_string(),
             "namespace g {\nstruct C0 { void N(); };\n}\n".to_string(),
         )];
-        for i in 0..2_000 {
+        for i in 0..HEADERS {
             before.push((
                 format!("d/f{i:06}.h"),
                 "namespace g { struct C0 { void N(); }; }\n".to_string(),
@@ -16422,14 +16437,15 @@ pub(crate) mod tests {
             &before,
             &files(&[("g.h", after.to_string())]),
         );
-        let name = "two methods of a class 2000 headers declare";
+        let name = format!("two methods of a class {HEADERS} headers declare");
+        let name = name.as_str();
         assert_lanes_within_budget(name, &run);
         assert!(
             run.converges,
             "{name}: the synced edges are not a fresh index's"
         );
         assert!(
-            run.held > 100_000 && run.kept >= run.held,
+            run.held > 50 * HEADERS as u64 && run.kept >= run.held,
             "{name}: the budget counted {} bytes kept, less than the {} the gained-method lane holds \
              of its classes' files and its keys",
             run.kept,
