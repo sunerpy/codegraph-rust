@@ -830,7 +830,12 @@ to match.
   in `tree-sitter.ts`), and since #1926 (`642c7bb3`, before the v1.6.4 range;
   B 72 of the 2026-10-22 audit) it keeps a Python chain whole, as rows 191 and
   200 found. For those chains the port's kept `b.c` is the side that guesses.
-  A TS/JS chain rooted at `this` still gets colby's bare name.
+  A TS/JS chain rooted at `this` still gets colby's bare name. A C++ call
+  chained on another call's result (`f->item()->Touch()`), which colby encodes
+  as `f.item().Touch` (#645), keeps only the method's name here; the resolver
+  reads the chain back from the source at the call's column and types it from
+  the inner call's written return type (`cpp_chains.rs`, #2532), at any
+  length, where colby's encoding leaves a chain of three calls untyped.
 - **Rust calls that lost their receiver (P15, the Rust half of #2167, OD-8).** A
   call the extractor recorded under a bare name binds only a same-named method,
   never through a `use`, a fuzzy guess or a std method's name; a bare `Ok`,

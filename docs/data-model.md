@@ -373,16 +373,27 @@ changed last, with the module-surface rows. When an alias or a macro is defined
 in several files, the first by path wins, and within a file its first
 definition.
 
-`cpp_type_surface_version` (3) records that no sync left a C or C++ reference
+C/C++ member rows record what typing a receiver in one file reads of another
+C or C++ file's text: `cpp_member_surface:<path>` holds the JSON `{"r": [[name,
+qualified_name, reading]], "u"}`, one entry per function and method in file
+order, its reading the return type its declaration writes, its own template
+parameters, the template parameters in scope there and how many of the file's
+usings come before it, joined by `U+0001`, and `u` the usings, using
+directives and namespace aliases the file writes, in order; a file with no
+function and no using has no row. A full index and a migration write them with
+the other rows; a sync writes the rows it changed last.
+
+`cpp_type_surface_version` (4) records that no sync left a C or C++ reference
 unrefreshed whose resolution reads another file's text (a same-stem header's
 declarations, the aliases and class heads an alias lookup walks, the namespace
-aliases and macros a qualified name reads) or the classes a declared type or a
-base names, by name, in another file, and that the namespace rows are
-current. A full index and a migration write it with the module-surface marker;
-a sync withdraws it before its first mutation and writes it back last, after
-resolution is persisted, and a sync that finds it missing or at another version
-re-resolves every C and C++ file and rebuilds the namespace rows before writing
-it. Neither is a canonical surface.
+aliases and macros a qualified name reads, the return types functions are
+declared with) or the classes a declared type or a base names, by name, in
+another file, and that the namespace and member rows are current. A full
+index and a migration write it with the module-surface marker; a sync
+withdraws it before its first mutation and writes it back last, after
+resolution is persisted, and a sync that finds it missing or at another
+version re-resolves every C and C++ file and rebuilds the namespace and member
+rows before writing it. None of them is a canonical surface.
 
 Head rows record what Java resolution reads of a Java file's type declarations:
 for each class, interface and enum, the names the scope walk of a bare call

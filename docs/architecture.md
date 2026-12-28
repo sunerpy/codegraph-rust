@@ -1353,7 +1353,17 @@ and restored with the surface marker, and an index without it, or with an
 older version, re-resolves every C and C++ file once and rebuilds the namespace
 rows (a base that becomes a namesake in another namespace, and a class gaining
 or losing its `template <…>` head while no alias's text changes, are not
-detected); a Java file whose head row moved (a class, interface or enum whose
+detected); a C or C++ file whose member row moved (a function or method whose
+written return type is readable came, went, moved to another qualified name or
+reads otherwise: the return type its declaration writes, its own template
+parameters, those in scope and how many of the file's usings come before it;
+every such function of a file whose usings changed) seeds its name, with every
+function whose written return type, in an unchanged file's row or a changed
+file's new one, writes a name the other C and C++ lanes saw change, into the
+name lane, which re-resolves whole every unchanged C or C++ file mentioning
+one, since an `auto` local's initializer, a chained call and an `auto` loop's
+range read that text across files (the rows are kept per file in
+`project_metadata` and rebuilt with the namespace rows); a Java file whose head row moved (a class, interface or enum whose
 head names other types, by the two readers resolution uses and in file order,
 came, went or now names others, or the file's package or imports changed, which
 decide the types each name its heads write can mean, touching every name the
