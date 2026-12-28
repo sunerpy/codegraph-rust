@@ -18,6 +18,7 @@ use crate::types::{ImportMapping, ReExport, RefView, ResolutionContext, Resolved
 use crate::workspace_packages::resolve_workspace_import;
 use codegraph_core::types::{Language, Node, NodeKind};
 use regex::Regex;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
@@ -3664,22 +3665,20 @@ fn find_exported_symbol_with(
         }
     } else if want.is_namespace {
         if let Some(member) = &want.member_name {
-            if let Some(direct) = nodes_in_file.iter().find(|n| {
-                &n.name == member
-                    && n.is_exported
-                    && (members != MemberAnswers::No || !is_js_member(n))
-            }) {
+            if let Some(direct) = nodes_in_file
+                .iter()
+                .find(|n| &n.name == member && n.is_exported && member_answers(members, n))
+            {
                 return Some(direct.as_ref().clone());
             }
             if let Some(aliased) = commonjs_alias_target(member, &re_exports, &nodes_in_file) {
                 return Some(aliased);
             }
         }
-    } else if let Some(direct) = nodes_in_file.iter().find(|n| {
-        n.name == want.exported_name
-            && n.is_exported
-            && (members != MemberAnswers::No || !is_js_member(n))
-    }) {
+    } else if let Some(direct) = nodes_in_file
+        .iter()
+        .find(|n| n.name == want.exported_name && n.is_exported && member_answers(members, n))
+    {
         return Some(direct.as_ref().clone());
     } else if let Some(aliased) =
         commonjs_alias_target(&want.exported_name, &re_exports, &nodes_in_file)
@@ -3802,11 +3801,20 @@ fn find_exported_symbol_with(
         std::slice::from_ref(&members)
     };
     let before = (passes.len() > 1).then(|| visited.clone());
+    // What a walk around this one noted, kept while this one notes its own.
+    let outer = (passes.len() > 1).then(|| MEMBER_PASSED_OVER.with(|noted| noted.replace(false)));
+    let mut found = None;
     for (index, &pass) in passes.iter().enumerate() {
-        if index > 0
-            && let Some(before) = &before
-        {
-            visited.clone_from(before);
+        if index > 0 {
+            // The second pass decides differently from the first only where
+            // the first passed over a member that matched the name: without
+            // one it walks the same files the same way, to no answer.
+            if !MEMBER_PASSED_OVER.with(Cell::get) {
+                break;
+            }
+            if let Some(before) = &before {
+                visited.clone_from(before);
+            }
         }
         for source in &wildcards {
             if let Some(next) = resolve_import_path(source, file_path, language, context) {
@@ -3820,13 +3828,38 @@ fn find_exported_symbol_with(
                     pass,
                 );
                 if chained.is_some() {
-                    return chained;
+                    found = chained;
+                    break;
                 }
             }
         }
+        if found.is_some() {
+            break;
+        }
     }
+    if let Some(outer) = outer {
+        MEMBER_PASSED_OVER.with(|noted| noted.set(outer));
+    }
+    found
+}
 
-    None
+thread_local! {
+    /// Whether a walk that takes no member ([`MemberAnswers::No`]) has passed
+    /// over a member of something else that has the name it wants, since the
+    /// walk at the top of it set it aside ([`member_answers`]).
+    static MEMBER_PASSED_OVER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether `node`, which has the name a walk wants, may answer it under
+/// `members`: anything but a member of something else in a JS-family file
+/// when members are left out, and then the walk notes that it passed over
+/// one, which only the second pass of an `export *` walk can take.
+fn member_answers(members: MemberAnswers, node: &Node) -> bool {
+    if members == MemberAnswers::No && is_js_member(node) {
+        MEMBER_PASSED_OVER.with(|noted| noted.set(true));
+        return false;
+    }
+    true
 }
 
 /// Resolve a CALL through an imported VALUE to the method on the value's own
