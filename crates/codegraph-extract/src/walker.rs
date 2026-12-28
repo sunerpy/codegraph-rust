@@ -18754,6 +18754,37 @@ setTimeout((n = fallback()) => n, 0);
         );
     }
 
+    /// Each parameter default and each function value an initializer holds
+    /// is walked once: 2,000 functions with a defaulted parameter record
+    /// 2,000 calls, and a constant holding 2,000 function values records
+    /// 2,000 references, all from the constant, none from the file. The
+    /// walk is one visit per node, so the work grows with the text.
+    #[test]
+    fn each_default_and_initializer_value_is_walked_once_at_scale() {
+        const N: usize = 2_000;
+        let mut source = String::from("import { buildNote } from './lib';\n");
+        for i in 0..N {
+            source.push_str(&format!(
+                "export function f{i}(note = buildNote()) {{ return note; }}\n"
+            ));
+        }
+        source.push_str("export const table = {");
+        for i in 0..N {
+            source.push_str(&format!(" k{i}: f{i},"));
+        }
+        source.push_str(" };\n");
+        let (nodes, refs) = run("src/big.ts", &source, Language::TypeScript);
+        let calls = refs
+            .iter()
+            .filter(|r| r.reference_kind == EdgeKind::Calls && r.reference_name == "buildNote")
+            .count();
+        assert_eq!(calls, N);
+        let table = node(&nodes, NodeKind::Constant, "table");
+        let values: Vec<&UnresolvedRef> = refs.iter().filter(|r| r.is_function_ref).collect();
+        assert_eq!(values.len(), N);
+        assert!(values.iter().all(|r| r.from_node_id == table.id));
+    }
+
     /// A Python default runs once, when the `def` does: it is not the
     /// function's call (upstream `param-default-calls.test.ts`).
     #[test]

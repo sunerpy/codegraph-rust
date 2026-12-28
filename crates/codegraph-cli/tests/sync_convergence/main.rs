@@ -4578,6 +4578,7 @@ matrix! {
     rust_static_initializer_call_changes,
     java_field_initializer_function_value_renamed,
     kotlin_property_initializer_function_value_renamed,
+    typescript_property_namesake_added_beside_a_wrapped_parameter_call,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

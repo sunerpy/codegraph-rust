@@ -43878,3 +43878,23 @@ pub fn kotlin_property_initializer_function_value_renamed() -> Case {
         )
         .no_edge_after("file:src/app.kt", "references", "function lib::about")
 }
+
+/// B-TS8 (upstream #2742): the module an unchanged file imports a type from
+/// appears, with an interface property named as a parameter whose wrapped
+/// calls the unchanged file makes
+/// (`(callback as F)(1)`, `callback!(2)`, `(callback)(3)`) are bare calls:
+/// the re-resolved references read the unchanged file's own lines and
+/// link nothing, as a fresh index finds.
+pub fn typescript_property_namesake_added_beside_a_wrapped_parameter_call() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file(
+            "src/raf.test.ts",
+            "import type { DTO } from './schemas';\ndescribe('raf', () => {\n  beforeEach(() => {\n    jest.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {\n      (callback as FrameRequestCallback)(1);\n      callback!(2);\n      (callback)(3);\n      return 0;\n    });\n  });\n});\nexport const dto: DTO = {};\n",
+        )
+        .write(
+            "src/schemas.ts",
+            "export interface DTO {\n  callback?: string[] | null;\n}\n",
+        )
+        .edge_after("constant dto", "references", "interface DTO")
+        .no_edge_after("file:src/raf.test.ts", "calls", "property DTO::callback")
+}
