@@ -153,6 +153,7 @@ pub struct SourceFacts {
     python_comment_free: OnceLock<(String, LineIndex)>,
     ts_blanked: OnceLock<String>,
     js_sealed_module: OnceLock<bool>,
+    js_default_statements: OnceLock<Arc<Vec<crate::import_resolver::DefaultStatement>>>,
     js_module_exports: OnceLock<Option<HashSet<String>>>,
     js_binding_sites: OnceLock<LocalBindingSites>,
     js_local_bindings: Mutex<HashMap<String, bool>>,
@@ -235,6 +236,7 @@ impl SourceFacts {
             python_comment_free: OnceLock::new(),
             ts_blanked: OnceLock::new(),
             js_sealed_module: OnceLock::new(),
+            js_default_statements: OnceLock::new(),
             js_module_exports: OnceLock::new(),
             js_binding_sites: OnceLock::new(),
             js_local_bindings: Mutex::new(HashMap::new()),
@@ -510,6 +512,19 @@ impl SourceFacts {
     /// Memoised sealed-module decision for this file; `compute` runs once.
     pub fn js_sealed_module(&self, compute: impl FnOnce(&Self) -> bool) -> bool {
         *self.js_sealed_module.get_or_init(|| compute(self))
+    }
+
+    /// The file's own `export default` statements as the import resolver
+    /// reads them ([`crate::import_resolver::default_statements`]); `read`
+    /// runs once.
+    pub fn js_default_statements(
+        &self,
+        read: impl FnOnce(&Self) -> Vec<crate::import_resolver::DefaultStatement>,
+    ) -> Arc<Vec<crate::import_resolver::DefaultStatement>> {
+        Arc::clone(
+            self.js_default_statements
+                .get_or_init(|| Arc::new(read(self))),
+        )
     }
 
     /// The names this ES module's export lists name, or `None` when it is no

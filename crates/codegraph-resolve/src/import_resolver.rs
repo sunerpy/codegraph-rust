@@ -2489,6 +2489,7 @@ pub fn resolve_via_import(
                         is_namespace: imp.is_namespace,
                         exported_name,
                         member_name,
+                        stated_default: false,
                     },
                     reference.language,
                     context,
@@ -2532,6 +2533,7 @@ pub fn resolve_via_import(
                                     .unwrap_or(member)
                                     .to_string(),
                                 member_name: Some(member.to_string()),
+                                stated_default: false,
                             },
                             reference.language,
                             context,
@@ -2698,6 +2700,7 @@ pub fn resolve_via_import(
                 is_namespace: false,
                 exported_name: reference.reference_name.clone(),
                 member_name: None,
+                stated_default: false,
             },
             reference.language,
             context,
@@ -3166,6 +3169,141 @@ fn esm_default_export(
         .map(|n| n.as_ref().clone())
 }
 
+/// One `export default` statement of a JS-family file, as upstream's
+/// `readDefaultExport` reads it (#2432 at `461a5d87`) off the file's
+/// comment-free text: the name its value gives the default export, the
+/// 1-based lines of the statement and of that name, and whether the
+/// statement writes the declaration (`export default function Vans`,
+/// `export default class Store`) or names a binding (`export default
+/// Home`). A value that names nothing (an anonymous function, class or arrow
+/// function, an object literal, any other expression) has no statement here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultStatement {
+    pub name: String,
+    pub statement_line: i64,
+    pub name_line: i64,
+    pub declared: bool,
+}
+
+/// The [`DefaultStatement`]s of `code`, a JS-family file's comment-free
+/// text, in source order. A statement starts a line (`export default` with
+/// only spaces or tabs before it). Its value is read where it starts:
+/// `[async] function[*] NAME` or `[abstract] class NAME` declares `NAME`,
+/// across a line break too (`export default\nfunction* stream()`); `class
+/// extends Base` and `class implements Shape` declare none; a name alone on
+/// its line, `;` or not, names a binding.
+pub fn default_statements(code: &str) -> Vec<DefaultStatement> {
+    static HEAD: OnceLock<Regex> = OnceLock::new();
+    static FUNCTION: OnceLock<Regex> = OnceLock::new();
+    static CLASS: OnceLock<Regex> = OnceLock::new();
+    static BINDING: OnceLock<Regex> = OnceLock::new();
+    let head = HEAD.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]*export\s+default\s+").expect("export default head")
+    });
+    let function = FUNCTION.get_or_init(|| {
+        Regex::new(&format!(
+            r"\A(?:async\s+)?function\b\s*(?:\*\s*)?({JS_IDENTIFIER})?"
+        ))
+        .expect("default function declaration")
+    });
+    let class = CLASS.get_or_init(|| {
+        Regex::new(&format!(
+            r"\A(?:abstract\s+)?class\b(?:\s+({JS_IDENTIFIER}))?"
+        ))
+        .expect("default class declaration")
+    });
+    let binding = BINDING.get_or_init(|| {
+        Regex::new(&format!(r"\A({JS_IDENTIFIER})\s*;?[ \t]*(?:\r?\n|\z)"))
+            .expect("default binding")
+    });
+    let line_at = |offset: usize| {
+        1 + code.as_bytes()[..offset]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count() as i64
+    };
+    let mut statements = Vec::new();
+    for statement in head.find_iter(code) {
+        let at = statement.end();
+        let rest = &code[at..];
+        let (name, declared) = if let Some(caps) = function.captures(rest) {
+            (caps.get(1), true)
+        } else if let Some(caps) = class.captures(rest) {
+            (
+                caps.get(1)
+                    .filter(|name| !matches!(name.as_str(), "extends" | "implements")),
+                true,
+            )
+        } else {
+            (binding.captures(rest).and_then(|caps| caps.get(1)), false)
+        };
+        let Some(name) = name else {
+            continue;
+        };
+        statements.push(DefaultStatement {
+            name: name.as_str().to_string(),
+            statement_line: line_at(statement.start()),
+            name_line: line_at(at + name.start()),
+            declared,
+        });
+    }
+    statements
+}
+
+/// The node a JS-family file's own `export default` statement exports
+/// (upstream `statedDefaultExport`, #2432 at `461a5d87`), where the first
+/// exported function or class is a guess: of the file's
+/// [`default_statements`], the first that names a node of the file. A
+/// declaration is the function, class or component of that name starting
+/// between the statement's line and its name's (`export default\nfunction
+/// X`); a binding is the function, class, component, constant or variable
+/// of that name, the module's own before a member of something else, first
+/// in source order, exported at its declaration or not (`const Home = () =>
+/// …; export default Home`). `None` for a file that is no JS-family file, or
+/// that states no default a node answers.
+fn stated_default_export(
+    file_path: &str,
+    nodes_in_file: &[Arc<Node>],
+    context: &dyn ResolutionContext,
+) -> Option<Node> {
+    if !is_js_family_file(file_path) {
+        return None;
+    }
+    let facts = context.source_facts(file_path)?;
+    if !facts.source().contains("default") {
+        return None;
+    }
+    let statements =
+        facts.js_default_statements(|facts| default_statements(facts.ts_comment_free().0));
+    statements.iter().find_map(|statement| {
+        let named = nodes_in_file.iter().filter(|n| n.name == statement.name);
+        let node = if statement.declared {
+            named
+                .filter(|n| {
+                    matches!(
+                        n.kind,
+                        NodeKind::Function | NodeKind::Class | NodeKind::Component
+                    ) && (statement.statement_line..=statement.name_line).contains(&n.start_line)
+                })
+                .min_by_key(|n| (n.start_line, n.start_column))
+        } else {
+            named
+                .filter(|n| {
+                    matches!(
+                        n.kind,
+                        NodeKind::Function
+                            | NodeKind::Class
+                            | NodeKind::Component
+                            | NodeKind::Constant
+                            | NodeKind::Variable
+                    )
+                })
+                .min_by_key(|n| (n.qualified_name != n.name, n.start_line, n.start_column))
+        };
+        node.map(|n| n.as_ref().clone())
+    })
+}
+
 /// Recursive depth cap for re-export chains (`REEXPORT_MAX_DEPTH`,
 /// `import-resolver.ts:1798`).
 const REEXPORT_MAX_DEPTH: u32 = 8;
@@ -3201,6 +3339,7 @@ fn through_imported_binding(
                 binding.exported_name.clone()
             },
             member_name: None,
+            stated_default: true,
         },
         language,
         context,
@@ -3296,6 +3435,11 @@ struct Want {
     is_namespace: bool,
     exported_name: String,
     member_name: Option<String>,
+    /// A walk through a binding a file hands on by its export clause (G24,
+    /// [`through_imported_binding`]): a default it reaches is only what the
+    /// module states ([`stated_default_export`]), never the first-exported
+    /// guess a default import of the module itself takes.
+    stated_default: bool,
 }
 
 /// Find an exported symbol through explicit local aliases and re-export chains
@@ -3449,7 +3593,25 @@ fn find_exported_symbol_with(
                 })
                 .min_by_key(|n| (n.start_line, n.start_column))
         };
-        if let Some(direct) = bound()
+        if want.stated_default {
+            // A default an export clause hands on is what the module states
+            // and nothing else: the declaration or binding its `export
+            // default` statement writes or names, or the component a
+            // single-file component file is. A default the statement leaves
+            // unnamed (an anonymous function, an expression) or no statement
+            // binds none of the module's exports: the name through the clause
+            // is no guess at its first export.
+            if let Some(stated) = stated_default_export(file_path, &nodes_in_file, context) {
+                return Some(stated);
+            }
+            if !is_js_family_file(file_path)
+                && let Some(component) = nodes_in_file
+                    .iter()
+                    .find(|n| n.is_exported && n.kind == NodeKind::Component)
+            {
+                return Some(component.as_ref().clone());
+            }
+        } else if let Some(direct) = bound()
             .or_else(|| {
                 nodes_in_file
                     .iter()
@@ -3570,6 +3732,7 @@ fn find_exported_symbol_with(
                                 is_namespace: false,
                                 exported_name: original_name.clone(),
                                 member_name: None,
+                                stated_default: want.stated_default,
                             },
                             language,
                             context,
@@ -3611,6 +3774,7 @@ fn find_exported_symbol_with(
                 is_namespace: want.is_namespace,
                 exported_name: rest.split('.').next().unwrap_or(rest).to_string(),
                 member_name: Some(rest.to_string()),
+                stated_default: want.stated_default,
             },
             language,
             context,
@@ -5941,6 +6105,65 @@ const { x, y: z } = require('./other');
     }
 
     #[test]
+    fn default_statements_read_the_name_each_statement_gives_its_value() {
+        let read = |code: &str| -> Vec<(String, i64, i64, bool)> {
+            default_statements(code)
+                .into_iter()
+                .map(|s| (s.name, s.statement_line, s.name_line, s.declared))
+                .collect()
+        };
+        let own = |name: &str, statement: i64, at: i64, declared: bool| {
+            (name.to_string(), statement, at, declared)
+        };
+        assert_eq!(
+            read("export default function Vans() {}\n"),
+            [own("Vans", 1, 1, true)]
+        );
+        assert_eq!(
+            read("export default async function handler() {}\n"),
+            [own("handler", 1, 1, true)]
+        );
+        assert_eq!(
+            read("export function emit() {}\n\nexport default\nfunction* stream() {}\n"),
+            [own("stream", 3, 4, true)]
+        );
+        assert_eq!(
+            read("  export default abstract class Repository {}\n"),
+            [own("Repository", 1, 1, true)]
+        );
+        assert_eq!(
+            read("export default Banner;\nexport default items$\n"),
+            [own("Banner", 1, 1, false), own("items$", 2, 2, false)]
+        );
+        // Anonymous declarations, arrow functions, objects and expressions
+        // name nothing, and a statement starts its line.
+        for nameless in [
+            "export default function () {}\n",
+            "export default function* () {}\n",
+            "export default class {}\n",
+            "export default class extends Base {}\n",
+            "export default class implements Shape {}\n",
+            "export default () => 1;\n",
+            "export default async (a) => a;\n",
+            "export default { get() { return 1; } };\n",
+            "export default memo(Card);\n",
+            "export default new Service();\n",
+            "export default Banner.inner;\n",
+            "const s = 1; export default Banner;\n",
+        ] {
+            assert_eq!(read(nameless), [], "{nameless:?}");
+        }
+        // Binding-shaped words that start a declaration are no binding.
+        assert_eq!(
+            read("export default functionTable;\nexport default classes\n"),
+            [
+                own("functionTable", 1, 1, false),
+                own("classes", 2, 2, false)
+            ]
+        );
+    }
+
+    #[test]
     fn strip_js_comments_removes_comments_preserving_strings() {
         let src = r#"const a = 1; // line comment
 /* block
@@ -7830,6 +8053,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "a".to_string(),
             member_name: None,
+            stated_default: false,
         };
 
         let found = find_exported_symbol(
@@ -7872,6 +8096,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "a".to_string(),
             member_name: None,
+            stated_default: false,
         };
 
         let found = find_exported_symbol(
@@ -7914,6 +8139,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "default".to_string(),
             member_name: None,
+            stated_default: false,
         };
 
         let found = find_exported_symbol(
@@ -7963,6 +8189,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "default".to_string(),
             member_name: None,
+            stated_default: false,
         };
 
         let found = find_exported_symbol(
@@ -8011,6 +8238,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "Widget".to_string(),
             member_name: None,
+            stated_default: false,
         };
         let found = find_exported_symbol(
             "src/index.ts",
@@ -8055,6 +8283,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "go".to_string(),
             member_name: None,
+            stated_default: false,
         };
         let found = find_exported_symbol(
             "src/index.ts",
@@ -8079,6 +8308,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "x".to_string(),
             member_name: None,
+            stated_default: false,
         };
         assert!(
             find_exported_symbol(
@@ -8126,6 +8356,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "default".to_string(),
             member_name: None,
+            stated_default: false,
         };
         let found = find_exported_symbol(
             "src/c.tsx",
@@ -8155,6 +8386,7 @@ export default defaultTarget;
             is_namespace: true,
             exported_name: "*".to_string(),
             member_name: Some("m".to_string()),
+            stated_default: false,
         };
         let found2 = find_exported_symbol(
             "src/ns.ts",
