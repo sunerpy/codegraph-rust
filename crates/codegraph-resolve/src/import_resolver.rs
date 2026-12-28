@@ -3445,8 +3445,9 @@ struct Want {
     member_name: Option<String>,
     /// A walk through a binding a file hands on by its export clause (G24,
     /// [`through_imported_binding`]): a default it reaches is only what the
-    /// module states ([`stated_default_export`]), never the first-exported
-    /// guess a default import of the module itself takes.
+    /// module states ([`stated_default_export`], or the local its export
+    /// clause exports as `default`), never the first-exported guess a
+    /// default import of the module itself takes.
     stated_default: bool,
 }
 
@@ -3594,13 +3595,17 @@ fn find_exported_symbol_with(
         if want.stated_default {
             // A default an export clause hands on is what the module states
             // and nothing else: the declaration or binding its `export
-            // default` statement writes or names, or the component a
-            // single-file component file is. A default the statement leaves
-            // unnamed (an anonymous function, an expression) or no statement
-            // binds none of the module's exports: the name through the clause
-            // is no guess at its first export.
+            // default` statement writes or names, the binding its own export
+            // clause exports as `default` (`export { useToken as default }`),
+            // or the component a single-file component file is. A default the
+            // statement leaves unnamed (an anonymous function, an expression)
+            // or no statement binds none of the module's exports: the name
+            // through the clause is no guess at its first export.
             if let Some(stated) = stated_default_export(file_path, &nodes_in_file, context) {
                 return Some(stated);
+            }
+            if let Some(clause) = bound() {
+                return Some(clause.as_ref().clone());
             }
             if !is_js_family_file(file_path)
                 && let Some(component) = nodes_in_file
