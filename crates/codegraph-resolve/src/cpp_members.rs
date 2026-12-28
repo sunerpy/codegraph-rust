@@ -95,10 +95,48 @@ fn end_line(node: &Node) -> i64 {
     }
 }
 
+/// Is the C or C++ node `node`, in the file whose facts are `facts`, an
+/// anonymous union or struct, with no name and no declarator, whose members
+/// are those of the class it is declared in (upstream #2731
+/// `isCppAnonymousMembers`)? C++ looks them up as that class's own:
+/// protobuf's generated messages hold their fields in `union { Impl_ _impl_;
+/// };`. Not one with a declarator, `union { … } u;`, whose members are `u`'s,
+/// nor a specialization the index keeps as `<anonymous>`, whose head names
+/// its template.
+pub(crate) fn is_anonymous_members(node: &Node, facts: &SourceFacts) -> bool {
+    if node.name != "<anonymous>" || !matches!(node.kind, NodeKind::Union | NodeKind::Struct) {
+        return false;
+    }
+    let (Ok(first), Ok(last)) = (
+        usize::try_from(node.start_line - 1),
+        usize::try_from(end_line(node) - 1),
+    ) else {
+        return false;
+    };
+    if last >= facts.line_count() {
+        return false;
+    }
+    let head = facts.line(first);
+    let head = head
+        .get(
+            usize::try_from(node.start_column)
+                .unwrap_or(0)
+                .min(head.len())..,
+        )
+        .unwrap_or_default();
+    static HEAD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static FOOT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let opens = HEAD.get_or_init(|| regex::Regex::new(r"^\s*(?:union|struct)\s*\{").expect("head"));
+    let closes = FOOT.get_or_init(|| regex::Regex::new(r"\}\s*;\s*(?://.*)?$").expect("foot"));
+    opens.is_match(head) && closes.is_match(facts.line(last))
+}
+
 /// The own lines of the C/C++ class declaration `declaration`, whose file's
 /// facts are `facts` and nodes `in_file`, as [`data_member_in`] reads them:
 /// every line of its span outside the functions and classes nested in it
-/// (upstream #2533 `cppNestedSpans`), with the parentheses open where each
+/// (upstream #2533 `cppNestedSpans`), not an anonymous union's or struct's,
+/// whose members are the class's own ([`is_anonymous_members`], #2731),
+/// with the parentheses open where each
 /// begins (`cppClassParenDepths`), counted over the text with its literals
 /// and block comments blanked. A `// …` line has no code. Shared with the
 /// sync's member rows, which read a class's lines by this one reading.
@@ -118,7 +156,8 @@ pub fn member_lines_in(
             node.id != declaration.id
                 && node.start_line >= declaration.start_line
                 && end_line(node) <= end
-                && (is_cpp_function_node(node) || is_class_kind(node.kind))
+                && (is_cpp_function_node(node)
+                    || (is_class_kind(node.kind) && !is_anonymous_members(node, facts)))
         })
         .map(|node| (node.start_line, end_line(node)))
         .collect();
