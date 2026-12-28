@@ -11,13 +11,16 @@ use codegraph_core::types::{EdgeKind, Language, Node, NodeKind, ReferenceSubkind
 use std::sync::Arc;
 
 /// The ES-module family: the languages where a symbol declared in another file is
-/// visible ONLY through an explicit `import`, and the set
-/// [`crate::import_resolver::extract_import_mappings`] serves through
-/// `extract_js_imports`.
+/// visible ONLY through an explicit `import`, each of them one whose imports
+/// [`crate::import_resolver::extract_import_mappings`] reads through
+/// `extract_js_imports`. That function reads Astro's frontmatter imports too,
+/// but Astro is not in this set: the receiver-type rules that read it leave an
+/// Astro file out.
 ///
-/// That equivalence is what makes "declared in this file, or imported into it" a
-/// sound visibility oracle here and nowhere else: a package- or namespace-scoped
-/// language (Go, Java, Kotlin, C#, Rust, Scala, Dart) makes a sibling-file type
+/// Reading every import of such a file is what makes "declared in this file, or
+/// imported into it" a sound visibility oracle here and nowhere else: a
+/// package- or namespace-scoped language (Go, Java, Kotlin, C#, Rust, Scala,
+/// Dart) makes a sibling-file type
 /// visible with no import at all, so the same predicate would delete real edges
 /// there. ArkTS is in it (W7-24a1): its modules import as TypeScript's do, as
 /// upstream's `ESM_FAMILY` has it (`name-matcher.ts`, `b635dd46` 1360).
