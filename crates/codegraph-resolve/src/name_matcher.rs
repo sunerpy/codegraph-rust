@@ -2180,7 +2180,11 @@ fn is_receiver_less_call(reference: &RefView, context: &dyn ResolutionContext) -
     let after = after
         .strip_prefix("?.")
         .map_or(after, |rest| rest.trim_start_matches(char::is_whitespace));
-    if !after.starts_with('(') && !after.starts_with('<') {
+    if !after.starts_with('(')
+        && !after.starts_with('<')
+        && !(is_js_family(reference.language)
+            && is_peeled_js_callee_tail(&line[column + name.len()..]))
+    {
         return false;
     }
     let before = line[..column].trim_end_matches(char::is_whitespace);
@@ -2210,6 +2214,24 @@ fn is_receiver_less_call(reference: &RefView, context: &dyn ResolutionContext) -
         .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
         .count();
     BARE_CALL_KEYWORDS.contains(&&before[before.len() - word_len..])
+}
+
+/// Whether `rest`, the line after a JS/TS callee's name, goes on inside a
+/// wrapper the extractor reads through, `fn!()`, `(fn)()`, `(fn as F)()` or
+/// `(fn satisfies F)()`, whose reference sits at the name as a plain call's
+/// does (upstream `JS_PEELED_CALLEE_TAIL`, #2742): `\s*[!)]`, or `as` or
+/// `satisfies` as a word after whitespace.
+fn is_peeled_js_callee_tail(rest: &str) -> bool {
+    let trimmed = rest.trim_start_matches(char::is_whitespace);
+    if trimmed.starts_with(['!', ')']) {
+        return true;
+    }
+    trimmed.len() < rest.len()
+        && ["as", "satisfies"].iter().any(|keyword| {
+            trimmed.strip_prefix(keyword).is_some_and(|tail| {
+                !tail.starts_with(|ch: char| is_ascii_word_char(ch) || ch == '$')
+            })
+        })
 }
 
 /// Whether the line of a bare reference shows no receiver before its name

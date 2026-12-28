@@ -852,16 +852,6 @@
   {
     "candidates": null,
     "col": 9,
-    "file_path": "js/src/events.js",
-    "from_node_id": "function:994db1e9cc732ccb7ea9e3a57730e984",
-    "language": "javascript",
-    "line": 21,
-    "reference_kind": "calls",
-    "reference_name": "handlers[kind]"
-  },
-  {
-    "candidates": null,
-    "col": 9,
     "file_path": "js/src/store.ts",
     "from_node_id": "file:js/src/store.ts",
     "language": "typescript",

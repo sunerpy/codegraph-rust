@@ -234,12 +234,11 @@ fn call_result_receivers_keep_a_plain_inner_callee() {
     );
     let mut names = calls(&js);
     names.sort_unstable();
-    // `(0, make)` and `arr[0]` are the inner calls' own refs; their chains are dropped.
+    // `(0, make)()` and `arr[0]()` call a value with no name; their chains
+    // are dropped too (upstream `ae0fc631` rewrote this assertion so).
     assert_eq!(
         names,
         vec![
-            "(0, make)",
-            "arr[0]",
             "d.setdefault",
             "d.setdefault().append",
             "make",

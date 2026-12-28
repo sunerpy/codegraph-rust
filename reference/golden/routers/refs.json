@@ -322,32 +322,12 @@
   {
     "candidates": null,
     "col": 21,
-    "file_path": "apps/tanstack/src/routes/index.tsx",
-    "from_node_id": "constant:dd5bc75347a5d9c5036bf26cb698787e",
-    "language": "tsx",
-    "line": 3,
-    "reference_kind": "calls",
-    "reference_name": "createFileRoute('/')"
-  },
-  {
-    "candidates": null,
-    "col": 21,
     "file_path": "apps/tanstack/src/routes/posts.tsx",
     "from_node_id": "constant:8e49a75df94c7f91f21ce627b5793167",
     "language": "tsx",
     "line": 3,
     "reference_kind": "calls",
     "reference_name": "createFileRoute"
-  },
-  {
-    "candidates": null,
-    "col": 21,
-    "file_path": "apps/tanstack/src/routes/posts.tsx",
-    "from_node_id": "constant:8e49a75df94c7f91f21ce627b5793167",
-    "language": "tsx",
-    "line": 3,
-    "reference_kind": "calls",
-    "reference_name": "createFileRoute('/posts')"
   },
   {
     "candidates": null,

@@ -474,20 +474,60 @@ fn peel_ts_js_receiver(node: SyntaxNode<'_>) -> SyntaxNode<'_> {
 }
 
 /// tree-sitter-typescript reads `await f<T>(x)` as a call whose callee is
-/// `await f` (upstream `peelTsAwaitCallee`, #2586): the call is to `f`.
-/// Peels every `await`, past a comment written after one.
-fn peel_ts_await_callee(node: SyntaxNode<'_>) -> SyntaxNode<'_> {
+/// `await f` (#2586), and a prefix operator over a generic call the same
+/// way: `!settings.get<boolean>('X')`, `void apiRequest<T>()`, `typeof
+/// load<T>()` (upstream `peelTsPrefixedCallee`, #2742). The call is to `f`.
+/// Peels every `await` and prefix operator, past a comment written after
+/// an `await`.
+fn peel_ts_prefixed_callee(node: SyntaxNode<'_>) -> SyntaxNode<'_> {
     let mut current = node;
-    while current.kind() == "await_expression" {
-        let Some(inner) = current
-            .named_children(&mut current.walk())
-            .find(|child| !child.is_extra())
-        else {
+    loop {
+        let inner = match current.kind() {
+            "await_expression" => current
+                .named_children(&mut current.walk())
+                .find(|child| !child.is_extra()),
+            "unary_expression" => child_by_field(current, "argument"),
+            _ => break,
+        };
+        let Some(inner) = inner else {
             break;
         };
         current = inner;
     }
     current
+}
+
+/// The name a TS/JS call's callee writes when it is no member access
+/// (upstream `tsJsCalleeName`, #2742), past the wrappers that keep it the
+/// same callee — `(fn)()`, `fn!()`, `(fn as F)()`, `(fn satisfies F)()`,
+/// `(<F>fn)()`, `await f<T>()`, a tag's type arguments (`css<P>\`…\``) —
+/// with the node it starts at, where the reference sits, as a plain
+/// `fn()` call's does. `None` when it names nothing: a call (`connect(map)
+/// (View)`, `tag(1)\`…\``), a function (an IIFE), a subscript
+/// (`handlers[type]()`), `(0, fn)()`. A dotted chain in parentheses keeps
+/// its text: `(a.b)()` calls `a.b`.
+fn ts_js_callee_name<'tree>(
+    func: SyntaxNode<'tree>,
+    source: &str,
+) -> Option<(String, SyntaxNode<'tree>)> {
+    let mut current = peel_ts_js_receiver(func);
+    while current.kind() == "instantiation_expression" {
+        let inner = child_by_field(current, "function").or_else(|| current.named_child(0))?;
+        current = peel_ts_js_receiver(inner);
+    }
+    match current.kind() {
+        "identifier" | "super" | "import" => Some((node_text(current, source), current)),
+        "member_expression" => {
+            let chain = node_text(current, source)
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>();
+            let mut segments = chain.split('.');
+            let plain = segments.clone().count() >= 2 && segments.all(is_js_identifier);
+            plain.then_some((chain, current))
+        }
+        _ => None,
+    }
 }
 
 /// Identifier-rooted TS/JS member chains have no inferred property type
@@ -7582,8 +7622,9 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             func
         };
         // #2586 — tree-sitter-typescript reads `await f<T>(x)` as a call
-        // whose callee is `await f`: the call is to `f`, and is written
-        // where `f` starts, as `await f(x)` is.
+        // whose callee is `await f`, and `!f<T>()` as one whose callee is
+        // `!f` (#2742): the call is to `f`, and is written where `f`
+        // starts, as `await f(x)` is.
         let peeled = func
             .filter(|_| {
                 matches!(
@@ -7591,11 +7632,11 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     Language::TypeScript | Language::Tsx | Language::ArkTs
                 )
             })
-            .map(peel_ts_await_callee)
+            .map(peel_ts_prefixed_callee)
             .filter(|peeled| func.is_some_and(|func| func.id() != peeled.id()));
         let func = peeled.or(func);
         // Such a call is written where that tail starts.
-        let position = if self.spec.language() == Language::Dart {
+        let mut position = if self.spec.language() == Language::Dart {
             crate::lang::dart_misparsed_call_start(node).unwrap_or(node)
         } else {
             peeled.unwrap_or(node)
@@ -7912,6 +7953,17 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 if self.spec.language() == Language::Rust {
                     callee_name = crate::lang::strip_rust_turbofish(&callee_name);
                 }
+            } else if is_ts_js_chain_language(self.spec.language()) {
+                // #2742 — a callee that names nothing (a call, a function, a
+                // subscript) is no reference: a silent miss, never a name no
+                // symbol has. The calls inside it, and a curried call's
+                // inner call, are visited on their own. A wrapped callee is
+                // the plain call, written where its name starts.
+                let Some((name, at)) = ts_js_callee_name(func, self.source) else {
+                    return;
+                };
+                callee_name = name;
+                position = at;
             } else {
                 callee_name = node_text(func, self.source);
             }
@@ -8068,9 +8120,10 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
 
     fn plain_js_inner_callee(&self, call: SyntaxNode<'tree>) -> Option<String> {
         let mut inner = child_by_field(call, "function")?;
-        // `(await f<T>()).m()`: the inner call is to `f` (#2586).
+        // `(await f<T>()).m()`: the inner call is to `f` (#2586), and
+        // `void f<T>().m()` is `f().m` (#2742).
         if matches!(self.spec.language(), Language::TypeScript | Language::Tsx) {
-            inner = peel_ts_await_callee(inner);
+            inner = peel_ts_prefixed_callee(inner);
         }
         let text = node_text(inner, self.source)
             .chars()
@@ -18285,6 +18338,18 @@ impl Greet for Bits { fn greet(&self) -> String { "bits".to_string() } }
         };
         assert_eq!(at("settings.get"), Some((2, 7)));
         assert_eq!(at("apiRequest"), Some((3, 7)));
+        // A chain on such a call names the inner callee past the operator
+        // (upstream `ae0fc631`'s message: `apiRequest().then`, not
+        // `voidapiRequest().then`).
+        let (_, refs) = run(
+            "src/y.ts",
+            "function k() { void apiRequest<Status>(1).then(done); }",
+            Language::TypeScript,
+        );
+        assert_eq!(
+            sorted_call_names(&refs),
+            ["apiRequest", "apiRequest().then"]
+        );
     }
 
     /// A call chained on a call keeps the encoding the goldens hold:
