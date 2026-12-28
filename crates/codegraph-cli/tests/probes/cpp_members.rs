@@ -1502,6 +1502,35 @@ class Holder {
     }
 
     #[test]
+    fn a_method_the_class_only_declares_is_no_member_of_its_name() {
+        // `Motor* motor() const;` declares a method, not a member `motor`
+        // (the call is in a file of another stem than the class's header,
+        // which the same-stem reader would read otherwise).
+        let project = index(&[&[
+            (
+                "car.h",
+                r#"class Motor {
+ public:
+  void Spin() {}
+};
+class Car {
+ public:
+  Motor* motor() const;
+  void Go();
+};
+"#,
+            ),
+            (
+                "go.cc",
+                "#include \"car.h\"\nvoid Car::Go() {\n  motor->Spin();\n}\n",
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        typed_holding(&mut expect, "Car::Go", "Spin @0.9", &[]);
+        expect.done();
+    }
+
+    #[test]
     fn a_member_chain_of_a_class_that_surely_lacks_the_method_calls_no_namesake() {
         // `Engine` declares no `Stop`, and no base: the call is none of the
         // project's, though `EngineHelper`, whose name shares the member's
