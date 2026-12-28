@@ -1355,6 +1355,73 @@ void Add(DBOptions& options) { options.db_paths.emplace_back(DbPath()); }
     }
 
     #[test]
+    fn a_member_chain_of_a_library_type_calls_no_namesake_sharing_the_member_s_word() {
+        // `list_` shares its word with `List`, which a guess by the
+        // receiver's words would take; a `std::vector` member calls none of
+        // the project's methods.
+        let project = index(&[&[
+            (
+                "shelf.h",
+                r#"#include <vector>
+class List {
+ public:
+  void push_back(int v) {}
+};
+struct Shelf {
+  std::vector<int> list_;
+};
+"#,
+            ),
+            (
+                "fill.cc",
+                r#"#include "shelf.h"
+void Fill(Shelf& shelf) {
+  shelf.list_.push_back(1);
+}
+"#,
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        typed_holding(&mut expect, "Fill", "push_back", &[]);
+        expect.done();
+    }
+
+    #[test]
+    fn a_member_chain_of_another_template_s_parameter_keeps_the_guess() {
+        // `engine` is of `Box`'s parameter `T`, which the call's
+        // specialization makes: no type is read, and the call is left to the
+        // guess by the receiver's words, as before.
+        let project = index(&[&[
+            (
+                "garage.h",
+                r#"template <typename T>
+struct Box {
+  T engine;
+};
+class Engine {
+ public:
+  void Start() {}
+};
+struct Garage {
+  Box<Engine> box;
+};
+"#,
+            ),
+            (
+                "use.cc",
+                r#"#include "garage.h"
+void Use(Garage& garage) {
+  garage.box.engine.Start();
+}
+"#,
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        typed_holding(&mut expect, "Use", "Start", &["Engine::Start @0.8"]);
+        expect.done();
+    }
+
+    #[test]
     fn a_member_chain_of_a_class_that_surely_lacks_the_method_calls_no_namesake() {
         // `Engine` declares no `Stop`, and no base: the call is none of the
         // project's, though `EngineHelper`, whose name shares the member's
