@@ -1531,6 +1531,41 @@ class Car {
     }
 
     #[test]
+    fn the_declaration_the_caller_s_file_includes_is_read_of_namesakes_in_other_files() {
+        // Two headers declare a `Holder` whose `item_` has another type; the
+        // caller's file includes one of them, whose declaration alone is read.
+        let project = index(&[&[
+            (
+                "items.h",
+                r#"class ItemA {
+ public:
+  void Touch() {}
+};
+class ItemB {
+ public:
+  void Touch() {}
+};
+"#,
+            ),
+            (
+                "a/holder.h",
+                "#include \"items.h\"\nclass Holder {\n public:\n  void Run();\n private:\n  ItemA* item_;\n};\n",
+            ),
+            (
+                "b/holder.h",
+                "#include \"items.h\"\nclass Holder {\n public:\n  void Run();\n private:\n  ItemB* item_;\n};\n",
+            ),
+            (
+                "run.cc",
+                "#include \"a/holder.h\"\nvoid Holder::Run() {\n  item_->Touch();\n}\n",
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        typed_holding(&mut expect, "Holder::Run", "Touch", &["ItemA::Touch @0.9"]);
+        expect.done();
+    }
+
+    #[test]
     fn a_member_chain_of_a_class_that_surely_lacks_the_method_calls_no_namesake() {
         // `Engine` declares no `Stop`, and no base: the call is none of the
         // project's, though `EngineHelper`, whose name shares the member's
