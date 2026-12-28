@@ -135,8 +135,10 @@ part of `make check`, keeps the release limits in step with `ci.yml`:
 - `CI_WAIT_MINUTES` covers CI's slowest required chain, the longest `needs` path
   of job `timeout-minutes` that ends at `CI Success`;
 - the `Verify CI Passed` job's limit is at least `CI_WAIT_MINUTES` plus 15;
-- the release `verify` job's limit is at least that of each `ci.yml` job that
-  runs `make check` or one of its parts (`check-ci-main`, `check-ci-long`).
+- the release `verify` job, which runs the whole `make check` in one job, has a
+  limit at least that of a `ci.yml` job that runs `make check` and at least the
+  sum of the limits of the jobs that run its parts (`check-ci-main`,
+  `check-ci-long`) in parallel.
 
 Raising a CI job's limit can therefore mean raising these release limits too.
 

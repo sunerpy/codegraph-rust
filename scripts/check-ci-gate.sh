@@ -138,11 +138,24 @@ if len(exact_ci)==1:
         if wait<chain_total: fail('release-wait',f"CI_WAIT_MINUTES={wait} is shorter than CI's slowest required chain ({chain_text})")
         if verify_ci_limit<wait+15: fail('release-wait',f'verify-ci timeout-minutes {verify_ci_limit} is under CI_WAIT_MINUTES + 15 = {wait+15}')
     if re.search(r'\bseq\b',wait_body): fail('release-wait','the exact-SHA wait step polls a fixed seq count instead of within CI_WAIT_MINUTES')
-make_check={j:minutes('ci.yml',ci_jobs,j) for j in sorted(ci_jobs) if make_checks(ci_runs(j))}
+# verify runs the whole make check in one job; CI may run it whole or in parts
+# (check-ci-main, check-ci-long) in parallel jobs, so verify needs the limit of
+# a whole run and at least the sum of the parts' limits.
+by_target={}
+for j in sorted(ci_jobs):
+    for t in make_checks(ci_runs(j)): by_target.setdefault(t,{})[j]=minutes('ci.yml',ci_jobs,j)
 verify_limit=minutes('release.yml',rel_jobs,'verify')
-if not make_check: fail('release-wait','no ci.yml job runs make check or a part of it for the release verify limit to match')
-elif verify_limit<max(make_check.values()):
-    fail('release-wait',f'verify timeout-minutes {verify_limit} is shorter than ci.yml gives make check or a part of it ('+', '.join(f'{j} {m}' for j,m in make_check.items())+')')
+make_check_terms=[]
+if 'check' in by_target:
+    j=max(by_target['check'],key=lambda k:(by_target['check'][k],k)); make_check_terms.append([(j,by_target['check'][j])])
+parts=[t for t in ('check-ci-main','check-ci-long') if t in by_target]
+if parts:
+    make_check_terms.append([max(by_target[t].items(),key=lambda kv:(kv[1],kv[0])) for t in parts])
+make_check_need=max((sum(m for _,m in term) for term in make_check_terms),default=0)
+make_check_text=' or '.join(' + '.join(f'{j} {m}' for j,m in term)+(f' = {sum(m for _,m in term)}' if len(term)>1 else '') for term in make_check_terms)
+if not make_check_terms: fail('release-wait','no ci.yml job runs make check or a part of it for the release verify limit to match')
+elif verify_limit<make_check_need:
+    fail('release-wait',f'verify timeout-minutes {verify_limit} is shorter than make check in sequence ({make_check_text})')
 if failures:
     for area,msg in failures: print(f'check-ci-gate: MISMATCH [{area}]: {msg}',file=sys.stderr)
     print(f'check-ci-gate: FAIL: {len(failures)} problem(s)',file=sys.stderr); raise SystemExit(1)
@@ -150,7 +163,7 @@ print('check-ci-gate: structure OK')
 print('  required jobs      : '+', '.join(actual))
 print('  excluded            : coverage (informational)')
 print('  release topology    : source-gate + exact-SHA CI -> verify/build -> upload -> exact publish')
-print(f'  release wait        : CI_WAIT_MINUTES {wait} >= {chain_text}; verify-ci {verify_ci_limit} >= {wait} + 15; verify {verify_limit} >= make check {max(make_check.values())}')
+print(f'  release wait        : CI_WAIT_MINUTES {wait} >= {chain_text}; verify-ci {verify_ci_limit} >= {wait} + 15; verify {verify_limit} >= make check {make_check_text}')
 for scope,parts in sorted(split.items()):
     print(f'  test split          : {scope}: main in '+', '.join(sorted(parts['main']))+'; long in '+', '.join(sorted(parts['long'])))
 PY
