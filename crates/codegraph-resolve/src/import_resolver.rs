@@ -3204,6 +3204,19 @@ pub(crate) fn may_be_named_default(kind: NodeKind) -> bool {
     may_be_declared_default(kind) || matches!(kind, NodeKind::Constant | NodeKind::Variable)
 }
 
+/// The node a module states as its default by naming the binding `name`
+/// (`export default X`; `export { X as default }` in the walk through an
+/// export clause): of the kinds [`may_be_named_default`] accepts, the
+/// module's own binding before a member of something else of that name (an
+/// object's method, a nested function; upstream `moduleBindingsFirst`),
+/// then the first in source order.
+fn stated_default_binding<'a>(nodes_in_file: &'a [Arc<Node>], name: &str) -> Option<&'a Arc<Node>> {
+    nodes_in_file
+        .iter()
+        .filter(|n| n.name == name && may_be_named_default(n.kind))
+        .min_by_key(|n| (n.qualified_name != n.name, n.start_line, n.start_column))
+}
+
 /// The [`DefaultStatement`]s of `code`, a JS-family file's comment-free
 /// text, in source order. A statement starts a line (`export default` with
 /// only spaces or tabs before it). Its value is read where it starts:
@@ -3295,18 +3308,17 @@ fn stated_default_export(
     let statements =
         facts.js_default_statements(|facts| default_statements(facts.ts_comment_free().0));
     statements.iter().find_map(|statement| {
-        let named = nodes_in_file.iter().filter(|n| n.name == statement.name);
         let node = if statement.declared {
-            named
+            nodes_in_file
+                .iter()
                 .filter(|n| {
-                    may_be_declared_default(n.kind)
+                    n.name == statement.name
+                        && may_be_declared_default(n.kind)
                         && (statement.statement_line..=statement.name_line).contains(&n.start_line)
                 })
                 .min_by_key(|n| (n.start_line, n.start_column))
         } else {
-            named
-                .filter(|n| may_be_named_default(n.kind))
-                .min_by_key(|n| (n.qualified_name != n.name, n.start_line, n.start_column))
+            stated_default_binding(nodes_in_file, &statement.name)
         };
         node.map(|n| n.as_ref().clone())
     })
@@ -3596,15 +3608,18 @@ fn find_exported_symbol_with(
             // A default an export clause hands on is what the module states
             // and nothing else: the declaration or binding its `export
             // default` statement writes or names, the binding its own export
-            // clause exports as `default` (`export { useToken as default }`),
-            // or the component a single-file component file is. A default the
-            // statement leaves unnamed (an anonymous function, an expression)
-            // or no statement binds none of the module's exports: the name
-            // through the clause is no guess at its first export.
+            // clause exports as `default` (`export { useToken as default }`,
+            // read as the statement's binding is), or the component a
+            // single-file component file is. A default the statement leaves
+            // unnamed (an anonymous function, an expression) or no statement
+            // binds none of the module's exports: the name through the clause
+            // is no guess at its first export.
             if let Some(stated) = stated_default_export(file_path, &nodes_in_file, context) {
                 return Some(stated);
             }
-            if let Some(clause) = bound() {
+            if let Some(clause) =
+                bound_name.and_then(|name| stated_default_binding(&nodes_in_file, name))
+            {
                 return Some(clause.as_ref().clone());
             }
             if !is_js_family_file(file_path)
