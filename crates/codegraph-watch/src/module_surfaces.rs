@@ -55,8 +55,10 @@ pub fn write_index_rows(
     max_file_size: u64,
     surfaces: &[(String, ModuleSurface)],
 ) -> Result<()> {
+    // No file row changes while the rows' sources resolve.
     let context = StoreResolutionContext::new(store, project_root.to_string_lossy())
-        .with_max_file_size(max_file_size);
+        .with_max_file_size(max_file_size)
+        .with_indexed_files_read_once();
     for (path, surface) in surfaces {
         let row = SurfaceRow::resolved(path, surface, &context);
         store.set_project_metadata(&module_surface::row_key(path), &row.encode())?;
@@ -249,8 +251,10 @@ pub(crate) fn note_surface_changes(
     file_set_changed: bool,
     bootstrap: bool,
 ) -> Result<SurfaceRefresh> {
+    // No file row changes while the rows' sources resolve.
     let context = StoreResolutionContext::new(store, project_root.to_string_lossy())
-        .with_max_file_size(max_file_size);
+        .with_max_file_size(max_file_size)
+        .with_indexed_files_read_once();
     let mut refresh = SurfaceRefresh::default();
     if bootstrap {
         refresh.rebuilt = true;
@@ -419,8 +423,10 @@ fn collect_barrels(
     changes: &BTreeMap<String, SurfaceChange>,
     file_set_changed: bool,
 ) -> Result<Vec<Barrel>> {
+    // No file row changes while the rows' sources resolve.
     let context = StoreResolutionContext::new(store, project_root.to_string_lossy())
-        .with_max_file_size(max_file_size);
+        .with_max_file_size(max_file_size)
+        .with_indexed_files_read_once();
     let mut barrels = Vec::new();
     for (path, change) in changes {
         let now = change

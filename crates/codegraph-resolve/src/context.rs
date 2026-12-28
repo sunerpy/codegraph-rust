@@ -69,6 +69,10 @@ pub struct StoreResolutionContext<'a> {
     /// This context's class-expression-free twin, built the first time a
     /// reference outside the class expressions asks.
     class_expression_twin: std::cell::OnceCell<Box<StoreResolutionContext<'a>>>,
+    /// Whether [`ResolutionContext::is_indexed_file`] answers from the
+    /// files table's paths read once ([`Self::with_indexed_files_read_once`])
+    /// instead of one query per candidate.
+    indexed_files_read_once: bool,
 }
 
 /// Each file's bridge facts as its `rn_bridge_surface:` row records them.
@@ -111,6 +115,9 @@ struct Caches {
     /// pass (upstream `fileExistsMemo`, which import resolution reads there;
     /// here import resolution asks `is_indexed_file`, W7-27).
     file_exists: HashMap<String, bool>,
+    /// The files table's paths, read once for a context that asks
+    /// [`StoreResolutionContext::with_indexed_files_read_once`].
+    indexed_files: Option<Arc<std::collections::HashSet<String>>>,
     /// The Python write index for the pass (upstream #2332).
     python_write_index: Option<Arc<crate::python_globals::PythonWriteIndex>>,
     /// The C/C++ namespace tables for the pass (upstream #2176).
@@ -204,6 +211,7 @@ impl Caches {
             declared_dependencies: None,
             files_by_basename: None,
             file_exists: HashMap::new(),
+            indexed_files: None,
             python_write_index: None,
             cpp_namespace_tables: None,
             kotlin_tables: None,
@@ -248,6 +256,7 @@ impl<'a> StoreResolutionContext<'a> {
             twin: std::cell::OnceCell::new(),
             hides_class_expressions: false,
             class_expression_twin: std::cell::OnceCell::new(),
+            indexed_files_read_once: false,
         }
     }
 
@@ -269,6 +278,7 @@ impl<'a> StoreResolutionContext<'a> {
             twin: std::cell::OnceCell::new(),
             hides_class_expressions: false,
             class_expression_twin: std::cell::OnceCell::new(),
+            indexed_files_read_once: self.indexed_files_read_once,
         }
     }
 
@@ -291,6 +301,7 @@ impl<'a> StoreResolutionContext<'a> {
             twin: std::cell::OnceCell::new(),
             hides_class_expressions: true,
             class_expression_twin: std::cell::OnceCell::new(),
+            indexed_files_read_once: self.indexed_files_read_once,
         }
     }
 
@@ -382,6 +393,18 @@ impl<'a> StoreResolutionContext<'a> {
         self
     }
 
+    /// Answer [`ResolutionContext::is_indexed_file`] from the files table's
+    /// paths, read once the first time it is asked, instead of one query
+    /// per candidate path. Only for a context whose store writes no file row
+    /// while it is alive (a pass that only resolves): the answers are the
+    /// queries' as long as the table holds the same paths.
+    #[must_use]
+    pub fn with_indexed_files_read_once(mut self) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
+        self.indexed_files_read_once = true;
+        self
+    }
+
     /// Trust the store's class-head rows (`class_heads:<path>`) for every
     /// file but `stale`, the files a sync changed since they were written
     /// (W5-08): a declaration's own head is then read from its file's row,
@@ -443,6 +466,7 @@ impl<'a> StoreResolutionContext<'a> {
         c.all_files = None;
         c.files_by_basename = None;
         c.file_exists.clear();
+        c.indexed_files = None;
         c.python_write_index = None;
         c.cpp_namespace_tables = None;
         c.kotlin_tables = None;
@@ -718,6 +742,21 @@ impl ResolutionContext for StoreResolutionContext<'_> {
 
     fn is_indexed_file(&self, file_path: &str) -> bool {
         let normalized = file_path.replace('\\', "/");
+        if self.indexed_files_read_once {
+            let cached = self.caches.borrow().indexed_files.clone();
+            let paths = cached.unwrap_or_else(|| {
+                let paths: Arc<std::collections::HashSet<String>> = Arc::new(
+                    self.store
+                        .file_paths()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect(),
+                );
+                self.caches.borrow_mut().indexed_files = Some(Arc::clone(&paths));
+                paths
+            });
+            return paths.contains(&normalized);
+        }
         self.store
             .file_by_path(&normalized)
             .ok()
@@ -1731,6 +1770,7 @@ pub(crate) struct DetachedContext {
     /// The class-expression-free twin, apart from the store as this context
     /// is.
     class_expression_twin: std::cell::OnceCell<Box<DetachedContext>>,
+    indexed_files_read_once: bool,
 }
 
 impl StoreResolutionContext<'_> {
@@ -1749,6 +1789,7 @@ impl StoreResolutionContext<'_> {
             twin,
             hides_class_expressions,
             class_expression_twin,
+            indexed_files_read_once,
         } = self;
         DetachedContext {
             project_root,
@@ -1768,6 +1809,7 @@ impl StoreResolutionContext<'_> {
                 .into_inner()
                 .map(|twin| Box::new(twin.detach()))
                 .map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from),
+            indexed_files_read_once,
         }
     }
 }
@@ -1787,6 +1829,7 @@ impl DetachedContext {
             twin,
             hides_class_expressions,
             class_expression_twin,
+            indexed_files_read_once,
         } = self;
         StoreResolutionContext {
             store,
@@ -1807,6 +1850,7 @@ impl DetachedContext {
                 .into_inner()
                 .map(|twin| Box::new(twin.attach(store)))
                 .map_or_else(std::cell::OnceCell::new, std::cell::OnceCell::from),
+            indexed_files_read_once,
         }
     }
 }
@@ -2319,6 +2363,43 @@ mod tests {
                 );
             }
         }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn indexed_files_read_once_answer_as_the_queries_do() {
+        let root = temp_root("indexed-once");
+        let store = open_store(&root);
+        for path in ["src/a.ts", "src/b/index.tsx", "lib/c.js"] {
+            store.upsert_file(&file_record(path, 0)).unwrap();
+        }
+        std::fs::write(root.join("ondisk.ts"), "export const x = 1;\n").unwrap();
+        let queried = StoreResolutionContext::new(&store, root.to_str().unwrap());
+        let read_once = StoreResolutionContext::new(&store, root.to_str().unwrap())
+            .with_indexed_files_read_once();
+        for path in [
+            "src/a.ts",
+            "src\\a.ts",
+            "src/b/index.tsx",
+            "lib/c.js",
+            "src/a.js",
+            "src/b",
+            "ondisk.ts",
+            "SRC/a.ts",
+            "",
+        ] {
+            assert_eq!(
+                read_once.is_indexed_file(path),
+                queried.is_indexed_file(path),
+                "{path:?}"
+            );
+        }
+        assert!(read_once.is_indexed_file("src/a.ts"));
+        assert!(!read_once.is_indexed_file("ondisk.ts"));
+        // The paths are read once: a row written later is not seen.
+        store.upsert_file(&file_record("src/later.ts", 0)).unwrap();
+        assert!(!read_once.is_indexed_file("src/later.ts"));
+        assert!(queried.is_indexed_file("src/later.ts"));
         std::fs::remove_dir_all(&root).ok();
     }
 
