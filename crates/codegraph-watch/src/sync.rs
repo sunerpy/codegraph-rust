@@ -16994,6 +16994,53 @@ pub(crate) mod tests {
         "namespace db {\nnamespace table {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace table\n}  // namespace db\n",
     );
 
+    /// A data member whose declared type changes in a header re-resolves
+    /// whole the unchanged C++ files whose text mentions the member, and no
+    /// other file including the header goes whole: `use.cc` calls the same
+    /// method on a local of each class and never names the member.
+    #[test]
+    fn a_member_type_change_re_resolves_only_the_files_mentioning_the_member() {
+        let header = |member: &str| {
+            format!(
+                "class Item {{\n public:\n  void Touch() {{}}\n}};\nclass Other {{\n public:\n  void Touch() {{}}\n}};\nclass Holder {{\n public:\n  void Run();\n  {member}* item_;\n}};\n"
+            )
+        };
+        let before = header("Item");
+        let after = header("Other");
+        let run = (
+            "run.cc",
+            "#include \"holder.h\"\nvoid Holder::Run() {\n  item_->Touch();\n}\n",
+        );
+        let other = (
+            "use.cc",
+            "#include \"holder.h\"\nvoid Use() {\n  Item a;\n  a.Touch();\n  Other b;\n  b.Touch();\n}\n",
+        );
+        let (dir, db) = fully_indexed(
+            "cpp-member-names",
+            &[("holder.h", before.as_str()), run, other],
+        );
+        take_dependent_refreshes();
+
+        write_files(dir.path(), &[("holder.h", after.as_str())]);
+        sync_changed_paths(dir.path(), &db, ["holder.h"]).unwrap();
+
+        // (`use.cc` is refreshed at its sites by the declared-type lanes,
+        // as it declares locals of classes the header declares.)
+        let whole: Vec<String> = take_dependent_refreshes()
+            .into_iter()
+            .filter(|refreshed| refreshed.whole)
+            .map(|refreshed| refreshed.file)
+            .collect();
+        assert_eq!(whole, ["run.cc"]);
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges(
+                "cpp-member-names-fresh",
+                &[("holder.h", after.as_str()), run, other]
+            )
+        );
+    }
+
     /// A class added under a type name unchanged C/C++ files write
     /// re-resolves, in each of them, the calls through a receiver declared
     /// with that name, at their sites, read from the stored references: a
