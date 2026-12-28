@@ -327,7 +327,7 @@ differ in this row. Neither is a canonical surface.
 Module-surface rows record what other files' resolution reads from a
 JavaScript-family module's own text, which no node records: its re-exports and
 export aliases, the CommonJS default, whether it has an `export default`
-statement, each of its own exports that leads to an import (the binding it
+statement and what each one declares or names, each of its own exports that leads to an import (the binding it
 names, the constants that binding holds in turn, the import's specifier and
 imported name, as React reads them for a tag imported from the module), each
 namespace import an export clause hands on (`import * as z from './x'; export

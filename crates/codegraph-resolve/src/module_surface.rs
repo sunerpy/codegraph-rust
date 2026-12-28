@@ -3,7 +3,8 @@
 //!
 //! Import resolution reads a module's re-exports and export aliases (as
 //! `get_re_exports` reads a barrel), its CommonJS default (`module.exports =
-//! …`) and whether it has an `export default` statement; React reads the
+//! …`), whether it has an `export default` statement and what each one
+//! declares or names; React reads the
 //! binding each of its own exports names and the import that binding is or
 //! holds (`import Sidebar from './App'; export default Sidebar`). Name
 //! matching reads the names its export lists give and whether it is a
@@ -37,7 +38,8 @@ pub const VERSION_KEY: &str = "js_module_surface_version";
 /// bindings a module's own exports name and the imports they forward, which
 /// are among the sources (W7-09e). 4: the digest covers a namespace import
 /// the module exports by clause (`import * as z from './x'; export { z }`),
-/// whose specifier is among the sources (upstream #2951).
+/// whose specifier is among the sources (upstream #2951), and what each of
+/// the module's `export default` statements declares or names.
 pub const VERSION: &str = "4";
 
 /// The canonical encoding of the default surface: an ES module none of whose
@@ -238,6 +240,7 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
             }
         }
     }
+    let facts = SourceFacts::new(Arc::from(text));
     if import_resolver::is_js_family_file(file_path) {
         let _ = match import_resolver::commonjs_default_of(text) {
             Some(CommonJsDefault::Forward(source)) => {
@@ -249,6 +252,16 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
         };
         if import_resolver::has_esm_default_statement(text) {
             out.push_str("export-default\n");
+            // What each `export default` statement declares or names, which
+            // a default import an export clause hands on binds (G24).
+            for statement in import_resolver::default_statements(facts.ts_comment_free().0) {
+                let form = if statement.declared {
+                    "declares"
+                } else {
+                    "names"
+                };
+                let _ = writeln!(out, "default-statement\t{form}\t{}", statement.name);
+            }
         }
         // What a tag imported from the module renders through (W7-09e).
         let (forwards, forwarded) = crate::frameworks::react::export_forwards(text);
@@ -260,7 +273,6 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
             forward(&source, &mut sources);
         }
     }
-    let facts = SourceFacts::new(Arc::from(text));
     match crate::name_matcher::read_module_exports(&facts) {
         None => out.push_str("no-module\n"),
         Some(names) => {

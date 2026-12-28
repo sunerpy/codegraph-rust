@@ -1203,7 +1203,8 @@ module, since the global's type is read from statements no node records; a chang
 the functions under its reach that take a parameter named like one of its
 fixtures, since a fixture's return type types that parameter; a
 JavaScript-family file whose module surface moved (its re-exports, export
-aliases and lists, CommonJS default, the imports its own exports forward,
+aliases and lists, CommonJS default, what its `export default` statements
+declare or name, the imports its own exports forward,
 sealed-ness or component scripts, kept as a digest per file in
 `project_metadata`), and every file that came or went,
 sends the direct dependents of it and of the barrels that forward it (by the
