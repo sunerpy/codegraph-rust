@@ -12,8 +12,9 @@
 //!   once per file and name, in time linear in the file's length plus the
 //!   length of each binding's body; [`JsScopeFile::rebinding_at`] finds the
 //!   innermost parameter or `for` head binding of it that holds at a call
-//!   (a function type's parameter list is none), in steps logarithmic in
-//!   their number.
+//!   (a parameter list right after a type argument list's `<` or after
+//!   `extends` is none, one right after a `:` holds up to its first
+//!   assigning `=`), in steps logarithmic in their number.
 //! - [`parameter_list_binds`] reads a parenthesized parameter list as a
 //!   balanced group, so a parameter after one typed as a function, defaulted
 //!   to one or destructured is still one (upstream #2732), in time linear in
@@ -462,8 +463,9 @@ impl Site {
     /// declaration's, an expression's, an arrow's or a method's) or of a
     /// `catch` clause, a lone arrow parameter or a `for` head's declaration
     /// (upstream `jsBindingEnclosesReference`'s parameter lists, lone
-    /// parameters and `for` heads). A function type's parameter list is
-    /// none ([`JsScopeFile::as_rebinding`]).
+    /// parameters and `for` heads). A parameter list right after a type
+    /// argument list's `<` or after `extends` is none, and one right after
+    /// a `:` holds less ([`JsScopeFile::as_rebinding`]).
     fn rebinds(&self) -> bool {
         matches!(
             self.kind,
@@ -777,7 +779,10 @@ impl JsScopeFile {
     /// property's or a conditional's arrow: what it holds through ends at
     /// its first `=` that assigns outside its brackets, where an
     /// annotation's initializer starts (`const run: (setup: number) =>
-    /// void = wrap(…)`) and an arrow's body only assigns.
+    /// void = wrap(…)`) and an arrow's body only assigns. A function
+    /// type's list anywhere else (a later type argument, a curried
+    /// annotation's inner list, a type parameter's default) is read as an
+    /// arrow's.
     fn as_rebinding(&self, site: Site) -> Option<Site> {
         if site.kind != SiteKind::Parameter {
             return Some(site);
@@ -1185,8 +1190,9 @@ pub(crate) fn namespace_members<'f, 'n, N: Borrow<Node>>(
 /// expression's, an arrow's or a method's) or of a `catch` clause, a lone
 /// arrow parameter or a `for` head's declaration of the name that holds at
 /// the call rebinds it there for every declaration written outside it
-/// ([`JsScopeFile::rebinding_at`]; a function type's parameter list, in an
-/// annotation, a type argument list or after `extends`, binds nothing): the
+/// ([`JsScopeFile::rebinding_at`]; a parameter list right after a type
+/// argument list's `<` or after `extends` binds nothing, and one right after
+/// a `:` holds only up to its first assigning `=`): the
 /// call is that binding's, so none of those is left, and a declaration
 /// written inside it is judged as before
 /// (KEEP-RUST: upstream's `jsDeclarationsInScope` and `innerScopeShadows`
@@ -1561,8 +1567,9 @@ mod tests {
     }
 
     /// A function type's parameter list, written in an annotation (a
-    /// `const`'s, a class field's, a parameter's, without semicolons), a type
-    /// argument list or a constraint, rebinds nothing at the calls past it;
+    /// `const`'s, a class field's, a parameter's, without semicolons), as a
+    /// type argument list's first or as a constraint, rebinds nothing at the
+    /// calls past it;
     /// an arrow's after a `:` that is no annotation's still rebinds the name
     /// through its body, an assignment, a block, a comparison, a curried
     /// arrow and a compound assignment in it too, and so does an arrow's

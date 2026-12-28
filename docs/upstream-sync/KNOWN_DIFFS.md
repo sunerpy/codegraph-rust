@@ -2231,8 +2231,11 @@ to match.
   the name (any function's: a declaration's, an expression's, an arrow's
   or a method's; or a `catch` clause's), a lone arrow parameter or a `for`
   head's `const`, `let` or `var` of the name, written outside the
-  declaration, holds at the call; a function type's parameter list, in an
-  annotation, a type argument list or after `extends`, binds nothing.
+  declaration, holds at the call. A parameter list right after a type
+  argument list's `<` or after `extends` binds nothing, and one right
+  after a `:` holds only up to its first assigning `=`; a function type's
+  list anywhere else (a later type argument, a curried annotation's inner
+  list, a type parameter's default) still rebinds the name.
   colby keeps a lone nested declaration by its span (`innerScopeShadows`)
   and reads its block only when the file declares the name more than once
   (`jsDeclarationsInScope`), so a call written after a callback that
@@ -2244,16 +2247,22 @@ to match.
   clause's), a lone arrow parameter or a `for` head's declaration of the
   name holds links none written outside that binding:
   `[1].forEach((setup) => setup())` in a `describe` callback that declares
-  `setup` calls the parameter. A function type's parameter list, in an
-  annotation, a type argument list or after `extends`, binds nothing, so
-  `const run: (setup: number) => void = wrap(() => setup())` and
-  `wrap<(setup: number) => void>(() => setup())` call the block's `setup`.
-  A parameter list after a `:` holds only up to the first `=` outside its
-  brackets, where an annotation's initializer starts: an object property's
-  or a conditional's arrow whose body assigns,
-  `{ f: (setup) => x = setup() }`, links the call after the `=` as colby
-  does. colby's `jsDeclarationsInScope` reads only each declaration's
-  block, which holds the call (`js_call_scope.rs`).
+  `setup` calls the parameter. A parameter list right after a type
+  argument list's `<` or after `extends` binds nothing, so
+  `wrap<(setup: number) => void>(() => setup())` calls the block's
+  `setup`. One right after a `:` holds only up to the first `=` outside
+  its brackets, where an annotation's initializer starts, so
+  `const run: (setup: number) => void = wrap(() => setup())` calls it
+  too, and an object property's or a conditional's arrow whose body
+  assigns, `{ f: (setup) => x = setup() }`, links the call after the `=`
+  as colby does. A function type's list anywhere else is read as an
+  arrow's and still takes the call: a later type argument
+  (`wrap<string, (setup: number) => void>(() => setup())`), a curried
+  annotation's inner list
+  (`const b: (x: number) => (setup: number) => void = wrap(() => setup())`)
+  and a type parameter's default (`<T = (setup: number) => void>`).
+  colby's `jsDeclarationsInScope` reads only each declaration's block,
+  which holds the call (`js_call_scope.rs`).
 - **A JSX tag and a local that shadows its import (#2732, #3345).** A JSX
   tag's reference keeps the tag rules (`jsx_tags.rs`, upstream #2442) and is
   not dropped when a local shadows the file's import of its name: the

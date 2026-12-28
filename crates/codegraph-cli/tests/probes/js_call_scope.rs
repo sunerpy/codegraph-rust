@@ -13,7 +13,9 @@
 //!   bare call to a name the file imports from a package
 //!   (`out-of-repo-import-shadow.test.ts`, `428b3c48`), where no nearer
 //!   parameter, `catch` parameter or `for` head rebinds the name (a
-//!   function type's parameter list binds nothing);
+//!   parameter list right after a type argument list's `<`, after
+//!   `extends` or, up to its first assigning `=`, after a `:` binds
+//!   nothing);
 //! - `this.m()` is the instance member, a local around the call shadows an
 //!   import, and a member of an imported function is no call of it
 //!   (`js-import-binding-scope.test.ts`, `34ce0f49` #3345);
@@ -955,7 +957,8 @@ fn n46_a_nearer_binding_takes_the_call_from_a_nested_declaration() {
     );
 }
 
-/// Beyond upstream: a function type's parameter list binds nothing, so a
+/// Beyond upstream: a function type's parameter list right after a `:`, a
+/// type argument list's `<` or `extends` binds nothing past it, so a
 /// call written past it (in an annotation's initializer, in the call a type
 /// argument is of, in the generic arrow a constraint is of) still reaches
 /// the declaration, and a type alias's ends with its line; an arrow after a
