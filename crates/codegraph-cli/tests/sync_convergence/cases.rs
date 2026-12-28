@@ -18,6 +18,7 @@ use codegraph_core::types::Language;
 use crate::{Case, Change, support};
 
 pub use crate::c_preparse_cases::*;
+pub use crate::cpp_member_cases::*;
 pub use crate::js_module_cases::*;
 pub use crate::rust_cases::*;
 

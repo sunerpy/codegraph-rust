@@ -11,6 +11,7 @@
 mod aspnet_routes;
 mod c_preparse;
 mod callee_shapes;
+mod cpp_auto_locals;
 mod cpp_declarations;
 mod cpp_receivers;
 mod csharp_calls;

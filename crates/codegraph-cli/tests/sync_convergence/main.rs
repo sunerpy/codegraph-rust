@@ -32,6 +32,7 @@ mod support;
 mod c_preparse_cases;
 mod cases;
 mod cpp_budget;
+mod cpp_member_cases;
 mod escalation;
 mod js_module_cases;
 #[cfg(unix)]
@@ -1926,6 +1927,16 @@ matrix! {
     cpp_auto_loop_member_type_moves_an_unchanged_receiver,
     #[ignore = "B-C03: an auto loop's element read from the written return type of a function another header declares; closed by the return types of the cpp_dependents type surface"]
     cpp_auto_loop_return_type_moves_an_unchanged_receiver,
+    cpp_auto_local_return_type_moves_an_unchanged_receiver,
+    cpp_auto_local_return_type_moves_back_an_unchanged_receiver,
+    cpp_chained_call_return_type_moves_an_unchanged_call,
+    cpp_auto_local_chain_middle_return_type_moves_an_unchanged_receiver,
+    cpp_auto_local_return_type_named_outside_ascii_moves_an_unchanged_receiver,
+    cpp_auto_local_return_type_named_outside_ascii_moves_back_an_unchanged_receiver,
+    cpp_auto_local_return_alias_retarget_moves_an_unchanged_receiver,
+    cpp_member_template_overloads_reordered_keep_an_unchanged_receiver,
+    cpp_auto_local_namesake_return_types_move_at_once,
+    cpp_auto_local_return_type_wakes_a_parked_call_past_the_tail_ceiling,
     cpp_header_raw_string_gains_a_declaration_text,
     cpp_declared_type_gains_a_nearer_class,
     cpp_declared_type_loses_a_nearer_class,
