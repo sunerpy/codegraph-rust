@@ -375,24 +375,30 @@ definition.
 
 C/C++ member rows record what typing a receiver in one file reads of another
 C or C++ file's text: `cpp_member_surface:<path>` holds the JSON `{"r": [[name,
-qualified_name, reading]], "u"}`, one entry per function and method in file
-order, its reading the return type its declaration writes, its own template
-parameters, the template parameters in scope there and how many of the file's
-usings come before it, joined by `U+0001`, and `u` the usings, using
-directives and namespace aliases the file writes, in order; a file with no
-function and no using has no row. A full index and a migration write them with
-the other rows; a sync writes the rows it changed last.
+qualified_name, reading]], "m": [[name, class qualified_name, reading]],
+"u"}`: one `r` entry per function and method in file order, its reading the
+return type its declaration writes, its own template parameters, the template
+parameters in scope there and how many of the file's usings come before it,
+joined by `U+0001`; one `m` entry per name a class's own lines may declare as
+a data member, by class in file order, its reading the class's template
+parameters, how many usings come before the class and each own line that may
+declare the name (the parentheses open where it starts, a type written alone
+on the line above, and its code), in order; and `u` the usings, using
+directives and namespace aliases the file writes, in order. A file with no
+function, no class member and no using has no row. A full index and a
+migration write them with the other rows; a sync writes the rows it changed
+last.
 
-`cpp_type_surface_version` (4) records that no sync left a C or C++ reference
+`cpp_type_surface_version` (5) records that no sync left a C or C++ reference
 unrefreshed whose resolution reads another file's text (a same-stem header's
 declarations, the aliases and class heads an alias lookup walks, the namespace
 aliases and macros a qualified name reads, the return types functions are
-declared with) or the classes a declared type or a base names, by name, in
-another file, and that the namespace and member rows are current. A full
-index and a migration write it with the module-surface marker; a sync
-withdraws it before its first mutation and writes it back last, after
-resolution is persisted, and a sync that finds it missing or at another
-version re-resolves every C and C++ file and rebuilds the namespace and member
+declared with, the data members classes declare) or the classes a declared
+type or a base names, by name, in another file, and that the namespace and
+member rows are current. A full index and a migration write it with the
+module-surface marker; a sync withdraws it before its first mutation and
+writes it back last, after resolution is persisted, and a sync that finds it
+missing or at another version re-resolves every C and C++ file and rebuilds the namespace and member
 rows before writing it. None of them is a canonical surface.
 
 Head rows record what Java resolution reads of a Java file's type declarations:

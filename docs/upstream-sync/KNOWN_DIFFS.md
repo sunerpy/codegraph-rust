@@ -835,7 +835,11 @@ to match.
   as `f.item().Touch` (#645), keeps only the method's name here; the resolver
   reads the chain back from the source at the call's column and types it from
   the inner call's written return type (`cpp_chains.rs`, #2532), at any
-  length, where colby's encoding leaves a chain of three calls untyped.
+  length, where colby's encoding leaves a chain of three calls untyped. A C++
+  member chain (`options.cf_paths.emplace_back()`), kept here as
+  `cf_paths.emplace_back`, is read back from the call's column the same way
+  and typed member by member as colby types it (`cpp_members.rs`, #2626,
+  #2627, #2628).
 - **Rust calls that lost their receiver (P15, the Rust half of #2167, OD-8).** A
   call the extractor recorded under a bare name binds only a same-named method,
   never through a `use`, a fuzzy guess or a std method's name; a bare `Ok`,
@@ -3178,8 +3182,7 @@ index does not hold, so a file that comes or goes without changing the index
 can leave their answer where a fresh index moves it (W7-27, left for a later
 round): Laravel's default `routes/api.php` prefix and a routes file's include
 target (`frameworks/laravel.rs`), a Godot autoload's script
-(`frameworks/godot.rs`), the same-stem header a C or C++ receiver's
-declaration is read from (`name_matcher.rs`), and a Shopify theme's root,
+(`frameworks/godot.rs`), and a Shopify theme's root,
 found by probing for its folders (`shopify_themes.rs`).
 
 What an import answers moves without a touched name too (W7-27). colby's sync

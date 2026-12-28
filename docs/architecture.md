@@ -1357,12 +1357,17 @@ detected); a C or C++ file whose member row moved (a function or method whose
 written return type is readable came, went, moved to another qualified name or
 reads otherwise: the return type its declaration writes, its own template
 parameters, those in scope and how many of the file's usings come before it;
-every such function of a file whose usings changed) seeds its name, with every
-function whose written return type, in an unchanged file's row or a changed
-file's new one, writes a name the other C and C++ lanes saw change, into the
-name lane, which re-resolves whole every unchanged C or C++ file mentioning
-one, since an `auto` local's initializer, a chained call and an `auto` loop's
-range read that text across files (the rows are kept per file in
+or a name a class's own lines may declare as a data member whose lines, with
+the parentheses open where each starts and a type written alone above, came,
+went or changed; every such name of a file whose usings changed) seeds its
+name, with every function whose written return type, and every member whose
+lines, in an unchanged file's row or a changed file's new one, write a name
+the other C and C++ lanes saw change, and every member of a class named so (a
+class that came or went, or the bases, four deep, of a class whose bases
+changed), into the name lane, which re-resolves whole every unchanged C or C++
+file mentioning one, since an `auto` local's initializer, a chained call, an
+`auto` loop's range, a call on a member of the caller's class and a member
+chain read that text across files (the rows are kept per file in
 `project_metadata` and rebuilt with the namespace rows); a Java file whose head row moved (a class, interface or enum whose
 head names other types, by the two readers resolution uses and in file order,
 came, went or now names others, or the file's package or imports changed, which
