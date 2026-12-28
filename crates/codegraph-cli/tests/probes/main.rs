@@ -13,6 +13,7 @@ mod c_preparse;
 mod callee_shapes;
 mod cpp_auto_locals;
 mod cpp_declarations;
+mod cpp_members;
 mod cpp_receivers;
 mod csharp_calls;
 mod dart_names;
