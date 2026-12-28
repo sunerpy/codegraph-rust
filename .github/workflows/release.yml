@@ -236,9 +236,10 @@ jobs:
         shell: bash
         env:
           # CI's slowest required chain is Workspace Version (10 minutes), then
-          # Windows Tests (60), then CI Success (5): 75 minutes of job limits,
-          # plus runner queueing. 90 leaves 15 for the queue; check-ci-gate.sh
-          # fails when the chain in ci.yml grows past this budget.
+          # Windows Tests or Windows Long Tests, which run in parallel (60
+          # each), then CI Success (5): 75 minutes of job limits, plus runner
+          # queueing. 90 leaves 15 for the queue; check-ci-gate.sh fails when
+          # the chain in ci.yml grows past this budget.
           CI_WAIT_MINUTES: "90"
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ needs.release-please.outputs.release_sha }}
@@ -286,8 +287,10 @@ jobs:
     needs: [release-please, source-gate]
     if: needs.release-please.outputs.build_artifacts == 'true'
     runs-on: ubuntu-24.04
-    # The limit of ci.yml's Linux job, which runs the same make check.
-    timeout-minutes: 45
+    # ci.yml's Linux and Linux Long Tests jobs run the two parts of this make
+    # check in parallel; verify runs them in sequence, so its limit is the sum
+    # of theirs (45 + 45).
+    timeout-minutes: 90
     steps:
       - name: Checkout release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
