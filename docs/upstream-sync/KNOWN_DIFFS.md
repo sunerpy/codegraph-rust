@@ -2697,7 +2697,9 @@ to match.
   module's `export default {…}` is walked as before around its collections'
   members. colby walks none of the initializer once it finds a collection or
   an endpoint, and none of the statement once the file reads like a store
-  (`walker.rs`).
+  (`walker.rs`). A function value in the parts walked is the declaration's
+  reference alone, as any walked initializer's is (#2743); colby's
+  declaration scan takes it for the file.
 - **Store and RTK member names (W7-16b).** A collection member or an
   endpoint is named only by a static key (an identifier, or a string of
   `[A-Za-z0-9_$]` without its quotes) and qualified under its declaration
