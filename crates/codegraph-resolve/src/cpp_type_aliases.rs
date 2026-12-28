@@ -617,9 +617,17 @@ fn collect_template_header(
     let Some(at) = before.rfind("template") else {
         return;
     };
+    // Specifiers, attributes and macros may come between the header and
+    // where the declaration starts (upstream #2532): protobuf's `template
+    // <typename T, typename... Args>` / `PROTOBUF_NDEBUG_INLINE static T*
+    // Create(…)`.
     static HEADER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let header =
-        HEADER.get_or_init(|| Regex::new(r"^template\s*<([\s\S]*)>\s*$").expect("template list"));
+    let header = HEADER.get_or_init(|| {
+        Regex::new(
+            r"^template\s*<([\s\S]*)>(?:\s*(?:\[\[[^\]]*\]\]|(?:static|inline|constexpr|consteval|virtual|explicit|friend|extern)\b|[A-Z][A-Z0-9]*_[A-Z0-9_]*\b(?:\s*\([^()]*\))?))*\s*$",
+        )
+        .expect("template list")
+    });
     let Some(list) = header.captures(&before[at..]) else {
         return;
     };

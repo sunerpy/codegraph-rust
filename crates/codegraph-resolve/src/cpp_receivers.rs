@@ -86,6 +86,12 @@ pub(crate) struct CppReceiverTables {
     data_members: Memo<(String, String), Option<CppWrittenType>>,
     /// [`cpp_base_specifiers`] by the class declaration's id.
     base_specifiers: Memo<String, Arc<Vec<String>>>,
+    /// [`crate::cpp_chains::cpp_auto_local_type`] by the calling node, its
+    /// file, the declaration's line and the local's name: the answers worked
+    /// out without meeting a local still being worked out on the way.
+    pub(crate) auto_locals: Memo<(String, String, i64, String), Option<CppWrittenType>>,
+    /// [`crate::cpp_chains::cpp_project_scope_names`], read once a pass.
+    pub(crate) scope_names: OnceLock<Arc<HashSet<String>>>,
     /// The declarator patterns last compiled for a receiver name, ASCII or
     /// Unicode, the latest first ([`kept_declarator`]).
     declarators: std::sync::Mutex<Vec<KeptDeclarator>>,
@@ -1448,16 +1454,22 @@ pub(crate) fn match_cpp_declared_type_call(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> CppTypedCall {
-    if !declaration.callers
-        || declaration.shadowed
-        || declaration.raw.is_empty()
-        || is_cpp_library_type(&declaration.raw, context)
-    {
+    if !declaration.callers || declaration.shadowed || declaration.raw.is_empty() {
         return CppTypedCall::AsBefore;
     }
     let operator = if declaration.pointer { "->" } else { "." };
     if crate::name_matcher::cpp_member_operator(receiver, reference, context) != Some(operator) {
         return CppTypedCall::AsBefore;
+    }
+    // A type from outside the project with a lowercase name calls that
+    // type's own member, through `.` or a raw pointer's `->` (upstream
+    // #2413, applied before any lookup by the type's last name since #2532):
+    // leveldb's `std::string data_; data_.data()` went to `Slice::data`, and
+    // fmt declares an `ostream` of its own with a `flush`. (Not so for `->`
+    // on a value, a smart pointer, optional or iterator handing the call to
+    // its element type, which the operator check above leaves be.)
+    if !declaration.aliased && is_cpp_library_type(&declaration.raw, context) {
+        return CppTypedCall::NoEdge;
     }
     let Some(caller) = context.get_node_by_id_shared(&reference.from_node_id) else {
         return CppTypedCall::AsBefore;
@@ -1472,16 +1484,30 @@ pub(crate) fn match_cpp_declared_type_call(
     if declaration.aliased && aliased_class.is_none() {
         return CppTypedCall::AsBefore;
     }
-    // An `auto` loop's element type is looked up where its range's type is
-    // written.
-    let site = declaration.element.as_ref().map_or_else(
+    // An `auto` variable's type is looked up where it is written: where its
+    // range's type or its initializer's function is declared.
+    let site = declaration.declared.as_ref().map_or_else(
         || cpp_call_site(&caller, reference, context),
-        |element| element.site.clone(),
+        |declared| declared.site.clone(),
     );
-    let written =
-        aliased_class.map_or_else(|| declaration.raw.clone(), |class| format!("::{class}"));
+    let written = aliased_class
+        .as_ref()
+        .map_or_else(|| declaration.raw.clone(), |class| format!("::{class}"));
     let class = match class_written(&written, &site, reference, context) {
         CppWrittenClass::Found { node, exact: true } if is_class_kind(node.kind) => node,
+        // `absl::Status status; status.ok()` reached `upb::Status::ok`: a
+        // type under a namespace the project declares nothing in is from
+        // outside it (upstream #2532).
+        CppWrittenClass::NotFound
+            if aliased_class.is_none()
+                && crate::cpp_chains::is_cpp_outside_qualified_type(
+                    &declaration.raw,
+                    &site,
+                    context,
+                ) =>
+        {
+            return CppTypedCall::NoEdge;
+        }
         _ => return CppTypedCall::AsBefore,
     };
     if let Some(method) = cpp_method_of(&class, method_name, reference, context) {
@@ -1505,7 +1531,7 @@ pub(crate) fn match_cpp_declared_type_call(
 /// declare members the template doesn't, and every base on the way is one
 /// the walk follows ([`cpp_bases_known`]). The held types and the declared
 /// types share this one verdict.
-fn cpp_lacks_method(class: &Node, context: &dyn ResolutionContext) -> bool {
+pub(crate) fn cpp_lacks_method(class: &Node, context: &dyn ResolutionContext) -> bool {
     template_parameters_around(class, context).is_empty() && cpp_bases_known(class, context)
 }
 
@@ -1769,7 +1795,7 @@ fn is_cpp_function_node(node: &Node) -> bool {
 }
 
 /// Where the `(` that the `)` at byte `close` of `text` closes opens.
-fn cpp_opening_paren(text: &str, close: usize) -> Option<usize> {
+pub(crate) fn cpp_opening_paren(text: &str, close: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (at, byte) in text.as_bytes()[..=close].iter().enumerate().rev() {
         match byte {
@@ -1878,7 +1904,10 @@ fn qualifier_chain_start(bytes: &[u8], at: usize) -> usize {
 /// FieldNumberOrder(…)` (the index keeps only `vector`). `None` for none that
 /// can be read: a constructor, `void`, `auto` or `decltype(…)`. Reads the
 /// declaration's first three lines.
-fn cpp_written_return_type(function: &Node, context: &dyn ResolutionContext) -> Option<String> {
+pub(crate) fn cpp_written_return_type(
+    function: &Node,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
     let facts = context.source_facts(&function.file_path)?;
     let first = usize::try_from(function.start_line - 1).ok()?;
     if first >= facts.line_count() {
@@ -1942,9 +1971,15 @@ fn cpp_written_return_type(function: &Node, context: &dyn ResolutionContext) -> 
     let leading_macro = MACRO.get_or_init(|| {
         Regex::new(r"^\s*(?:[A-Z][A-Z0-9]*_[A-Z0-9_]*(?:\([^()]*\))?\s+)+").expect("macro")
     });
+    // A trailing one (upstream #2532): `T* PROTOBUF_NONNULL`.
+    static TRAILING: OnceLock<Regex> = OnceLock::new();
+    let trailing_macro = TRAILING.get_or_init(|| {
+        Regex::new(r"(?:\s+[A-Z][A-Z0-9]*_[A-Z0-9_]*(?:\([^()]*\))?)+\s*$").expect("trailing macro")
+    });
     let written = attribute.replace_all(written, " ");
     let written = specifier.replace_all(&written, " ");
     let written = leading_macro.replace(&written, "");
+    let written = trailing_macro.replace(&written, "");
     let written = cpp_without_nullability(&written);
     if written.is_empty() || written == "void" || written == "auto" || written.contains("decltype")
     {
@@ -1953,30 +1988,85 @@ fn cpp_written_return_type(function: &Node, context: &dyn ResolutionContext) -> 
     Some(written)
 }
 
+/// `functions` in the order a return type is read from them: by file,
+/// line, column and id, so the answer is the same whatever order the store
+/// hands the nodes out in.
+fn in_reading_order(functions: &[Arc<Node>]) -> Vec<&Arc<Node>> {
+    let mut ordered: Vec<&Arc<Node>> = functions.iter().collect();
+    ordered.sort_by(|a, b| {
+        (&a.file_path, a.start_line, a.start_column, &a.id).cmp(&(
+            &b.file_path,
+            b.start_line,
+            b.start_column,
+            &b.id,
+        ))
+    });
+    ordered
+}
+
+/// What `function` returns, as written where it is declared, with that
+/// place as the site its names are looked up from.
+fn cpp_return_type_at(function: &Node, context: &dyn ResolutionContext) -> Option<CppWrittenType> {
+    let text = cpp_written_return_type(function, context)?;
+    Some(CppWrittenType {
+        text,
+        site: CppNameSite {
+            scope: crate::cpp_type_aliases::parent_scope(&function.qualified_name).to_string(),
+            file: function.file_path.clone(),
+            line: function.start_line,
+            parameters: template_parameters_around(function, context),
+            self_id: None,
+        },
+    })
+}
+
 /// What one of `functions` (overloads, a declaration and its definition)
-/// returns, as written where it is declared.
+/// returns, as written where it is declared: the first readable one in
+/// [`in_reading_order`].
 fn cpp_return_type_of(
     functions: &[Arc<Node>],
     context: &dyn ResolutionContext,
 ) -> Option<CppWrittenType> {
-    functions.iter().find_map(|function| {
-        let text = cpp_written_return_type(function, context)?;
-        Some(CppWrittenType {
-            text,
-            site: CppNameSite {
-                scope: crate::cpp_type_aliases::parent_scope(&function.qualified_name).to_string(),
-                file: function.file_path.clone(),
-                line: function.start_line,
-                parameters: template_parameters_around(function, context),
-                self_id: None,
-            },
-        })
-    })
+    in_reading_order(functions)
+        .into_iter()
+        .find_map(|function| cpp_return_type_at(function, context))
+}
+
+/// A written return type with its cv-qualifiers, references and white space
+/// left out: two overloads that return `const Foo&` and `Foo&` agree, ones
+/// that return `Widget*` and `Gadget*` do not.
+fn return_type_key(text: &str) -> String {
+    static CV: OnceLock<Regex> = OnceLock::new();
+    let cv = CV.get_or_init(|| Regex::new(r"\b(?:const|volatile)\b|&").expect("cv"));
+    cv.replace_all(text, " ").split_whitespace().collect()
+}
+
+/// [`cpp_return_type_of`] of a call: what `functions` return when every
+/// readable one agrees ([`return_type_key`]), the first of them in
+/// [`in_reading_order`]; `None` when overloads return different types, of
+/// which the call's arguments pick one this does not read.
+pub(crate) fn cpp_agreed_return_type_of(
+    functions: &[Arc<Node>],
+    context: &dyn ResolutionContext,
+) -> Option<CppWrittenType> {
+    let mut agreed: Option<(CppWrittenType, String)> = None;
+    for function in in_reading_order(functions) {
+        let Some(written) = cpp_return_type_at(function, context) else {
+            continue;
+        };
+        let key = return_type_key(&written.text);
+        match &agreed {
+            None => agreed = Some((written, key)),
+            Some((_, seen)) if *seen != key => return None,
+            Some(_) => {}
+        }
+    }
+    agreed.map(|(written, _)| written)
 }
 
 /// The C++ class `class`'s methods named `name`: its own declarations and
 /// definitions, else the nearest one a class it derives from has.
-fn cpp_methods_of(
+pub(crate) fn cpp_methods_of(
     class: &Node,
     name: &str,
     reference: &RefView,
@@ -1999,7 +2089,7 @@ fn cpp_methods_of(
 /// own scope, with what they name as written: rocksdb's `const BlobFiles&`
 /// is `std::vector<std::shared_ptr<BlobFileMetaData>>`. `None` when an alias
 /// on the way can't be read, or the chain is longer than [`MAX_HOPS`].
-fn cpp_follow_written_aliases(
+pub(crate) fn cpp_follow_written_aliases(
     written: &CppWrittenType,
     reference: &RefView,
     context: &dyn ResolutionContext,
@@ -2040,7 +2130,7 @@ fn cpp_follow_written_aliases(
 
 /// Is the type `written` names a template parameter's, which a template
 /// argument decides?
-fn is_cpp_template_parameter_type(written: &CppWrittenType) -> bool {
+pub(crate) fn is_cpp_template_parameter_type(written: &CppWrittenType) -> bool {
     cpp_type_segments(&written.text)
         .and_then(|segments| segments.into_iter().next())
         .is_some_and(|head| written.site.parameters.contains(&head))
@@ -2048,7 +2138,7 @@ fn is_cpp_template_parameter_type(written: &CppWrittenType) -> bool {
 
 /// The project class `written` names, looked up as C++ looks it up where it
 /// is written.
-fn cpp_written_class(
+pub(crate) fn cpp_written_class(
     written: &CppWrittenType,
     reference: &RefView,
     context: &dyn ResolutionContext,
@@ -2187,7 +2277,7 @@ fn data_member_type(
 /// The type `*x` has when `x` has the type `written`: what a pointer points
 /// at, or what a standard smart pointer or optional holds. `None` for any
 /// other type.
-fn cpp_pointee(written: &CppWrittenType) -> Option<CppWrittenType> {
+pub(crate) fn cpp_pointee(written: &CppWrittenType) -> Option<CppWrittenType> {
     let text = written.text.trim_end().trim_end_matches('&').trim();
     let mut depth = 0i64;
     for (at, c) in text.char_indices().rev() {
@@ -2283,7 +2373,7 @@ fn cpp_iterator_element(
 
 /// The type of the object `x.m` or `x->m` (`arrow`) names a member of, given
 /// `x`'s text: `x`'s own type for `.`, what it points at or holds for `->`.
-fn cpp_member_object(
+pub(crate) fn cpp_member_object(
     object: &str,
     arrow: bool,
     reference: &RefView,
@@ -2303,7 +2393,7 @@ fn cpp_member_object(
 
 /// `text` split as `object . member` or `object -> member` at its last member
 /// access, the member a plain name.
-fn split_member_access(text: &str) -> Option<(&str, bool, &str)> {
+pub(crate) fn split_member_access(text: &str) -> Option<(&str, bool, &str)> {
     let trimmed = text.trim_end();
     let bytes = trimmed.as_bytes();
     let mut start = bytes.len();
@@ -2330,7 +2420,7 @@ fn split_member_access(text: &str) -> Option<(&str, bool, &str)> {
 /// own, for code in its body. A function node counts only when its
 /// definition is written `Class::name(…)`. `None` for a free function, and
 /// for one defined through a namespace.
-fn cpp_member_owner(caller: &Node, context: &dyn ResolutionContext) -> Option<String> {
+pub(crate) fn cpp_member_owner(caller: &Node, context: &dyn ResolutionContext) -> Option<String> {
     if is_class_kind(caller.kind) {
         return Some(caller.qualified_name.clone());
     }
@@ -2430,13 +2520,18 @@ fn defines_member_out_of_line(caller: &Node, owner: &str, context: &dyn Resoluti
 }
 
 /// The type of a C++ expression as written where it is declared, for the
-/// ranges of `auto` loops (upstream #2492 `cppExpressionType`): a variable,
-/// parameter or member the calling function or its class declares; `*x`;
-/// `this`; and a call to a function or method whose declaration writes its
-/// return type (`FieldNumberOrder(desc)`, `vstorage->GetBlobFiles()`).
-/// `None` for anything else, or a name declared only outside the caller.
-/// Each level reads at most one declaration; [`MAX_HOPS`] levels at most.
-fn cpp_expression_type(
+/// ranges of `auto` loops and the initializers of `auto` locals (upstream
+/// #2492, #2532 `cppExpressionType`): a variable, parameter or member the
+/// calling function or its class declares; `*x`; `this`; a call to a
+/// function or method whose declaration writes its return type
+/// (`FieldNumberOrder(desc)`, `vstorage->GetBlobFiles()`, a bare
+/// `NewIterator()` of the caller's class), when its overloads agree
+/// ([`cpp_agreed_return_type_of`]); and what a construction (`new Foo(…)`,
+/// `Foo(…)`, `std::make_unique<Foo>(…)`) or a cast (`static_cast<Foo*>(…)`,
+/// `std::unique_ptr<Foo>(…)`) makes. `None` for anything else, or a name
+/// declared only outside the caller. Each level reads at most one
+/// declaration; [`MAX_HOPS`] levels at most.
+pub(crate) fn cpp_expression_type(
     expression: &str,
     reference: &RefView,
     context: &dyn ResolutionContext,
@@ -2482,8 +2577,8 @@ fn cpp_expression_type(
             depth + 1,
             Some(&mut declaration),
         );
-        if let Some(element) = declaration.element {
-            return Some(element);
+        if let Some(declared) = declaration.declared {
+            return Some(declared);
         }
         // `const auto& blob_files = vstorage->GetBlobFiles();`: what its
         // initializer is.
@@ -2511,6 +2606,10 @@ fn cpp_expression_type(
         }
         return cpp_data_member_type(&owner?, name, context);
     }
+    // `new Foo(…)`: a pointer to what it constructs.
+    if let Some(created) = crate::cpp_chains::cpp_created_type(text) {
+        return Some(callers.with_text(format!("{created}*")));
+    }
     if !text.ends_with(')') {
         // `compact_->sub_compact_states`: a data member of the object's class.
         let (object, arrow, member) = split_member_access(text)?;
@@ -2523,16 +2622,49 @@ fn cpp_expression_type(
     if callee.is_empty() {
         return None;
     }
+    // `static_cast<Foo*>(…)`: the type it casts to.
+    if let Some(cast) = crate::cpp_chains::cpp_cast_target(callee) {
+        return Some(callers.with_text(cast));
+    }
+    // `std::make_unique<Foo>(…)`: the smart pointer it makes.
+    if let Some(made) = crate::cpp_chains::cpp_made_holder(callee) {
+        return Some(callers.with_text(made));
+    }
+    // `std::unique_ptr<Iterator>(…)`: the holder it makes.
+    if cpp_std_held_type(callee).is_some() {
+        return Some(callers.with_text(callee));
+    }
     // `recv.method(…)`, `recv->method(…)`: the method of the receiver's class.
     if let Some((object, arrow, member)) = split_member_access(callee) {
         let object = cpp_member_object(object, arrow, reference, context, depth)?;
         let class = cpp_written_class(&object, reference, context)?;
-        return cpp_return_type_of(&cpp_methods_of(&class, member, reference, context), context);
+        return cpp_agreed_return_type_of(
+            &cpp_methods_of(&class, member, reference, context),
+            context,
+        );
     }
-    // `f(…)`, `ns::f(…)`, `Class::f(…)`: looked up from the caller outwards.
-    let spelled: String = callee.split_whitespace().collect();
+    // `f(…)`, `ns::f(…)`, `Class::f(…)`, `f<T>(…)`: looked up from the
+    // caller outwards.
+    let spelled: String = crate::cpp_type_aliases::strip_template_arguments(callee)
+        .split_whitespace()
+        .collect();
     if !is_qualified_name(&spelled) {
         return None;
+    }
+    // `NewIterator(…)` in a method: its class's own or inherited method
+    // first.
+    if !spelled.contains("::")
+        && let Some(class) = owner.as_deref().and_then(|owner| {
+            context
+                .get_nodes_by_qualified_name_shared(owner)
+                .into_iter()
+                .find(|node| is_class_kind(node.kind) && is_c_family(node))
+        })
+    {
+        let own = cpp_methods_of(&class, &spelled, reference, context);
+        if !own.is_empty() {
+            return cpp_agreed_return_type_of(&own, context);
+        }
     }
     for scope in crate::cpp_type_aliases::scopes_within(crate::cpp_type_aliases::parent_scope(
         &caller.qualified_name,
@@ -2548,10 +2680,17 @@ fn cpp_expression_type(
             .filter(|node| is_cpp_function_node(node))
             .collect();
         if !functions.is_empty() {
-            return cpp_return_type_of(&functions, context);
+            return cpp_agreed_return_type_of(&functions, context);
         }
     }
-    None
+    // `Foo(…)`, `Foo<int>(…)`: what it constructs, when C++ lookup finds the
+    // class.
+    match class_written(callee, &callers.site, reference, context) {
+        CppWrittenClass::Found { node, exact: true } if is_class_kind(node.kind) => {
+            Some(callers.with_text(callee))
+        }
+        _ => None,
+    }
 }
 
 /// `x` or `this->x`, the name `x`.

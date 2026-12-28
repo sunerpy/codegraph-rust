@@ -296,6 +296,14 @@ impl NamespaceMacros {
         macros
     }
 
+    /// The outermost namespace each object-like opener opens: `fmt` for
+    /// `FMT_BEGIN_NAMESPACE` (upstream #2532 `cppMacroNamespaceHeads`).
+    fn heads(&self) -> impl Iterator<Item = &str> {
+        self.openers
+            .values()
+            .filter_map(|path| path.first().map(String::as_str))
+    }
+
     fn knows(&self, token: &str) -> bool {
         self.openers.contains_key(token)
             || self.opener_fns.contains(token)
@@ -486,6 +494,15 @@ impl CppNamespaceTables {
                 .collect();
             NamespaceMacros::from_facts(&facts)
         })
+    }
+
+    /// The outermost namespaces the project's namespace-opening macros open,
+    /// sorted and without repeats.
+    pub fn macro_namespace_heads(&self, context: &dyn ResolutionContext) -> Vec<String> {
+        let mut heads: Vec<String> = self.macros(context).heads().map(str::to_string).collect();
+        heads.sort();
+        heads.dedup();
+        heads
     }
 
     /// The project's namespace alias `name` names (`py` → `pybind11`).

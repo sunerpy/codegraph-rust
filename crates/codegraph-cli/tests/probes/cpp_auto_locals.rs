@@ -457,6 +457,10 @@ void CompactionJobTestBase::VerifyTables(int output_level) {
             ),
         ]]);
         let mut expect = Expect::new(&project);
+        // This port reads a chain where it is written, however long, so the
+        // third call, `LevelFiles`, reaches its class too; upstream's
+        // encoding (`cfd.current().storage_info().LevelFiles`) gives a chain
+        // whose inner receiver is itself a call no type, and no edge.
         expect.typed(
             "rocksdb::CompactionJobTestBase::VerifyTables",
             &[
@@ -464,6 +468,7 @@ void CompactionJobTestBase::VerifyTables(int output_level) {
                 "rocksdb::ColumnFamilySet::GetDefault @0.85",
                 "rocksdb::Version::storage_info @0.85",
                 "rocksdb::VersionSet::GetColumnFamilySet @0.9",
+                "rocksdb::VersionStorageInfo::LevelFiles @0.85",
             ],
         );
         expect.done();
@@ -672,12 +677,16 @@ void Clear() {
             "::Add",
             &["google::protobuf::RepeatedPtrField::Add @0.7"],
         );
-        // Not read as the first overload's `std::shared_ptr<T>`, which would call a library method.
+        // Not read as the first overload's `std::shared_ptr<T>`, which would
+        // call a library method. Upstream then guesses `MessageLite`'s by the
+        // method's name (0.7); a receiver nothing types binds a candidate here
+        // only when it shares a word with the owner (KNOWN_DIFFS "Receiver
+        // words"), which `_this` does not.
         typed_holding(
             &mut expect,
             "google::protobuf::ByteSizeLong",
             "AccessCachedSize",
-            &["google::protobuf::MessageLite::AccessCachedSize @0.7"],
+            &[],
         );
         // A macro after the return type is no part of it.
         typed_holding(

@@ -915,7 +915,7 @@ pub struct NameMatcherTables {
 pub(crate) type HoldersByPath = HashMap<String, Vec<Arc<Node>>>;
 
 /// The most answers a memo of the pass keeps before starting over.
-const INHERITED_MEMO_LIMIT: usize = 65_536;
+pub(crate) const INHERITED_MEMO_LIMIT: usize = 65_536;
 
 /// A type declaration's head as the ancestor walks read it: the type's
 /// qualified name and simple name, the scope its written names are read in
@@ -5830,6 +5830,68 @@ fn cpp_auto_initializer(line: &str, receiver_name: &str) -> Option<String> {
     (!init.is_empty()).then(|| init.to_string())
 }
 
+/// The whole initializer of `auto receiver_name = …;`, which the code `line`
+/// (`lines[index]`, before its comments and literals are blanked) begins:
+/// read on to the `;` that ends it outside brackets, since `auto* op =
+/// opts->merge_operator` may go on with `->CheckedCast<Foo>();` on the next
+/// line (upstream #2532 `cppAutoInitializerStatement`). A macro body's line
+/// ending in `\` splices the next (#2556). `None` when no `;` ends it within
+/// four more lines. Linear in the lines read.
+fn cpp_auto_initializer_statement(
+    line: &str,
+    lines: &[&str],
+    index: usize,
+    receiver_name: &str,
+    non_code: &crate::cpp_receivers::CppNonCode,
+) -> Option<String> {
+    let start = word_occurrences(line, receiver_name).find_map(|at| {
+        let rest = &line[at + receiver_name.len()..];
+        let after = rest.trim_start();
+        let assign = after.strip_prefix('=')?;
+        (!assign.starts_with('=')).then(|| line.len() - assign.len())
+    })?;
+    let spliced = |code: &str| -> String {
+        let trimmed = code.trim_end();
+        trimmed
+            .strip_suffix('\\')
+            .map_or_else(|| code.to_string(), |rest| format!("{rest} "))
+    };
+    let mut text = spliced(&line[start..]);
+    let mut next = index + 1;
+    loop {
+        if let Some(end) = cpp_statement_end(&text) {
+            let statement = text[..end].trim();
+            return (!statement.is_empty()).then(|| statement.to_string());
+        }
+        if next >= lines.len() || next > index + 4 {
+            return None;
+        }
+        let code = cpp_code_of(&crate::cpp_receivers::cpp_literals_blanked(
+            lines[next],
+            next,
+            non_code,
+        ))
+        .unwrap_or_default();
+        text.push(' ');
+        text.push_str(&spliced(&code));
+        next += 1;
+    }
+}
+
+/// Where the statement `text` begins ends: its first `;` outside brackets.
+fn cpp_statement_end(text: &str) -> Option<usize> {
+    let mut depth = 0i64;
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b';' if depth <= 0 => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Infer the type of an `auto`-declared local from its initializer `init` on
 /// the declaration line (`inferCppAutoInitializerType`, `name-matcher.ts:675-695`).
 fn infer_cpp_auto_initializer_type(
@@ -5894,8 +5956,10 @@ fn resolve_cpp_call_result_type(
         }
     }
 
+    // Overloads, or namesakes in other scopes, recorded with different return
+    // types give the call no type: which one it calls is not read here.
     if let Some(ret) = lookup_callee_return_type(expr, reference, context) {
-        return Some(ret);
+        return cpp_callee_return_types_agree(expr, &ret, reference, context).then_some(ret);
     }
 
     // Direct construction — the callee itself names a class/struct.
@@ -5936,10 +6000,12 @@ pub(crate) struct CppReceiverDeclaration {
     /// The type a followed alias names, looked up from the calling function
     /// (its own typedefs included; upstream #2493).
     pub(crate) alias: Option<crate::cpp_type_aliases::CppAliasedType>,
-    /// The receiver is an `auto` range-for's variable, and this is the
-    /// element type of its range as written where the range's type is
-    /// declared (`raw` is its text; upstream #2492).
-    pub(crate) element: Option<crate::cpp_receivers::CppWrittenType>,
+    /// The receiver's type as written where it is declared, when its own
+    /// declaration says `auto` (`raw` is its text): the element type of the
+    /// range an `auto` range-for iterates (upstream #2492), or the type of an
+    /// `auto` local's initializer, the `Iterator*` that
+    /// `txn->GetIterator(…)` is declared to return (#2532).
+    pub(crate) declared: Option<crate::cpp_receivers::CppWrittenType>,
     /// The first declaration the scan met is an `auto` local's, on this
     /// 1-based line, with this initializer: `vstorage->GetBlobFiles()` in
     /// `const auto& blob_files = vstorage->GetBlobFiles();`.
@@ -6430,8 +6496,13 @@ pub(crate) fn infer_cpp_receiver_type(
     reference: &RefView,
     context: &dyn ResolutionContext,
     depth: u32,
-    mut found: Option<&mut CppReceiverDeclaration>,
+    found: Option<&mut CppReceiverDeclaration>,
 ) -> Option<String> {
+    // What the scan passes is recorded whether or not the caller asks for
+    // it: an `auto` local's own type is read only when no declaration of
+    // the name it could not read came first (upstream #2532).
+    let mut own = CppReceiverDeclaration::default();
+    let mut found = Some(found.unwrap_or(&mut own));
     let source = context.read_file(&reference.file_path)?;
     let lines: Vec<&str> = source
         .split('\n')
@@ -6499,12 +6570,56 @@ pub(crate) fn infer_cpp_receiver_type(
                     // `auto x = Foo::instance();` — recover the type from the
                     // initializer (call return type / construction).
                     let init = cpp_auto_initializer(&line, receiver_name);
+                    // The whole initializer, read on to its `;`.
+                    let statement =
+                        cpp_auto_initializer_statement(&line, &lines, i, receiver_name, &non_code);
                     if let Some(init) = &init
                         && let Some(found) = found.as_deref_mut()
                         && !found.shadowed
                         && found.initializer.is_none()
                     {
-                        found.initializer = Some((i as i64 + 1, init.clone()));
+                        found.initializer = Some((
+                            i as i64 + 1,
+                            statement.clone().unwrap_or_else(|| init.clone()),
+                        ));
+                    }
+                    // The calling function's own local has the type its
+                    // initializer has where that is written: `auto iter =
+                    // std::unique_ptr<Iterator>(…)`, or the `Iterator*` that
+                    // `txn->GetIterator(…)` is declared to return (upstream
+                    // #2532).
+                    let local = statement
+                        .as_deref()
+                        .filter(|_| found.as_deref().is_some_and(|found| !found.shadowed))
+                        .filter(|_| {
+                            is_cpp_callers_declaration(
+                                &reference.file_path,
+                                i as i64 + 1,
+                                reference,
+                                context,
+                            )
+                        })
+                        .and_then(|statement| {
+                            crate::cpp_chains::cpp_auto_local_type(
+                                statement,
+                                i as i64 + 1,
+                                receiver_name,
+                                reference,
+                                context,
+                            )
+                        });
+                    if let Some(local) = local
+                        && let Some(local_type) =
+                            normalize_cpp_type_name(&local.text).filter(|n| n != "auto")
+                    {
+                        let text = local.text.clone();
+                        note_cpp_declaration(found.as_deref_mut(), &text, true);
+                        if let Some(found) = found.as_deref_mut() {
+                            found.declared = Some(local);
+                        }
+                        return cpp_declared_type(
+                            &text, local_type, true, reference, context, found,
+                        );
                     }
                     if let Some(init_type) = init.as_deref().and_then(|init| {
                         infer_cpp_auto_initializer_type(init, reference, context, depth)
@@ -6598,7 +6713,7 @@ pub(crate) fn infer_cpp_receiver_type(
                     let text = element.text.clone();
                     note_cpp_declaration(found.as_deref_mut(), &text, true);
                     if let Some(found) = found.as_deref_mut() {
-                        found.element = Some(element);
+                        found.declared = Some(element);
                     }
                     return cpp_declared_type(&text, element_type, true, reference, context, found);
                 }
@@ -9030,25 +9145,10 @@ pub fn match_method_call(
                 return None;
             }
         }
-        // A C++ receiver the calling function or its class declares as a
-        // type from outside the project with a lowercase name calls that
-        // type's own member, through `.` or a raw pointer's `->` (upstream
-        // #2413): leveldb's `std::string data_; data_.data()` went to
-        // `Slice::data`, protobuf's `std::string proto; proto.append(…)` to
-        // `LeftoverBuffer::append`. Not so for `->` on such a value (an
-        // iterator, smart pointer or optional hands the call to its element
-        // type), nor for a call that doesn't fit the declaration (`.` on a
-        // pointer), which then is another variable's.
-        if reference.language == Language::Cpp
-            && cpp_declaration.callers
-            && !cpp_declaration.aliased
-            && !cpp_declaration.shadowed
-            && cpp_member_operator(&object_or_class, reference, context)
-                == Some(if cpp_declaration.pointer { "->" } else { "." })
-            && is_cpp_library_type(&cpp_declaration.raw, context)
-        {
-            return None;
-        }
+        // (A C++ receiver the calling function or its class declares as a
+        // type from outside the project with a lowercase name calls none of
+        // the project's methods: `match_cpp_declared_type_call` above says
+        // so before any lookup by the type's last name, upstream #2532.)
         // A `->` call on a standard smart pointer or optional the calling
         // function or its class declares is a call on the type it holds
         // (upstream #2440): rocksdb's `std::unique_ptr<Iterator> iter;
@@ -10818,6 +10918,40 @@ fn imported_fqn_of(
         .map(|i| i.source)
 }
 
+/// Whether every function [`lookup_callee_return_type`] could have taken
+/// for the C++ `callee` records `ret` as its return type: a bare callee's
+/// functions of that name, a qualified one's of that tail.
+fn cpp_callee_return_types_agree(
+    callee: &str,
+    ret: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    let parts: Vec<&str> = callee.split("::").filter(|s| !s.is_empty()).collect();
+    let Some((method, scope)) = parts.split_last() else {
+        return true;
+    };
+    let want = scope.join("::");
+    nodes_named(context, method)
+        .iter()
+        .filter(|n| {
+            matches!(n.kind, NodeKind::Method | NodeKind::Function)
+                && n.language == reference.language
+                && n.return_type.as_ref().is_some_and(|r| !r.is_empty())
+        })
+        .filter(|n| {
+            if scope.is_empty() {
+                n.kind == NodeKind::Function
+            } else {
+                let qualified = format!("{want}::{method}");
+                n.qualified_name == qualified
+                    || n.qualified_name.ends_with(&format!("::{qualified}"))
+                    || qualified.ends_with(&format!("::{}", n.qualified_name))
+            }
+        })
+        .all(|n| n.return_type.as_deref() == Some(ret))
+}
+
 /// `lookupCalleeReturnType` (`name-matcher.ts:440-475`).
 fn lookup_callee_return_type(
     callee: &str,
@@ -11811,6 +11945,18 @@ pub fn match_reference(
     // word.
     if let Some(result) = crate::csharp_calls::match_csharp_self_call(reference, context) {
         return result;
+    }
+
+    // A C++ call chained on another call's result (`f->item()->Touch()`),
+    // which the extractor records by the method's name, reaches the method of
+    // the class the inner call is declared to return, or none (upstream
+    // #2532).
+    if reference.language == Language::Cpp && reference.reference_kind == EdgeKind::Calls {
+        match crate::cpp_chains::match_cpp_chain_call(reference, context) {
+            crate::cpp_receivers::CppTypedCall::Call(resolved) => return Some(resolved),
+            crate::cpp_receivers::CppTypedCall::NoEdge => return None,
+            crate::cpp_receivers::CppTypedCall::AsBefore => {}
+        }
     }
 
     // 0. File path match.

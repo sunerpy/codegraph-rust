@@ -25,6 +25,7 @@ pub mod class_heads;
 pub mod context;
 #[cfg(test)]
 mod counted_context;
+pub(crate) mod cpp_chains;
 mod cpp_includers;
 pub mod cpp_namespaces;
 pub(crate) mod cpp_receivers;
