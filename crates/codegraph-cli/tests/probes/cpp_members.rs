@@ -1353,6 +1353,47 @@ void Add(DBOptions& options) { options.db_paths.emplace_back(DbPath()); }
         typed_holding(&mut expect, "rocksdb::Add", "emplace_back", &[]);
         expect.done();
     }
+
+    #[test]
+    fn a_member_chain_of_a_class_that_surely_lacks_the_method_calls_no_namesake() {
+        // `Engine` declares no `Stop`, and no base: the call is none of the
+        // project's, though `EngineHelper`, whose name shares the member's
+        // word, declares one.
+        let project = index(&[&[
+            (
+                "car.h",
+                r#"class Engine {
+ public:
+  void Start() {}
+};
+class EngineHelper {
+ public:
+  void Stop() {}
+};
+class Car {
+ public:
+  Engine engine;
+};
+class Driver {
+ public:
+  void Go();
+  Car car_;
+};
+"#,
+            ),
+            (
+                "drive.cc",
+                r#"#include "car.h"
+void Driver::Go() {
+  car_.engine.Stop();
+}
+"#,
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        typed_holding(&mut expect, "Driver::Go", "Stop", &[]);
+        expect.done();
+    }
 }
 
 /// This port's cases that tell the inherited-member and anonymous-union
