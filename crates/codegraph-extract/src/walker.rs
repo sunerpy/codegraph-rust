@@ -17957,4 +17957,607 @@ impl Greet for Bits { fn greet(&self) -> String { "bits".to_string() } }
             ]
         );
     }
+
+    // ---- Callee shapes, parameter defaults and initializer walks ----
+
+    /// The `calls` references of `file`, each `(caller name, callee name)`,
+    /// for the one function, method or variable named `caller`.
+    fn calls_named<'a>(nodes: &'a [Node], refs: &'a [UnresolvedRef], caller: &str) -> Vec<&'a str> {
+        let owner = nodes
+            .iter()
+            .find(|n| n.name == caller)
+            .unwrap_or_else(|| panic!("no node named {caller}"));
+        let mut names: Vec<&str> = refs
+            .iter()
+            .filter(|r| r.reference_kind == EdgeKind::Calls && r.from_node_id == owner.id)
+            .map(|r| r.reference_name.as_str())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// The column of the first call `caller` makes.
+    fn first_call_column(nodes: &[Node], refs: &[UnresolvedRef], caller: &str) -> i64 {
+        let owner = nodes.iter().find(|n| n.name == caller).expect("caller");
+        refs.iter()
+            .find(|r| r.reference_kind == EdgeKind::Calls && r.from_node_id == owner.id)
+            .map(|r| r.col)
+            .unwrap_or_else(|| panic!("{caller} makes no call"))
+    }
+
+    fn sorted_call_names(refs: &[UnresolvedRef]) -> Vec<&str> {
+        let mut names: Vec<&str> = refs
+            .iter()
+            .filter(|r| r.reference_kind == EdgeKind::Calls)
+            .map(|r| r.reference_name.as_str())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Upstream `extraction.test.ts` (`8afb970a`, #2586):
+    /// tree-sitter-typescript reads `await f<T>(x)` as a call whose callee
+    /// is `await f`. The call names `f`, and sits where `f` starts.
+    #[test]
+    fn an_awaited_call_with_type_arguments_names_its_callee() {
+        let source = [
+            "export async function awaited() { return await fetchApi<User>(\"/me\"); }",
+            "export async function assigned() { const u = await fetchApi<User>(\"/me\"); return u; }",
+            "export async function viaNamespace() { return await api.fetchApi<User>(\"/me\"); }",
+            "export async function viaThis() { return await this.load<User>(\"/me\"); }",
+            "",
+        ]
+        .join("\n");
+        let lines: Vec<&str> = source.lines().collect();
+        for (file, language) in [
+            ("user.ts", Language::TypeScript),
+            ("user.tsx", Language::Tsx),
+        ] {
+            let (nodes, refs) = run(file, &source, language);
+            assert_eq!(
+                calls_named(&nodes, &refs, "awaited"),
+                ["fetchApi"],
+                "{file}"
+            );
+            assert_eq!(
+                calls_named(&nodes, &refs, "assigned"),
+                ["fetchApi"],
+                "{file}"
+            );
+            assert_eq!(
+                calls_named(&nodes, &refs, "viaNamespace"),
+                ["api.fetchApi"],
+                "{file}"
+            );
+            assert_eq!(calls_named(&nodes, &refs, "viaThis"), ["load"], "{file}");
+            assert!(
+                !sorted_call_names(&refs)
+                    .iter()
+                    .any(|name| name.starts_with("await")),
+                "{file}: {:?}",
+                sorted_call_names(&refs)
+            );
+            assert_eq!(
+                first_call_column(&nodes, &refs, "awaited"),
+                lines[0].find("fetchApi").unwrap() as i64,
+                "{file}"
+            );
+            assert_eq!(
+                first_call_column(&nodes, &refs, "viaNamespace"),
+                lines[2].find("api.fetchApi").unwrap() as i64,
+                "{file}"
+            );
+        }
+    }
+
+    /// Upstream `extraction.test.ts` (`8afb970a`, #2586): every `await` is
+    /// peeled, and a comment after one is skipped; a chain on the awaited
+    /// call names the inner callee.
+    #[test]
+    fn an_awaited_generic_call_peels_every_await_and_skips_comments() {
+        let source = [
+            "export async function chainedParen() { return (await fetchApi<User>(\"/me\")).json(); }",
+            "export async function chainedThen() { return await api.get<User>(\"/me\").then(r => r); }",
+            "export async function commented() { return await /* typed */ fetchApi<User>(\"/me\"); }",
+            "export async function lineCommented() { return await // typed\n fetchApi<User>(\"/me\"); }",
+            "export async function doubled() { return await await fetchApi<User>(\"/me\"); }",
+            "",
+        ]
+        .join("\n");
+        for (file, language) in [
+            ("user.ts", Language::TypeScript),
+            ("user.tsx", Language::Tsx),
+            ("user.ets", Language::ArkTs),
+        ] {
+            let (nodes, refs) = run(file, &source, language);
+            assert_eq!(
+                calls_named(&nodes, &refs, "commented"),
+                ["fetchApi"],
+                "{file}"
+            );
+            assert_eq!(
+                calls_named(&nodes, &refs, "lineCommented"),
+                ["fetchApi"],
+                "{file}"
+            );
+            assert_eq!(
+                calls_named(&nodes, &refs, "doubled"),
+                ["fetchApi"],
+                "{file}"
+            );
+            assert!(
+                !sorted_call_names(&refs)
+                    .iter()
+                    .any(|name| name.starts_with("await")
+                        || name.starts_with("/*")
+                        || name.starts_with("//")),
+                "{file}: {:?}",
+                sorted_call_names(&refs)
+            );
+            // ArkTS keeps its own chain encoding; TS/TSX name the inner callee.
+            if language != Language::ArkTs {
+                assert_eq!(
+                    calls_named(&nodes, &refs, "chainedParen"),
+                    ["fetchApi", "fetchApi().json"],
+                    "{file}"
+                );
+                assert_eq!(
+                    calls_named(&nodes, &refs, "chainedThen"),
+                    ["api.get", "api.get().then"],
+                    "{file}"
+                );
+            }
+        }
+    }
+
+    /// Upstream `call-receiver-no-fabrication.test.ts` (`ae0fc631`, #2742):
+    /// `(0, make)()` and `arr[0]()` call a value with no name, so neither
+    /// they nor the chains on them record a name.
+    #[test]
+    fn a_receiver_with_no_static_callee_records_no_name() {
+        let (_, refs) = run(
+            "src/x.js",
+            "function f(d) { d.setdefault(\"k\", []).append(1); make().run(); (0, make)().run(); arr[0]().go(); }",
+            Language::JavaScript,
+        );
+        assert_eq!(
+            sorted_call_names(&refs),
+            [
+                "d.setdefault",
+                "d.setdefault().append",
+                "make",
+                "make().run"
+            ]
+        );
+        let (_, refs) = run(
+            "x.py",
+            "def f(d):\n    d.setdefault(\"k\", []).append(1)\n    d.items().get(2)\n",
+            Language::Python,
+        );
+        assert_eq!(
+            sorted_call_names(&refs),
+            [
+                "d.items",
+                "d.items().get",
+                "d.setdefault",
+                "d.setdefault().append"
+            ]
+        );
+    }
+
+    /// Upstream `call-receiver-no-fabrication.test.ts` (`ae0fc631`, #2742):
+    /// a callee that names nothing (an IIFE, a curried call, a subscript,
+    /// `(0, fn)`, a tagged template on a call) records no reference; one
+    /// wrapped in parentheses, `!`, `as` or a tag's type arguments is the
+    /// plain call.
+    #[test]
+    fn a_callee_that_names_nothing_records_no_reference() {
+        let js = [
+            "class A extends B { constructor() { super(1); } }",
+            "function f(handlers, type, fn, ns) {",
+            "  (() => { inner(); })();",
+            "  (function () { inner2(); })();",
+            "  connect(mapState)(View);",
+            "  create()(setup);",
+            "  breakpoint('tablet')`padding: 0;`;",
+            "  handlers[type](1);",
+            "  (0, fn)();",
+            "  (fn)();",
+            "  (ns.fn)();",
+            "}",
+        ]
+        .join("\n");
+        let (_, refs) = run("src/x.js", &js, Language::JavaScript);
+        assert_eq!(
+            sorted_call_names(&refs),
+            [
+                "breakpoint",
+                "connect",
+                "create",
+                "fn",
+                "inner",
+                "inner2",
+                "ns.fn",
+                "super"
+            ]
+        );
+        let (_, refs) = run(
+            "src/x.ts",
+            "function g(fn: () => void) { fn!(); (fn as F)(); css<{ open: boolean }>`color: red;`; }",
+            Language::TypeScript,
+        );
+        assert_eq!(sorted_call_names(&refs), ["css", "fn", "fn"]);
+    }
+
+    /// The wrappers and shapes of [`a_callee_that_names_nothing_records_no_reference`]
+    /// one by one, each with where its reference sits: at the name a
+    /// wrapped callee writes, past the wrapper.
+    #[test]
+    fn each_callee_wrapper_and_nameless_shape() {
+        for (code, want) in [
+            ("(fn)();", Some(("fn", 1))),
+            ("fn!();", Some(("fn", 0))),
+            ("(fn as F)();", Some(("fn", 1))),
+            ("(fn satisfies F)();", Some(("fn", 1))),
+            ("(<F>fn)();", Some(("fn", 4))),
+            ("(ns.fn)();", Some(("ns.fn", 1))),
+            ("load<T>();", Some(("load", 0))),
+            ("(() => 1)();", None),
+            ("(function () { return 1; })();", None),
+            ("connect(a)(b);", None),
+            ("handlers[k]();", None),
+            ("(0, fn)();", None),
+            ("tag(1)`x`;", None),
+        ] {
+            let source = format!(
+                "function host(fn: any, ns: any, handlers: any, k: any) {{\n  {code}\n}}\n"
+            );
+            let (nodes, refs) = run("src/w.ts", &source, Language::TypeScript);
+            let host = nodes.iter().find(|n| n.name == "host").expect("host");
+            let line_two: Vec<(&str, i64)> = refs
+                .iter()
+                .filter(|r| {
+                    r.reference_kind == EdgeKind::Calls && r.from_node_id == host.id && r.line == 2
+                })
+                .map(|r| (r.reference_name.as_str(), r.col - 2))
+                .filter(|(name, _)| !matches!(*name, "connect" | "tag"))
+                .collect();
+            assert_eq!(line_two, want.into_iter().collect::<Vec<_>>(), "{code}");
+        }
+    }
+
+    /// Upstream `call-receiver-no-fabrication.test.ts` (`ae0fc631`, #2742):
+    /// tree-sitter-typescript reads a prefix operator over a generic call
+    /// as the call's callee, as it reads `await f<T>()`.
+    #[test]
+    fn a_prefix_operator_over_a_generic_call_is_peeled() {
+        let source = [
+            "function h() {",
+            "  if (!settings.get<boolean>('X')) return;",
+            "  void apiRequest<Status>(1);",
+            "  return typeof load<T>() === \"x\" || -count<number>() > 0 || !!useFlag<boolean>();",
+            "}",
+        ]
+        .join("\n");
+        let (_, refs) = run("src/x.ts", &source, Language::TypeScript);
+        assert_eq!(
+            sorted_call_names(&refs),
+            ["apiRequest", "count", "load", "settings.get", "useFlag"]
+        );
+        let at = |name: &str| {
+            refs.iter()
+                .find(|r| r.reference_kind == EdgeKind::Calls && r.reference_name == name)
+                .map(|r| (r.line, r.col))
+        };
+        assert_eq!(at("settings.get"), Some((2, 7)));
+        assert_eq!(at("apiRequest"), Some((3, 7)));
+    }
+
+    /// A call chained on a call keeps the encoding the goldens hold:
+    /// `require().title`, `String().toUpperCase`, `import().then`.
+    #[test]
+    fn a_chain_on_a_named_call_keeps_its_encoding() {
+        let (_, refs) = run(
+            "lib/chain.js",
+            "function f(x) { require('./t').title(); String(x).toUpperCase(); import('./m').then(g); }",
+            Language::JavaScript,
+        );
+        assert_eq!(
+            sorted_call_names(&refs),
+            [
+                "String",
+                "String().toUpperCase",
+                "import",
+                "import().then",
+                "require",
+                "require().title"
+            ]
+        );
+    }
+
+    const PARAM_DEFAULT_TS: &str = "import { buildNote, fallback, make, pickKey, logError, Options, Service, throttle } from './lib';
+export function plain(note = buildNote()) { return note; }
+export const arrow = (note = buildNote()) => note;
+export function destr({ n } = buildNote() as any) { return n; }
+export function nested({ a = fallback(), b: { c = make() } = {} as any }: any) { return a + c; }
+export function computed({ [pickKey()]: v }: any) { return v; }
+export function rest(...[first = fallback()]: number[]) { return first; }
+export function optional(x?: number, y: number = fallback()) { return (x ?? 0) + y; }
+export function typed(x: ReturnType<typeof shape> = buildNote()) { return x; }
+export function withNew(opts = new Options()) { return opts; }
+export function handler(onError = (e: unknown) => logError(e)) { onError(1); }
+export async function* stream(note = buildNote()) { yield note; }
+export class K {
+  constructor(private readonly svc = new Service()) {}
+  m(note = buildNote()) { return note; }
+  static s(note = buildNote()) { return note; }
+  field = (note = buildNote()) => note;
+  wrapped = throttle((note = fallback()) => note);
+}
+export const api = { load(note = buildNote()) { return note; }, save: (note = make()) => note };
+export function outer() {
+  function inner(note = buildNote()) { return note; }
+  return inner();
+}
+export function over(x: number): number;
+export function over(x: number = fallback()): number { return x; }
+export function inBody() { return buildNote(); }
+";
+
+    const PARAM_DEFAULT_TS_EXPECTED: &[&str] = &[
+        "api::load calls buildNote",
+        "api::save calls make",
+        "arrow calls buildNote",
+        "computed calls pickKey",
+        "K::constructor instantiates Service",
+        "destr calls buildNote",
+        "K::field calls buildNote",
+        "handler calls logError",
+        "handler calls onError",
+        "inBody calls buildNote",
+        "outer::inner calls buildNote",
+        "K::m calls buildNote",
+        "K::s calls buildNote",
+        "nested calls fallback",
+        "nested calls make",
+        "optional calls fallback",
+        "outer calls inner",
+        "over calls fallback",
+        "plain calls buildNote",
+        "rest calls fallback",
+        "stream calls buildNote",
+        // The type annotation's `typeof shape` is a type, not a call.
+        "typed calls buildNote",
+        "withNew instantiates Options",
+        "K::wrapped calls fallback",
+    ];
+
+    const PARAM_DEFAULT_JS: &str = "import { buildNote, fallback, pickKey, Options } from './lib';
+export function plain(note = buildNote()) { return note; }
+export function nested({ a = fallback(), b: { c = buildNote() } = {} }) { return a + c; }
+export function arr([x = fallback(), , y = buildNote()] = []) { return x + y; }
+export function computed({ [pickKey()]: v }) { return v; }
+export const arrow = (note = buildNote()) => note;
+export class J {
+  constructor(o = new Options()) { this.o = o; }
+  m(note = buildNote()) { return note; }
+  field = (note = fallback()) => note;
+}
+export default function (note = buildNote()) { return note; }
+export function inBody() { return buildNote(); }
+";
+
+    const PARAM_DEFAULT_JS_EXPECTED: &[&str] = &[
+        "J::m calls buildNote",
+        "arr calls buildNote",
+        "arr calls fallback",
+        "arrow calls buildNote",
+        "computed calls pickKey",
+        "J::constructor instantiates Options",
+        "J::field calls fallback",
+        "inBody calls buildNote",
+        "nested calls buildNote",
+        "nested calls fallback",
+        "plain calls buildNote",
+        // An anonymous function's code is its enclosing scope's: here, the file's.
+        "src/plain.js calls buildNote",
+    ];
+
+    const PARAM_DEFAULT_TSX: &str = "import { forwardRef, memo } from 'react';
+import styled from 'styled-components';
+import { buildNote, fallback } from './lib';
+export const Button = forwardRef(function Button({ size = fallback() }: any, ref: any) { return <b ref={ref}>{size}</b>; });
+export const Card = memo(({ note = buildNote() }: any) => <i>{note}</i>);
+export const Box = styled.div.attrs((p = buildNote()) => ({ p }))`
+  color: red;
+`;
+export const Nested = memo(forwardRef(({ title = buildNote() }: any, ref: any) => <p ref={ref}>{title}</p>));
+export function Page({ title = fallback() }: { title?: string }) { return <h1>{title}</h1>; }
+setTimeout((n = fallback()) => n, 0);
+";
+
+    const PARAM_DEFAULT_TSX_EXPECTED: &[&str] = &[
+        "Box calls buildNote",
+        "Button calls fallback",
+        "Card calls buildNote",
+        "Nested calls buildNote",
+        "Page calls fallback",
+        // An anonymous function's code is its enclosing scope's: here, the file's.
+        "src/ui.tsx calls fallback",
+        "src/ui.tsx calls setTimeout",
+    ];
+
+    /// `<caller> <kind> <callee>` for every call and `new` the file records,
+    /// by its caller's qualified name, a file by its path (upstream
+    /// `param-default-calls.test.ts`'s `callsOf`).
+    fn calls_and_news(nodes: &[Node], refs: &[UnresolvedRef]) -> Vec<String> {
+        let mut out: Vec<String> = refs
+            .iter()
+            .filter_map(|r| {
+                let kind = match r.reference_kind {
+                    EdgeKind::Calls => "calls",
+                    EdgeKind::Instantiates => "instantiates",
+                    _ => return None,
+                };
+                let caller = match r.from_node_id.strip_prefix("file:") {
+                    Some(path) => path.to_string(),
+                    None => nodes
+                        .iter()
+                        .find(|n| n.id == r.from_node_id)
+                        .map(|n| n.qualified_name.clone())
+                        .unwrap_or_else(|| r.from_node_id.clone()),
+                };
+                Some(format!("{caller} {kind} {}", r.reference_name))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn sorted_owned(expected: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        out.sort();
+        out
+    }
+
+    /// Upstream `param-default-calls.test.ts` (`d82a4adc`, #2588), its
+    /// TypeScript and JavaScript `it.each` groups, LF and CRLF: a call or
+    /// `new` in a parameter's default, or in a destructured parameter's
+    /// computed key, is the function's; an anonymous function's is its
+    /// enclosing scope's.
+    #[test]
+    fn a_call_in_a_parameter_default_is_the_functions_call() {
+        for crlf in [false, true] {
+            let eol = |s: &str| {
+                if crlf {
+                    s.replace('\n', "\r\n")
+                } else {
+                    s.to_string()
+                }
+            };
+            let (nodes, refs) = run("src/use.ts", &eol(PARAM_DEFAULT_TS), Language::TypeScript);
+            assert_eq!(
+                calls_and_news(&nodes, &refs),
+                sorted_owned(PARAM_DEFAULT_TS_EXPECTED),
+                "TypeScript, crlf {crlf}"
+            );
+            let (nodes, refs) = run("src/plain.js", &eol(PARAM_DEFAULT_JS), Language::JavaScript);
+            assert_eq!(
+                calls_and_news(&nodes, &refs),
+                sorted_owned(PARAM_DEFAULT_JS_EXPECTED),
+                "JavaScript, crlf {crlf}"
+            );
+            let (nodes, refs) = run("src/plain.jsx", &eol(PARAM_DEFAULT_JS), Language::Jsx);
+            let jsx: Vec<String> = PARAM_DEFAULT_JS_EXPECTED
+                .iter()
+                .map(|s| s.replace("src/plain.js ", "src/plain.jsx "))
+                .collect();
+            let jsx: Vec<&str> = jsx.iter().map(String::as_str).collect();
+            assert_eq!(
+                calls_and_news(&nodes, &refs),
+                sorted_owned(&jsx),
+                "JSX, crlf {crlf}"
+            );
+        }
+    }
+
+    /// The TSX group of [`a_call_in_a_parameter_default_is_the_functions_call`]
+    /// whose render functions this walker reaches: a wrapper's inline render
+    /// function, a function component, an anonymous arrow at the top level.
+    #[test]
+    fn a_call_in_a_render_functions_parameter_default_is_the_components_call() {
+        let reached: Vec<&str> = PARAM_DEFAULT_TSX_EXPECTED
+            .iter()
+            .copied()
+            .filter(|line| !line.starts_with("Box ") && !line.starts_with("Nested "))
+            .collect();
+        for crlf in [false, true] {
+            let source = if crlf {
+                PARAM_DEFAULT_TSX.replace('\n', "\r\n")
+            } else {
+                PARAM_DEFAULT_TSX.to_string()
+            };
+            let (nodes, refs) = run("src/ui.tsx", &source, Language::Tsx);
+            assert_eq!(
+                calls_and_news(&nodes, &refs),
+                sorted_owned(&reached),
+                "TSX, crlf {crlf}"
+            );
+        }
+    }
+
+    /// The whole TSX group of upstream `param-default-calls.test.ts`: a
+    /// wrapper with no render function of its own (`memo(forwardRef(…))`, a
+    /// styled tag's `.attrs(…)`) runs its initializer as the component's
+    /// code, which this walker does not yet walk.
+    #[test]
+    #[ignore = "B-RX3: a wrapper with no render function walks its initializer (B 80)"]
+    fn a_call_in_a_wrapper_initializers_parameter_default_is_the_components_call() {
+        for crlf in [false, true] {
+            let source = if crlf {
+                PARAM_DEFAULT_TSX.replace('\n', "\r\n")
+            } else {
+                PARAM_DEFAULT_TSX.to_string()
+            };
+            let (nodes, refs) = run("src/ui.tsx", &source, Language::Tsx);
+            assert_eq!(
+                calls_and_news(&nodes, &refs),
+                sorted_owned(PARAM_DEFAULT_TSX_EXPECTED),
+                "TSX, crlf {crlf}"
+            );
+        }
+    }
+
+    /// A Python default runs once, when the `def` does: it is not the
+    /// function's call (upstream `param-default-calls.test.ts`).
+    #[test]
+    fn a_python_parameter_default_stays_unwalked() {
+        let (nodes, refs) = run(
+            "tool/ctl.py",
+            "def build():\n    return 1\n\n\ndef uses_default(x=build()):\n    return x\n",
+            Language::Python,
+        );
+        assert!(calls_named(&nodes, &refs, "uses_default").is_empty());
+    }
+
+    /// Upstream `extraction.test.ts` (`9181dd1e`, #1802): a Rust `const` or
+    /// `static` initializer is walked under the item it declares.
+    #[test]
+    fn a_rust_const_or_static_initializer_is_walked_under_the_item() {
+        let (nodes, refs) = run(
+            "lib.rs",
+            "\nconst LEN: usize = compute_len();\nstatic REGISTRY: Lazy<Cfg> = Lazy::new(|| build_cfg());\n",
+            Language::Rust,
+        );
+        let owner = |name: &str| {
+            refs.iter()
+                .find(|r| r.reference_kind == EdgeKind::Calls && r.reference_name == name)
+                .and_then(|r| nodes.iter().find(|n| n.id == r.from_node_id))
+                .map(|n| format!("{:?}:{}", n.kind, n.name))
+        };
+        assert_eq!(owner("compute_len").as_deref(), Some("Variable:LEN"));
+        assert_eq!(owner("build_cfg").as_deref(), Some("Variable:REGISTRY"));
+    }
+
+    /// A TS or JS class property's initializer is code the property runs
+    /// (upstream `461a5d87` tree-sitter.ts, the class property branch):
+    /// `value = load()` is the property's call.
+    #[test]
+    fn a_class_property_initializer_is_the_propertys_code() {
+        for (file, language) in [
+            ("app.ts", Language::TypeScript),
+            ("app.js", Language::JavaScript),
+        ] {
+            let (nodes, refs) = run(
+                file,
+                "export function load() { return 1; }\nexport class Box {\n  value = load();\n  static table = { make: () => build() };\n}\n",
+                language,
+            );
+            assert_eq!(
+                calls_and_news(&nodes, &refs),
+                ["Box::table calls build", "Box::value calls load"],
+                "{file}"
+            );
+        }
+    }
 }

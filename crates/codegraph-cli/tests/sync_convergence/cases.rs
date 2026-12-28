@@ -43735,3 +43735,146 @@ pub fn typescript_namespace_rename_takes_501_calls_through_an_import() -> Case {
         .no_edge_before("function runBatch", "calls", NS_BATCH)
         .edge_after("function runBatch", "calls", NS_BATCH)
 }
+
+/// A function `buildNote` a parameter default can call.
+const DEFAULT_LIB: &str = "export function buildNote() { return { id: 1 }; }\n";
+
+/// `render` with a literal default.
+const DEFAULT_PLAIN: &str = "import { buildNote } from './lib';\nexport function render(note: unknown = 1) {\n  return note;\n}\n";
+
+/// `render` whose default calls `buildNote`.
+const DEFAULT_CALLS: &str = "import { buildNote } from './lib';\nexport function render(note: unknown = buildNote()) {\n  return note;\n}\n";
+
+/// B-TS8 (upstream #2802): a call the edit writes in a parameter's default
+/// is the function's call.
+pub fn typescript_param_default_call_added() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/lib.ts", DEFAULT_LIB)
+        .file("src/use.ts", DEFAULT_PLAIN)
+        .write("src/use.ts", DEFAULT_CALLS)
+        .no_edge_before("function render", "calls", "function buildNote")
+        .edge_after("function render", "calls", "function buildNote")
+}
+
+/// B-TS8: [`typescript_param_default_call_added`] the other way: the edit
+/// takes the call out of the default.
+pub fn typescript_param_default_call_removed() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/lib.ts", DEFAULT_LIB)
+        .file("src/use.ts", DEFAULT_CALLS)
+        .write("src/use.ts", DEFAULT_PLAIN)
+        .edge_before("function render", "calls", "function buildNote")
+        .no_edge_after("function render", "calls", "function buildNote")
+}
+
+/// B-TS8 (upstream #2743): the function value a module-level object holds
+/// is renamed to another import; it is the constant's reference only, and
+/// never the file's as well.
+pub fn typescript_initializer_function_value_renamed() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file(
+            "src/lib.ts",
+            "export function home() {}\nexport function about() {}\n",
+        )
+        .file(
+            "src/app.ts",
+            "import { home, about } from './lib';\nexport const routes = { page: home };\n",
+        )
+        .write(
+            "src/app.ts",
+            "import { home, about } from './lib';\nexport const routes = { page: about };\n",
+        )
+        .edge_before("constant routes", "references", "function home")
+        .no_edge_before("file:src/app.ts", "references", "function home")
+        .edge_after("constant routes", "references", "function about")
+        .no_edge_after("file:src/app.ts", "references", "function about")
+        .no_edge_after("constant routes", "references", "function home")
+}
+
+/// B-TS8 (upstream #1802): a TS class property's initializer is the
+/// property's code; the edit changes the function it calls.
+pub fn typescript_class_property_initializer_changes() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file(
+            "src/lib.ts",
+            "export function load(): number { return 1; }\nexport function other(): number { return 2; }\n",
+        )
+        .file(
+            "src/box.ts",
+            "import { load, other } from './lib';\nexport class Box {\n  value = load();\n}\n",
+        )
+        .write(
+            "src/box.ts",
+            "import { load, other } from './lib';\nexport class Box {\n  value = other();\n}\n",
+        )
+        .edge_before("property Box::value", "calls", "function load")
+        .edge_after("property Box::value", "calls", "function other")
+        .no_edge_after("property Box::value", "calls", "function load")
+}
+
+/// B-TS8 (upstream #1802): a Rust `static`'s initializer is walked under
+/// the `static`; the edit changes what its lazily run closure calls.
+pub fn rust_static_initializer_call_changes() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Rust])
+        .file(
+            "src/lib.rs",
+            "mod util;\nstatic TOP: std::sync::LazyLock<i32> = std::sync::LazyLock::new(|| util::compute());\n",
+        )
+        .file(
+            "src/util.rs",
+            "pub fn compute() -> i32 { 1 }\npub fn other() -> i32 { 2 }\n",
+        )
+        .write(
+            "src/lib.rs",
+            "mod util;\nstatic TOP: std::sync::LazyLock<i32> = std::sync::LazyLock::new(|| util::other());\n",
+        )
+        .edge_before("variable TOP", "calls", "function compute")
+        .edge_after("variable TOP", "calls", "function other")
+        .no_edge_after("variable TOP", "calls", "function compute")
+}
+
+/// B-TS8 (upstream #2743): the method reference a Java field's initializer
+/// holds is renamed; it is the field's reference only, never its class's.
+pub fn java_field_initializer_function_value_renamed() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file(
+            "src/Handlers.java",
+            "class Handlers {\n  static void home() {}\n  static void about() {}\n}\n",
+        )
+        .file(
+            "src/Registry.java",
+            "class Registry {\n  static final java.util.List<Runnable> TABLE = java.util.List.of(Handlers::home);\n}\n",
+        )
+        .write(
+            "src/Registry.java",
+            "class Registry {\n  static final java.util.List<Runnable> TABLE = java.util.List.of(Handlers::about);\n}\n",
+        )
+        .edge_before("constant Registry::TABLE", "references", "method Handlers::home")
+        .edge_after("constant Registry::TABLE", "references", "method Handlers::about")
+        .no_edge_after("class Registry", "references", "method Handlers::about")
+}
+
+/// B-TS8 (upstream #2743): the function reference a Kotlin property's
+/// initializer holds is renamed; it is the property's reference only.
+pub fn kotlin_property_initializer_function_value_renamed() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Kotlin])
+        .file(
+            "src/lib.kt",
+            "package lib\n\nfun home() {}\nfun about() {}\n",
+        )
+        .file(
+            "src/app.kt",
+            "package app\n\nimport lib.about\nimport lib.home\n\nval handlers = listOf(::home)\n",
+        )
+        .write(
+            "src/app.kt",
+            "package app\n\nimport lib.about\nimport lib.home\n\nval handlers = listOf(::about)\n",
+        )
+        .edge_before("constant app::handlers", "references", "function lib::home")
+        .edge_after(
+            "constant app::handlers",
+            "references",
+            "function lib::about",
+        )
+        .no_edge_after("file:src/app.kt", "references", "function lib::about")
+}

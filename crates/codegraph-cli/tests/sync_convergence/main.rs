@@ -4571,6 +4571,13 @@ matrix! {
     typescript_default_import_of_a_clause_default_class_becomes_an_interface,
     typescript_clause_default_of_a_clause_form_interface_becomes_a_class,
     typescript_clause_default_of_a_clause_form_class_becomes_an_interface,
+    typescript_param_default_call_added,
+    typescript_param_default_call_removed,
+    typescript_initializer_function_value_renamed,
+    typescript_class_property_initializer_changes,
+    rust_static_initializer_call_changes,
+    java_field_initializer_function_value_renamed,
+    kotlin_property_initializer_function_value_renamed,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named
