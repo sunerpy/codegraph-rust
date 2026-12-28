@@ -944,6 +944,69 @@ fn g24_a_clause_default_handed_on_renamed_is_what_the_clause_exports() {
     );
 }
 
+/// The binding a module's export clause names as its default is the
+/// module's own, as the binding an `export default useToken` statement
+/// names is: a method of an exported object (`api.useToken`) or a function
+/// nested in an exported function that shares the name and comes first in
+/// the file is a member of something else, not the default handed on.
+#[test]
+fn g24_a_clause_default_is_the_modules_own_binding_before_a_member_of_its_name() {
+    let project = Project::new()
+        .file(
+            "src/member/useToken.ts",
+            "export const api = { useToken: function () { return 0; } };\nfunction useToken() {\n  return 1;\n}\nexport { useToken as default };\n",
+        )
+        .file(
+            "src/member/internal.ts",
+            "import useToken from './useToken';\nexport { useToken as useMemberToken };\n",
+        )
+        .file(
+            "src/nested/useToken.ts",
+            "export function getComputedToken() {\n  function useToken() {\n    return 0;\n  }\n  return useToken();\n}\nfunction useToken() {\n  return getComputedToken();\n}\nexport { useToken as default };\n",
+        )
+        .file(
+            "src/nested/internal.ts",
+            "import useToken from './useToken';\nexport { useToken as useNestedToken };\n",
+        )
+        .file(
+            "src/app.ts",
+            "import { useMemberToken } from './member/internal';\nimport { useNestedToken } from './nested/internal';\nexport function MemberApp() {\n  useMemberToken();\n}\nexport function NestedApp() {\n  useNestedToken();\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let called_by = |caller: &str| {
+        let mut targets: Vec<String> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "calls")
+            .filter(|edge| graph.node(&edge.source).is_some_and(|n| n.name == caller))
+            .filter_map(|edge| graph.node(&edge.target))
+            .map(|node| format!("{}:{}", node.file_path, node.qualified_name))
+            .collect();
+        targets.sort();
+        targets
+    };
+    assert_eq!(
+        [called_by("MemberApp"), called_by("NestedApp")],
+        [
+            ["src/member/useToken.ts:useToken"],
+            ["src/nested/useToken.ts:useToken"]
+        ],
+        "{}",
+        graph.report()
+    );
+    graph.assert_no_edge(
+        "function MemberApp",
+        "calls",
+        "function api::useToken @src/member/useToken.ts",
+    );
+    graph.assert_no_edge(
+        "function NestedApp",
+        "calls",
+        "function getComputedToken::useToken @src/nested/useToken.ts",
+    );
+}
+
 /// A single-file component is its own default export: `import Card from
 /// './Card.vue'; export { Card };` hands the component on.
 #[test]
