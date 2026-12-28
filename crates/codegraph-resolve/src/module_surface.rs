@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use codegraph_core::node_id::hash_content;
-use codegraph_core::types::Language;
+use codegraph_core::types::{Language, Node};
 use serde::{Deserialize, Serialize};
 
 use crate::import_resolver::{self, CommonJsDefault};
@@ -60,6 +60,47 @@ pub struct ModuleSurface {
     /// `export { … } from`, `module.exports = require(…)`, an import one of
     /// its own exports names or holds), in order of first appearance.
     pub sources: Vec<String>,
+    /// The names its default export can be bound to, each once, in order of
+    /// first appearance ([`DefaultName`]).
+    pub defaults: Vec<DefaultName>,
+}
+
+/// A name a module's default export is bound to by its own text: what an
+/// `export default` statement declares or names, the local `export { X as
+/// default }` or `export default X` exports, or the binding `module.exports
+/// = X` sets. The digest records the name, not the declaration it names,
+/// whose kind decides whether it is the default
+/// ([`import_resolver::may_be_named_default`]): an interface `X` that
+/// becomes a class `X` leaves the digest as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultName {
+    pub name: String,
+    /// Written by the statement (`export default function X`): only a
+    /// function, class or component can be it.
+    pub declared: bool,
+}
+
+impl ModuleSurface {
+    /// For each of [`Self::defaults`], whether a node of `nodes`, the file's,
+    /// can be it, of any kind resolution takes for it. A sync that changes
+    /// the file compares the answers before and after the change: when they
+    /// differ, the default an importer reaches through the module can have
+    /// come or gone though the digest held.
+    pub fn default_answers(&self, nodes: &[Node]) -> Vec<bool> {
+        self.defaults
+            .iter()
+            .map(|default| {
+                nodes.iter().any(|node| {
+                    node.name == default.name
+                        && if default.declared {
+                            import_resolver::may_be_declared_default(node.kind)
+                        } else {
+                            import_resolver::may_be_named_default(node.kind)
+                        }
+                })
+            })
+            .collect()
+    }
 }
 
 /// A surface as its row stores it: with every project file its sources
@@ -130,12 +171,14 @@ pub fn module_surface(
         return Some(ModuleSurface {
             digest: hash_content("surface/1\nunread\n"),
             sources: Vec::new(),
+            defaults: Vec::new(),
         });
     };
-    let (canonical, sources) = canonical_surface(file_path, text);
+    let (canonical, sources, defaults) = canonical_surface(file_path, text);
     (canonical != DEFAULT_CANONICAL).then(|| ModuleSurface {
         digest: hash_content(&canonical),
         sources,
+        defaults,
     })
 }
 
@@ -173,17 +216,30 @@ pub fn resolve_targets(
     targets.into_iter().collect()
 }
 
-/// The canonical encoding of every fact and the forwarded specifiers. Each
-/// fact is computed by the function resolution itself calls, so whatever it
-/// reads differently moves the encoding.
-fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
+/// The canonical encoding of every fact, the forwarded specifiers and the
+/// names the default export is bound to. Each fact is computed by the
+/// function resolution itself calls, so whatever it reads differently moves
+/// the encoding.
+fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>, Vec<DefaultName>) {
     fn forward(source: &str, sources: &mut Vec<String>) {
         if !sources.iter().any(|known| known == source) {
             sources.push(source.to_string());
         }
     }
+    fn bind(name: &str, declared: bool, defaults: &mut Vec<DefaultName>) {
+        if !defaults
+            .iter()
+            .any(|known| known.name == name && known.declared == declared)
+        {
+            defaults.push(DefaultName {
+                name: name.to_string(),
+                declared,
+            });
+        }
+    }
     let mut out = String::from(DEFAULT_CANONICAL);
     let mut sources: Vec<String> = Vec::new();
+    let mut defaults: Vec<DefaultName> = Vec::new();
     // `get_re_exports` reads a JS-family barrel with the TypeScript rules,
     // and any other file with the importer's: TypeScript is the superset.
     let re_exports = import_resolver::extract_re_exports(text, Language::TypeScript);
@@ -211,7 +267,12 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
             ReExport::LocalAlias {
                 exported_name,
                 original_name,
-            } => writeln!(out, "local\t{exported_name}\t{original_name}"),
+            } => {
+                if exported_name == "default" {
+                    bind(original_name, false, &mut defaults);
+                }
+                writeln!(out, "local\t{exported_name}\t{original_name}")
+            }
             ReExport::CommonJsAlias {
                 exported_name,
                 original_name,
@@ -247,7 +308,10 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
                 forward(&source, &mut sources);
                 writeln!(out, "commonjs-forward\t{source}")
             }
-            Some(CommonJsDefault::Binding(name)) => writeln!(out, "commonjs-default\t{name}"),
+            Some(CommonJsDefault::Binding(name)) => {
+                bind(&name, false, &mut defaults);
+                writeln!(out, "commonjs-default\t{name}")
+            }
             None => Ok(()),
         };
         if import_resolver::has_esm_default_statement(text) {
@@ -260,6 +324,7 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
                 } else {
                     "names"
                 };
+                bind(&statement.name, statement.declared, &mut defaults);
                 let _ = writeln!(out, "default-statement\t{form}\t{}", statement.name);
             }
         }
@@ -296,7 +361,7 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
             );
         }
     }
-    (out, sources)
+    (out, sources, defaults)
 }
 
 #[cfg(test)]
@@ -449,6 +514,108 @@ mod tests {
         assert_ne!(
             Some(unread.digest),
             digest("src/big.ts", "export * from './a';\n")
+        );
+    }
+
+    fn node(kind: codegraph_core::types::NodeKind, name: &str) -> Node {
+        Node {
+            id: format!("{}:{name}", kind.as_str()),
+            kind,
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            file_path: "src/m.ts".to_string(),
+            language: Language::TypeScript,
+            start_line: 1,
+            end_line: 1,
+            start_column: 0,
+            end_column: 1,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn the_defaults_are_the_names_the_text_binds_the_default_to() {
+        let names = |path: &str, text: &str| -> Vec<(String, bool)> {
+            module_surface(path, Language::TypeScript, Some(text))
+                .map(|surface| surface.defaults)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|default| (default.name, default.declared))
+                .collect()
+        };
+        assert_eq!(
+            names("src/m.ts", "export default function f() {}\n"),
+            [("f".to_string(), true)]
+        );
+        // The statement and the alias read the same binding once.
+        assert_eq!(
+            names("src/m.ts", "const g = 1;\nexport default g;\n"),
+            [("g".to_string(), false)]
+        );
+        assert_eq!(
+            names("src/m.ts", "function h() {}\nexport { h as default, h };\n"),
+            [("h".to_string(), false)]
+        );
+        assert_eq!(
+            names("src/m.js", "const k = 1;\nmodule.exports = k;\n"),
+            [("k".to_string(), false)]
+        );
+        assert!(
+            names(
+                "src/m.ts",
+                "export default wrap(x);\nexport * from './y';\n"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_default_answers_by_the_kind_of_what_it_names() {
+        use codegraph_core::types::NodeKind;
+        let surface = module_surface(
+            "src/m.ts",
+            Language::TypeScript,
+            Some("export default function f() {}\nexport { g as default };\n"),
+        )
+        .expect("a surface");
+        // The clause's local is read with the re-exports, before the
+        // statements.
+        assert_eq!(
+            surface
+                .defaults
+                .iter()
+                .map(|default| (default.name.as_str(), default.declared))
+                .collect::<Vec<_>>(),
+            [("g", false), ("f", true)]
+        );
+        assert_eq!(
+            surface.default_answers(&[node(NodeKind::Interface, "g")]),
+            [false, false]
+        );
+        assert_eq!(
+            surface.default_answers(&[node(NodeKind::Function, "f"), node(NodeKind::Class, "g")]),
+            [true, true]
+        );
+        // A declared default is a function, class or component; a named one
+        // may also be a constant or a variable.
+        assert_eq!(
+            surface
+                .default_answers(&[node(NodeKind::Constant, "f"), node(NodeKind::Variable, "g")]),
+            [true, false]
+        );
+        assert_eq!(
+            surface.default_answers(&[node(NodeKind::Enum, "g"), node(NodeKind::TypeAlias, "f")]),
+            [false, false]
         );
     }
 

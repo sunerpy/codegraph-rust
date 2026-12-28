@@ -3186,6 +3186,24 @@ pub struct DefaultStatement {
     pub declared: bool,
 }
 
+/// Whether a node of `kind` can be the default export an `export default`
+/// statement declares (`export default function X`, `export default class
+/// X`): a function, class or component.
+pub(crate) fn may_be_declared_default(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Function | NodeKind::Class | NodeKind::Component
+    )
+}
+
+/// Whether a node of `kind` can be the default export a module names by a
+/// binding (`export default X`, `export { X as default }`, `module.exports
+/// = X`): a function, class, component, constant or variable. An
+/// interface, a type alias or an enum is none.
+pub(crate) fn may_be_named_default(kind: NodeKind) -> bool {
+    may_be_declared_default(kind) || matches!(kind, NodeKind::Constant | NodeKind::Variable)
+}
+
 /// The [`DefaultStatement`]s of `code`, a JS-family file's comment-free
 /// text, in source order. A statement starts a line (`export default` with
 /// only spaces or tabs before it). Its value is read where it starts:
@@ -3281,24 +3299,13 @@ fn stated_default_export(
         let node = if statement.declared {
             named
                 .filter(|n| {
-                    matches!(
-                        n.kind,
-                        NodeKind::Function | NodeKind::Class | NodeKind::Component
-                    ) && (statement.statement_line..=statement.name_line).contains(&n.start_line)
+                    may_be_declared_default(n.kind)
+                        && (statement.statement_line..=statement.name_line).contains(&n.start_line)
                 })
                 .min_by_key(|n| (n.start_line, n.start_column))
         } else {
             named
-                .filter(|n| {
-                    matches!(
-                        n.kind,
-                        NodeKind::Function
-                            | NodeKind::Class
-                            | NodeKind::Component
-                            | NodeKind::Constant
-                            | NodeKind::Variable
-                    )
-                })
+                .filter(|n| may_be_named_default(n.kind))
                 .min_by_key(|n| (n.qualified_name != n.name, n.start_line, n.start_column))
         };
         node.map(|n| n.as_ref().clone())
@@ -3581,17 +3588,7 @@ fn find_exported_symbol_with(
             let name = bound_name?;
             nodes_in_file
                 .iter()
-                .filter(|n| {
-                    n.name == name
-                        && matches!(
-                            n.kind,
-                            NodeKind::Function
-                                | NodeKind::Class
-                                | NodeKind::Component
-                                | NodeKind::Constant
-                                | NodeKind::Variable
-                        )
-                })
+                .filter(|n| n.name == name && may_be_named_default(n.kind))
                 .min_by_key(|n| (n.start_line, n.start_column))
         };
         if want.stated_default {
@@ -3645,17 +3642,7 @@ fn find_exported_symbol_with(
             Some(CommonJsDefault::Binding(name)) => {
                 if let Some(bound) = nodes_in_file
                     .iter()
-                    .filter(|n| {
-                        n.name == name
-                            && matches!(
-                                n.kind,
-                                NodeKind::Function
-                                    | NodeKind::Class
-                                    | NodeKind::Component
-                                    | NodeKind::Constant
-                                    | NodeKind::Variable
-                            )
-                    })
+                    .filter(|n| n.name == name && may_be_named_default(n.kind))
                     .min_by_key(|n| (n.start_line, n.start_column))
                 {
                     return Some(bound.as_ref().clone());

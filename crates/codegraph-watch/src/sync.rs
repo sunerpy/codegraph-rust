@@ -5020,6 +5020,7 @@ fn reextract_into_store(
         change.old = crate::module_surfaces::old_row(store, relative)?;
         change.new = crate::module_surfaces::surface_of(relative, file.language, source);
         change.note_nodes(old_nodes.iter().chain(&result.nodes));
+        change.note_default_answers(&old_nodes, &result.nodes);
     }
     if is_minifiable_script(relative) && (was_generated || file.generated) {
         changed_names.note_all(
