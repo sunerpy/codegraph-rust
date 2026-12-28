@@ -841,6 +841,75 @@ fn g24_a_default_import_handed_on_by_clause_binds_what_the_statement_names() {
     );
 }
 
+/// The same defaults handed on under other names, as ant-design's
+/// `export { useToken as useInternalToken }` does: no declaration has the
+/// name an importer of the clause writes, so only what each module's
+/// `export default` statement declares or names can answer it, the
+/// declaration (an async function, a generator on the next line, a class,
+/// an abstract class) or the binding (`export default Banner`), and an
+/// anonymous or expression default answers nothing.
+#[test]
+fn g24_a_default_import_renamed_by_the_clause_is_what_the_statement_names() {
+    let project = Project::new()
+        .file(
+            "src/lib/handler.ts",
+            "export function listVans() {\n  return [];\n}\n\nexport default async function handler(req: unknown) {\n  return listVans();\n}\n",
+        )
+        .file(
+            "src/lib/store.ts",
+            "export function createStore() {\n  return {};\n}\n\nexport default class Store {\n  read() {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/lib/stream.js",
+            "export function emit() {\n  return 1;\n}\n\nexport default\nfunction* stream() {\n  yield emit();\n}\n",
+        )
+        .file(
+            "src/lib/repository.ts",
+            "export function connect(): string {\n  return 'db';\n}\n\nexport default abstract class Repository {\n  abstract find(id: string): unknown;\n}\n",
+        )
+        .file(
+            "src/lib/banner.ts",
+            "export function strip() {\n  return 1;\n}\n\nfunction Banner() {\n  return strip();\n}\n\nexport default Banner;\n",
+        )
+        .file(
+            "src/lib/anonymous.js",
+            "export function helper() {\n  return 1;\n}\n\nexport default function () {\n  return helper();\n}\n",
+        )
+        .file(
+            "src/lib/memo.ts",
+            "export function wrap<T>(value: T): T {\n  return value;\n}\n\nfunction Card() {\n  return 1;\n}\n\nexport default wrap(Card);\n",
+        )
+        .file(
+            "src/lib/index.ts",
+            "import handler from './handler';\nimport Store from './store';\nimport stream from './stream';\nimport Repository from './repository';\nimport Banner from './banner';\nimport anonymous from './anonymous';\nimport memo from './memo';\nexport {\n  handler as useHandler,\n  Store as AppStore,\n  stream as streamOf,\n  Repository as BaseRepository,\n  Banner as AppBanner,\n  anonymous as runAnonymous,\n  memo as Memo,\n};\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { useHandler, AppStore, streamOf, BaseRepository, AppBanner, runAnonymous, Memo } from './lib';\nexport function consume() {\n  useHandler({});\n  new AppStore();\n  streamOf();\n  AppBanner();\n  runAnonymous();\n  Memo();\n}\nexport class Users extends BaseRepository {\n  find(id: string) {\n    return id;\n  }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        consumed_by(graph, "consume"),
+        [
+            "src/lib/banner.ts:Banner",
+            "src/lib/handler.ts:handler",
+            "src/lib/store.ts:Store",
+            "src/lib/stream.js:stream",
+        ],
+        "{}",
+        graph.report()
+    );
+    graph.assert_edge(
+        "class Users",
+        "extends",
+        "class Repository @src/lib/repository.ts",
+        None,
+    );
+    graph.assert_unresolved("function consume", "calls", "runAnonymous");
+    graph.assert_unresolved("function consume", "calls", "Memo");
+}
+
 /// A single-file component is its own default export: `import Card from
 /// './Card.vue'; export { Card };` hands the component on.
 #[test]
