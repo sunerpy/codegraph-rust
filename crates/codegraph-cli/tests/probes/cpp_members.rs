@@ -1686,6 +1686,46 @@ class Guard : public Holder<T> {
     }
 
     #[test]
+    fn a_dependent_base_s_member_a_using_declaration_brings_in_from_another_stem() {
+        // As above, with the method defined in a file of another stem than
+        // the class's header, which the same-stem reader would read.
+        let project = index(&[
+            ROCKSDB,
+            &[
+                ("db/db_impl/db_impl.h", DB_IMPL_H),
+                (
+                    "util/guard.h",
+                    r#"#include "db/db_impl/db_impl.h"
+namespace rocksdb {
+template <typename T>
+class Holder {
+ protected:
+  InstrumentedMutex mutex_;
+};
+template <typename T>
+class Guard : public Holder<T> {
+ public:
+  using Holder<T>::mutex_;
+  void Enter();
+};
+}  // namespace rocksdb
+"#,
+                ),
+                (
+                    "util/enter.cc",
+                    "#include \"util/guard.h\"\nnamespace rocksdb {\ntemplate <typename T>\nvoid Guard<T>::Enter() { mutex_.Lock(); }\n}  // namespace rocksdb\n",
+                ),
+            ],
+        ]);
+        let mut expect = Expect::new(&project);
+        expect.typed(
+            "rocksdb::Guard::Enter",
+            &["rocksdb::InstrumentedMutex::Lock @0.9"],
+        );
+        expect.done();
+    }
+
+    #[test]
     fn an_anonymous_union_s_member_is_its_class_s_not_a_namesake_declared_first() {
         let project = index(&[&[
             (
