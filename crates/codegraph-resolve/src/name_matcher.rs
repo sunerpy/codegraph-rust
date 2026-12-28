@@ -12077,6 +12077,14 @@ pub fn match_reference(
             crate::cpp_receivers::CppTypedCall::NoEdge => return None,
             crate::cpp_receivers::CppTypedCall::AsBefore => {}
         }
+        // So is one on a member reached through a member chain,
+        // `options.cf_paths.emplace_back(…)`, which the extractor records by
+        // its last member (upstream #2626).
+        match crate::cpp_members::match_cpp_member_chain_call(reference, context) {
+            crate::cpp_receivers::CppTypedCall::Call(resolved) => return Some(resolved),
+            crate::cpp_receivers::CppTypedCall::NoEdge => return None,
+            crate::cpp_receivers::CppTypedCall::AsBefore => {}
+        }
     }
 
     // 0. File path match.

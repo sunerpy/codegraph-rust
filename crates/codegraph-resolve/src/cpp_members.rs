@@ -532,3 +532,200 @@ pub(crate) fn cpp_callers_member(
         },
     )
 }
+
+/// How many lines a member chain is read over.
+const CHAIN_LINES: usize = 4;
+
+/// The member chain the C++ call `reference` is made on, with whether the
+/// operator after it is `->`: `options.cf_paths` and `.` for
+/// `options.cf_paths.emplace_back(…)`, `props->rep.db_id` for
+/// `props->rep.db_id.size()` (upstream #2626 `cppMemberChainReceiver`).
+/// This port's extractor records such a call by its last member and the
+/// method (`db_id.size`, KNOWN_DIFFS "Nested receivers"), so the chain is
+/// read where the call is written, from its column, over at most
+/// [`CHAIN_LINES`] lines of code: `this` or a name, then `.` or `->` and a
+/// name, at least twice, the last of them the recorded member, then the
+/// method with an argument list after it. `None` for any other call, a
+/// receiver of one name among them.
+pub(crate) fn cpp_member_chain_receiver(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<(String, bool)> {
+    let (member, method) = reference.reference_name.rsplit_once('.')?;
+    if !is_ascii_name(member) || !is_ascii_name(method) {
+        return None;
+    }
+    let facts = context.source_facts(&reference.file_path)?;
+    let first = usize::try_from(reference.line).ok()?.checked_sub(1)?;
+    if first >= facts.line_count() {
+        return None;
+    }
+    let non_code = facts.cpp_non_code();
+    let mut text = String::new();
+    for index in first..(first + CHAIN_LINES).min(facts.line_count()) {
+        let blanked = cpp_literals_blanked(facts.line(index), index, &non_code);
+        let code = crate::name_matcher::cpp_code_of(&blanked).unwrap_or_default();
+        if index == first {
+            let column = usize::try_from(reference.column).ok()?;
+            text.push_str(code.get(column..)?);
+        } else {
+            text.push(' ');
+            text.push_str(&code);
+        }
+    }
+    member_chain_in(&text, member, method)
+}
+
+fn is_ascii_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0] == b'_' || bytes[0].is_ascii_alphabetic())
+        && bytes
+            .iter()
+            .all(|&b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+/// [`cpp_member_chain_receiver`] of the code `text`, which the chain starts.
+fn member_chain_in(text: &str, member: &str, method: &str) -> Option<(String, bool)> {
+    let bytes = text.as_bytes();
+    let skip = |mut at: usize| {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        at
+    };
+    let name_at = |at: usize| -> Option<usize> {
+        let first = *bytes.get(at)?;
+        if !(first == b'_' || first.is_ascii_alphabetic()) {
+            return None;
+        }
+        let mut end = at + 1;
+        while end < bytes.len() && (bytes[end] == b'_' || bytes[end].is_ascii_alphanumeric()) {
+            end += 1;
+        }
+        Some(end)
+    };
+    let mut at = skip(0);
+    let mut last = (at, name_at(at)?);
+    at = last.1;
+    let mut segments = 1usize;
+    loop {
+        let op_at = skip(at);
+        let (arrow, op_end) = match bytes.get(op_at) {
+            Some(b'.') => (false, op_at + 1),
+            Some(b'-') if bytes.get(op_at + 1) == Some(&b'>') => (true, op_at + 2),
+            _ => return None,
+        };
+        let mut next = skip(op_end);
+        if bytes[next..].starts_with(b"template")
+            && !bytes
+                .get(next + 8)
+                .is_some_and(|&b| b == b'_' || b.is_ascii_alphanumeric())
+        {
+            next = skip(next + 8);
+        }
+        let end = name_at(next)?;
+        let name = &text[next..end];
+        if name == method
+            && segments >= 2
+            && &text[last.0..last.1] == member
+            && crate::cpp_chains::argument_list_follows(bytes, end)
+        {
+            return Some((text[..op_at].trim_end().to_string(), arrow));
+        }
+        last = (next, end);
+        at = end;
+        segments += 1;
+    }
+}
+
+/// A C++ call on a data member reached through a member chain
+/// ([`cpp_member_chain_receiver`]) calls no project method when that
+/// member's type is from outside the project: a library type or one under a
+/// namespace the project declares nothing in (upstream #2626
+/// `matchCppOutsideMemberChainCall`). By the member's name the call went to
+/// any project method of that name: rocksdb's
+/// `options.cf_paths.emplace_back(…)` on a `std::vector<DbPath>` reached
+/// `autovector::emplace_back`. The operator is read where it is written, so
+/// `.` calls a member of `std::vector<T>` itself, and `->` on a
+/// `std::unique_ptr<T>` one of `T`.
+///  - [`CppTypedCall::NoEdge`] for such a member.
+///  - [`CppTypedCall::AsBefore`] for any other call, or a member whose type
+///    can't be read or is the project's.
+pub(crate) fn match_cpp_member_chain_call(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> crate::cpp_receivers::CppTypedCall {
+    use crate::cpp_receivers::CppTypedCall;
+    let Some((expression, arrow)) = cpp_member_chain_receiver(reference, context) else {
+        return CppTypedCall::AsBefore;
+    };
+    let Some(object) =
+        crate::cpp_receivers::cpp_member_object(&expression, arrow, reference, context, 0)
+    else {
+        return CppTypedCall::AsBefore;
+    };
+    if crate::cpp_type_aliases::is_cpp_pointer_type(&object.text) {
+        return CppTypedCall::AsBefore;
+    }
+    if crate::name_matcher::is_cpp_library_type(&object.text, context) {
+        return CppTypedCall::NoEdge;
+    }
+    match crate::cpp_receivers::class_written(&object.text, &object.site, reference, context) {
+        crate::cpp_supertypes::CppWrittenClass::NotFound
+            if crate::cpp_chains::is_cpp_outside_qualified_type(
+                &object.text,
+                &object.site,
+                context,
+            ) =>
+        {
+            CppTypedCall::NoEdge
+        }
+        _ => CppTypedCall::AsBefore,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_member_chain_is_read_up_to_the_recorded_member() {
+        assert_eq!(
+            member_chain_in(
+                "options.cf_paths.emplace_back(1);",
+                "cf_paths",
+                "emplace_back"
+            ),
+            Some(("options.cf_paths".to_string(), false))
+        );
+        assert_eq!(
+            member_chain_in("props->rep.db_id.size();", "db_id", "size"),
+            Some(("props->rep.db_id".to_string(), false))
+        );
+        assert_eq!(
+            member_chain_in("state.engine->Run();", "engine", "Run"),
+            Some(("state.engine".to_string(), true))
+        );
+        assert_eq!(
+            member_chain_in("this->keys_.clear();", "keys_", "clear"),
+            Some(("this->keys_".to_string(), false))
+        );
+        assert_eq!(
+            member_chain_in("h.table.template Put<int>(1, 2);", "table", "Put"),
+            Some(("h.table".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn what_no_member_chain_is() {
+        // One name is a receiver the extractor records whole.
+        assert_eq!(member_chain_in("keys_.clear();", "keys_", "clear"), None);
+        // A call inside the chain.
+        assert_eq!(member_chain_in("a.b().c.m();", "c", "m"), None);
+        // Another member than the recorded one before the method.
+        assert_eq!(member_chain_in("a.b.m();", "x", "m"), None);
+        // No argument list.
+        assert_eq!(member_chain_in("a.b.m;", "b", "m"), None);
+    }
+}
