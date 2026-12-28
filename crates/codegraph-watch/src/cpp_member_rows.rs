@@ -20,10 +20,12 @@
 //!   usings changed.
 //! - **Mentions:** each name whose entry, in an unchanged file's row or a
 //!   changed file's new one, writes a name the other C/C++ lanes saw change
-//!   (an alias, a type that came or went, a class whose bases changed), whose
-//!   lookup from the declaration may now come out otherwise; and each member
-//!   of a class so named, or of a base, four deep, of a class whose bases
-//!   changed, which an inherited member's lookup walks.
+//!   (an alias, a type that came or went, a class whose bases changed or
+//!   that derives from one), whose lookup from the declaration may now come
+//!   out otherwise; and each member of a class so named, which a lookup of
+//!   the class's members, its inherited ones too, walks. An inherited
+//!   member is read through a type some text writes, so a base's own name
+//!   seeds nothing more.
 //!
 //! A name that is no identifier (`operator<<`, `~Foo`) seeds its first
 //! identifier, which a call spelling it writes. The rows are written last,

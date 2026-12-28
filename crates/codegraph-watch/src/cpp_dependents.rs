@@ -1056,11 +1056,13 @@ impl CppChanges {
         })
     }
 
-    /// The names the name lane seeds from the changed surfaces, every type
-    /// that came or went, by its name, and the bases, before and after, of a
-    /// class whose bases changed, with their own bases four deep: what a
+    /// The names the name lane seeds from the changed surfaces (an alias
+    /// that changed, a class whose bases changed and every class deriving
+    /// from it), with every type that came or went, by its name: what a
     /// reading that writes one of them, or a member of a class of one, may now
-    /// look up otherwise ([`crate::cpp_member_rows`]).
+    /// look up otherwise ([`crate::cpp_member_rows`]). A class's inherited
+    /// member is read through a type that some text writes, a declaration, a
+    /// return type, a member's or an alias's, so a base's name adds nothing.
     pub(crate) fn changed_names(&self, store: &Store) -> Result<HashSet<String>> {
         let Some(snapshot) = &self.snapshot else {
             return Ok(HashSet::new());
@@ -1071,61 +1073,6 @@ impl CppChanges {
             ..
         } = self.name_lane(snapshot, store)?;
         names.extend(changed_types.into_iter().map(|(_, name, _, _)| name));
-        let empty = TypeSurface::default();
-        let mut bases: Vec<String> = Vec::new();
-        for (path, after) in &self.after {
-            let before = snapshot.files.get(path).unwrap_or(&empty);
-            let by_class = |surface: &TypeSurface| {
-                let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-                for (qualified, _, base) in &surface.bases {
-                    out.entry(qualified.clone())
-                        .or_default()
-                        .insert(base.clone());
-                }
-                out
-            };
-            let (old, new) = (by_class(before), by_class(after));
-            for class in old.keys().chain(new.keys()) {
-                step!(1);
-                if old.get(class) != new.get(class) {
-                    bases.extend(old.get(class).into_iter().flatten().cloned());
-                    bases.extend(new.get(class).into_iter().flatten().cloned());
-                }
-            }
-        }
-        // Their own bases, by name, four deep.
-        let mut bases_of: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (_, class, base) in snapshot
-            .files
-            .values()
-            .chain(self.after.values())
-            .flat_map(|surface| surface.bases.iter())
-        {
-            step!(1);
-            bases_of
-                .entry(class.as_str())
-                .or_default()
-                .push(base.as_str());
-        }
-        let mut visited: HashSet<String> = HashSet::new();
-        let mut level: Vec<String> = bases;
-        for _ in 0..=4 {
-            let mut next = Vec::new();
-            for base in level {
-                if !visited.insert(base.clone()) {
-                    continue;
-                }
-                for &upper in bases_of.get(base.as_str()).into_iter().flatten() {
-                    step!(1);
-                    next.push(upper.to_string());
-                }
-            }
-            if next.is_empty() {
-                break;
-            }
-            level = next;
-        }
-        names.extend(visited);
         Ok(names)
     }
 

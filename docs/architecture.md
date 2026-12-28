@@ -1363,8 +1363,8 @@ went or changed; every such name of a file whose usings changed) seeds its
 name, with every function whose written return type, and every member whose
 lines, in an unchanged file's row or a changed file's new one, write a name
 the other C and C++ lanes saw change, and every member of a class named so (a
-class that came or went, or the bases, four deep, of a class whose bases
-changed), into the name lane, which re-resolves whole every unchanged C or C++
+class that came or went, whose bases changed or that derives from one), into
+the name lane, which re-resolves whole every unchanged C or C++
 file mentioning one, since an `auto` local's initializer, a chained call, an
 `auto` loop's range, a call on a member of the caller's class and a member
 chain read that text across files (the rows are kept per file in
