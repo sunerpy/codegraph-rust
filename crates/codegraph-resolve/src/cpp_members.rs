@@ -439,6 +439,42 @@ pub(crate) fn cpp_test_fixture(
     }
 }
 
+/// Whether the C++ class declaration `declaration` brings `name` in from
+/// its base `base` with a using-declaration (upstream `cppUsingDeclares`):
+/// `using Base<T>::mutex_;`, `using T::motor;` with `T` the base's template
+/// parameter, read from the class's own lines.
+fn using_declares(
+    declaration: &Node,
+    base: &Node,
+    name: &str,
+    context: &dyn ResolutionContext,
+) -> bool {
+    let parameters = template_parameters_around(declaration, context);
+    member_lines(declaration, context).iter().any(|line| {
+        let code = line.code.trim();
+        let Some(rest) = code.strip_prefix("using") else {
+            return false;
+        };
+        let Some(path) = rest
+            .trim()
+            .strip_suffix(';')
+            .map(str::trim)
+            .filter(|path| !path.starts_with("namespace"))
+        else {
+            return false;
+        };
+        let path: String = path.split_whitespace().collect();
+        let Some((qualifier, member)) = path.rsplit_once("::") else {
+            return false;
+        };
+        let owner = crate::name_matcher::cpp_last_segment(
+            &crate::cpp_type_aliases::strip_template_arguments(qualifier),
+        )
+        .to_string();
+        member == name && (owner == base.name || parameters.contains(&owner))
+    })
+}
+
 /// Whether `base`, a base of the C++ class declaration `declaration`,
 /// depends on the template parameters of `declaration` or a class around it
 /// (upstream #2533 `isCppDependentBase`): `template <class T> class Foo :
@@ -462,7 +498,8 @@ fn is_dependent_base(declaration: &Node, base: &Node, context: &dyn ResolutionCo
 /// The data member `name` of a class, in one of its declarations
 /// `declarations` or else in a class it derives from through their base
 /// edges (upstream #2533 `cppInheritedDataMember`), not through a base that
-/// depends on the class's template parameters. Declarations that disagree on
+/// depends on the class's template parameters unless the class brings the
+/// name in with a using-declaration (#2628). Declarations that disagree on
 /// the member's type make it [`CallersMember::Ambiguous`].
 pub(crate) fn inherited_data_member(
     declarations: &[Arc<Node>],
@@ -491,7 +528,8 @@ pub(crate) fn inherited_data_member(
         for base in context.get_supertype_nodes(&declaration.id) {
             if !is_class_kind(base.kind)
                 || seen.contains(&base.qualified_name)
-                || is_dependent_base(declaration, &base, context)
+                || (is_dependent_base(declaration, &base, context)
+                    && !using_declares(declaration, &base, name, context))
             {
                 continue;
             }

@@ -2654,11 +2654,24 @@ pub(crate) fn cpp_expression_type(
         // `compact_->sub_compact_states`: a data member of the object's
         // class, read from the class C++ lookup found (upstream #2627): two
         // files may each declare a class of that qualified name for
-        // themselves.
+        // themselves; or of a class it derives from (#2628): rocksdb's
+        // `Options` declares none of its own, and inherits `table_factory`,
+        // `statistics` and the rest from `DBOptions` and
+        // `ColumnFamilyOptions`.
         let (object, arrow, member) = split_member_access(text)?;
         let object = cpp_member_object(object, arrow, reference, context, depth)?;
         let class = cpp_written_class(&object, reference, context)?;
-        return crate::cpp_members::data_member_in(&class, member, context);
+        let mut seen = HashSet::from([class.qualified_name.clone()]);
+        return match crate::cpp_members::inherited_data_member(
+            &[class],
+            member,
+            context,
+            0,
+            &mut seen,
+        ) {
+            crate::cpp_members::CallersMember::Found(found) => Some(found),
+            _ => None,
+        };
     }
     let open = cpp_opening_paren(text, text.len() - 1)?;
     let callee = text[..open].trim();
