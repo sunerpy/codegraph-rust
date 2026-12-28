@@ -316,8 +316,12 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>, Vec<D
         };
         if import_resolver::has_esm_default_statement(text) {
             out.push_str("export-default\n");
-            // What each `export default` statement declares or names, which
-            // a default import an export clause hands on binds (G24).
+        }
+        // What each `export default` statement declares or names, which a
+        // default import an export clause hands on binds (G24), read as
+        // resolution reads it: off the comment-free text, so a statement
+        // after a block comment on its line counts.
+        if text.contains("default") {
             for statement in import_resolver::default_statements(facts.ts_comment_free().0) {
                 let form = if statement.declared {
                     "declares"
@@ -576,6 +580,21 @@ mod tests {
                 "export default wrap(x);\nexport * from './y';\n"
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_statement_after_a_block_comment_moves_the_digest() {
+        let expression = "function f() {}\n/* the hook */ export default wrap(f);\n";
+        let declaration = "/* the hook */ export default function f() {}\n";
+        assert_ne!(
+            digest("src/m.ts", expression),
+            digest("src/m.ts", declaration)
+        );
+        assert_eq!(
+            module_surface("src/m.ts", Language::TypeScript, Some(declaration))
+                .map(|surface| surface.defaults.len()),
+            Some(1)
         );
     }
 
