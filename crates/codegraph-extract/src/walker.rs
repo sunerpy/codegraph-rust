@@ -4192,7 +4192,9 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
         }
         if name == "<anonymous>" {
-            if let Some(body) = self.resolve_body(node) {
+            let body = self.resolve_body(node);
+            self.visit_parameter_defaults(node, body);
+            if let Some(body) = body {
                 self.visit_function_body(body);
             }
             return;
@@ -4223,7 +4225,9 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         self.extract_type_annotations(node, &func_node.id);
         self.extract_decorators_for(node, &func_node.id);
         self.node_stack.push(func_node.id);
-        if let Some(body) = self.resolve_body(node) {
+        let body = self.resolve_body(node);
+        self.visit_parameter_defaults(node, body);
+        if let Some(body) = body {
             self.visit_function_body(body);
         }
         self.node_stack.pop();
@@ -4837,7 +4841,9 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 .parent()
                 .is_some_and(|p| p.kind() == "object" || p.kind() == "object_expression")
             {
-                if let Some(body) = self.resolve_body(node) {
+                let body = self.resolve_body(node);
+                self.visit_parameter_defaults(node, body);
+                if let Some(body) = body {
                     self.visit_function_body(body);
                 }
                 return;
@@ -4915,10 +4921,87 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         self.extract_type_annotations(node, &method_node.id);
         self.extract_decorators_for(node, &method_node.id);
         self.node_stack.push(method_node.id);
-        if let Some(body) = self.resolve_body(node) {
+        let body = self.resolve_body(node);
+        self.visit_parameter_defaults(node, body);
+        if let Some(body) = body {
             self.visit_function_body(body);
         }
         self.node_stack.pop();
+    }
+
+    /// A parameter's default value is code the function runs, each time a
+    /// call leaves that argument out (upstream `visitParameterDefaults`,
+    /// #2588): `function render(note = buildNote())` calls `buildNote` as
+    /// surely as `const note = buildNote()` in its body would. Each default,
+    /// and a computed key in a destructured parameter, is walked as the body
+    /// is, with the same scope on the stack, before the body. The names a
+    /// parameter binds and its type are not walked. TS/JS only: a Python
+    /// default runs once, when the `def` does. A function with no body
+    /// never runs. A class field's function is the field's value
+    /// (`onPick = (item = first()) => {…}`), whose parameters the body's
+    /// parent holds.
+    fn visit_parameter_defaults(
+        &mut self,
+        function: SyntaxNode<'tree>,
+        body: Option<SyntaxNode<'tree>>,
+    ) {
+        let Some(body) = body else {
+            return;
+        };
+        if !is_ts_js_chain_language(self.spec.language()) {
+            return;
+        }
+        let owner = if matches!(
+            function.kind(),
+            "public_field_definition" | "field_definition"
+        ) {
+            body.parent()
+        } else {
+            Some(function)
+        };
+        if let Some(parameters) = owner.and_then(|owner| child_by_field(owner, "parameters")) {
+            self.visit_pattern_defaults(parameters);
+        }
+    }
+
+    /// The defaults in a parameter list or a destructuring pattern, in
+    /// source order (upstream `visitPatternDefaults`). Bounded by the tree's
+    /// depth, which the walk has already checked.
+    fn visit_pattern_defaults(&mut self, node: SyntaxNode<'tree>) {
+        match node.kind() {
+            "formal_parameters" | "object_pattern" | "array_pattern" | "rest_pattern" => {
+                for child in node.named_children(&mut node.walk()) {
+                    self.visit_pattern_defaults(child);
+                }
+            }
+            "required_parameter" | "optional_parameter" => {
+                if let Some(pattern) = child_by_field(node, "pattern") {
+                    self.visit_pattern_defaults(pattern);
+                }
+                if let Some(value) = child_by_field(node, "value") {
+                    self.visit_function_body(value);
+                }
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                if let Some(left) = child_by_field(node, "left") {
+                    self.visit_pattern_defaults(left);
+                }
+                if let Some(right) = child_by_field(node, "right") {
+                    self.visit_function_body(right);
+                }
+            }
+            "pair_pattern" => {
+                if let Some(key) =
+                    child_by_field(node, "key").filter(|key| key.kind() == "computed_property_name")
+                {
+                    self.visit_function_body(key);
+                }
+                if let Some(value) = child_by_field(node, "value") {
+                    self.visit_pattern_defaults(value);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn extract_interface(&mut self, node: SyntaxNode<'tree>) {
@@ -5486,7 +5569,9 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             return;
         };
         self.node_stack.push(component.id);
-        if let Some(body) = self.resolve_body(render) {
+        let body = self.resolve_body(render);
+        self.visit_parameter_defaults(render, body);
+        if let Some(body) = body {
             self.visit_function_body(body);
         }
         self.node_stack.pop();
@@ -18605,6 +18690,22 @@ setTimeout((n = fallback()) => n, 0);
                 "TSX, crlf {crlf}"
             );
         }
+    }
+
+    /// A method of an object literal no declaration owns runs as its
+    /// enclosing scope's code (upstream's `extractMethod` object branch), its
+    /// parameter defaults too: here, the file's.
+    #[test]
+    fn an_unowned_object_methods_parameter_default_is_the_enclosing_scopes() {
+        let (nodes, refs) = run(
+            "src/x.ts",
+            "import { register, buildNote } from './lib';\nregister({ handle(note = buildNote()) { return note; } });\n",
+            Language::TypeScript,
+        );
+        assert_eq!(
+            calls_and_news(&nodes, &refs),
+            ["src/x.ts calls buildNote", "src/x.ts calls register"]
+        );
     }
 
     /// A Python default runs once, when the `def` does: it is not the
