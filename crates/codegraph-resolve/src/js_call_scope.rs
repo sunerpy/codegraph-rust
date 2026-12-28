@@ -1501,6 +1501,28 @@ mod tests {
         assert!(outer.encloses(calls[0]));
     }
 
+    /// A function type's parameter list, written in an annotation (a
+    /// `const`'s, a class field's, a parameter's, without semicolons), a type
+    /// argument list or a constraint, rebinds nothing at the calls past it;
+    /// an arrow's after a `:` that is no annotation's still rebinds the name
+    /// through its body, an assignment, a block, a comparison, a curried
+    /// arrow and a compound assignment in it too, and so does an arrow's
+    /// whose body assigns.
+    #[test]
+    fn a_function_types_parameter_list_rebinds_nothing() {
+        let kinds_at_calls = |source: &str| -> Vec<Option<SiteKind>> {
+            let file = JsScopeFile::read("a.ts", source).unwrap();
+            source
+                .match_indices("setup(")
+                .map(|(at, _)| file.rebinding_at("setup", at).map(|site| site.kind))
+                .collect()
+        };
+        let typed = "const run: (setup: number) => void = wrap(() => { setup(); });\nclass K { handler?: (setup: number) => void = wrap(() => { setup(); }) }\nwrap<(setup: number) => void>(() => { setup(); });\nconst asi: (setup: number) => void = wrap(() => {\n  setup()\n})\nwrap(<T extends (setup: number) => void>(f: T) => { setup(); return f; });\nfunction f(cb: (setup: number) => void = () => { setup(); }) {}\n";
+        assert_eq!(kinds_at_calls(typed), [None; 6]);
+        let bound = "wrap({ f: (setup: () => void) => setup() });\nwrap(c ? 0 : (setup: () => void) => setup());\n[1].forEach((setup) => last = setup());\nwrap({ g: (setup: () => void) => { last = setup(); } });\nwrap({ h: (setup: () => number) => last === setup() });\nwrap({ k: (setup: () => void) => () => setup() });\nwrap({ m: (setup: () => number) => last += setup() });\n";
+        assert_eq!(kinds_at_calls(bound), [Some(SiteKind::Parameter); 7]);
+    }
+
     /// Finding the innermost rebinding at each of `n` calls, among `n`
     /// sibling callbacks' parameters of the name and `n` arrows' around
     /// them, takes steps that grow as `n log n`, not as `n` squared.

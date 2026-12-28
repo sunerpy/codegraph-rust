@@ -12,7 +12,8 @@
 //! - a declaration nested in the calling file's functions still takes a
 //!   bare call to a name the file imports from a package
 //!   (`out-of-repo-import-shadow.test.ts`, `428b3c48`), where no nearer
-//!   parameter, `catch` parameter or `for` head rebinds the name;
+//!   parameter, `catch` parameter or `for` head rebinds the name (a
+//!   function type's parameter list binds nothing);
 //! - `this.m()` is the instance member, a local around the call shadows an
 //!   import, and a member of an imported function is no call of it
 //!   (`js-import-binding-scope.test.ts`, `34ce0f49` #3345);
@@ -954,6 +955,118 @@ fn n46_a_nearer_binding_takes_the_call_from_a_nested_declaration() {
     );
 }
 
+/// Beyond upstream: a function type's parameter list binds nothing, so a
+/// call written past it (in an annotation's initializer, in the call a type
+/// argument is of, in the generic arrow a constraint is of) still reaches
+/// the declaration, and a type alias's ends with its line; an arrow after a
+/// `:` that is no annotation's (an object property's, a conditional's
+/// branch) still rebinds the name, and so does an arrow whose body assigns.
+/// `tp/typed.test.ts` is the same without an import, among several
+/// declarations of a name.
+fn type_position_project() -> super::support::Indexed {
+    Project::new()
+        .file(
+            "package.json",
+            "{\"name\":\"app\",\"dependencies\":{\"external-resolver\":\"^1.0.0\"}}\n",
+        )
+        .file(
+            "tp/globals.d.ts",
+            &format!("{GLOBALS}declare function wrap<T>(f: T): T;\ndeclare let last: unknown;\n"),
+        )
+        .file(
+            "tp/typed.ts",
+            "import { resolve } from 'node:path';
+export function annotated() {
+  const resolve = (p: string) => p;
+  const run: (resolve: number) => void = wrap(() => { resolve('typed'); });
+  return run;
+}
+export function field() {
+  function resolve(p: string) { return p; }
+  return new (class {
+    handler: (resolve: number) => void = wrap(() => { resolve('field'); });
+  })();
+}
+export function typeArgument() {
+  const resolve = (p: string) => p;
+  return wrap<(resolve: number) => void>(() => { resolve('argument'); });
+}
+export function noSemicolons() {
+  function resolve(p: string) { return p }
+  const run: (resolve: number) => void = wrap(() => {
+    resolve('asi')
+  })
+  return run
+}
+export function constraint() {
+  const resolve = (p: string) => p;
+  return wrap(<T extends (resolve: number) => void>(f: T) => { resolve('constraint'); return f; });
+}
+export function alias() {
+  const resolve = (p: string) => p;
+  type Fn = (resolve: number) => void
+  return resolve('alias')
+}
+export function stillBound(c: boolean, last: unknown) {
+  const resolve = (p: string) => p;
+  wrap({ f: (resolve: () => void) => resolve() });
+  wrap(c ? 0 : (resolve: () => void) => resolve());
+  [1].forEach((resolve) => last = resolve());
+  wrap({ g: (resolve: () => void) => { last = resolve(); } });
+}
+",
+        )
+        .file(
+            "tp/typed.test.ts",
+            "describe('first', () => {
+  function setup(): number { return 1; }
+  const run: (setup: number) => void = wrap(() => { setup(); });
+  const field = new (class {
+    handler: (setup: number) => void = wrap(() => { setup(); });
+  })();
+  const cb = wrap<(setup: number) => void>(() => { setup(); });
+  const asi: (setup: number) => void = wrap(() => {
+    setup()
+  })
+  const typed = wrap(<T extends (setup: number) => void>(f: T) => { setup(); return f; });
+  type Fn = (setup: number) => void
+  setup()
+  wrap({ f: (setup: () => void) => setup() });
+  wrap(asi ? 0 : (setup: () => void) => setup());
+  [1].forEach((setup) => last = setup());
+  wrap({ g: (setup: () => void) => { last = setup(); } });
+  it('uses', () => { run(1); cb(1); asi(1); field; typed; });
+});
+describe('second', () => {
+  function setup(): number { return 2; }
+});
+",
+        )
+        .index()
+}
+
+#[test]
+fn n46_a_function_types_parameter_takes_no_call_from_a_nested_declaration() {
+    let project = type_position_project();
+    let graph = project.graph();
+    // An annotation's function type (a `const`'s, a class field's, written
+    // without semicolons), a type argument's and a constraint's leave the
+    // nested declaration the call, and a type alias's ends with its line;
+    // an object property's arrow, a conditional's, an arrow whose body
+    // assigns and one whose block does keep theirs.
+    assert_eq!(
+        resolve_calls(graph, "tp/typed.ts"),
+        [
+            "4 -> annotated::resolve@tp/typed.ts:3",
+            "10 -> field::resolve@tp/typed.ts:8",
+            "15 -> typeArgument::resolve@tp/typed.ts:14",
+            "20 -> noSemicolons::resolve@tp/typed.ts:18",
+            "26 -> constraint::resolve@tp/typed.ts:25",
+            "31 -> alias::resolve@tp/typed.ts:29"
+        ]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // js-import-binding-scope (#3345)
 
@@ -1348,6 +1461,27 @@ fn pr3352_a_nearer_binding_takes_the_call_from_the_files_declarations() {
         [
             "8 -> setup@nb/blocks.test.ts:3",
             "14 -> setup@nb/blocks.test.ts:3"
+        ]
+    );
+}
+
+#[test]
+fn pr3352_a_function_types_parameter_takes_no_call_from_the_files_declarations() {
+    let project = type_position_project();
+    let graph = project.graph();
+    // The block's `setup` takes the calls past an annotation's, a type
+    // argument's, a constraint's and a type alias's function type; the
+    // arrows after a `:`, the one whose body assigns and the one whose
+    // block does take theirs from all three.
+    assert_eq!(
+        setup_calls(graph, "tp/typed.test.ts"),
+        [
+            "3 -> setup@tp/typed.test.ts:2",
+            "5 -> setup@tp/typed.test.ts:2",
+            "7 -> setup@tp/typed.test.ts:2",
+            "9 -> setup@tp/typed.test.ts:2",
+            "11 -> setup@tp/typed.test.ts:2",
+            "13 -> setup@tp/typed.test.ts:2"
         ]
     );
 }
