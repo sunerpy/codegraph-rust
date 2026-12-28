@@ -3752,8 +3752,11 @@ impl ReferenceResolver {
             if phase.is_empty() {
                 continue;
             }
+            // The store is only read while the phase resolves: its edges and
+            // rows are written once the context is gone, and no file row
+            // moves, so the indexed paths are read once.
             let phase_result = {
-                let context = self.store_context(store);
+                let context = self.store_context(store).with_indexed_files_read_once();
                 self.resolve_all(&phase, &context)
             };
             let edges = self.create_edges(&phase_result.resolved, store);
@@ -4253,8 +4256,11 @@ impl ReferenceResolver {
             if phase.is_empty() {
                 continue;
             }
+            // The store is only read while the phase resolves: its edges and
+            // rows are written once the context is gone, and no file row
+            // moves, so the indexed paths are read once.
             let phase_result = {
-                let context = self.store_context(store);
+                let context = self.store_context(store).with_indexed_files_read_once();
                 self.resolve_all(&phase, &context)
             };
             let edges = self.create_edges(&phase_result.resolved, store);
