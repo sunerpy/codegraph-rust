@@ -2227,22 +2227,33 @@ to match.
   functions only where the declaration is in scope and nothing nearer
   rebinds the name: through the block it is declared in (a `var` through
   its function), a named function or class expression inside itself, in a
-  file the scope readers don't read none, and none where an arrow's or a
-  `catch` clause's parameter, a lone arrow parameter or a `for` head's
-  `const`, `let` or `var` of the name, written outside the declaration,
-  holds at the call. colby keeps a lone nested declaration by its span
-  (`innerScopeShadows`) and reads its block only when the file declares the
-  name more than once (`jsDeclarationsInScope`), so a call written after a
-  callback that declares the name links the callback's declaration
-  (`js_call_scope.rs`).
+  file the scope readers don't read none, and none where a parameter of
+  the name (any function's: a declaration's, an expression's, an arrow's
+  or a method's; or a `catch` clause's), a lone arrow parameter or a `for`
+  head's `const`, `let` or `var` of the name, written outside the
+  declaration, holds at the call; a function type's parameter list, in an
+  annotation, a type argument list or after `extends`, binds nothing.
+  colby keeps a lone nested declaration by its span (`innerScopeShadows`)
+  and reads its block only when the file declares the name more than once
+  (`jsDeclarationsInScope`), so a call written after a callback that
+  declares the name links the callback's declaration (`js_call_scope.rs`).
 - **A parameter or `for` head binding takes a bare call from the file's
   declarations (#3352).** Of a calling file's several declarations of a
-  name, a bare call where an arrow's or a `catch` clause's parameter, a lone
-  arrow parameter or a `for` head's declaration of the name holds links
-  none written outside that binding: `[1].forEach((setup) => setup())` in a
-  `describe` callback that declares `setup` calls the parameter. colby's
-  `jsDeclarationsInScope` reads only each declaration's block, which holds
-  the call (`js_call_scope.rs`).
+  name, a bare call where a parameter of the name (any function's: a
+  declaration's, an expression's, an arrow's or a method's; or a `catch`
+  clause's), a lone arrow parameter or a `for` head's declaration of the
+  name holds links none written outside that binding:
+  `[1].forEach((setup) => setup())` in a `describe` callback that declares
+  `setup` calls the parameter. A function type's parameter list, in an
+  annotation, a type argument list or after `extends`, binds nothing, so
+  `const run: (setup: number) => void = wrap(() => setup())` and
+  `wrap<(setup: number) => void>(() => setup())` call the block's `setup`.
+  A parameter list after a `:` holds only up to the first `=` outside its
+  brackets, where an annotation's initializer starts: an object property's
+  or a conditional's arrow whose body assigns,
+  `{ f: (setup) => x = setup() }`, links the call after the `=` as colby
+  does. colby's `jsDeclarationsInScope` reads only each declaration's
+  block, which holds the call (`js_call_scope.rs`).
 - **A JSX tag and a local that shadows its import (#2732, #3345).** A JSX
   tag's reference keeps the tag rules (`jsx_tags.rs`, upstream #2442) and is
   not dropped when a local shadows the file's import of its name: the
