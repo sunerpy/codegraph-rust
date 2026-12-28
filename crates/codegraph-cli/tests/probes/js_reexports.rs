@@ -5,7 +5,8 @@
 //! the `export type *` form (`9dc3bc3a` #1955, `cf3e6bc5` #2837, `23eb3929`
 //! #2844), and a module namespace handed on by name (`bff60e89` #3353,
 //! G24's third shape) or a binding re-exported under another name (G24's
-//! second shape). Ports the upstream test files at `461a5d87`; the G22 and
+//! second shape), a default import's binding among them, which is what its
+//! module's `export default` statement declares or names. Ports the upstream test files at `461a5d87`; the G22 and
 //! G24 cases are written after the 2026-10-22 audit's probes, and the
 //! `export *` of a module that exports nothing after TypeScript's codefix
 //! barrel.
@@ -664,6 +665,206 @@ fn g24_a_binding_reexported_under_another_name_is_what_it_imports() {
         ["function Card (src/card.ts:1)"],
         "{}",
         project.graph().report()
+    );
+}
+
+// ----- G24 through a default import ------------------------------------------
+
+/// The `calls` and `instantiates` edges of the function named `name`, as
+/// `file:name` of each target, sorted (upstream's `consumed`).
+#[track_caller]
+fn consumed_by(graph: &Graph, name: &str) -> Vec<String> {
+    let from = graph.nodes_named("function", name);
+    assert_eq!(from.len(), 1, "one function {name}\n{}", graph.report());
+    let mut targets: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| {
+            (edge.kind == "calls" || edge.kind == "instantiates") && edge.source == from[0].id
+        })
+        .filter_map(|edge| graph.node(&edge.target))
+        .map(|node| format!("{}:{}", node.file_path, node.name))
+        .collect();
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+/// ant-design's `theme/internal.ts` and `form/Form.tsx`: a module default
+/// imports a hook and hands it on by an export clause, `import useToken
+/// from './useToken'; export { useToken };`. The hook through the clause is
+/// the function the module's `export default function useToken()` writes,
+/// not the first function it exports above it (`getComputedToken`,
+/// `toNamePathStr`), as a default import of it binds what the module's
+/// `export default` statement declares (upstream `statedDefaultExport`,
+/// #2432 at `461a5d87`).
+#[test]
+fn g24_a_default_import_handed_on_by_clause_is_the_declared_default() {
+    let project = Project::new()
+        .file(
+            "src/theme/useToken.ts",
+            "export const getComputedToken = (seed: number) => seed + 1;\n\nexport default function useToken(): [number] {\n  return [getComputedToken(1)];\n}\n",
+        )
+        .file(
+            "src/theme/internal.ts",
+            "import useToken from './useToken';\nexport { useToken };\n",
+        )
+        .file(
+            "src/form/hooks/useForm.ts",
+            "export function toNamePathStr(name: string) {\n  return name;\n}\n\nexport default function useForm() {\n  return toNamePathStr('a');\n}\n",
+        )
+        .file(
+            "src/form/hooks/useWatch.ts",
+            "export function watchName() {\n  return 'w';\n}\n\nexport default function useWatch() {\n  return watchName();\n}\n",
+        )
+        .file(
+            "src/form/types.ts",
+            "export interface FormInstance {\n  submit(): void;\n}\n",
+        )
+        .file(
+            "src/form/Form.tsx",
+            "import useForm from './hooks/useForm';\nimport useWatch from './hooks/useWatch';\nimport type { FormInstance } from './types';\nexport { type FormInstance, useForm, useWatch };\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { useToken } from './theme/internal';\nimport { useForm, useWatch } from './form/Form';\nexport function consume() {\n  useToken();\n  useForm();\n  useWatch();\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        consumed_by(graph, "consume"),
+        [
+            "src/form/hooks/useForm.ts:useForm",
+            "src/form/hooks/useWatch.ts:useWatch",
+            "src/theme/useToken.ts:useToken",
+        ],
+        "{}",
+        graph.report()
+    );
+    for wrong in [
+        "getComputedToken @src/theme/useToken.ts",
+        "function toNamePathStr",
+        "function watchName",
+    ] {
+        graph.assert_no_edge("file:src/use.ts", "imports", wrong);
+    }
+}
+
+/// Upstream's `default-export-declaration` shapes, each module default
+/// imported by `src/lib/index.ts` and handed on by one export clause: the
+/// declaration an `export default` statement writes, `async`, a generator
+/// on the next line, a class and an abstract class, or the binding it names
+/// (`export default Banner`), past an exported function above it. An
+/// anonymous default (a function or an arrow function) and an expression
+/// default (`export default wrap(Card)`) name no declaration, and the name
+/// through the clause binds none of the module's exports, as a fresh name
+/// it is.
+#[test]
+fn g24_a_default_import_handed_on_by_clause_binds_what_the_statement_names() {
+    let project = Project::new()
+        .file(
+            "src/lib/handler.ts",
+            "export function listVans() {\n  return [];\n}\n\nexport default async function handler(req: unknown) {\n  return listVans();\n}\n",
+        )
+        .file(
+            "src/lib/store.ts",
+            "export function createStore() {\n  return {};\n}\n\nexport default class Store {\n  read() {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "src/lib/stream.js",
+            "export function emit() {\n  return 1;\n}\n\nexport default\nfunction* stream() {\n  yield emit();\n}\n",
+        )
+        .file(
+            "src/lib/repository.ts",
+            "export function connect(): string {\n  return 'db';\n}\n\nexport default abstract class Repository {\n  abstract find(id: string): unknown;\n\n  describe(): string {\n    return connect();\n  }\n}\n",
+        )
+        .file(
+            "src/lib/banner.ts",
+            "export function strip() {\n  return 1;\n}\n\nfunction Banner() {\n  return strip();\n}\n\nexport default Banner;\n",
+        )
+        .file(
+            "src/lib/anonymous.js",
+            "export function helper() {\n  return 1;\n}\n\nexport default function () {\n  return helper();\n}\n",
+        )
+        .file(
+            "src/lib/arrow.js",
+            "export function useThing() {\n  return 1;\n}\n\nexport default () => useThing();\n",
+        )
+        .file(
+            "src/lib/memo.ts",
+            "export function wrap<T>(value: T): T {\n  return value;\n}\n\nfunction Card() {\n  return 1;\n}\n\nexport default wrap(Card);\n",
+        )
+        .file(
+            "src/lib/index.ts",
+            "import handler from './handler';\nimport Store from './store';\nimport stream from './stream';\nimport Repository from './repository';\nimport Banner from './banner';\nimport runAnonymous from './anonymous';\nimport Arrow from './arrow';\nimport Memo from './memo';\nexport { handler, Store, stream, Repository, Banner, runAnonymous, Arrow, Memo };\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { handler, Store, stream, Repository, Banner, runAnonymous, Arrow, Memo } from './lib';\nexport function consume() {\n  handler({});\n  new Store();\n  stream();\n  Banner();\n  runAnonymous();\n  Arrow();\n  Memo();\n}\nexport class Users extends Repository {\n  find(id: string) {\n    return id;\n  }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let targets = consumed_by(graph, "consume");
+    for right in [
+        "src/lib/handler.ts:handler",
+        "src/lib/store.ts:Store",
+        "src/lib/stream.js:stream",
+        "src/lib/banner.ts:Banner",
+    ] {
+        assert!(
+            targets.iter().any(|target| target == right),
+            "consume reaches {right}: {targets:?}\n{}",
+            graph.report()
+        );
+    }
+    for wrong in [
+        "src/lib/handler.ts:listVans",
+        "src/lib/store.ts:createStore",
+        "src/lib/stream.js:emit",
+        "src/lib/banner.ts:strip",
+        "src/lib/anonymous.js:helper",
+        "src/lib/arrow.js:useThing",
+        "src/lib/memo.ts:wrap",
+        "src/lib/memo.ts:Card",
+    ] {
+        assert!(
+            !targets.iter().any(|target| target == wrong),
+            "consume does not reach {wrong}: {targets:?}\n{}",
+            graph.report()
+        );
+    }
+    graph.assert_edge(
+        "class Users",
+        "extends",
+        "class Repository @src/lib/repository.ts",
+        None,
+    );
+}
+
+/// A single-file component is its own default export: `import Card from
+/// './Card.vue'; export { Card };` hands the component on.
+#[test]
+fn g24_a_component_handed_on_by_clause_is_the_component() {
+    let project = Project::new()
+        .file(
+            "src/components/Card.vue",
+            "<template><div>{{ title }}</div></template>\n<script setup lang=\"ts\">\nconst title = 'card';\n</script>\n",
+        )
+        .file(
+            "src/components/index.ts",
+            "import Card from './Card.vue';\nexport { Card };\n",
+        )
+        .file(
+            "src/main.ts",
+            "import { Card } from './components';\nexport function mount() {\n  return Card;\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    graph.assert_edge(
+        "file:src/main.ts",
+        "imports",
+        "component src/components/Card.vue::Card",
+        Some("import"),
     );
 }
 
