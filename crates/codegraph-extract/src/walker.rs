@@ -473,6 +473,23 @@ fn peel_ts_js_receiver(node: SyntaxNode<'_>) -> SyntaxNode<'_> {
     current
 }
 
+/// tree-sitter-typescript reads `await f<T>(x)` as a call whose callee is
+/// `await f` (upstream `peelTsAwaitCallee`, #2586): the call is to `f`.
+/// Peels every `await`, past a comment written after one.
+fn peel_ts_await_callee(node: SyntaxNode<'_>) -> SyntaxNode<'_> {
+    let mut current = node;
+    while current.kind() == "await_expression" {
+        let Some(inner) = current
+            .named_children(&mut current.walk())
+            .find(|child| !child.is_extra())
+        else {
+            break;
+        };
+        current = inner;
+    }
+    current
+}
+
 /// Identifier-rooted TS/JS member chains have no inferred property type
 /// (upstream #1566), host API chains included (#1707). The `window.MyNs`
 /// project-global escape stays outside; call-result and `this` receivers have
@@ -7564,11 +7581,24 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         } else {
             func
         };
+        // #2586 — tree-sitter-typescript reads `await f<T>(x)` as a call
+        // whose callee is `await f`: the call is to `f`, and is written
+        // where `f` starts, as `await f(x)` is.
+        let peeled = func
+            .filter(|_| {
+                matches!(
+                    self.spec.language(),
+                    Language::TypeScript | Language::Tsx | Language::ArkTs
+                )
+            })
+            .map(peel_ts_await_callee)
+            .filter(|peeled| func.is_some_and(|func| func.id() != peeled.id()));
+        let func = peeled.or(func);
         // Such a call is written where that tail starts.
         let position = if self.spec.language() == Language::Dart {
             crate::lang::dart_misparsed_call_start(node).unwrap_or(node)
         } else {
-            node
+            peeled.unwrap_or(node)
         };
         // #2686 — a Swift call through a prefix operator, `try`, `await` or
         // `unsafe` calls what it would without them: `!isReady()` calls
@@ -8037,7 +8067,11 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     }
 
     fn plain_js_inner_callee(&self, call: SyntaxNode<'tree>) -> Option<String> {
-        let inner = child_by_field(call, "function")?;
+        let mut inner = child_by_field(call, "function")?;
+        // `(await f<T>()).m()`: the inner call is to `f` (#2586).
+        if matches!(self.spec.language(), Language::TypeScript | Language::Tsx) {
+            inner = peel_ts_await_callee(inner);
+        }
         let text = node_text(inner, self.source)
             .chars()
             .filter(|ch| !ch.is_whitespace())
