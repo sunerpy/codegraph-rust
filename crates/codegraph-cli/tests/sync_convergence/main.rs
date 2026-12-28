@@ -4549,6 +4549,8 @@ matrix! {
     typescript_namespace_imported_module_loses_its_export,
     typescript_clause_default_becomes_a_declaration,
     typescript_clause_default_becomes_an_expression,
+    typescript_clause_default_after_a_comment_becomes_a_declaration,
+    typescript_clause_default_after_a_comment_becomes_an_expression,
     typescript_clause_default_destructured_binding_becomes_a_constant,
     typescript_clause_default_constant_becomes_a_destructured_binding,
     typescript_clause_default_interface_becomes_a_class,

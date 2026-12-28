@@ -1126,6 +1126,31 @@ pub fn typescript_clause_default_becomes_an_expression() -> Case {
         .no_edge_after("function consume", "calls", "getComputedToken")
 }
 
+const CLAUSE_DEFAULT_EXPRESSION_AFTER_A_COMMENT: &str = "export const getComputedToken = (seed: number) => seed + 1;\n\nfunction useToken(): [number] {\n  return [getComputedToken(1)];\n}\n\n/* the hook */ export default wrap(useToken);\nfunction wrap<T>(x: T): T {\n  return x;\n}\n";
+const CLAUSE_DEFAULT_DECLARATION_AFTER_A_COMMENT: &str = "export const getComputedToken = (seed: number) => seed + 1;\n\n/* the hook */ export default function useToken(): [number] {\n  return [getComputedToken(1)];\n}\n";
+
+/// The same with a block comment before `export default` on its line, which
+/// the statement reader reads past: the renamed name comes to call the
+/// declared function.
+pub fn typescript_clause_default_after_a_comment_becomes_a_declaration() -> Case {
+    clause_default(
+        CLAUSE_DEFAULT_EXPRESSION_AFTER_A_COMMENT,
+        CLAUSE_DEFAULT_DECLARATION_AFTER_A_COMMENT,
+    )
+    .no_edge_before("function consume", "calls", "function useToken")
+    .edge_after("function consume", "calls", "function useToken")
+}
+
+/// And back.
+pub fn typescript_clause_default_after_a_comment_becomes_an_expression() -> Case {
+    clause_default(
+        CLAUSE_DEFAULT_DECLARATION_AFTER_A_COMMENT,
+        CLAUSE_DEFAULT_EXPRESSION_AFTER_A_COMMENT,
+    )
+    .edge_before("function consume", "calls", "function useToken")
+    .no_edge_after("function consume", "calls", "function useToken")
+}
+
 // ----- the declaration a module's default names changes kind ----------------
 
 const DEFAULT_DESTRUCTURED: &str =
