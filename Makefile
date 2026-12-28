@@ -20,7 +20,8 @@ OXFMT_ARGS := --no-error-on-unmatched-pattern --ignore-path .oxfmtignore .
 .PHONY: all build build-dev build-prod release release-target install uninstall \
         fmt fmt-rust fmt-oxfmt fmt-check fmt-rust-check fmt-oxfmt-check \
         tools-check workflow-lint docs-check workspace-version typecheck lint test guardrail script-tests archive-smoke \
-        check ci pre-ci ui ui-check hooks setup-hooks clean size-compare help \
+        test-ci-main test-ci-long check check-ci-main check-ci-long \
+        ci pre-ci ui ui-check hooks setup-hooks clean size-compare help \
         coverage coverage-html coverage-lcov coverage-open coverage-clean
 
 all: build
@@ -111,6 +112,15 @@ lint:
 test:
 	$(CARGO) test --workspace --locked
 
+# CI runs the tests of make test in two parallel Linux jobs (ci.yml):
+# test-ci-long runs the two longest test binaries, test-ci-main everything
+# else. scripts/ci-test-split.sh derives both parts from cargo metadata.
+test-ci-main:
+	@CARGO='$(CARGO)' bash scripts/ci-test-split.sh run main --workspace
+
+test-ci-long:
+	@CARGO='$(CARGO)' bash scripts/ci-test-split.sh run long --workspace
+
 workflow-lint: tools-check
 	actionlint .github/workflows/*.yml
 	shellcheck .github/scripts/*.sh .githooks/pre-push scripts/*.sh scripts/tests/*.sh
@@ -130,18 +140,33 @@ script-tests:
 # Keep all supported local/CI entry points byte-for-byte equivalent in ordering.
 # The version check is the first Cargo subprocess and every later Cargo command
 # is locked. Recursive invocations make the ordering explicit even under make -j.
-check:
+# CHECK_STEPS is make check's one step list; $(1) is its test step. CI's Linux
+# job runs it with test-ci-main and a parallel job runs check-ci-long.
+define CHECK_STEPS
 	@$(MAKE) --no-print-directory workspace-version
 	@$(MAKE) --no-print-directory tools-check
 	@$(MAKE) --no-print-directory fmt-check
 	@$(MAKE) --no-print-directory docs-check
 	@$(MAKE) --no-print-directory workflow-lint
 	@$(MAKE) --no-print-directory lint
-	@$(MAKE) --no-print-directory test
+	@$(MAKE) --no-print-directory $(1)
 	@$(MAKE) --no-print-directory release
 	@$(MAKE) --no-print-directory guardrail
 	@$(MAKE) --no-print-directory script-tests
+endef
+
+check:
+	$(call CHECK_STEPS,test)
 	@echo "All checks passed."
+
+check-ci-main:
+	$(call CHECK_STEPS,test-ci-main)
+	@echo "All checks but the tests of check-ci-long passed."
+
+check-ci-long:
+	@$(MAKE) --no-print-directory workspace-version
+	@$(MAKE) --no-print-directory test-ci-long
+	@echo "The tests of check-ci-long passed."
 
 ci: check
 pre-ci: check ui-check archive-smoke
@@ -210,6 +235,7 @@ help:
 	@printf '%s\n' \
 		'Targets:' \
 		'  check / ci           complete quality gate (ci is an alias)' \
+		'  check-ci-main / -long make check split in two for parallel CI jobs' \
 		'  pre-ci               complete gate, viewer frontend, and local archive smoke' \
 		'  ui / ui-check        rebuild the viewer bundle / also check, test, and byte-check it' \
 		'  fmt / fmt-check       Rust plus repository text formatting' \
