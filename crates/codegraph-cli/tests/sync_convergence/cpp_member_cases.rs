@@ -485,6 +485,27 @@ pub fn cpp_rebased_class_moves_an_unchanged_member_chain_call() -> Case {
         )
 }
 
+/// A namesake of the caller's class comes in a header the caller's file
+/// includes, declaring no member: the caller's lookup now reads that
+/// declaration alone, and the unchanged call through the member the other
+/// declaration holds loses its type.
+pub fn cpp_included_namesake_class_without_the_member_moves_an_unchanged_method() -> Case {
+    const FWD_BEFORE: &str = "namespace rocksdb {\nclass ItemA;\n}  // namespace rocksdb\n";
+    const FWD_AFTER: &str = "namespace rocksdb {\nclass ItemA;\nclass Holder {\n public:\n  void Run();\n};\n}  // namespace rocksdb\n";
+    const RUN_CC: &str = "#include \"db/fwd.h\"\nnamespace rocksdb {\nvoid Holder::Run() {\n  item_->Touch();\n}\n}  // namespace rocksdb\n";
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("db/items.h", ITEMS_H)
+        .file("db/holder.h", HOLDER_A_H)
+        .file("db/fwd.h", FWD_BEFORE)
+        .file("db/holder_run.cc", RUN_CC)
+        .write("db/fwd.h", FWD_AFTER)
+        .edge_before(
+            "method rocksdb::Holder::Run @db/holder_run.cc",
+            "calls",
+            "method rocksdb::ItemA::Touch",
+        )
+}
+
 const UNION_A_H: &str = "#include \"db/items.h\"\nnamespace rocksdb {\nclass Holder {\n public:\n  void Run();\n private:\n  union { ItemA* item_; };\n};\n}  // namespace rocksdb\n";
 const UNION_B_H: &str = "#include \"db/items.h\"\nnamespace rocksdb {\nclass Holder {\n public:\n  void Run();\n private:\n  union { ItemB* item_; };\n};\n}  // namespace rocksdb\n";
 
