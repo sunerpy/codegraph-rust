@@ -4549,6 +4549,18 @@ matrix! {
     typescript_namespace_imported_module_loses_its_export,
     typescript_clause_default_becomes_a_declaration,
     typescript_clause_default_becomes_an_expression,
+    typescript_clause_default_destructured_binding_becomes_a_constant,
+    typescript_clause_default_constant_becomes_a_destructured_binding,
+    typescript_clause_default_interface_becomes_a_class,
+    typescript_clause_default_class_becomes_an_interface,
+    typescript_clause_default_enum_becomes_a_function,
+    typescript_clause_default_function_becomes_an_enum,
+    typescript_clause_default_enum_becomes_a_function_beside_an_export,
+    typescript_clause_default_function_becomes_an_enum_beside_an_export,
+    typescript_clause_default_on_the_next_line_interface_becomes_a_class,
+    typescript_clause_default_on_the_next_line_class_becomes_an_interface,
+    javascript_clause_commonjs_default_destructured_binding_becomes_a_constant,
+    javascript_clause_commonjs_default_constant_becomes_a_destructured_binding,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

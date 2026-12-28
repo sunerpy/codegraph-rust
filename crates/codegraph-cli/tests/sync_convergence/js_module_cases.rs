@@ -1125,3 +1125,189 @@ pub fn typescript_clause_default_becomes_an_expression() -> Case {
         .no_edge_after("function consume", "calls", "function useToken")
         .no_edge_after("function consume", "calls", "getComputedToken")
 }
+
+// ----- the declaration a module's default names changes kind ----------------
+
+const DEFAULT_DESTRUCTURED: &str =
+    "const o = { alpha: 1 };\nconst { alpha } = o;\nexport default alpha;\n";
+const DEFAULT_CONSTANT: &str =
+    "const o = { alpha: 1 };\nconst alpha = o.alpha;\nexport default alpha;\n";
+const DEFAULT_INTERFACE: &str = "interface alpha {\n  x: number;\n}\nexport default alpha;\n";
+const DEFAULT_CLASS: &str = "class alpha {\n  x = 1;\n}\nexport default alpha;\n";
+const DEFAULT_ENUM: &str = "enum alpha {\n  A,\n}\nexport default alpha;\n";
+const DEFAULT_FUNCTION: &str = "function alpha() {\n  return 2;\n}\nexport default alpha;\n";
+const DEFAULT_ENUM_BESIDE_AN_EXPORT: &str =
+    "export function helper() {\n  return 1;\n}\nenum alpha {\n  A,\n}\nexport default alpha;\n";
+const DEFAULT_FUNCTION_BESIDE_AN_EXPORT: &str = "export function helper() {\n  return 1;\n}\nfunction alpha() {\n  return 2;\n}\nexport default alpha;\n";
+const DEFAULT_NEXT_LINE_INTERFACE: &str =
+    "interface alpha {\n  x: number;\n}\nexport default\n  alpha;\n";
+const DEFAULT_NEXT_LINE_CLASS: &str = "class alpha {\n  x = 1;\n}\nexport default\n  alpha;\n";
+
+/// A module whose `export default alpha` a barrel default imports and hands
+/// on renamed, `export { mDefault as theDefault }`, keeps that statement
+/// while what declares `alpha` changes from `before` to `after`; an
+/// unchanged file instantiates the renamed name. The statement reads the
+/// same both times, so only the kind of `alpha`'s declaration decides
+/// whether the renamed name is it: a function, class, constant or variable
+/// can be, an interface, an enum or a destructured binding (no node) cannot.
+fn clause_default_names(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/m.ts", before)
+        .file(
+            "src/barrel.ts",
+            "import mDefault from './m';\nexport { mDefault as theDefault };\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { theDefault } from './barrel';\nexport function consume() {\n  return new theDefault();\n}\n",
+        )
+        .write("src/m.ts", after)
+}
+
+/// A destructured binding becomes a constant: the renamed name comes to be
+/// the constant.
+pub fn typescript_clause_default_destructured_binding_becomes_a_constant() -> Case {
+    clause_default_names(DEFAULT_DESTRUCTURED, DEFAULT_CONSTANT).edge_after(
+        "function consume",
+        "instantiates",
+        "constant alpha @src/m.ts",
+    )
+}
+
+/// And back: the renamed name is no declaration of the module again.
+pub fn typescript_clause_default_constant_becomes_a_destructured_binding() -> Case {
+    clause_default_names(DEFAULT_CONSTANT, DEFAULT_DESTRUCTURED).edge_before(
+        "function consume",
+        "instantiates",
+        "constant alpha @src/m.ts",
+    )
+}
+
+/// An interface becomes a class of the same name: the renamed name comes to
+/// be the class.
+pub fn typescript_clause_default_interface_becomes_a_class() -> Case {
+    clause_default_names(DEFAULT_INTERFACE, DEFAULT_CLASS).edge_after(
+        "function consume",
+        "instantiates",
+        "class alpha @src/m.ts",
+    )
+}
+
+/// And back.
+pub fn typescript_clause_default_class_becomes_an_interface() -> Case {
+    clause_default_names(DEFAULT_CLASS, DEFAULT_INTERFACE).edge_before(
+        "function consume",
+        "instantiates",
+        "class alpha @src/m.ts",
+    )
+}
+
+/// An enum becomes a function of the same name: the renamed name comes to
+/// be the function.
+pub fn typescript_clause_default_enum_becomes_a_function() -> Case {
+    clause_default_names(DEFAULT_ENUM, DEFAULT_FUNCTION).edge_after(
+        "function consume",
+        "instantiates",
+        "function alpha @src/m.ts",
+    )
+}
+
+/// And back.
+pub fn typescript_clause_default_function_becomes_an_enum() -> Case {
+    clause_default_names(DEFAULT_FUNCTION, DEFAULT_ENUM).edge_before(
+        "function consume",
+        "instantiates",
+        "function alpha @src/m.ts",
+    )
+}
+
+/// The same beside a function the module exports: the renamed name comes to
+/// be `alpha`, and is never the exported function, which a first-export
+/// guess would take.
+pub fn typescript_clause_default_enum_becomes_a_function_beside_an_export() -> Case {
+    clause_default_names(
+        DEFAULT_ENUM_BESIDE_AN_EXPORT,
+        DEFAULT_FUNCTION_BESIDE_AN_EXPORT,
+    )
+    .no_edge_before("function consume", "instantiates", "function helper")
+    .edge_after(
+        "function consume",
+        "instantiates",
+        "function alpha @src/m.ts",
+    )
+    .no_edge_after("function consume", "instantiates", "function helper")
+}
+
+/// And back.
+pub fn typescript_clause_default_function_becomes_an_enum_beside_an_export() -> Case {
+    clause_default_names(
+        DEFAULT_FUNCTION_BESIDE_AN_EXPORT,
+        DEFAULT_ENUM_BESIDE_AN_EXPORT,
+    )
+    .edge_before(
+        "function consume",
+        "instantiates",
+        "function alpha @src/m.ts",
+    )
+    .no_edge_after("function consume", "instantiates", "function helper")
+}
+
+/// A statement that writes its name on the next line, `export default\n
+/// alpha;`, which only the statement reader reads: an interface becomes a
+/// class and the renamed name comes to be the class.
+pub fn typescript_clause_default_on_the_next_line_interface_becomes_a_class() -> Case {
+    clause_default_names(DEFAULT_NEXT_LINE_INTERFACE, DEFAULT_NEXT_LINE_CLASS).edge_after(
+        "function consume",
+        "instantiates",
+        "class alpha @src/m.ts",
+    )
+}
+
+/// And back.
+pub fn typescript_clause_default_on_the_next_line_class_becomes_an_interface() -> Case {
+    clause_default_names(DEFAULT_NEXT_LINE_CLASS, DEFAULT_NEXT_LINE_INTERFACE).edge_before(
+        "function consume",
+        "instantiates",
+        "class alpha @src/m.ts",
+    )
+}
+
+const COMMONJS_DESTRUCTURED: &str =
+    "const o = { alpha: 1 };\nconst { alpha } = o;\nmodule.exports = alpha;\n";
+const COMMONJS_CONSTANT: &str =
+    "const o = { alpha: 1 };\nconst alpha = o.alpha;\nmodule.exports = alpha;\n";
+
+/// The CommonJS form, `module.exports = alpha`, in JavaScript: the binding
+/// `alpha` changes from `before` to `after`.
+fn clause_commonjs_default_names(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::JavaScript])
+        .file("src/m.js", before)
+        .file(
+            "src/barrel.js",
+            "import mDefault from './m';\nexport { mDefault as theDefault };\n",
+        )
+        .file(
+            "src/use.js",
+            "import { theDefault } from './barrel';\nexport function consume() {\n  return new theDefault();\n}\n",
+        )
+        .write("src/m.js", after)
+}
+
+/// A destructured binding becomes a constant: the renamed name comes to be
+/// the constant.
+pub fn javascript_clause_commonjs_default_destructured_binding_becomes_a_constant() -> Case {
+    clause_commonjs_default_names(COMMONJS_DESTRUCTURED, COMMONJS_CONSTANT).edge_after(
+        "function consume",
+        "instantiates",
+        "constant alpha @src/m.js",
+    )
+}
+
+/// And back.
+pub fn javascript_clause_commonjs_default_constant_becomes_a_destructured_binding() -> Case {
+    clause_commonjs_default_names(COMMONJS_CONSTANT, COMMONJS_DESTRUCTURED).edge_before(
+        "function consume",
+        "instantiates",
+        "constant alpha @src/m.js",
+    )
+}
