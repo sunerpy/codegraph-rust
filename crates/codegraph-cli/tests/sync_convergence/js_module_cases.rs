@@ -1087,3 +1087,41 @@ pub fn typescript_namespace_imported_module_loses_its_export() -> Case {
         .edge_throughout("file:src/main.ts", "imports", "file:src/fx.ts")
         .edge_before("function run", "calls", "function fxName @src/fx.ts")
 }
+
+const CLAUSE_DEFAULT_EXPRESSION: &str = "export const getComputedToken = (seed: number) => seed + 1;\n\nfunction useToken(): [number] {\n  return [getComputedToken(1)];\n}\n\nexport default wrap(useToken);\nfunction wrap<T>(x: T): T {\n  return x;\n}\n";
+const CLAUSE_DEFAULT_DECLARATION: &str = "export const getComputedToken = (seed: number) => seed + 1;\n\nexport default function useToken(): [number] {\n  return [getComputedToken(1)];\n}\n";
+
+/// A module a barrel default imports and hands on renamed, `export {
+/// useToken as useInternalToken }`, changes its `export default` from
+/// `before` to `after`; an unchanged file calls the renamed name, which no
+/// declaration has, so only the module's statement can answer it.
+fn clause_default(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/theme/useToken.ts", before)
+        .file(
+            "src/theme/internal.ts",
+            "import useToken from './useToken';\nexport { useToken as useInternalToken };\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { useInternalToken } from './theme/internal';\nexport function consume() {\n  useInternalToken();\n}\n",
+        )
+        .write("src/theme/useToken.ts", after)
+}
+
+/// An expression default becomes a declaration of the function it wrapped:
+/// the renamed name comes to call it.
+pub fn typescript_clause_default_becomes_a_declaration() -> Case {
+    clause_default(CLAUSE_DEFAULT_EXPRESSION, CLAUSE_DEFAULT_DECLARATION)
+        .no_edge_before("function consume", "calls", "function useToken")
+        .edge_after("function consume", "calls", "function useToken")
+}
+
+/// And back: the renamed name no longer calls the function, nor the
+/// function the module exports above it.
+pub fn typescript_clause_default_becomes_an_expression() -> Case {
+    clause_default(CLAUSE_DEFAULT_DECLARATION, CLAUSE_DEFAULT_EXPRESSION)
+        .edge_before("function consume", "calls", "function useToken")
+        .no_edge_after("function consume", "calls", "function useToken")
+        .no_edge_after("function consume", "calls", "getComputedToken")
+}

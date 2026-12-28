@@ -4547,6 +4547,8 @@ matrix! {
     typescript_side_effect_module_loses_its_export,
     typescript_namespace_imported_module_gains_an_export,
     typescript_namespace_imported_module_loses_its_export,
+    typescript_clause_default_becomes_a_declaration,
+    typescript_clause_default_becomes_an_expression,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named
