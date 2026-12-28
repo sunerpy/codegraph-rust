@@ -4569,6 +4569,8 @@ matrix! {
     typescript_default_import_constant_becomes_a_destructured_binding,
     typescript_default_import_of_a_clause_default_interface_becomes_a_class,
     typescript_default_import_of_a_clause_default_class_becomes_an_interface,
+    typescript_clause_default_of_a_clause_form_interface_becomes_a_class,
+    typescript_clause_default_of_a_clause_form_class_becomes_an_interface,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

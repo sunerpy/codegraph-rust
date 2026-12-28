@@ -910,6 +910,40 @@ fn g24_a_default_import_renamed_by_the_clause_is_what_the_statement_names() {
     graph.assert_unresolved("function consume", "calls", "Memo");
 }
 
+/// A module that names its default by an export clause, `export { useToken
+/// as default }`, states it as an `export default useToken` statement
+/// does: the renamed name through a barrel's clause is that function, not
+/// the function the module exports above it.
+#[test]
+fn g24_a_clause_default_handed_on_renamed_is_what_the_clause_exports() {
+    let project = Project::new()
+        .file(
+            "src/theme/useToken.ts",
+            "export function getComputedToken() {\n  return 1;\n}\n\nfunction useToken() {\n  return getComputedToken();\n}\n\nexport { useToken as default };\n",
+        )
+        .file(
+            "src/theme/internal.ts",
+            "import useToken from './useToken';\nexport { useToken as useInternalToken };\n",
+        )
+        .file(
+            "src/app.ts",
+            "import { useInternalToken } from './theme/internal';\nexport function App() {\n  useInternalToken();\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        consumed_by(graph, "App"),
+        ["src/theme/useToken.ts:useToken"],
+        "{}",
+        graph.report()
+    );
+    graph.assert_no_edge(
+        "file:src/app.ts",
+        "imports",
+        "function getComputedToken @src/theme/useToken.ts",
+    );
+}
+
 /// A single-file component is its own default export: `import Card from
 /// './Card.vue'; export { Card };` hands the component on.
 #[test]

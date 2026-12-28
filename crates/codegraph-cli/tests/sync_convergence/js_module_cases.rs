@@ -1408,3 +1408,23 @@ pub fn typescript_default_import_of_a_clause_default_class_becomes_an_interface(
         "class alpha @src/m.ts",
     )
 }
+
+/// Through the barrel, the clause form states the default as the statement
+/// does: an interface becomes a class and the renamed name comes to be the
+/// class.
+pub fn typescript_clause_default_of_a_clause_form_interface_becomes_a_class() -> Case {
+    clause_default_names(CLAUSE_FORM_INTERFACE, CLAUSE_FORM_CLASS).edge_after(
+        "function consume",
+        "instantiates",
+        "class alpha @src/m.ts",
+    )
+}
+
+/// And back.
+pub fn typescript_clause_default_of_a_clause_form_class_becomes_an_interface() -> Case {
+    clause_default_names(CLAUSE_FORM_CLASS, CLAUSE_FORM_INTERFACE).edge_before(
+        "function consume",
+        "instantiates",
+        "class alpha @src/m.ts",
+    )
+}
