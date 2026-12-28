@@ -450,6 +450,41 @@ pub fn cpp_base_member_type_moves_an_unchanged_derived_method() -> Case {
         )
 }
 
+/// A member chain's member is declared two bases below the chain's object's
+/// class, whose header moves it from one base to another, each deriving
+/// from a root declaring the member with another type: the unchanged call,
+/// in a class that derives from none of them and in a file that names none
+/// of those classes, follows it, as the caller's member it is read through
+/// is declared with the class whose bases changed.
+pub fn cpp_rebased_class_moves_an_unchanged_member_chain_call() -> Case {
+    const BASES_H: &str = "#include \"db/items.h\"\nnamespace rocksdb {\nclass RootA {\n public:\n  ItemA* part_;\n};\nclass RootB {\n public:\n  ItemB* part_;\n};\nclass BaseA : public RootA {};\nclass BaseB : public RootB {};\n}  // namespace rocksdb\n";
+    const DRIVER_H: &str = "#include \"db/car.h\"\nnamespace rocksdb {\nclass Driver {\n public:\n  void Go();\n  Car car_;\n};\n}  // namespace rocksdb\n";
+    const GO_CC: &str = "#include \"db/driver.h\"\nnamespace rocksdb {\nvoid Driver::Go() {\n  car_.part_->Touch();\n}\n}  // namespace rocksdb\n";
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("db/items.h", ITEMS_H)
+        .file("db/bases.h", BASES_H)
+        .file(
+            "db/car.h",
+            "#include \"db/bases.h\"\nnamespace rocksdb {\nclass Car : public BaseA {};\n}  // namespace rocksdb\n",
+        )
+        .file("db/driver.h", DRIVER_H)
+        .file("db/go.cc", GO_CC)
+        .write(
+            "db/car.h",
+            "#include \"db/bases.h\"\nnamespace rocksdb {\nclass Car : public BaseB {};\n}  // namespace rocksdb\n",
+        )
+        .edge_before(
+            "method rocksdb::Driver::Go",
+            "calls",
+            "method rocksdb::ItemA::Touch",
+        )
+        .edge_after(
+            "method rocksdb::Driver::Go",
+            "calls",
+            "method rocksdb::ItemB::Touch",
+        )
+}
+
 const UNION_A_H: &str = "#include \"db/items.h\"\nnamespace rocksdb {\nclass Holder {\n public:\n  void Run();\n private:\n  union { ItemA* item_; };\n};\n}  // namespace rocksdb\n";
 const UNION_B_H: &str = "#include \"db/items.h\"\nnamespace rocksdb {\nclass Holder {\n public:\n  void Run();\n private:\n  union { ItemB* item_; };\n};\n}  // namespace rocksdb\n";
 

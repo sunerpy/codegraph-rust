@@ -1941,6 +1941,7 @@ matrix! {
     cpp_member_comes_and_goes_under_an_unchanged_method,
     cpp_member_goes_from_under_an_unchanged_method,
     cpp_base_member_type_moves_an_unchanged_derived_method,
+    cpp_rebased_class_moves_an_unchanged_member_chain_call,
     cpp_anonymous_union_member_moves_an_unchanged_method,
     cpp_anonymous_union_gains_a_declarator_under_an_unchanged_method,
     cpp_member_chain_type_moves_an_unchanged_call,
