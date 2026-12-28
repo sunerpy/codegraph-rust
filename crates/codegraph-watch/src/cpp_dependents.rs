@@ -12953,6 +12953,11 @@ pub(crate) mod tests {
         assert!(joined > DIFFERENTIAL_CASES / 10, "{joined} joined");
     }
 
+    /// The first 2,000 cases are enough: with the prefixes of an alias's
+    /// scope cut to the root, or to the root and its first segment, any
+    /// prefix taken as one a path's tail is joined past, a run of what the
+    /// alias writes read back past any separator, or its paths told whatever
+    /// names they write, this test fails by its 14th case.
     #[test]
     fn aliases_told_by_an_index_of_their_names_targets_are_those_told_by_each_target() {
         // Many targets of a few names, qualified as plain paths and not
@@ -13067,6 +13072,11 @@ pub(crate) mod tests {
         assert!(joined > DIFFERENTIAL_CASES / 50, "{joined} joined");
     }
 
+    /// The first 2,000 cases are enough: with the prefixes of an alias's
+    /// scope cut to the root, or to the root and its first segment, any
+    /// prefix taken as one a path's tail is joined past, or a run of what
+    /// the alias writes read back past any separator, this test fails by
+    /// its 42nd case.
     #[test]
     fn aliases_told_by_the_segments_of_their_names_targets_are_those_told_by_each_target() {
         // Targets of a few names in random namespaces of a few segments, the
