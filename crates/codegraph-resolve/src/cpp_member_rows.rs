@@ -38,6 +38,31 @@ pub fn has_row(language: Language) -> bool {
 /// What separates the parts of a reading.
 const PART: char = '\u{1}';
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    /// The steps the rows' reading counted on this thread ([`count_steps`]).
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `n` steps of reading a row or comparing rows, in a test or
+/// `test-hooks` build only, apart from the lanes' budgeted steps: a row is
+/// read as a file is re-extracted, before the lanes' budget begins.
+#[doc(hidden)]
+#[inline]
+pub fn count_steps(n: usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    STEPS.with(|steps| steps.set(steps.get().saturating_add(n)));
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = n;
+}
+
+/// The steps counted on this thread since the last call ([`count_steps`]).
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn take_steps() -> usize {
+    STEPS.with(|steps| steps.replace(0))
+}
+
 /// What resolution reads of one C/C++ file for receivers typed in other
 /// files. Each list is in file order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,10 +89,11 @@ pub struct CppMemberRow {
 
 impl CppMemberRow {
     /// The row of the C/C++ file whose text is `source` and whose nodes are
-    /// `nodes`. Linear in the text and the nodes: each function's return type
-    /// reads its first three lines and the three above it, and its template
-    /// parameters the heads of the classes around it in the file, kept per
-    /// node.
+    /// `nodes`. Linear in the text and the nodes, times how deep classes
+    /// nest: each function's return type reads its first three lines and the
+    /// three above it, and its template parameters the heads of the classes
+    /// around it in the file, kept per node; each class reads its own span's
+    /// lines and the nodes starting in it once ([`count_steps`]).
     pub fn of(
         source: &str,
         nodes: &[Node],
@@ -86,6 +112,10 @@ impl CppMemberRow {
         }
         let named = |scope: &str| classes.get(scope).cloned().unwrap_or_default();
         let usings = crate::cpp_supertypes::cpp_usings_of_source(source);
+        // How many usings come before a line (they are in text order).
+        let usings_before = |line: i64| {
+            usings.partition_point(|using: &crate::cpp_supertypes::CppUsing| using.line < line)
+        };
         let mut functions: Vec<&Arc<Node>> = shared
             .iter()
             .filter(|node| {
@@ -103,11 +133,9 @@ impl CppMemberRow {
                 let own = crate::cpp_receivers::own_template_parameters_in(function, &facts);
                 let around =
                     crate::cpp_type_aliases::template_parameters_in(function, &facts, &named);
-                let before = usings
-                    .iter()
-                    .filter(|using| using.line < function.start_line)
-                    .count();
+                let before = usings_before(function.start_line);
                 let around: Vec<&str> = around.iter().map(String::as_str).collect();
+                count_steps(1);
                 (
                     function.name.clone(),
                     function.qualified_name.clone(),
@@ -126,15 +154,21 @@ impl CppMemberRow {
         classes_in_order.sort_by(|a, b| {
             (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
         });
+        // The nodes by the line they start on, so that a class reads only
+        // those starting in its span.
+        let mut by_start: Vec<Arc<Node>> = shared.clone();
+        by_start.sort_by(|a, b| {
+            (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
+        });
         let mut members = Vec::new();
         for class in classes_in_order {
-            let lines = crate::cpp_members::member_lines_in(class, &facts, &shared);
+            let last = class.end_line.max(class.start_line);
+            let first = by_start.partition_point(|node| node.start_line < class.start_line);
+            let past = by_start.partition_point(|node| node.start_line <= last);
+            let lines = crate::cpp_members::member_lines_in(class, &facts, &by_start[first..past]);
             let around = crate::cpp_type_aliases::template_parameters_in(class, &facts, &named);
             let around: Vec<&str> = around.iter().map(String::as_str).collect();
-            let before = usings
-                .iter()
-                .filter(|using| using.line < class.start_line)
-                .count();
+            let before = usings_before(class.start_line);
             // Each name's lines, in the order the class writes them.
             let mut by_name: Vec<(String, String)> = Vec::new();
             let mut at: HashMap<String, usize> = HashMap::new();
@@ -148,6 +182,7 @@ impl CppMemberRow {
                     line.code
                 );
                 for name in member_names(line) {
+                    count_steps(1);
                     match at.get(&name) {
                         Some(&index) => {
                             by_name[index].1.push('\n');
@@ -263,5 +298,75 @@ mod tests {
         assert_eq!(CppMemberRow::written_return(&row.returns[1].2), "ItemA*");
         assert!(row.usings.contains("::other::Thing"));
         assert_eq!(CppMemberRow::decode(&row.encode()), Some(row));
+    }
+
+    /// A file of `n` classes, each with a method and two members: its row
+    /// takes steps in proportion to its lines and nodes, each class reading
+    /// the nodes in its own span only.
+    #[test]
+    fn a_row_takes_steps_in_proportion_to_its_text_and_nodes() {
+        let steps = |n: usize| {
+            let mut source = String::from("using ns::Thing;\n");
+            let mut nodes = Vec::new();
+            for i in 0..n {
+                let line = 6 * i as i64 + 2;
+                source.push_str(&format!(
+                    "class C{i} {{\n public:\n  void M{i}() {{}}\n  Thing* t{i}_;\n  int n{i}_ = 0;\n}};\n"
+                ));
+                nodes.push(node(
+                    NodeKind::Class,
+                    &format!("C{i}"),
+                    &format!("C{i}"),
+                    line,
+                    line + 5,
+                ));
+                let mut method = node(
+                    NodeKind::Method,
+                    &format!("M{i}"),
+                    &format!("C{i}::M{i}"),
+                    line + 2,
+                    line + 2,
+                );
+                method.start_column = 2;
+                nodes.push(method);
+            }
+            take_steps();
+            let row = CppMemberRow::of(&source, &nodes, &|line| {
+                line.code
+                    .contains(';')
+                    .then(|| "m".to_string())
+                    .into_iter()
+                    .collect()
+            });
+            assert_eq!(row.members.len(), n);
+            assert_eq!(row.returns.len(), n);
+            take_steps()
+        };
+        let (half, whole) = (steps(200), steps(400));
+        assert!(
+            whole <= half * 5 / 2,
+            "200 classes read in {half} steps, 400 in {whole}"
+        );
+    }
+
+    #[test]
+    fn a_class_s_own_lines_start_past_its_head() {
+        let source = "class Iterator : public Base,\n                 public Other {\n public:\n  Thing* thing_;\n};\nstruct C0 { int n_; void N(); };\n";
+        let facts = SourceFacts::new(Arc::from(source));
+        let iterator = Arc::new(node(NodeKind::Class, "Iterator", "Iterator", 1, 5));
+        let c0 = Arc::new(node(NodeKind::Struct, "C0", "C0", 6, 6));
+        let nodes = vec![Arc::clone(&iterator), Arc::clone(&c0)];
+        let lines = crate::cpp_members::member_lines_in(&iterator, &facts, &nodes);
+        assert_eq!(
+            lines.iter().map(|line| line.index).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(lines[0].code.trim(), "");
+        assert_eq!(lines[0].from, "                 public Other {".len());
+        assert_eq!(lines[2].code, "  Thing* thing_;");
+        let lines = crate::cpp_members::member_lines_in(&c0, &facts, &nodes);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].code.trim(), "int n_; void N(); };");
+        assert_eq!(lines[0].from, "struct C0 {".len());
     }
 }

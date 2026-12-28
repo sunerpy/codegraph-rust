@@ -138,8 +138,12 @@ pub(crate) fn is_anonymous_members(node: &Node, facts: &SourceFacts) -> bool {
 /// whose members are the class's own ([`is_anonymous_members`], #2731),
 /// with the parentheses open where each
 /// begins (`cppClassParenDepths`), counted over the text with its literals
-/// and block comments blanked. A `// …` line has no code. Shared with the
-/// sync's member rows, which read a class's lines by this one reading.
+/// and block comments blanked. A `// …` line has no code. The head, up to
+/// the body's `{`, is none of them: upstream reads it too, as though
+/// `class Iterator {` declared a member `Iterator`, which no call can reach,
+/// and a sync would then take every file mentioning the class's name for one
+/// of its members. Shared with the sync's member rows, which read a class's
+/// lines by this one reading.
 pub fn member_lines_in(
     declaration: &Node,
     facts: &SourceFacts,
@@ -150,6 +154,7 @@ pub fn member_lines_in(
     if start > end {
         return Vec::new();
     }
+    crate::cpp_member_rows::count_steps(in_file.len());
     let mut nested: Vec<(i64, i64)> = in_file
         .iter()
         .filter(|node| {
@@ -170,16 +175,44 @@ pub fn member_lines_in(
     // The line above's code, the parentheses open where it starts and the
     // byte the declaration starts at on it.
     let mut previous: Option<(String, i64, usize)> = None;
+    // The parentheses open in the head, while it lasts.
+    let mut head = Some(0i64);
     for line in start..=end {
         let index = usize::try_from(line - 1).unwrap_or(0);
-        let blanked = cpp_literals_blanked(facts.line(index), index, &non_code);
-        let from = if line == declaration.start_line {
+        crate::cpp_member_rows::count_steps(1 + facts.line(index).len());
+        let mut blanked = cpp_literals_blanked(facts.line(index), index, &non_code);
+        let mut from = if line == declaration.start_line {
             usize::try_from(declaration.start_column)
                 .unwrap_or(0)
                 .min(blanked.len())
         } else {
             0
         };
+        if let Some(open) = head.as_mut() {
+            let bytes = blanked.as_bytes();
+            let mut body = None;
+            let mut at = from;
+            while at < bytes.len() {
+                match bytes[at] {
+                    b'/' if bytes.get(at + 1) == Some(&b'/') => break,
+                    b'(' => *open += 1,
+                    b')' => *open -= 1,
+                    b'{' if *open <= 0 => {
+                        body = Some(at + 1);
+                        break;
+                    }
+                    _ => {}
+                }
+                at += 1;
+            }
+            let Some(body) = body else {
+                continue;
+            };
+            head = None;
+            // (Blanked in place, so the line keeps its columns.)
+            blanked = std::borrow::Cow::Owned(format!("{}{}", " ".repeat(body), &blanked[body..]));
+            from = body;
+        }
         let line_depth = depth;
         // The parentheses open past this line, a `//` comment ending it.
         let bytes = blanked.as_bytes();

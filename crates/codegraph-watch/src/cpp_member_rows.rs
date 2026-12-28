@@ -3,7 +3,10 @@
 //! file reads of another file's text.
 //!
 //! An `auto` local or a chained call reads the return type another file's
-//! function declaration writes (upstream #2532, #2556). The text is gone
+//! function declaration writes (upstream #2532, #2556), and a call on a
+//! data member or a member chain the member's declaration in its class's own
+//! lines, wherever the class is declared (#2533, #2626–#2628, #2731). The
+//! text is gone
 //! once a file changes on disk, so every full index and migration writes a
 //! row per C/C++ file ([`CppMemberRow`]), and a sync compares each changed
 //! file's row with its new text. Seeds for the C/C++ name lane
@@ -11,12 +14,16 @@
 //! C/C++ file whose text mentions one:
 //!
 //! - **Changed readings:** each name whose entries with a readable return
-//!   type came, went, moved to another qualified name or read otherwise;
-//!   every such name of the file's rows when its usings changed.
+//!   type came, went, moved to another qualified name or read otherwise, and
+//!   each name a class's own lines may declare as a member whose lines came,
+//!   went or read otherwise; every such name of the file's rows when its
+//!   usings changed.
 //! - **Mentions:** each name whose entry, in an unchanged file's row or a
 //!   changed file's new one, writes a name the other C/C++ lanes saw change
 //!   (an alias, a type that came or went, a class whose bases changed), whose
-//!   lookup from the declaration may now come out otherwise.
+//!   lookup from the declaration may now come out otherwise; and each member
+//!   of a class so named, or of a base, four deep, of a class whose bases
+//!   changed, which an inherited member's lookup walks.
 //!
 //! A name that is no identifier (`operator<<`, `~Foo`) seeds its first
 //! identifier, which a call spelling it writes. The rows are written last,
@@ -24,9 +31,12 @@
 //! rebuilds them all, and re-resolves every C/C++ file once.
 //!
 //! Cost: a changed file's row reads each of its functions' first lines and
-//! the three above them once; the seeds compare the rows' entries by name
-//! once; the mentions, asked only when another lane saw a change, decode
-//! every stored row once and read each entry's return type once.
+//! the three above them once, and each class's own lines and the nodes
+//! starting in its span once, so a line as often as classes nest around it
+//! (counted apart from the lanes' budget, as a row is read before it
+//! begins); the seeds compare the rows' entries by name once; the mentions,
+//! asked only when another lane saw a change, decode every stored row once
+//! and read each entry's return type and lines once.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -145,8 +155,11 @@ pub(crate) fn member_names(line: &codegraph_resolve::cpp_members::MemberLine) ->
     }
     parens[bytes.len()] = paren;
     angles[bytes.len()] = angle;
+    codegraph_resolve::cpp_member_rows::count_steps(bytes.len());
     let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for name in identifiers(code) {
+        codegraph_resolve::cpp_member_rows::count_steps(1);
         let start = name.as_ptr() as usize - code.as_ptr() as usize;
         let end = start + name.len();
         if start < line.from || line.depth + parens[start] > 0 || angles[start] > 0 {
@@ -166,7 +179,7 @@ pub(crate) fn member_names(line: &codegraph_resolve::cpp_members::MemberLine) ->
             None => true,
             Some(byte) => matches!(byte, b';' | b'=' | b',' | b')' | b'[' | b'{'),
         };
-        if ends && !out.iter().any(|seen| seen == name) {
+        if ends && seen.insert(name) {
             out.push(name.to_string());
         }
     }
@@ -479,6 +492,24 @@ mod tests {
         // Names outside ASCII, read as the resolver reads them: the word,
         // and the ASCII run inside it that ends where it ends.
         assert_eq!(names("  größe::GrößeA* stück_;"), ["stück_", "ck_"]);
+    }
+
+    /// A class line declaring `n` members, each named once: its names take
+    /// steps in proportion to the line.
+    #[test]
+    fn a_class_line_s_member_names_take_steps_in_proportion_to_it() {
+        let steps = |n: usize| {
+            let names: Vec<String> = (0..n).map(|i| format!("a{i}_")).collect();
+            let code = format!("  int {} GUARDED_BY(mu_);", names.join(", "));
+            codegraph_resolve::cpp_member_rows::take_steps();
+            assert_eq!(member_names(&line(&code, 0)).len(), n);
+            codegraph_resolve::cpp_member_rows::take_steps()
+        };
+        let (half, whole) = (steps(2000), steps(4000));
+        assert!(
+            whole <= half * 5 / 2,
+            "2000 names read in {half} steps, 4000 in {whole}"
+        );
     }
 
     fn seeds(old: Option<CppMemberRow>, new: Option<CppMemberRow>) -> Vec<String> {
