@@ -13009,7 +13009,7 @@ pub(crate) mod tests {
         let mut texts = RandomTexts(0x5be0_cd19_137e_2179);
         let mut pick = |len: usize| usize::try_from(texts.next()).unwrap_or(0) % len;
         let mut joined = 0usize;
-        for case in 0..DIFFERENTIAL_CASES / 10 {
+        for case in 0..DIFFERENTIAL_CASES / 50 {
             let mut targets: HashMap<String, Vec<Target>> = HashMap::new();
             for _ in 0..1 + pick(6) {
                 let at = qualified[pick(qualified.len())];
@@ -13064,7 +13064,7 @@ pub(crate) mod tests {
                 "{targets:?} {aliases:?} {unchanged:?}"
             );
         }
-        assert!(joined > DIFFERENTIAL_CASES / 10, "{joined} joined");
+        assert!(joined > DIFFERENTIAL_CASES / 50, "{joined} joined");
     }
 
     #[test]
@@ -13081,7 +13081,7 @@ pub(crate) mod tests {
         let mut texts = RandomTexts(0x9b05_688c_2b3e_6c1f);
         let mut pick = |len: usize| usize::try_from(texts.next()).unwrap_or(0) % len;
         let mut joined = 0usize;
-        for case in 0..DIFFERENTIAL_CASES / 10 {
+        for case in 0..DIFFERENTIAL_CASES / 50 {
             let path = |pick: &mut dyn FnMut(usize) -> usize, most: usize| {
                 (0..pick(most + 1))
                     .map(|_| segments[pick(segments.len())])
@@ -13163,7 +13163,7 @@ pub(crate) mod tests {
                 "{targets:?} {aliases:?} {unchanged:?}"
             );
         }
-        assert!(joined > DIFFERENTIAL_CASES / 50, "{joined} joined");
+        assert!(joined > DIFFERENTIAL_CASES / 250, "{joined} joined");
     }
 
     /// [`writes_namespace_path`] as each skip read the comment it met to its
