@@ -1354,3 +1354,75 @@ void Add(DBOptions& options) { options.db_paths.emplace_back(DbPath()); }
         expect.done();
     }
 }
+
+/// This port's cases that tell the inherited-member and anonymous-union
+/// rules apart from a guess by the receiver's words: the member's name
+/// shares no word with its class, and a namesake member is declared first.
+mod rule_alone {
+    use super::*;
+
+    #[test]
+    fn a_member_inherited_through_a_chain_is_read_from_the_base() {
+        let project = index(&[&[
+            (
+                "car.h",
+                r#"class Engine {
+ public:
+  void Run() {}
+};
+class Pump {
+ public:
+  void Run() {}
+};
+struct Base {
+  Engine* motor;
+};
+struct Car : public Base {};
+template <typename T>
+struct Wrapped : public T {
+  using T::motor;
+};
+"#,
+            ),
+            (
+                "drive.cc",
+                "#include \"car.h\"\nvoid Drive(Car& c) { c.motor->Run(); }\n",
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        expect.typed("Drive", &["Engine::Run @0.9"]);
+        expect.done();
+    }
+
+    #[test]
+    fn an_anonymous_union_s_member_is_its_class_s_not_a_namesake_declared_first() {
+        let project = index(&[&[
+            (
+                "holder.h",
+                r#"class Inner {
+ public:
+  void Flush() {}
+};
+class Other {
+ public:
+  void Flush() {}
+};
+struct First {
+  Other u_member;
+};
+struct Holder {
+  void Use();
+  union { Inner u_member; };
+};
+"#,
+            ),
+            (
+                "holder.cc",
+                "#include \"holder.h\"\nvoid Holder::Use() { u_member.Flush(); }\n",
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        expect.typed("Holder::Use", &["Inner::Flush @0.9"]);
+        expect.done();
+    }
+}
