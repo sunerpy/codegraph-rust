@@ -1057,3 +1057,33 @@ pub fn typescript_side_effect_module_loses_its_export() -> Case {
         .edge_after("file:src/barrel.ts", "imports", "file:src/fx.ts")
         .edge_after("file:src/main.ts", "imports", "file:src/fx.ts")
 }
+
+/// A module with no export that a namespace import and a default import
+/// name changes from `before` to `after`; another file calls `fxName`
+/// through the namespace.
+fn namespace_imported_module(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/reg.ts", "export function reg() { return 1; }\n")
+        .file("src/fx.ts", before)
+        .file(
+            "src/main.ts",
+            "import * as fx from './fx';\nimport fxDefault from './fx';\nexport function run() { return [fx.fxName(), fxDefault]; }\n",
+        )
+        .write("src/fx.ts", after)
+}
+
+/// The module gains an export: both bindings keep linking its file, and
+/// the call through the namespace reaches the new export.
+pub fn typescript_namespace_imported_module_gains_an_export() -> Case {
+    namespace_imported_module(SIDE_EFFECT_MODULE, SIDE_EFFECT_MODULE_EXPORTING)
+        .edge_throughout("file:src/main.ts", "imports", "file:src/fx.ts")
+        .edge_after("function run", "calls", "function fxName @src/fx.ts")
+}
+
+/// And loses it: both bindings still link its file, and the call through
+/// the namespace no longer reaches the module.
+pub fn typescript_namespace_imported_module_loses_its_export() -> Case {
+    namespace_imported_module(SIDE_EFFECT_MODULE_EXPORTING, SIDE_EFFECT_MODULE)
+        .edge_throughout("file:src/main.ts", "imports", "file:src/fx.ts")
+        .edge_before("function run", "calls", "function fxName @src/fx.ts")
+}

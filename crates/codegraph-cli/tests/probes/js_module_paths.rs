@@ -258,6 +258,62 @@ fn a_module_with_no_export_keeps_its_bindings_from_a_name_match() {
     assert_unresolved!(project, "function run" => calls => "listed");
 }
 
+/// A namespace import and a default import of a module with no export link
+/// its file too, as the same imports of a module that exports something do:
+/// the import resolver reads the module from the statement, whatever the
+/// file declares (upstream `resolveModuleImportToFile` at `461a5d87`, whose
+/// file answer returns before any visibility check). A name read through
+/// such a binding is still matched by name, which keeps the module's own
+/// functions out of reach: `nsSealed.used()` reaches no `used`.
+#[test]
+fn a_namespace_or_default_import_of_a_module_with_no_export_links_its_file() {
+    let project = Project::new()
+        .file("src/dep.ts", "export const q = 1;\n")
+        .file(
+            "src/open.ts",
+            "import { q } from './dep';\nexport function used() { return q; }\n",
+        )
+        .file(
+            "src/sealed.ts",
+            "import { q } from './dep';\nfunction used() { return q; }\nused();\n",
+        )
+        .file(
+            "src/main.ts",
+            "import * as nsOpen from './open';\nimport * as nsSealed from './sealed';\nimport defOpen from './open';\nimport defSealed from './sealed';\nexport function run() { return [nsOpen.used(), nsSealed.used(), defOpen, defSealed]; }\n",
+        )
+        .index();
+    let graph = project.graph();
+    for binding in ["nsOpen", "nsSealed", "defOpen", "defSealed"] {
+        assert!(
+            graph
+                .unresolved_matching("file:src/main.ts", "imports", binding)
+                .is_empty(),
+            "the binding {binding} links its module's file\n{}",
+            graph.report()
+        );
+    }
+    // Each statement links the file twice: its module path and its binding.
+    let file_edges = |module: &str| {
+        graph
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.kind == "imports"
+                    && edge.source == "file:src/main.ts"
+                    && edge.target == format!("file:{module}")
+            })
+            .count()
+    };
+    assert_eq!(
+        (file_edges("src/open.ts"), file_edges("src/sealed.ts")),
+        (4, 4),
+        "{}",
+        graph.report()
+    );
+    assert_no_edge!(project, "function run" => calls => "function used @src/sealed.ts");
+    assert_unresolved!(project, "function run" => calls => "nsSealed.used");
+}
+
 // ----- 986de95c (#2633): vue-module-imports.test.ts -----------------------
 
 const VUE_PACKAGE: &str = "{\"name\":\"app\",\"dependencies\":{\"vue\":\"^3\"}}";

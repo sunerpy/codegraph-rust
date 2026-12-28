@@ -4545,6 +4545,8 @@ matrix! {
     typescript_barrel_of_barrels_repoints_a_name_past_a_noisy_name,
     typescript_side_effect_module_gains_an_export,
     typescript_side_effect_module_loses_its_export,
+    typescript_namespace_imported_module_gains_an_export,
+    typescript_namespace_imported_module_loses_its_export,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named
