@@ -5334,8 +5334,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         }
         match self.spec.language() {
             Language::Rust => {
-                self.extract_rust_value_item(node);
-                return walked;
+                return self.extract_rust_value_item(node);
             }
             Language::Ruby => {
                 self.extract_ruby_constant(node);
@@ -6151,25 +6150,41 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     }
 
     /// Rust `const X: T = …` and `static X: T = …` (upstream's generic
-    /// variable path, which names them `variable`).
-    fn extract_rust_value_item(&mut self, node: SyntaxNode<'tree>) {
+    /// variable path, which names them `variable`). The initializer is code
+    /// the item runs, walked with it on the stack (upstream #1802): `const
+    /// N: usize = compute()` calls `compute` from `N`, and `static REGISTRY:
+    /// Lazy<T> = Lazy::new(|| build())` calls `build` from `REGISTRY`.
+    /// Returns the initializer walked, which captured its own function
+    /// values, for the declaration's scan to skip (#2743); a `static`'s own
+    /// value (`static CB: fn() = handler`) is still the scan's, read from
+    /// the item.
+    fn extract_rust_value_item(&mut self, node: SyntaxNode<'tree>) -> Vec<usize> {
+        let mut walked = Vec::new();
         if !matches!(node.kind(), "const_item" | "static_item") {
-            return;
+            return walked;
         }
         let Some(name_node) = child_by_field(node, "name") else {
-            return;
+            return walked;
         };
-        self.create_node(
+        let value = child_by_field(node, "value");
+        let declared = self.create_node(
             NodeKind::Variable,
             &node_text(name_node, self.source),
             node,
             NodeExtra {
                 docstring: self.docstring_for(node),
-                signature: value_signature(child_by_field(node, "value"), self.source),
+                signature: value_signature(value, self.source),
                 is_exported: self.spec.is_exported(node, self.source),
                 ..NodeExtra::default()
             },
         );
+        if let (Some(declared), Some(value)) = (declared, value) {
+            self.node_stack.push(declared.id);
+            self.visit_function_body(value);
+            self.node_stack.pop();
+            walked.push(value.id());
+        }
+        walked
     }
 
     /// #897 — a Ruby constant assignment (`MAX = 3`), at the top level or in a
