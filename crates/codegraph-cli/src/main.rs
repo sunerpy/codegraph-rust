@@ -8907,6 +8907,7 @@ fn index_project_inner(
         Option<codegraph_resolve::scala_scope::ScalaSurface>,
         Option<codegraph_resolve::csharp_types::CsharpSurface>,
         Option<codegraph_resolve::member_types::MemberSurface>,
+        Option<codegraph_resolve::cpp_member_rows::CppMemberRow>,
         Option<codegraph_resolve::ruby_scope::HeadRow>,
         Option<codegraph_resolve::cfml_scope::HeadRow>,
         Option<codegraph_resolve::solidity_scope::HeadRow>,
@@ -8934,6 +8935,8 @@ fn index_project_inner(
     let mut scala_rows: Vec<(String, codegraph_resolve::scala_scope::ScalaSurface)> = Vec::new();
     let mut csharp_rows: Vec<(String, codegraph_resolve::csharp_types::CsharpSurface)> = Vec::new();
     let mut member_rows: Vec<(String, codegraph_resolve::member_types::MemberSurface)> = Vec::new();
+    let mut cpp_member_rows: Vec<(String, codegraph_resolve::cpp_member_rows::CppMemberRow)> =
+        Vec::new();
     let mut ruby_rows: Vec<(String, codegraph_resolve::ruby_scope::HeadRow)> = Vec::new();
     let mut cfml_rows: Vec<(String, codegraph_resolve::cfml_scope::HeadRow)> = Vec::new();
     let mut solidity_rows: Vec<(String, codegraph_resolve::solidity_scope::HeadRow)> = Vec::new();
@@ -9047,6 +9050,8 @@ fn index_project_inner(
                 codegraph_watch::csharp_surfaces::row_of(language, &source, &result.nodes);
             let member_row =
                 codegraph_watch::member_surfaces::row_of(language, &source, &result.nodes);
+            let cpp_member_row =
+                codegraph_watch::cpp_member_rows::row_of(language, &source, &result.nodes);
             let ruby_row = codegraph_watch::ruby_heads::row_of(language, &source, &result.nodes);
             let cfml_row =
                 codegraph_watch::cfml_heads::row_of(relative, language, &source, &result.nodes);
@@ -9084,6 +9089,7 @@ fn index_project_inner(
                 scala_row,
                 csharp_row,
                 member_row,
+                cpp_member_row,
                 ruby_row,
                 cfml_row,
                 solidity_row,
@@ -9115,6 +9121,7 @@ fn index_project_inner(
                 scala_row,
                 csharp_row,
                 member_row,
+                cpp_member_row,
                 ruby_row,
                 cfml_row,
                 solidity_row,
@@ -9190,6 +9197,9 @@ fn index_project_inner(
             }
             if let Some(row) = member_row {
                 member_rows.push((relative.clone(), row));
+            }
+            if let Some(row) = cpp_member_row {
+                cpp_member_rows.push((relative.clone(), row));
             }
             if let Some(row) = ruby_row {
                 ruby_rows.push((relative.clone(), row));
@@ -9291,6 +9301,8 @@ fn index_project_inner(
     drop(csharp_rows);
     codegraph_watch::member_surfaces::write_index_rows(&store, &mut member_rows)?;
     drop(member_rows);
+    codegraph_watch::cpp_member_rows::write_index_rows(&store, &mut cpp_member_rows)?;
+    drop(cpp_member_rows);
     codegraph_watch::ruby_heads::write_index_rows(&store, &mut ruby_rows)?;
     drop(ruby_rows);
     codegraph_watch::cfml_heads::write_index_rows(&store, &mut cfml_rows)?;

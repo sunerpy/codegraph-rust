@@ -4,6 +4,7 @@ pub mod cfml_heads;
 pub mod class_heads;
 pub mod control_inputs;
 pub mod cpp_dependents;
+pub mod cpp_member_rows;
 pub mod cpp_namespace_rows;
 pub mod csharp_surfaces;
 mod dart_chains;

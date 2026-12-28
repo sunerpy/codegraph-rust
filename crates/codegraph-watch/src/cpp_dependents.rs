@@ -103,8 +103,10 @@ use rayon::prelude::*;
 pub const VERSION_KEY: &str = "cpp_type_surface_version";
 /// Value of [`VERSION_KEY`]. 2: the namespace rows exist (W4-CPP-07). 3: a
 /// type that came or went re-resolves the references that may read it as a
-/// declared type or a base.
-pub const VERSION: &str = "3";
+/// declared type or a base. 4: the member rows exist
+/// ([`crate::cpp_member_rows`]): the return types functions are declared
+/// with.
+pub const VERSION: &str = "4";
 
 #[cfg(test)]
 thread_local! {
@@ -1052,6 +1054,22 @@ impl CppChanges {
             aliases,
             changed_types,
         })
+    }
+
+    /// The names the name lane seeds from the changed surfaces and every type
+    /// that came or went, by its name: what a reading that writes one of them
+    /// may now look up otherwise ([`crate::cpp_member_rows`]).
+    pub(crate) fn changed_names(&self, store: &Store) -> Result<HashSet<String>> {
+        let Some(snapshot) = &self.snapshot else {
+            return Ok(HashSet::new());
+        };
+        let NameLane {
+            mut names,
+            changed_types,
+            ..
+        } = self.name_lane(snapshot, store)?;
+        names.extend(changed_types.into_iter().map(|(_, name, _, _)| name));
+        Ok(names)
     }
 
     /// The names a changed surface touches: see the module documentation.

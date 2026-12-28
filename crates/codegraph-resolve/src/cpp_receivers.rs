@@ -1909,6 +1909,15 @@ pub(crate) fn cpp_written_return_type(
     context: &dyn ResolutionContext,
 ) -> Option<String> {
     let facts = context.source_facts(&function.file_path)?;
+    written_return_type_in(function, &facts)
+}
+
+/// [`cpp_written_return_type`] of `function`, whose file's facts are
+/// `facts`: what the sync's C/C++ lanes record of it.
+pub(crate) fn written_return_type_in(
+    function: &Node,
+    facts: &crate::source_facts::SourceFacts,
+) -> Option<String> {
     let first = usize::try_from(function.start_line - 1).ok()?;
     if first >= facts.line_count() {
         return None;
@@ -1998,11 +2007,21 @@ pub(crate) fn cpp_own_template_parameters(
     function: &Node,
     context: &dyn ResolutionContext,
 ) -> Vec<String> {
-    let Some(facts) = context.source_facts(&function.file_path) else {
-        return Vec::new();
-    };
+    context
+        .source_facts(&function.file_path)
+        .map_or_else(Vec::new, |facts| {
+            own_template_parameters_in(function, &facts)
+        })
+}
+
+/// [`cpp_own_template_parameters`] of `function`, whose file's facts are
+/// `facts`.
+pub(crate) fn own_template_parameters_in(
+    function: &Node,
+    facts: &crate::source_facts::SourceFacts,
+) -> Vec<String> {
     let raw = crate::cpp_type_aliases::text_before(
-        &facts,
+        facts,
         function.start_line,
         function.start_column,
         "\n",

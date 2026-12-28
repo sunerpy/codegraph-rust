@@ -292,3 +292,52 @@ pub fn cpp_auto_local_return_type_wakes_a_parked_call_past_the_tail_ceiling() ->
         .no_edge_before("function rocksdb::Use", "calls", "method rocksdb::ItemA::Touch")
         .edge_after("function rocksdb::Use", "calls", "method rocksdb::ItemA::Touch")
 }
+
+const SPLIT_ITEMS_H: &str = "namespace a {\nclass Item {\n public:\n  void Touch() {}\n};\n}  // namespace a\nnamespace b {\nclass Item {\n public:\n  void Touch() {}\n};\n}  // namespace b\n";
+
+/// Upstream #2532 through a using: `Make` is declared to return `Item*`, the
+/// `Item` a using before it brings in; only the using changes (`using
+/// a::Item;` to `using b::Item;`), and the unchanged caller follows it.
+pub fn cpp_auto_local_return_type_using_retarget_moves_an_unchanged_receiver() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("db/items.h", SPLIT_ITEMS_H)
+        .file(
+            "db/make.h",
+            "#include \"db/items.h\"\nusing a::Item;\nItem* Make() { return nullptr; }\n",
+        )
+        .file(
+            "db/use.cc",
+            "#include \"db/make.h\"\nvoid Use() {\n  auto item = Make();\n  item->Touch();\n}\n",
+        )
+        .write(
+            "db/make.h",
+            "#include \"db/items.h\"\nusing b::Item;\nItem* Make() { return nullptr; }\n",
+        )
+        .edge_before("function Use", "calls", "method a::Item::Touch")
+        .edge_after("function Use", "calls", "method b::Item::Touch")
+        .no_edge_after("function Use", "calls", "method a::Item::Touch")
+}
+
+/// Upstream #2532: the function an `auto` local's initializer calls goes
+/// from another header, and the unchanged caller's `item->Touch()` loses the
+/// class its return type named, as on a fresh index.
+pub fn cpp_auto_local_return_type_goes_with_its_function() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("db/items.h", ITEMS_H)
+        .file("db/make.h", MAKE_A_H)
+        .file("db/use.cc", MAKE_USE_CC)
+        .write(
+            "db/make.h",
+            "#include \"db/items.h\"\nnamespace rocksdb {\n}  // namespace rocksdb\n",
+        )
+        .edge_before(
+            "function rocksdb::Use",
+            "calls",
+            "method rocksdb::ItemA::Touch",
+        )
+        .no_edge_after(
+            "function rocksdb::Use",
+            "calls",
+            "method rocksdb::ItemB::Touch",
+        )
+}

@@ -1925,7 +1925,6 @@ matrix! {
     cpp_base_gains_the_method_a_declared_receiver_calls,
     #[ignore = "B-C04: an auto loop's element read from a data member another header declares; closed by the data members of the cpp_dependents type surface"]
     cpp_auto_loop_member_type_moves_an_unchanged_receiver,
-    #[ignore = "B-C03: an auto loop's element read from the written return type of a function another header declares; closed by the return types of the cpp_dependents type surface"]
     cpp_auto_loop_return_type_moves_an_unchanged_receiver,
     cpp_auto_local_return_type_moves_an_unchanged_receiver,
     cpp_auto_local_return_type_moves_back_an_unchanged_receiver,
@@ -1937,6 +1936,8 @@ matrix! {
     cpp_member_template_overloads_reordered_keep_an_unchanged_receiver,
     cpp_auto_local_namesake_return_types_move_at_once,
     cpp_auto_local_return_type_wakes_a_parked_call_past_the_tail_ceiling,
+    cpp_auto_local_return_type_using_retarget_moves_an_unchanged_receiver,
+    cpp_auto_local_return_type_goes_with_its_function,
     cpp_header_raw_string_gains_a_declaration_text,
     cpp_declared_type_gains_a_nearer_class,
     cpp_declared_type_loses_a_nearer_class,

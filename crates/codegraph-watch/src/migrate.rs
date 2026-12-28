@@ -115,6 +115,7 @@ pub(crate) fn migrate_project(
     let mut scala_rows = Vec::new();
     let mut csharp_rows = Vec::new();
     let mut member_rows = Vec::new();
+    let mut cpp_member_rows = Vec::new();
     let mut ruby_rows = Vec::new();
     let mut cfml_rows = Vec::new();
     let mut solidity_rows = Vec::new();
@@ -220,6 +221,9 @@ pub(crate) fn migrate_project(
         if let Some(row) = crate::member_surfaces::row_of(file.language, &source, &result.nodes) {
             member_rows.push((relative.clone(), row));
         }
+        if let Some(row) = crate::cpp_member_rows::row_of(file.language, &source, &result.nodes) {
+            cpp_member_rows.push((relative.clone(), row));
+        }
         if let Some(row) = crate::ruby_heads::row_of(file.language, &source, &result.nodes) {
             ruby_rows.push((relative.clone(), row));
         }
@@ -310,6 +314,8 @@ pub(crate) fn migrate_project(
     drop(csharp_rows);
     crate::member_surfaces::write_index_rows(rebuild.store(), &mut member_rows)?;
     drop(member_rows);
+    crate::cpp_member_rows::write_index_rows(rebuild.store(), &mut cpp_member_rows)?;
+    drop(cpp_member_rows);
     crate::ruby_heads::write_index_rows(rebuild.store(), &mut ruby_rows)?;
     drop(ruby_rows);
     crate::cfml_heads::write_index_rows(rebuild.store(), &mut cfml_rows)?;

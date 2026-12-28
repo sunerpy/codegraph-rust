@@ -661,12 +661,25 @@ pub(crate) fn template_parameters_around(
     let Some(facts) = context.source_facts(&node.file_path) else {
         return Arc::default();
     };
+    template_parameters_in(node, &facts, &|scope| {
+        context.get_nodes_by_qualified_name_shared(scope)
+    })
+}
+
+/// [`template_parameters_around`] of `node`, whose file's facts are `facts`,
+/// with `named` the nodes of a qualified name (those of `node`'s file are
+/// read).
+pub(crate) fn template_parameters_in(
+    node: &Node,
+    facts: &SourceFacts,
+    named: &dyn Fn(&str) -> Vec<Arc<Node>>,
+) -> Arc<BTreeSet<String>> {
     facts.cpp_template_parameters(&node.id, |facts| {
         let mut names = BTreeSet::new();
         collect_template_header(facts, node.start_line, node.start_column, &mut names);
         let mut scope = parent_scope(&node.qualified_name);
         while !scope.is_empty() {
-            for class in context.get_nodes_by_qualified_name_shared(scope) {
+            for class in named(scope) {
                 if !is_c_family(&class)
                     || !is_class_kind(class.kind)
                     || class.file_path != node.file_path

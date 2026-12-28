@@ -1900,6 +1900,28 @@ fn sync_paths_with_store(
             &reindexed,
             cpp_bootstrap,
         )?;
+        // What typing a receiver in an unchanged C/C++ file read of a changed
+        // file's text: the return types its functions are declared with. The
+        // names whose readings changed, and those whose readings write a name
+        // the other lanes saw change, join the name lane.
+        let cpp_members = crate::cpp_member_rows::member_refresh(
+            store,
+            project_root,
+            scope.options.max_file_size,
+            &changed_names.cpp_members,
+            cpp_bootstrap,
+        )?;
+        let mut cpp_names = namespaces.names.clone();
+        cpp_names.extend(cpp_members.names.iter().cloned());
+        if !cpp_bootstrap {
+            let mut changed = changed_names.cpp.changed_names(store)?;
+            changed.extend(namespaces.names.iter().cloned());
+            cpp_names.extend(cpp_members.mentioning(
+                store,
+                &changed_names.cpp_members,
+                &changed,
+            )?);
+        }
         // The C/C++ lanes' work, limited in proportion to what they read: past
         // it, every file a change may reach goes whole.
         let cpp_budget = changed_names.cpp.budget();
@@ -1909,7 +1931,7 @@ fn sync_paths_with_store(
             scope.options.max_file_size,
             &reindexed,
             cpp_bootstrap,
-            &namespaces.names,
+            &cpp_names,
             // As `cpp_declared_type_sites` reads a file's sites.
             &|file: &str| {
                 stored_refs_marker.is_some()
@@ -3133,6 +3155,7 @@ fn sync_paths_with_store(
         surfaces.write_rows(store)?;
         changed_names.binding_rows.write_rows(store)?;
         namespaces.write_rows(store)?;
+        cpp_members.write_rows(store)?;
         java.write_rows(store)?;
         kotlin.write_rows(store)?;
         scala.write_rows(store)?;
@@ -4439,6 +4462,7 @@ fn remove_tracked_file(
         .csharp
         .note(store, relative, &old_nodes, None)?;
     changed_names.members.note(store, relative, None)?;
+    changed_names.cpp_members.note(store, relative, None)?;
     changed_names.ruby.note(store, relative, None)?;
     changed_names.cfml.note(store, relative, &old_nodes, None)?;
     changed_names.solidity.note(store, relative, None)?;
@@ -4900,6 +4924,11 @@ fn reextract_into_store(
         relative,
         Some((file.language, source, &result.nodes)),
     )?;
+    changed_names.cpp_members.note(
+        store,
+        relative,
+        Some((file.language, source, &result.nodes)),
+    )?;
     changed_names.ruby.note(
         store,
         relative,
@@ -5175,6 +5204,9 @@ struct ChangedNames {
     /// What the changed files held that member-type inference in other
     /// files reads: class heads and member lines (W4-CS-03).
     members: crate::member_surfaces::MemberChanges,
+    /// What the changed C/C++ files held that typing a receiver in other
+    /// files reads of their text: written return types.
+    cpp_members: crate::cpp_member_rows::CppMemberChanges,
     /// What the changed files held that a bare Ruby call in other files
     /// reads: class and module heads and mixins (W4-RB-01).
     ruby: crate::ruby_heads::RubyChanges,
