@@ -1422,6 +1422,86 @@ void Use(Garage& garage) {
     }
 
     #[test]
+    fn a_same_stem_header_the_index_does_not_hold_types_no_receiver() {
+        // `src/holder.h` is excluded: a change to it comes with no sync to
+        // read it again, so its declaration of `g_widget` types nothing.
+        let project = index(&[&[
+            (
+                ".codegraph/config.toml",
+                "[app]\nname = \"probe\"\n\n[indexing]\nexclude = [\"src/holder.h\"]\n",
+            ),
+            (
+                "src/items.h",
+                r#"class Widget {
+ public:
+  void Draw() {}
+};
+class Gadget {
+ public:
+  void Draw() {}
+};
+"#,
+            ),
+            (
+                "src/holder.h",
+                "#include \"items.h\"\nextern Widget* g_widget;\n",
+            ),
+            (
+                "src/holder.cc",
+                "#include \"holder.h\"\nvoid Paint() {\n  g_widget->Draw();\n}\n",
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        typed_holding(&mut expect, "Paint", "::Draw @0.9", &[]);
+        expect.done();
+    }
+
+    #[test]
+    fn the_declaration_holding_the_method_is_read_of_two_in_one_file() {
+        // Two declarations of `Holder` in one file, each under its own
+        // branch: each inline method reads the members of the declaration
+        // holding it, not both, which disagree.
+        let project = index(&[&[
+            (
+                "items.h",
+                r#"class ItemA {
+ public:
+  void Touch() {}
+};
+class ItemB {
+ public:
+  void Touch() {}
+};
+"#,
+            ),
+            (
+                "holder.h",
+                r#"#include "items.h"
+#ifdef HOLDER_A
+class Holder {
+ public:
+  void RunA() { item_->Touch(); }
+ private:
+  ItemA* item_;
+};
+#else
+class Holder {
+ public:
+  void RunB() { item_->Touch(); }
+ private:
+  ItemB* item_;
+};
+#endif
+"#,
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        typed_holding(&mut expect, "Holder::RunA", "Touch", &["ItemA::Touch @0.9"]);
+        typed_holding(&mut expect, "Holder::RunB", "Touch", &["ItemB::Touch @0.9"]);
+        expect.done();
+    }
+
+    #[test]
     fn a_member_chain_of_a_class_that_surely_lacks_the_method_calls_no_namesake() {
         // `Engine` declares no `Stop`, and no base: the call is none of the
         // project's, though `EngineHelper`, whose name shares the member's
