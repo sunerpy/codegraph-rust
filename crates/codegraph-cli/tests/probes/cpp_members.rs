@@ -562,12 +562,16 @@ int DBImpl::CountColumnFamilies() {
             "NumberOfColumnFamilies",
             &["rocksdb::ColumnFamilySet::NumberOfColumnFamilies @0.7"],
         );
-        // Nor is a method the class declares (`stats()`) a member of its name.
+        // Nor is a method the class declares (`stats()`) a member of its
+        // name. Upstream then guesses `Statistics::load` by the method's name
+        // (0.7); a receiver nothing types binds a candidate here only when it
+        // shares a word with the owner (KNOWN_DIFFS "Receiver words"), which
+        // `stats` does not.
         typed_holding(
             &mut expect,
             "rocksdb::DBImpl::CountColumnFamilies",
             "load",
-            &["rocksdb::Statistics::load @0.7"],
+            &[],
         );
         expect.done();
     }
@@ -606,10 +610,10 @@ class ClockCacheTest {
 "#,
         )]]);
         let mut expect = Expect::new(&project);
-        expect.typed(
-            "rocksdb::ComparatorWithU64TsImpl::Check",
-            &["rocksdb::Comparator::timestamp_size @0.7"],
-        );
+        // Upstream guesses `Comparator::timestamp_size` by the method's name
+        // (0.7); `cmp_without_ts_` shares no word with the owner, so this
+        // port takes none (KNOWN_DIFFS "Receiver words").
+        expect.typed("rocksdb::ComparatorWithU64TsImpl::Check", &[]);
         expect.typed(
             "rocksdb::ClockCacheTest::Insert",
             &["rocksdb::ClockCacheShard::Insert @0.65"],

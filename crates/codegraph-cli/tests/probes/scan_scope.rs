@@ -128,7 +128,6 @@ fn pr2484_production_code_never_resolves_into_a_unit_tests_declarations() {
 /// class's data members type a receiver here, the lone production
 /// candidate shares no word with `TLI` and the call stays unresolved.
 #[test]
-#[ignore = "B-C04: the receiver `TLI` is a data member of the caller's class (A 12)"]
 fn pr2484_a_test_fixtures_method_no_longer_keeps_a_production_call_from_resolving() {
     let project = unittests_project();
     assert_edge!(

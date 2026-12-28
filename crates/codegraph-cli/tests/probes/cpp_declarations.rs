@@ -418,7 +418,6 @@ void Generator::Emit() {
 
     /// Upstream `cpp-qualified-declarator-receiver`: reads past a nullability annotation after the `*` (`Arena* PROTOBUF_NULLABLE arena`).
     #[test]
-    #[ignore = "B-C04: a data member of the caller's class declared in another header (upstream #2533)"]
     fn reads_past_a_nullability_annotation_after_the_arena_protob_in_full() {
         let project = index(&[&[
             (
@@ -491,7 +490,6 @@ void Generator::Emit() {
 
     /// Upstream `cpp-qualified-declarator-receiver`: reads a member with an annotation after its name (`VersionSet* const versions_ GUARDED_BY(mutex_);`).
     #[test]
-    #[ignore = "B-C04: a data member of the caller's class declared in another header (upstream #2533)"]
     fn reads_a_member_with_an_annotation_after_its_name_versionset_const_vers() {
         let project = index(&[&[
             (
@@ -644,7 +642,6 @@ void PaintMarked(std::vector<Widget*>& ws) {
 
     /// Upstream `cpp-qualified-declarator-receiver`: reads `auto* const` and smart-pointer locals, and range-for variables.
     #[test]
-    #[ignore = "B-C03: an auto local's initializer names the class C++ lookup finds (upstream #2532)"]
     fn reads_auto_const_and_smart_pointer_locals_and_range_for_va_in_full() {
         let project = index(&[&[
             ("ui/widget.h", UI_WIDGET),
@@ -842,7 +839,6 @@ class Canvas {
 
     /// Upstream `cpp-block-comment-lines`: reads a declaration continued on a line that starts with `*`.
     #[test]
-    #[ignore = "B-C04: a data member the class declares after the method, read from the class (upstream #2533)"]
     fn reads_a_declaration_continued_on_a_line_that_starts_with() {
         let project = index(&[&[
             ("shapes.h", SHAPES),
@@ -1222,7 +1218,6 @@ void Deep(std::unique_ptr<Outer<Inner<int>>> p) { p->Go(); }
 
     /// Upstream `cpp-comparisons-and-template-declarators`: reads a `->` or a `>>` before the receiver as no declaration begun on a line above.
     #[test]
-    #[ignore = "B-C04: a data member the class declares after the method, read from the class (upstream #2533)"]
     fn reads_a_or_a_before_the_receiver_as_no_declaration_begun_on_a_line_abo() {
         let project = index(&[&[(
             "painter.h",

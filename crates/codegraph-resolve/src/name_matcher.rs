@@ -900,6 +900,8 @@ pub struct NameMatcherTables {
     /// The start and end lines of a file's functions and methods of a
     /// language ([`enclosing_scope_start_line`]).
     function_spans: Memo<(Language, String), FunctionSpans>,
+    /// The C++ data member lookups' memos ([`crate::cpp_members`]).
+    cpp_members: crate::cpp_members::CppMemberTables,
     /// The supertypes a type's resolved edges lead to, by the type's id
     /// ([`crate::enclosing_members::Ancestry`]).
     ancestries: Memo<String, Arc<crate::enclosing_members::Ancestry>>,
@@ -1557,6 +1559,11 @@ impl NameMatcherTables {
     /// The C++ receiver lookups' memos for the pass.
     pub(crate) fn cpp_receivers(&self) -> &crate::cpp_receivers::CppReceiverTables {
         &self.cpp_receivers
+    }
+
+    /// The C++ data member lookups' memos for the pass.
+    pub(crate) fn cpp_members(&self) -> &crate::cpp_members::CppMemberTables {
+        &self.cpp_members
     }
 
     /// [`inherited_class_method`] of the classes named `class` in
@@ -5550,6 +5557,16 @@ pub(crate) fn cpp_deep_template_arguments_blanked(text: &str) -> std::borrow::Co
 /// lists paired at any depth ([`cpp_deep_template_arguments_blanked`]): the
 /// declared type, cut from `line` without the annotations it reads past
 /// ([`cpp_declarator_type`]), and the byte where the match ends.
+/// [`cpp_declarator_captures`] with where the match starts: `(type, start,
+/// end)`.
+pub(crate) fn cpp_declarator_match(pattern: &Regex, line: &str) -> Option<(String, usize, usize)> {
+    let read = cpp_deep_template_arguments_blanked(line);
+    let caps = pattern.captures(&read)?;
+    let whole = caps.get(0)?;
+    let declared = caps.get(1).map_or("", |found| &line[found.range()]);
+    Some((cpp_declarator_type(declared), whole.start(), whole.end()))
+}
+
 pub(crate) fn cpp_declarator_captures(pattern: &Regex, line: &str) -> Option<(String, usize)> {
     let read = cpp_deep_template_arguments_blanked(line);
     let caps = pattern.captures(&read)?;
@@ -6006,6 +6023,10 @@ pub(crate) struct CppReceiverDeclaration {
     /// `auto` local's initializer, the `Iterator*` that
     /// `txn->GetIterator(…)` is declared to return (#2532).
     pub(crate) declared: Option<crate::cpp_receivers::CppWrittenType>,
+    /// The receiver is a data member of the caller's class that the
+    /// declarations the caller may be in declare with different types
+    /// (upstream #2533's lookup, failing closed): no type, and no guess.
+    pub(crate) ambiguous: bool,
     /// The first declaration the scan met is an `auto` local's, on this
     /// 1-based line, with this initializer: `vstorage->GetBlobFiles()` in
     /// `const auto& blob_files = vstorage->GetBlobFiles();`.
@@ -6512,6 +6533,16 @@ pub(crate) fn infer_cpp_receiver_type(
         return None;
     }
     let call_line_index = ((reference.line - 1).max(0) as usize).min(lines.len() - 1);
+    // Past the calling function's first line, C++ looks the name up among
+    // the members of the function's class before anything outside it
+    // (upstream #2533).
+    let member_caller = context
+        .get_node_by_id_shared(&reference.from_node_id)
+        .filter(|caller| {
+            caller.file_path == reference.file_path
+                && matches!(caller.kind, NodeKind::Method | NodeKind::Function)
+        });
+    let mut member_looked = member_caller.is_none();
     let escaped = regex_escape(receiver_name);
     // The receiver's word is read without a pattern ([`writes_word`]), and
     // the declarator and rebinding patterns compile only once a line could
@@ -6543,6 +6574,21 @@ pub(crate) fn infer_cpp_receiver_type(
         .unwrap_or_default();
 
     for i in (0..=call_line_index).rev() {
+        if !member_looked
+            && let Some(caller) = &member_caller
+            && (i as i64) < caller.start_line - 1
+        {
+            member_looked = true;
+            if let Some(member) = cpp_member_receiver_type(
+                receiver_name,
+                caller,
+                reference,
+                context,
+                found.as_deref_mut(),
+            ) {
+                return member;
+            }
+        }
         let text = lines[i];
         if text.is_empty() || !writes_word(text, receiver_name) {
             continue;
@@ -6778,7 +6824,23 @@ pub(crate) fn infer_cpp_receiver_type(
         }
     }
 
-    // Header fallback: `.h/.hpp/.hxx` sibling declaring the receiver.
+    // (A function that starts on the file's first line.)
+    if !member_looked
+        && let Some(caller) = &member_caller
+        && let Some(member) = cpp_member_receiver_type(
+            receiver_name,
+            caller,
+            reference,
+            context,
+            found.as_deref_mut(),
+        )
+    {
+        return member;
+    }
+
+    // Header fallback: `.h/.hpp/.hxx` sibling declaring the receiver, when
+    // the index holds it: a file it does not hold comes and goes without a
+    // sync to read it again (W7-27).
     static EXT_RE: OnceLock<Regex> = OnceLock::new();
     let ext_re = EXT_RE.get_or_init(|| Regex::new(r"(?i)\.(?:c|cc|cpp|cxx)$").expect("ext re"));
     let mut header_candidates: Vec<String> = Vec::new();
@@ -6789,7 +6851,7 @@ pub(crate) fn infer_cpp_receiver_type(
         }
     }
     for header_path in header_candidates {
-        if !context.file_exists(&header_path) {
+        if !context.is_indexed_file(&header_path) {
             continue;
         }
         let Some(header_source) = context.read_file(&header_path) else {
@@ -6840,6 +6902,59 @@ pub(crate) fn infer_cpp_receiver_type(
         }
     }
     None
+}
+
+/// The type of a C++ receiver the calling function doesn't declare, as a
+/// data member of the function's class ([`crate::cpp_members::cpp_callers_member`],
+/// upstream #2533 `cppMemberReceiverType`), recorded in `found` as a
+/// declaration of the caller's, where the class writes it: `Some` of what
+/// [`infer_cpp_receiver_type`] returns. `None` when it is no member, or the
+/// scan passed a declaration of the name it couldn't read (`auto mutex_ =
+/// Make();`), which is what the name means there; and when the member is of
+/// a template parameter's type, or of an alias of one, which names no
+/// particular class.
+fn cpp_member_receiver_type(
+    receiver_name: &str,
+    caller: &Node,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    found: Option<&mut CppReceiverDeclaration>,
+) -> Option<Option<String>> {
+    let found = found?;
+    if found.shadowed {
+        return None;
+    }
+    let member =
+        match crate::cpp_members::cpp_callers_member(receiver_name, caller, reference, context) {
+            crate::cpp_members::CallersMember::None => return None,
+            crate::cpp_members::CallersMember::Ambiguous => {
+                found.ambiguous = true;
+                return Some(None);
+            }
+            crate::cpp_members::CallersMember::Found(member) => member,
+        };
+    let normalized = normalize_cpp_type_name(&member.text)?;
+    let followed = crate::cpp_receivers::cpp_follow_written_aliases(&member, reference, context);
+    if crate::cpp_chains::is_cpp_template_dependent_type(
+        followed.as_ref().unwrap_or(&member),
+        context,
+    ) || matches!(
+        crate::cpp_type_aliases::resolve_cpp_aliased_type(&member.text, reference, context),
+        crate::cpp_type_aliases::CppAliased::Unreadable
+    ) {
+        return None;
+    }
+    let text = member.text.clone();
+    note_cpp_declaration(Some(&mut *found), &text, true);
+    found.declared = Some(member);
+    Some(cpp_declared_type(
+        &text,
+        normalized,
+        true,
+        reference,
+        context,
+        Some(found),
+    ))
 }
 
 /// Infer a Java/Kotlin receiver's declared type from the field declaration in
@@ -8794,6 +8909,11 @@ pub fn match_method_call(
                         .flatten()
                 })
         };
+        // A data member the classes the caller may be in declare with
+        // different types gives no edge, nor a guess by the receiver's name.
+        if reference.language == Language::Cpp && cpp_declaration.ambiguous {
+            return None;
+        }
         // A C++ receiver the calling function or its class declares calls a
         // member of the class C++ name lookup finds for its type, not of any
         // class sharing the type's last name (upstream #2493).

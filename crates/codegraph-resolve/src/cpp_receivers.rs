@@ -82,8 +82,6 @@ pub(crate) struct CppReceiverTables {
     /// [`cpp_auto_loop_element`] by the calling node, its file, the loop's
     /// line and colon, and the depth it is read at.
     loop_elements: Memo<(String, String, usize, usize, u32), Option<CppWrittenType>>,
-    /// [`cpp_data_member_type`] by the class's qualified name and the member.
-    data_members: Memo<(String, String), Option<CppWrittenType>>,
     /// [`cpp_base_specifiers`] by the class declaration's id.
     base_specifiers: Memo<String, Arc<Vec<String>>>,
     /// [`crate::cpp_chains::cpp_auto_local_type`] by the calling node, its
@@ -1539,7 +1537,10 @@ pub(crate) fn cpp_lacks_method(class: &Node, context: &dyn ResolutionContext) ->
 /// Base<T>`, `private Mixin`), read from its own head, at most twelve lines;
 /// none for a forward declaration (upstream `cppBaseSpecifiers`). Kept for
 /// the pass.
-fn cpp_base_specifiers(declaration: &Node, context: &dyn ResolutionContext) -> Arc<Vec<String>> {
+pub(crate) fn cpp_base_specifiers(
+    declaration: &Node,
+    context: &dyn ResolutionContext,
+) -> Arc<Vec<String>> {
     let tables = context.name_matcher_tables();
     memo_or(
         &tables.cpp_receivers().base_specifiers,
@@ -2319,126 +2320,18 @@ pub(crate) fn cpp_written_class(
 /// The type the C++ class `class` declares its data member `name` with, as
 /// written, in the class's scope (upstream #2492 `cppDataMemberType`):
 /// `std::vector<SubcompactionState>` for rocksdb's
-/// `CompactionState::sub_compact_states`. Data members are not indexed, so
-/// the class's own lines are read, past the functions and classes nested in
-/// it. `None` when none of them declares it (a base class may). Kept for the
-/// pass; one sweep of each declaration's lines.
+/// `CompactionState::sub_compact_states`, read by
+/// [`crate::cpp_members::data_member_in`] from the first of the class's
+/// declarations, in path order, that declares it. `None` when none does (a
+/// base class may).
 fn cpp_data_member_type(
     class: &str,
     name: &str,
     context: &dyn ResolutionContext,
 ) -> Option<CppWrittenType> {
-    let tables = context.name_matcher_tables();
-    memo_or(
-        &tables.cpp_receivers().data_members,
-        (class.to_string(), name.to_string()),
-        || data_member_type(class, name, context),
-    )
-}
-
-fn data_member_type(
-    class: &str,
-    name: &str,
-    context: &dyn ResolutionContext,
-) -> Option<CppWrittenType> {
-    use crate::name_matcher::{
-        cpp_code_of, declarator_terminator_ok, may_declare_cpp_receiver, normalize_cpp_type_name,
-        regex_escape, writes_word,
-    };
-    let escaped = regex_escape(name);
-    let unicode: std::cell::OnceCell<Arc<Regex>> = std::cell::OnceCell::new();
-    let ascii: std::cell::OnceCell<Arc<Regex>> = std::cell::OnceCell::new();
-    for declaration in context.get_nodes_by_qualified_name_shared(class) {
-        if !is_c_family(&declaration) || !is_class_kind(declaration.kind) {
-            continue;
-        }
-        let Some(facts) = context.source_facts(&declaration.file_path) else {
-            continue;
-        };
-        let non_code = facts.cpp_non_code();
-        let start = declaration.start_line.max(1);
-        let end = if declaration.end_line != 0 {
-            declaration.end_line
-        } else {
-            declaration.start_line
-        }
-        .min(facts.line_count() as i64);
-        // The lines of the functions and classes nested in the class, merged.
-        let mut inner: Vec<(i64, i64)> = context
-            .get_nodes_in_file_shared(&declaration.file_path)
-            .iter()
-            .filter(|node| {
-                node.id != declaration.id
-                    && node.start_line >= declaration.start_line
-                    && (if node.end_line != 0 {
-                        node.end_line
-                    } else {
-                        node.start_line
-                    }) <= end
-                    && (is_cpp_function_node(node) || is_class_kind(node.kind))
-            })
-            .map(|node| {
-                (
-                    node.start_line,
-                    if node.end_line != 0 {
-                        node.end_line
-                    } else {
-                        node.start_line
-                    },
-                )
-            })
-            .collect();
-        inner.sort_unstable();
-        let mut next_inner = 0usize;
-        let mut covered_to = i64::MIN;
-        for line in start..=end {
-            while next_inner < inner.len() && inner[next_inner].0 <= line {
-                covered_to = covered_to.max(inner[next_inner].1);
-                next_inner += 1;
-            }
-            if line <= covered_to {
-                continue;
-            }
-            let index = usize::try_from(line - 1).unwrap_or(0);
-            let text = facts.line(index);
-            if !writes_word(text, name) {
-                continue;
-            }
-            let Some(code) = cpp_code_of(&cpp_literals_blanked(text, index, &non_code)) else {
-                continue;
-            };
-            if !may_declare_cpp_receiver(&code, name) && !code.contains(',') {
-                continue;
-            }
-            let pattern = if code.is_ascii() {
-                ascii.get_or_init(|| kept_declarator(&escaped, true, context))
-            } else {
-                unicode.get_or_init(|| kept_declarator(&escaped, false, context))
-            };
-            // `Table *index_, *data_;` declares both members (upstream #2698).
-            let declared = crate::name_matcher::cpp_declarator_captures(pattern, &code)
-                .filter(|(_, end)| declarator_terminator_ok(&code, *end))
-                .map(|(declared, _)| declared)
-                .or_else(|| cpp_listed_declarator(&code, name));
-            let Some(declared) = declared else {
-                continue;
-            };
-            let declared = declared.as_str();
-            if normalize_cpp_type_name(declared).is_some_and(|normalized| normalized != "auto") {
-                return Some(CppWrittenType {
-                    text: declared.to_string(),
-                    site: CppNameSite {
-                        scope: class.to_string(),
-                        file: declaration.file_path.clone(),
-                        line,
-                        parameters: template_parameters_around(&declaration, context),
-                        self_id: None,
-                    },
-                });
-            }
-        }
-    }
-    None
+    crate::cpp_members::class_declarations(class, context)
+        .iter()
+        .find_map(|declaration| crate::cpp_members::data_member_in(declaration, name, context))
 }
 
 /// The type `*x` has when `x` has the type `written`: what a pointer points
@@ -2731,9 +2624,12 @@ pub(crate) fn cpp_expression_type(
             self_id: None,
         },
     };
-    let owner = cpp_member_owner(&caller, context);
     if text == "this" {
-        return owner.map(|owner| callers.with_text(format!("{owner}*")));
+        // (A gtest `TEST_F` body's object is of a class derived from its
+        // fixture; upstream #2533.)
+        return cpp_member_owner(&caller, context)
+            .or_else(|| crate::cpp_members::cpp_test_fixture(&caller, reference, context))
+            .map(|owner| callers.with_text(format!("{owner}*")));
     }
     if let Some(name) = plain_name(text) {
         let mut declaration = crate::name_matcher::CppReceiverDeclaration::default();
@@ -2762,16 +2658,10 @@ pub(crate) fn cpp_expression_type(
             at.column = 0;
             return cpp_expression_type(initializer, &at, context, depth + 1);
         }
-        if !declaration.raw.is_empty() && declaration.callers {
-            return (!declaration.shadowed).then(|| callers.with_text(declaration.raw.clone()));
-        }
-        // Declared nowhere in the calling method (`versions_` in
-        // db_impl_write.cc, whose class is declared in db_impl.h): a data
-        // member of its class.
-        if declaration.shadowed {
-            return None;
-        }
-        return cpp_data_member_type(&owner?, name, context);
+        // (A data member of the caller's class has its type as `declared`,
+        // upstream #2533.)
+        return (!declaration.raw.is_empty() && declaration.callers && !declaration.shadowed)
+            .then(|| callers.with_text(declaration.raw.clone()));
     }
     // `new Foo(…)`: a pointer to what it constructs.
     if let Some(created) = crate::cpp_chains::cpp_created_type(text) {
@@ -2830,6 +2720,8 @@ pub(crate) fn cpp_expression_type(
     }
     // `NewIterator(…)` in a method: its class's own or inherited method
     // first.
+    let owner = cpp_member_owner(&caller, context)
+        .or_else(|| crate::cpp_members::cpp_test_fixture(&caller, reference, context));
     if !spelled.contains("::")
         && let Some(class) = owner.as_deref().and_then(|owner| {
             context

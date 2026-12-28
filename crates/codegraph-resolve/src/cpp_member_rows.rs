@@ -6,8 +6,10 @@
 //! function's declaration writes, with the function's own template
 //! parameters and those in scope there, and look its names up from where it
 //! is declared, through the usings of that file before it
-//! ([`crate::cpp_chains`]). None of that is a node: the index keeps a return
-//! type's last name only. The text is gone once a file changes on disk, so
+//! ([`crate::cpp_chains`]); a call on a data member reads the member's
+//! declaration in its class's own lines ([`crate::cpp_members`]). None of
+//! that is a node: the index keeps a return type's last name only, and no
+//! data member at all. The text is gone once a file changes on disk, so
 //! every full index writes a row per C/C++ file ([`CppMemberRow`]) and a sync
 //! compares a changed file's row with its new text.
 
@@ -46,6 +48,14 @@ pub struct CppMemberRow {
     /// come before it, as [`crate::cpp_receivers`] reads them.
     #[serde(default, rename = "r", skip_serializing_if = "Vec::is_empty")]
     pub returns: Vec<(String, String, String)>,
+    /// `(name, class qualified name, reading)` of each name a class's own
+    /// lines may declare as a data member ([`crate::cpp_members`]): the
+    /// template parameters in scope there, how many of the file's usings come
+    /// before the class, and every own line that may declare it, in order,
+    /// with the parentheses open where it starts and a type written alone on
+    /// the line above.
+    #[serde(default, rename = "m", skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<(String, String, String)>,
     /// The usings, using directives and namespace aliases the file writes,
     /// in order, as a class lookup from it reads them.
     #[serde(default, rename = "u", skip_serializing_if = "String::is_empty")]
@@ -58,7 +68,11 @@ impl CppMemberRow {
     /// reads its first three lines and the three above it, and its template
     /// parameters the heads of the classes around it in the file, kept per
     /// node.
-    pub fn of(source: &str, nodes: &[Node]) -> Self {
+    pub fn of(
+        source: &str,
+        nodes: &[Node],
+        member_names: &dyn Fn(&crate::cpp_members::MemberLine) -> Vec<String>,
+    ) -> Self {
         let facts = SourceFacts::new(Arc::from(source));
         let shared: Vec<Arc<Node>> = nodes.iter().cloned().map(Arc::new).collect();
         let mut classes: HashMap<&str, Vec<Arc<Node>>> = HashMap::new();
@@ -105,12 +119,65 @@ impl CppMemberRow {
                 )
             })
             .collect();
+        let mut classes_in_order: Vec<&Arc<Node>> = shared
+            .iter()
+            .filter(|node| is_class_kind(node.kind) && has_row(node.language))
+            .collect();
+        classes_in_order.sort_by(|a, b| {
+            (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
+        });
+        let mut members = Vec::new();
+        for class in classes_in_order {
+            let lines = crate::cpp_members::member_lines_in(class, &facts, &shared);
+            let around = crate::cpp_type_aliases::template_parameters_in(class, &facts, &named);
+            let around: Vec<&str> = around.iter().map(String::as_str).collect();
+            let before = usings
+                .iter()
+                .filter(|using| using.line < class.start_line)
+                .count();
+            // Each name's lines, in the order the class writes them.
+            let mut by_name: Vec<(String, String)> = Vec::new();
+            let mut at: HashMap<String, usize> = HashMap::new();
+            for line in &lines {
+                let reading = format!(
+                    "{}\t{}\t{}",
+                    line.depth,
+                    line.above
+                        .as_ref()
+                        .map_or("", |(above, _, _)| above.as_str()),
+                    line.code
+                );
+                for name in member_names(line) {
+                    match at.get(&name) {
+                        Some(&index) => {
+                            by_name[index].1.push('\n');
+                            by_name[index].1.push_str(&reading);
+                        }
+                        None => {
+                            at.insert(name.clone(), by_name.len());
+                            by_name.push((name, reading.clone()));
+                        }
+                    }
+                }
+            }
+            for (name, read) in by_name {
+                members.push((
+                    name,
+                    class.qualified_name.clone(),
+                    format!("{}{PART}{before}{PART}{read}", around.join(",")),
+                ));
+            }
+        }
         let usings = usings
             .iter()
             .map(|using| format!("{:?} {} {}", using.kind, using.name, using.path))
             .collect::<Vec<_>>()
             .join(";");
-        Self { returns, usings }
+        Self {
+            returns,
+            members,
+            usings,
+        }
     }
 
     /// The return type a reading of [`Self::returns`] records, as written.
@@ -118,9 +185,14 @@ impl CppMemberRow {
         reading.split(PART).next().unwrap_or_default()
     }
 
-    /// No function and no using: no row records it.
+    /// The lines a reading of [`Self::members`] records, as code.
+    pub fn member_lines(reading: &str) -> &str {
+        reading.splitn(3, PART).nth(2).unwrap_or_default()
+    }
+
+    /// No function, no member and no using: no row records it.
     pub fn is_empty(&self) -> bool {
-        self.returns.is_empty() && self.usings.is_empty()
+        self.returns.is_empty() && self.members.is_empty() && self.usings.is_empty()
     }
 
     pub fn encode(&self) -> String {
@@ -172,7 +244,7 @@ mod tests {
             get,
             node(NodeKind::Function, "Make", "ns::Make", 8, 8),
         ];
-        let row = CppMemberRow::of(source, &nodes);
+        let row = CppMemberRow::of(source, &nodes, &|_| Vec::new());
         assert_eq!(
             row.returns,
             [

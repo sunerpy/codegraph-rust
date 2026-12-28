@@ -1923,7 +1923,6 @@ matrix! {
     cpp_held_type_alias_retarget_moves_an_unchanged_receiver,
     cpp_held_type_of_a_header_member_moves_an_unchanged_receiver,
     cpp_base_gains_the_method_a_declared_receiver_calls,
-    #[ignore = "B-C04: an auto loop's element read from a data member another header declares; closed by the data members of the cpp_dependents type surface"]
     cpp_auto_loop_member_type_moves_an_unchanged_receiver,
     cpp_auto_loop_return_type_moves_an_unchanged_receiver,
     cpp_auto_local_return_type_moves_an_unchanged_receiver,

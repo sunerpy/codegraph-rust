@@ -28,6 +28,7 @@ mod counted_context;
 pub(crate) mod cpp_chains;
 mod cpp_includers;
 pub mod cpp_member_rows;
+pub mod cpp_members;
 pub mod cpp_namespaces;
 pub(crate) mod cpp_receivers;
 mod cpp_supertypes;

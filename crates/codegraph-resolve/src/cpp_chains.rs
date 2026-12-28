@@ -146,13 +146,18 @@ pub(crate) fn is_cpp_template_dependent_type(
             context,
         );
     }
-    is_cpp_library_type(&written.text, context)
-        && ascii_words(&written.text).any(|word| written.site.parameters.contains(word))
+    // (A trait of one, `std::conditional_t<kIsMutable, …>`, too: it names
+    // another type; upstream #2533.)
+    (is_cpp_library_type(&written.text, context)
+        || cpp_type_segments(&written.text)
+            .and_then(|segments| segments.into_iter().next())
+            .is_some_and(|head| head == "std"))
+        && words_of(&written.text).any(|word| written.site.parameters.contains(word))
 }
 
 /// Each `[A-Za-z_][A-Za-z0-9_]*` word of `text`, matched as a JS
 /// `/[A-Za-z_]\w*/g` matches, with no left boundary (`x1F` of `0x1F`).
-fn ascii_words(text: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn words_of(text: &str) -> impl Iterator<Item = &str> {
     let bytes = text.as_bytes();
     let mut at = 0usize;
     std::iter::from_fn(move || {
@@ -624,7 +629,7 @@ mod tests {
 
     #[test]
     fn ascii_words_start_at_any_letter() {
-        let words: Vec<&str> = ascii_words("std::map<int, T2> 0x1F _a").collect();
+        let words: Vec<&str> = words_of("std::map<int, T2> 0x1F _a").collect();
         assert_eq!(words, ["std", "map", "int", "T2", "x1F", "_a"]);
     }
 }

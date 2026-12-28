@@ -54,8 +54,123 @@ fn row_of_text(language: Language, text: &str, nodes: &[Node]) -> Option<CppMemb
     if !has_row(language) {
         return None;
     }
-    let row = CppMemberRow::of(text, nodes);
+    let row = CppMemberRow::of(text, nodes, &member_names);
     (!row.is_empty()).then_some(row)
+}
+
+/// Whether `bytes[at..]` starts an ALL-CAPS annotation macro's call
+/// (`GUARDED_BY(mu_)`), as the declarator pattern reads past one after a
+/// name: the byte past its `)`, then.
+fn past_annotation_call(bytes: &[u8], at: usize) -> Option<usize> {
+    let first = *bytes.get(at)?;
+    if !first.is_ascii_uppercase() {
+        return None;
+    }
+    let mut end = at;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_uppercase() || bytes[end].is_ascii_digit() || bytes[end] == b'_')
+    {
+        end += 1;
+    }
+    if !bytes[at + 1..end].contains(&b'_') {
+        return None;
+    }
+    let mut open = end;
+    while open < bytes.len() && bytes[open].is_ascii_whitespace() {
+        open += 1;
+    }
+    if bytes.get(open) != Some(&b'(') {
+        return None;
+    }
+    let close = bytes[open + 1..]
+        .iter()
+        .position(|&b| b == b')' || b == b'(')?;
+    (bytes[open + 1 + close] == b')').then_some(open + close + 2)
+}
+
+/// Every name the class line `line` may declare as a data member, as
+/// [`codegraph_resolve::cpp_members::data_member_in`] reads one, and more:
+/// each identifier the resolver may read ([`identifiers`]), outside
+/// parentheses the line or the lines above leave open, outside a template
+/// argument list (a `<` right after a name, not one in an initializer), and
+/// followed, past white space and annotation calls, by what ends a
+/// declarator (`;`, `=`, `,`, `)`, `[`, `{`) or by the line's end. Not one an
+/// argument list follows: the resolver reads such a name as a method's. A
+/// type written alone on the line above (`line.above`) is read with the
+/// line, as the resolver joins it; its names are no members. Linear in the
+/// line.
+pub(crate) fn member_names(line: &codegraph_resolve::cpp_members::MemberLine) -> Vec<String> {
+    let code = line.code.as_str();
+    let bytes = code.as_bytes();
+    // The parentheses and template argument lists open before each byte.
+    let mut parens = vec![0i64; bytes.len() + 1];
+    let mut angles = vec![0i64; bytes.len() + 1];
+    let (mut paren, mut angle) = (0i64, 0i64);
+    let mut initializer = false;
+    for (at, &byte) in bytes.iter().enumerate() {
+        parens[at] = paren;
+        angles[at] = angle;
+        if at < line.from {
+            continue;
+        }
+        match byte {
+            b'(' => paren += 1,
+            b')' => paren -= 1,
+            b'=' if paren == 0
+                && angle == 0
+                && bytes.get(at + 1) != Some(&b'=')
+                && !matches!(
+                    at.checked_sub(1).map(|b| bytes[b]),
+                    Some(b'=' | b'!' | b'<' | b'>')
+                ) =>
+            {
+                initializer = true;
+            }
+            b',' | b';' if paren == 0 => {
+                initializer = false;
+                if byte == b';' {
+                    angle = 0;
+                }
+            }
+            b'<' if !initializer
+                && at.checked_sub(1).is_some_and(|before| {
+                    bytes[before] == b'_' || bytes[before].is_ascii_alphanumeric()
+                }) =>
+            {
+                angle += 1;
+            }
+            b'>' if !initializer && angle > 0 => angle -= 1,
+            _ => {}
+        }
+    }
+    parens[bytes.len()] = paren;
+    angles[bytes.len()] = angle;
+    let mut out: Vec<String> = Vec::new();
+    for name in identifiers(code) {
+        let start = name.as_ptr() as usize - code.as_ptr() as usize;
+        let end = start + name.len();
+        if start < line.from || line.depth + parens[start] > 0 || angles[start] > 0 {
+            continue;
+        }
+        let mut next = end;
+        loop {
+            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            match past_annotation_call(bytes, next) {
+                Some(past) => next = past,
+                None => break,
+            }
+        }
+        let ends = match bytes.get(next) {
+            None => true,
+            Some(byte) => matches!(byte, b';' | b'=' | b',' | b')' | b'[' | b'{'),
+        };
+        if ends && !out.iter().any(|seen| seen == name) {
+            out.push(name.to_string());
+        }
+    }
+    out
 }
 
 /// Write the rows of a full index or a migration (any order).
@@ -140,6 +255,18 @@ fn entries_by_name(row: Option<&CppMemberRow>) -> BTreeMap<&str, Vec<(&str, &str
     out
 }
 
+/// Each name's `(class qualified name, reading)` member entries of `row`,
+/// in file order.
+fn members_by_name(row: Option<&CppMemberRow>) -> BTreeMap<&str, Vec<(&str, &str)>> {
+    let mut out: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+    for (name, class, reading) in row.map(|row| row.members.as_slice()).unwrap_or_default() {
+        out.entry(name.as_str())
+            .or_default()
+            .push((class.as_str(), reading.as_str()));
+    }
+    out
+}
+
 /// What a sync's C/C++ member rows call for.
 #[derive(Debug, Default)]
 pub(crate) struct CppMemberRefresh {
@@ -208,6 +335,20 @@ impl CppMemberRefresh {
                     out.insert(key);
                 }
             }
+            // A member whose declaration writes a changed name, or one of a
+            // class whose name is a changed one (a class that came or went,
+            // or whose bases, or a base's, changed, which an inherited
+            // member's lookup walks).
+            for (name, class, reading) in &row.members {
+                let class_name = class.rsplit("::").next().unwrap_or(class);
+                if (changed.contains(class_name)
+                    || identifiers(CppMemberRow::member_lines(reading))
+                        .any(|word| changed.contains(word)))
+                    && let Some(key) = scan_key(name)
+                {
+                    out.insert(key);
+                }
+            }
         }
         Ok(out)
     }
@@ -229,6 +370,15 @@ fn seeds_of(change: &Change, seeds: &mut HashSet<String>) {
     let usings_changed = old.map(|row| row.usings.as_str()) != new.map(|row| row.usings.as_str());
     for name in old_entries.keys().chain(new_entries.keys()) {
         if (usings_changed || old_entries.get(name) != new_entries.get(name))
+            && let Some(key) = scan_key(name)
+        {
+            seeds.insert(key);
+        }
+    }
+    let old_members = members_by_name(old);
+    let new_members = members_by_name(new);
+    for name in old_members.keys().chain(new_members.keys()) {
+        if (usings_changed || old_members.get(name) != new_members.get(name))
             && let Some(key) = scan_key(name)
         {
             seeds.insert(key);
@@ -290,8 +440,45 @@ mod tests {
                     (name.to_string(), qualified.to_string(), reading.to_string())
                 })
                 .collect(),
+            members: Vec::new(),
             usings: usings.to_string(),
         }
+    }
+
+    fn line(code: &str, depth: i64) -> codegraph_resolve::cpp_members::MemberLine {
+        codegraph_resolve::cpp_members::MemberLine {
+            index: 0,
+            code: code.to_string(),
+            depth,
+            from: 0,
+            above: None,
+        }
+    }
+
+    #[test]
+    fn a_class_line_s_member_names_are_its_declarators() {
+        let names = |code: &str| member_names(&line(code, 0));
+        assert_eq!(names("  std::vector<ItemA*> items_;"), ["items_"]);
+        assert_eq!(names("  Table *index_, *data_;"), ["index_", "data_"]);
+        assert_eq!(names("  int a = 1, b{2};"), ["a", "b"]);
+        assert_eq!(
+            names("  VersionSet* const versions_ GUARDED_BY(mutex_);"),
+            ["versions_"]
+        );
+        assert_eq!(names("  std::map<Foo, Bar> by_name_;"), ["by_name_"]);
+        assert_eq!(names("  Slice keys_[4];"), ["keys_"]);
+        assert_eq!(names("  using Base<T>::mutex_;"), ["mutex_"]);
+        // A method's name and its parameters are no members.
+        assert!(names("  void Put(int k, int v);").is_empty());
+        // A comparison in an initializer opens no template (its names before
+        // a comma are read too: more than the resolver reads, never less).
+        assert_eq!(names("  bool a_ = b<c, d_;"), ["a_", "c", "d_"]);
+        // Inside parentheses the lines above leave open.
+        assert!(member_names(&line("      int* handles);", 1)).is_empty());
+        assert!(member_names(&line("      int* handles,", 1)).is_empty());
+        // Names outside ASCII, read as the resolver reads them: the word,
+        // and the ASCII run inside it that ends where it ends.
+        assert_eq!(names("  größe::GrößeA* stück_;"), ["stück_", "ck_"]);
     }
 
     fn seeds(old: Option<CppMemberRow>, new: Option<CppMemberRow>) -> Vec<String> {
