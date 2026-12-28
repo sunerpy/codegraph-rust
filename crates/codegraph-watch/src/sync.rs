@@ -1911,6 +1911,9 @@ fn sync_paths_with_store(
             &changed_names.cpp_members,
             cpp_bootstrap,
         )?;
+        // The C/C++ lanes' work, limited in proportion to what they read: past
+        // it, every file a change may reach goes whole.
+        let cpp_budget = changed_names.cpp.budget();
         let mut cpp_names = namespaces.names.clone();
         cpp_names.extend(cpp_members.names.iter().cloned());
         if !cpp_bootstrap {
@@ -1922,9 +1925,6 @@ fn sync_paths_with_store(
                 &changed,
             )?);
         }
-        // The C/C++ lanes' work, limited in proportion to what they read: past
-        // it, every file a change may reach goes whole.
-        let cpp_budget = changed_names.cpp.budget();
         let cpp = changed_names.cpp.dependent_files(
             store,
             project_root,

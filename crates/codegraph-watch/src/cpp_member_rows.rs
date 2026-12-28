@@ -10,9 +10,9 @@
 //! ([`crate::cpp_dependents`]), which re-resolves whole every unchanged
 //! C/C++ file whose text mentions one:
 //!
-//! - **Changed readings:** each name whose entries came, went, moved to
-//!   another qualified name or read otherwise; every name of the file's rows
-//!   when its usings changed.
+//! - **Changed readings:** each name whose entries with a readable return
+//!   type came, went, moved to another qualified name or read otherwise;
+//!   every such name of the file's rows when its usings changed.
 //! - **Mentions:** each name whose entry, in an unchanged file's row or a
 //!   changed file's new one, writes a name the other C/C++ lanes saw change
 //!   (an alias, a type that came or went, a class whose bases changed), whose
@@ -123,10 +123,16 @@ fn scan_key(name: &str) -> Option<String> {
     identifiers(name).next().map(str::to_string)
 }
 
-/// Each name's `(qualified name, reading)` entries of `row`, in file order.
+/// Each name's `(qualified name, reading)` entries of `row` whose return
+/// type is readable, in file order. A function whose return type reads as
+/// nothing (`void`, a constructor, `auto`) types no receiver, so it coming,
+/// going or changing otherwise moves no reading of another file.
 fn entries_by_name(row: Option<&CppMemberRow>) -> BTreeMap<&str, Vec<(&str, &str)>> {
     let mut out: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
     for (name, qualified, reading) in row.map(|row| row.returns.as_slice()).unwrap_or_default() {
+        if CppMemberRow::written_return(reading).is_empty() {
+            continue;
+        }
         out.entry(name.as_str())
             .or_default()
             .push((qualified.as_str(), reading.as_str()));
