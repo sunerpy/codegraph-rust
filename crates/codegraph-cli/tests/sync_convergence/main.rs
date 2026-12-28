@@ -4561,6 +4561,12 @@ matrix! {
     typescript_clause_default_on_the_next_line_class_becomes_an_interface,
     javascript_clause_commonjs_default_destructured_binding_becomes_a_constant,
     javascript_clause_commonjs_default_constant_becomes_a_destructured_binding,
+    typescript_default_import_interface_becomes_a_class,
+    typescript_default_import_class_becomes_an_interface,
+    typescript_default_import_destructured_binding_becomes_a_constant,
+    typescript_default_import_constant_becomes_a_destructured_binding,
+    typescript_default_import_of_a_clause_default_interface_becomes_a_class,
+    typescript_default_import_of_a_clause_default_class_becomes_an_interface,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

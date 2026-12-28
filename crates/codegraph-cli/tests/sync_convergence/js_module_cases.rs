@@ -1311,3 +1311,75 @@ pub fn javascript_clause_commonjs_default_constant_becomes_a_destructured_bindin
         "constant alpha @src/m.js",
     )
 }
+
+const CLAUSE_FORM_INTERFACE: &str =
+    "interface alpha {\n  x: number;\n}\nexport { alpha as default };\n";
+const CLAUSE_FORM_CLASS: &str = "class alpha {\n  x = 1;\n}\nexport { alpha as default };\n";
+
+/// The same edits under a default import of the module itself, `import
+/// theDefault from './m'`, with no barrel between.
+fn default_import_names(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/m.ts", before)
+        .file(
+            "src/use.ts",
+            "import theDefault from './m';\nexport function consume() {\n  return new theDefault();\n}\n",
+        )
+        .write("src/m.ts", after)
+}
+
+/// An interface becomes a class: the default import comes to be the class.
+pub fn typescript_default_import_interface_becomes_a_class() -> Case {
+    default_import_names(DEFAULT_INTERFACE, DEFAULT_CLASS).edge_after(
+        "function consume",
+        "instantiates",
+        "class alpha @src/m.ts",
+    )
+}
+
+/// And back.
+pub fn typescript_default_import_class_becomes_an_interface() -> Case {
+    default_import_names(DEFAULT_CLASS, DEFAULT_INTERFACE).edge_before(
+        "function consume",
+        "instantiates",
+        "class alpha @src/m.ts",
+    )
+}
+
+/// A destructured binding becomes a constant: the default import comes to
+/// be the constant.
+pub fn typescript_default_import_destructured_binding_becomes_a_constant() -> Case {
+    default_import_names(DEFAULT_DESTRUCTURED, DEFAULT_CONSTANT).edge_after(
+        "function consume",
+        "instantiates",
+        "constant alpha @src/m.ts",
+    )
+}
+
+/// And back.
+pub fn typescript_default_import_constant_becomes_a_destructured_binding() -> Case {
+    default_import_names(DEFAULT_CONSTANT, DEFAULT_DESTRUCTURED).edge_before(
+        "function consume",
+        "instantiates",
+        "constant alpha @src/m.ts",
+    )
+}
+
+/// The clause form, `export { alpha as default }`: an interface becomes a
+/// class and the default import comes to be the class.
+pub fn typescript_default_import_of_a_clause_default_interface_becomes_a_class() -> Case {
+    default_import_names(CLAUSE_FORM_INTERFACE, CLAUSE_FORM_CLASS).edge_after(
+        "function consume",
+        "instantiates",
+        "class alpha @src/m.ts",
+    )
+}
+
+/// And back.
+pub fn typescript_default_import_of_a_clause_default_class_becomes_an_interface() -> Case {
+    default_import_names(CLAUSE_FORM_CLASS, CLAUSE_FORM_INTERFACE).edge_before(
+        "function consume",
+        "instantiates",
+        "class alpha @src/m.ts",
+    )
+}
