@@ -1988,6 +1988,154 @@ pub(crate) fn cpp_written_return_type(
     Some(written)
 }
 
+/// The names of the template parameters a C++ function template's own
+/// `template <…>` header declares, in order, without their defaults (upstream
+/// #2556 `cppOwnTemplateParameters`): `Type` for protobuf's `template
+/// <typename Type> const Type& GetRaw(…)`. A template's node starts at its
+/// declaration, so the header is the code right before it, at most three
+/// lines up. Empty for a function that is no template.
+pub(crate) fn cpp_own_template_parameters(
+    function: &Node,
+    context: &dyn ResolutionContext,
+) -> Vec<String> {
+    let Some(facts) = context.source_facts(&function.file_path) else {
+        return Vec::new();
+    };
+    let raw = crate::cpp_type_aliases::text_before(
+        &facts,
+        function.start_line,
+        function.start_column,
+        "\n",
+    );
+    let before: String = raw
+        .split('\n')
+        .map(|line| crate::name_matcher::cpp_code_of(line).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let before = before.trim_end();
+    if !before.ends_with('>') {
+        return Vec::new();
+    }
+    let mut depth = 0usize;
+    for (at, byte) in before.bytes().enumerate().rev() {
+        match byte {
+            b'>' => depth += 1,
+            b'<' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let head = before[..at].trim_end();
+                    let is_template = head.strip_suffix("template").is_some_and(|rest| {
+                        !rest
+                            .bytes()
+                            .next_back()
+                            .is_some_and(|b| b == b'_' || b.is_ascii_alphanumeric())
+                    });
+                    if !is_template {
+                        return Vec::new();
+                    }
+                    return crate::cpp_type_aliases::split_top_level(
+                        &before[at + 1..before.len() - 1],
+                    )
+                    .into_iter()
+                    .map(|parameter| {
+                        let declared = parameter.split('=').next().unwrap_or_default().trim_end();
+                        let bytes = declared.as_bytes();
+                        let mut start = bytes.len();
+                        while start > 0
+                            && (bytes[start - 1] == b'_'
+                                || bytes[start - 1].is_ascii_alphanumeric())
+                        {
+                            start -= 1;
+                        }
+                        let name = &declared[start..];
+                        if name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) {
+                            name.to_string()
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .collect();
+                }
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+/// What a call of the C++ member template whose overloads are `templates`,
+/// with the explicit template arguments `arguments` (`<…>` as written),
+/// returns when every overload is declared to return the same one of its own
+/// template parameters, perhaps const, a pointer or a reference: that
+/// argument so qualified, as written at the call (`site`; upstream #2556
+/// `cppMemberTemplateReturn`). protobuf's `template <typename Type> const
+/// Type& GetRaw(…)` called as `reflection->GetRaw<RepeatedPtrField<int>>(…)`
+/// returns a `const RepeatedPtrField<int>&`, rocksdb's `T* GetOptions()`
+/// called as `GetOptions<BlockBasedTableOptions>()` a
+/// `BlockBasedTableOptions*`. `None` otherwise: then the return type is read
+/// as written. The overloads are read in [`in_reading_order`].
+pub(crate) fn cpp_member_template_return(
+    templates: &[Arc<Node>],
+    arguments: &str,
+    site: &CppWrittenType,
+    context: &dyn ResolutionContext,
+) -> Option<CppWrittenType> {
+    static NOISE: OnceLock<Regex> = OnceLock::new();
+    let noise = NOISE.get_or_init(|| Regex::new(r"\b(?:const|volatile)\b|[*&]").expect("noise"));
+    // `(index, written, parameter)` of the first overload read.
+    let mut slot: Option<(usize, String, String)> = None;
+    for function in in_reading_order(templates) {
+        let Some(written) = cpp_written_return_type(function, context) else {
+            continue;
+        };
+        let parameter = noise.replace_all(&written, " ").trim().to_string();
+        let index = (!parameter.is_empty())
+            .then(|| {
+                cpp_own_template_parameters(function, context)
+                    .iter()
+                    .position(|own| *own == parameter)
+            })
+            .flatten()?;
+        match &slot {
+            Some((seen, _, _)) if *seen != index => return None,
+            Some(_) => {}
+            None => slot = Some((index, written, parameter)),
+        }
+    }
+    let (index, written, parameter) = slot?;
+    let inner = arguments.strip_prefix('<')?.strip_suffix('>')?;
+    let argument = crate::cpp_type_aliases::split_top_level(inner)
+        .get(index)
+        .map(|argument| argument.trim().to_string())
+        .filter(|argument| !argument.is_empty())?;
+    let pattern = Regex::new(&format!(r"\b{}\b", regex::escape(&parameter))).ok()?;
+    Some(site.with_text(pattern.replace(&written, argument.as_str()).into_owned()))
+}
+
+/// `callee` and the template argument list it ends with (`<…>`, paired),
+/// when it ends with one: `(reflection->GetRaw, <RepeatedPtrField<int>>)`.
+fn split_trailing_template_arguments(callee: &str) -> (&str, Option<&str>) {
+    let trimmed = callee.trim_end();
+    if !trimmed.ends_with('>') {
+        return (callee, None);
+    }
+    let mut depth = 0usize;
+    for (at, byte) in trimmed.bytes().enumerate().rev() {
+        match byte {
+            b'>' => depth += 1,
+            b'<' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return (trimmed[..at].trim_end(), Some(&trimmed[at..]));
+                }
+            }
+            b'(' | b')' | b';' | b'{' | b'}' => return (callee, None),
+            _ => {}
+        }
+    }
+    (callee, None)
+}
+
 /// `functions` in the order a return type is read from them: by file,
 /// line, column and id, so the answer is the same whatever order the store
 /// hands the nodes out in.
@@ -2634,14 +2782,24 @@ pub(crate) fn cpp_expression_type(
     if cpp_std_held_type(callee).is_some() {
         return Some(callers.with_text(callee));
     }
-    // `recv.method(…)`, `recv->method(…)`: the method of the receiver's class.
-    if let Some((object, arrow, member)) = split_member_access(callee) {
+    // `recv.method(…)`, `recv->method(…)`, `recv->method<T>(…)`: the method
+    // of the receiver's class.
+    let (member_callee, arguments) = split_trailing_template_arguments(callee);
+    if let Some((object, arrow, member)) = split_member_access(member_callee) {
         let object = cpp_member_object(object, arrow, reference, context, depth)?;
         let class = cpp_written_class(&object, reference, context)?;
-        return cpp_agreed_return_type_of(
-            &cpp_methods_of(&class, member, reference, context),
-            context,
-        );
+        let methods = cpp_methods_of(&class, member, reference, context);
+        let Some(arguments) = arguments else {
+            return cpp_agreed_return_type_of(&methods, context);
+        };
+        // Explicit template arguments call a template, never an overload
+        // that is none (upstream #2556).
+        let templates: Vec<Arc<Node>> = methods
+            .into_iter()
+            .filter(|function| !cpp_own_template_parameters(function, context).is_empty())
+            .collect();
+        return cpp_member_template_return(&templates, arguments, &callers, context)
+            .or_else(|| cpp_agreed_return_type_of(&templates, context));
     }
     // `f(…)`, `ns::f(…)`, `Class::f(…)`, `f<T>(…)`: looked up from the
     // caller outwards.
@@ -2798,6 +2956,33 @@ pub(crate) fn cpp_auto_loop_element(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_callee_s_trailing_template_arguments_are_split_off_paired() {
+        assert_eq!(
+            split_trailing_template_arguments("reflection->GetRaw<RepeatedPtrField<int>>"),
+            ("reflection->GetRaw", Some("<RepeatedPtrField<int>>"))
+        );
+        assert_eq!(
+            split_trailing_template_arguments("store->Get<Widget, Gadget>"),
+            ("store->Get", Some("<Widget, Gadget>"))
+        );
+        assert_eq!(
+            split_trailing_template_arguments("store->Find"),
+            ("store->Find", None)
+        );
+        // A `>` closing none, or one past a call, is no argument list.
+        assert_eq!(split_trailing_template_arguments("a->b>"), ("a->b>", None));
+        assert_eq!(split_trailing_template_arguments("f(x)->g<T(int)>").1, None);
+    }
+
+    #[test]
+    fn return_types_agree_past_cv_and_references_only() {
+        assert_eq!(return_type_key("const Foo&"), return_type_key("Foo &"));
+        assert_eq!(return_type_key("const T*"), return_type_key("T*"));
+        assert_ne!(return_type_key("Widget*"), return_type_key("Gadget*"));
+        assert_ne!(return_type_key("Foo*"), return_type_key("Foo"));
+    }
 
     fn declares(line: &str, receiver: &str) -> Option<(String, usize, usize)> {
         cpp_range_for_declaration(line, receiver)

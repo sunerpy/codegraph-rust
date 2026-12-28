@@ -312,7 +312,7 @@ fn declaration_text(node: &Node, context: &dyn ResolutionContext) -> Option<Stri
 }
 
 /// Split `text` on commas outside `<>`, `()`, `[]` and `{}`.
-fn split_top_level(text: &str) -> Vec<&str> {
+pub(crate) fn split_top_level(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
@@ -366,7 +366,12 @@ pub fn aliased_type_in(text: &str, name: &str) -> Option<String> {
 /// Lines `start_line - 4 ..= start_line - 1` of `facts`' text, the last cut
 /// before `start_column`, joined by `separator`: the text a declaration's
 /// `template <…>` header ends.
-fn text_before(facts: &SourceFacts, start_line: i64, start_column: i64, separator: &str) -> String {
+pub(crate) fn text_before(
+    facts: &SourceFacts,
+    start_line: i64,
+    start_column: i64,
+    separator: &str,
+) -> String {
     let at = line_index(start_line);
     let mut parts: Vec<&str> = (at.saturating_sub(3)..at.min(facts.line_count()))
         .map(|index| facts.line(index))
