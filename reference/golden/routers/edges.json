@@ -339,32 +339,6 @@
     "target": "function:9137efed7a4eda576ab983339ee0aebb"
   },
   {
-    "col": 13,
-    "kind": "references",
-    "line": 4,
-    "metadata": {
-      "confidence": 0.95,
-      "fnRef": true,
-      "resolvedBy": "function-ref"
-    },
-    "provenance": null,
-    "source": "file:apps/tanstack/src/routes/index.tsx",
-    "target": "function:9137efed7a4eda576ab983339ee0aebb"
-  },
-  {
-    "col": 13,
-    "kind": "references",
-    "line": 4,
-    "metadata": {
-      "confidence": 0.95,
-      "fnRef": true,
-      "resolvedBy": "function-ref"
-    },
-    "provenance": null,
-    "source": "file:apps/tanstack/src/routes/posts.tsx",
-    "target": "function:5aeeebbe29a1bbdc7599b6af1126dab2"
-  },
-  {
     "col": 14,
     "kind": "references",
     "line": 8,
@@ -500,19 +474,6 @@
     },
     "provenance": null,
     "source": "constant:aae634828e679bd138fccffb08050d6b",
-    "target": "function:39add68cb5c4bab5e7011e7970b8700b"
-  },
-  {
-    "col": 42,
-    "kind": "references",
-    "line": 7,
-    "metadata": {
-      "confidence": 0.8,
-      "fnRef": true,
-      "resolvedBy": "function-ref"
-    },
-    "provenance": null,
-    "source": "file:apps/vue/src/router/index.ts",
     "target": "function:39add68cb5c4bab5e7011e7970b8700b"
   },
   {

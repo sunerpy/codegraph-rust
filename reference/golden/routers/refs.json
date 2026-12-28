@@ -401,16 +401,6 @@
   },
   {
     "candidates": null,
-    "col": 25,
-    "file_path": "apps/angular/src/app/app.routes.ts",
-    "from_node_id": "file:apps/angular/src/app/app.routes.ts",
-    "language": "typescript",
-    "line": 5,
-    "reference_kind": "function_ref",
-    "reference_name": "HomeComponent"
-  },
-  {
-    "candidates": null,
     "col": 26,
     "file_path": "apps/tanstack/src/routes/index.tsx",
     "from_node_id": "file:apps/tanstack/src/routes/index.tsx",

@@ -1241,6 +1241,8 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         {
             if self.spec.class_member_is_method(node, self.source) {
                 self.extract_method(node);
+            } else if is_ts_js_chain_language(self.spec.language()) {
+                self.extract_ts_js_class_property(node);
             } else {
                 self.extract_property(node);
             }
@@ -1294,8 +1296,9 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             }
             self.maybe_cpp_construction(node);
             // A type walked above captured its own function values, and so
-            // did a Go initializer walked under the spec it declares and a
-            // Python value walked under the name it assigns.
+            // did a Go initializer walked under the spec it declares, a
+            // Python value walked under the name it assigns and a TS/JS
+            // constant's or variable's initializer walked under it (#2743).
             let mut walked: Vec<usize> = defined_type
                 .map(|defined| defined.id())
                 .into_iter()
@@ -1305,7 +1308,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
             } else if self.spec.language() == Language::Python {
                 walked.extend(self.extract_python_assignment(node));
             } else {
-                self.extract_variable(node);
+                walked.extend(self.extract_variable(node));
             }
             self.scan_fn_ref_subtree(node, 0, &walked);
             skip_children = true;
@@ -5295,10 +5298,16 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         }
     }
 
-    fn extract_variable(&mut self, node: SyntaxNode<'tree>) {
+    /// A file-scope declaration's symbols. Returns the initializers walked
+    /// under the symbol they declare: they captured their own function
+    /// values, so the declaration's scan skips them, as the file would
+    /// otherwise keep a second reference to each function from the same
+    /// spot (upstream #2743).
+    fn extract_variable(&mut self, node: SyntaxNode<'tree>) -> Vec<usize> {
+        let mut walked = Vec::new();
         if matches!(self.spec.language(), Language::Lua | Language::Luau) {
             self.extract_lua_variable(node);
-            return;
+            return walked;
         }
         if self.spec.language() == Language::Solidity {
             // #1170 — file-scope `constant_variable_declaration` (`uint256 constant
@@ -5321,28 +5330,28 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     },
                 );
             }
-            return;
+            return walked;
         }
         match self.spec.language() {
             Language::Rust => {
                 self.extract_rust_value_item(node);
-                return;
+                return walked;
             }
             Language::Ruby => {
                 self.extract_ruby_constant(node);
-                return;
+                return walked;
             }
             Language::C => {
                 self.extract_c_globals(node);
-                return;
+                return walked;
             }
             Language::Pascal => {
                 self.extract_pascal_constant(node);
-                return;
+                return walked;
             }
             Language::Swift => {
                 self.extract_swift_global(node);
-                return;
+                return walked;
             }
             _ => {}
         }
@@ -5356,7 +5365,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                 | Language::Jsx
                 | Language::ArkTs
         ) {
-            return;
+            return walked;
         }
         let kind = if self.spec.is_const(node) {
             NodeKind::Constant
@@ -5460,6 +5469,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     // member are the member's. The rest of the literal runs
                     // here, so its calls are the constant's (#693).
                     self.extract_owned_object_members(object, owner_id, true, false);
+                    walked.push(object.id());
                 } else if let Some(owner_id) = declared_id.as_deref().filter(|_| {
                     matches!(value.kind(), "object" | "object_expression")
                         && (is_exported || self.is_exported_later(&name))
@@ -5472,11 +5482,13 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                     self.extract_js_object_literal_members(value, owner_id);
                 } else if let Some(owner_id) = declared_id.as_deref() {
                     self.walk_declared_initializer(value, owner_id, &name, is_exported);
+                    walked.push(value.id());
                 } else {
                     self.visit_function_body(value);
                 }
             }
         }
+        walked
     }
 
     /// Whether `value` declares a React component through a wrapper whose
@@ -6974,6 +6986,25 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         )?;
         self.extract_type_annotations(node, &prop_node.id);
         Some(prop_node.id)
+    }
+
+    /// A TS/JS class field that holds no function: a property whose
+    /// initializer is code it runs (upstream's class property branch,
+    /// #1802): `history = createHistory()` calls `createHistory` from the
+    /// property, and `static handlers = { click: onClick }` references
+    /// `onClick` from it. The rest of the field (its decorators, a computed
+    /// name) is scanned for function values from the class; the scan skips
+    /// the initializer, which captured its own (#2743).
+    fn extract_ts_js_class_property(&mut self, node: SyntaxNode<'tree>) {
+        let property = self.extract_property(node);
+        let mut walked = Vec::new();
+        if let (Some(property), Some(value)) = (property, child_by_field(node, "value")) {
+            self.node_stack.push(property);
+            self.visit_function_body(value);
+            self.node_stack.pop();
+            walked.push(value.id());
+        }
+        self.scan_fn_ref_subtree(node, 0, &walked);
     }
 
     /// The parts of a property declaration that run code, for the body
@@ -18737,6 +18768,31 @@ setTimeout((n = fallback()) => n, 0);
         };
         assert_eq!(owner("compute_len").as_deref(), Some("Variable:LEN"));
         assert_eq!(owner("build_cfg").as_deref(), Some("Variable:REGISTRY"));
+    }
+
+    /// The rest of a TS class field, its decorators, is scanned for
+    /// function values from the class, and its initializer's are the
+    /// property's alone (upstream's class property branch, #2743).
+    #[test]
+    fn a_class_fields_decorator_function_value_is_the_classs() {
+        let (nodes, refs) = run(
+            "app.ts",
+            "function guard() {}\nfunction pick() {}\nexport class W {\n  @Use(guard) value = { click: pick };\n}\n",
+            Language::TypeScript,
+        );
+        let mut values: Vec<String> = refs
+            .iter()
+            .filter(|r| r.is_function_ref)
+            .map(|r| {
+                let from = nodes
+                    .iter()
+                    .find(|n| n.id == r.from_node_id)
+                    .map_or(r.from_node_id.as_str(), |n| n.qualified_name.as_str());
+                format!("{from} -> {}", r.reference_name)
+            })
+            .collect();
+        values.sort();
+        assert_eq!(values, ["W -> guard", "W::value -> pick"]);
     }
 
     /// A TS or JS class property's initializer is code the property runs
