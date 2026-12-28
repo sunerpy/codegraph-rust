@@ -11,8 +11,9 @@
 //!   the stretch of code it holds through (upstream `jsBindingSites`): read
 //!   once per file and name, in time linear in the file's length plus the
 //!   length of each binding's body; [`JsScopeFile::rebinding_at`] finds the
-//!   innermost parameter or `for` head binding of it that holds at a call,
-//!   in steps logarithmic in their number.
+//!   innermost parameter or `for` head binding of it that holds at a call
+//!   (a function type's parameter list is none), in steps logarithmic in
+//!   their number.
 //! - [`parameter_list_binds`] reads a parenthesized parameter list as a
 //!   balanced group, so a parameter after one typed as a function, defaulted
 //!   to one or destructured is still one (upstream #2732), in time linear in
@@ -457,10 +458,12 @@ impl Site {
     }
 
     /// Whether it rebinds the name for the code it holds through as no
-    /// node's declaration does: a parameter (an arrow's, a `catch`
-    /// clause's), a lone arrow parameter or a `for` head's declaration
+    /// node's declaration does: a parameter of any function (a
+    /// declaration's, an expression's, an arrow's or a method's) or of a
+    /// `catch` clause, a lone arrow parameter or a `for` head's declaration
     /// (upstream `jsBindingEnclosesReference`'s parameter lists, lone
-    /// parameters and `for` heads).
+    /// parameters and `for` heads). A function type's parameter list is
+    /// none ([`JsScopeFile::as_rebinding`]).
     fn rebinds(&self) -> bool {
         matches!(
             self.kind,
@@ -740,7 +743,7 @@ impl JsScopeFile {
             .sites(name)
             .iter()
             .filter(|site| site.rebinds())
-            .copied()
+            .filter_map(|&site| self.as_rebinding(site))
             .collect();
         sites.sort_by_key(|site| (site.from, std::cmp::Reverse(site.to)));
         // The rebindings still open where each starts, innermost last.
@@ -765,6 +768,34 @@ impl JsScopeFile {
                 .entry(name.to_string())
                 .or_insert(rebindings),
         )
+    }
+
+    /// `site` as [`Self::rebinding_at`] reads it. A parameter list written
+    /// where a type is, right after a type argument list's `<` or after
+    /// `extends`, is a function type's and binds nothing (`None`). After a
+    /// `:` a list is an annotation's function type, or an object
+    /// property's or a conditional's arrow: what it holds through ends at
+    /// its first `=` that assigns outside its brackets, where an
+    /// annotation's initializer starts (`const run: (setup: number) =>
+    /// void = wrap(…)`) and an arrow's body only assigns.
+    fn as_rebinding(&self, site: Site) -> Option<Site> {
+        if site.kind != SiteKind::Parameter {
+            return Some(site);
+        }
+        let code = self.code.as_str();
+        let Some(open) = enclosing_open_paren(code, site.at) else {
+            return Some(site);
+        };
+        let before = code[..open].trim_end();
+        if before.ends_with('<') || ends_with_word(before, &["extends"]) {
+            return None;
+        }
+        if before.ends_with(':')
+            && let Some(assign) = first_top_level_assignment(code.as_bytes(), site.from, site.to)
+        {
+            return Some(Site { to: assign, ..site });
+        }
+        Some(site)
     }
 
     /// [`Self::sites`], read: each whole occurrence of the name that is no
@@ -893,6 +924,31 @@ impl JsScopeFile {
             },
         })
     }
+}
+
+/// The offset of the first `=` in `bytes[from..to]` that assigns (no
+/// `==`, `=>`, `<=` or compound assignment's) outside every bracket opened
+/// in it.
+fn first_top_level_assignment(bytes: &[u8], from: usize, to: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in from..to.min(bytes.len()) {
+        step!(1);
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0
+                && !matches!(bytes.get(i + 1), Some(b'=' | b'>'))
+                && !i
+                    .checked_sub(1)
+                    .and_then(|before| bytes.get(before))
+                    .is_some_and(|byte| b"=!<>+-*/%&|^?".contains(byte)) =>
+            {
+                return Some(i);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Whether a declaration's value is `require(…)` or `import(…)`, awaited or
@@ -1125,11 +1181,14 @@ pub(crate) fn namespace_members<'f, 'n, N: Borrow<Node>>(
 /// only, and in a file the readers don't read none is left (KEEP-RUST:
 /// upstream keeps a lone nested declaration by its span).
 ///
-/// Either way a parameter (an arrow's, a `catch` clause's), a lone arrow
-/// parameter or a `for` head's declaration of the name that holds at the
-/// call rebinds it there for every declaration written outside it
-/// ([`JsScopeFile::rebinding_at`]): the call is that binding's, so none of
-/// those is left, and a declaration written inside it is judged as before
+/// Either way a parameter of any function (a declaration's, an
+/// expression's, an arrow's or a method's) or of a `catch` clause, a lone
+/// arrow parameter or a `for` head's declaration of the name that holds at
+/// the call rebinds it there for every declaration written outside it
+/// ([`JsScopeFile::rebinding_at`]; a function type's parameter list, in an
+/// annotation, a type argument list or after `extends`, binds nothing): the
+/// call is that binding's, so none of those is left, and a declaration
+/// written inside it is judged as before
 /// (KEEP-RUST: upstream's `jsDeclarationsInScope` and `innerScopeShadows`
 /// read no such binding, which no node holds).
 pub(crate) fn declarations_in_scope(
