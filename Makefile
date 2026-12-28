@@ -141,7 +141,9 @@ script-tests:
 # The version check is the first Cargo subprocess and every later Cargo command
 # is locked. Recursive invocations make the ordering explicit even under make -j.
 # CHECK_STEPS is make check's one step list; $(1) is its test step. CI's Linux
-# job runs it with test-ci-main and a parallel job runs check-ci-long.
+# job runs it with test-ci-main and a parallel job runs check-ci-long. make
+# finds $(MAKE) only in a recipe's unexpanded text, so the leading '+' marks
+# every expanded line as recursive (make -n and the jobserver reach the steps).
 define CHECK_STEPS
 	@$(MAKE) --no-print-directory workspace-version
 	@$(MAKE) --no-print-directory tools-check
@@ -156,11 +158,11 @@ define CHECK_STEPS
 endef
 
 check:
-	$(call CHECK_STEPS,test)
+	+$(call CHECK_STEPS,test)
 	@echo "All checks passed."
 
 check-ci-main:
-	$(call CHECK_STEPS,test-ci-main)
+	+$(call CHECK_STEPS,test-ci-main)
 	@echo "All checks but the tests of check-ci-long passed."
 
 check-ci-long:
