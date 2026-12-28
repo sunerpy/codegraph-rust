@@ -219,6 +219,40 @@ pub(crate) fn retarget_overload(
     }
 }
 
+/// The one of `candidates`, overloads of a C or C++ method named `name`,
+/// whose parameters take as many arguments as the call `reference` passes,
+/// read at the call; `None` when the call's arguments can't be read, or
+/// none or several of them take that many.
+pub(crate) fn cpp_overload_by_arity(
+    candidates: &[Arc<Node>],
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    let args = paren_list_after(
+        &reference.file_path,
+        reference.line,
+        usize::try_from(reference.column).unwrap_or(0),
+        name,
+        context,
+    )?;
+    let count = if args.trim().is_empty() {
+        0
+    } else {
+        split_top_level(&args).len()
+    };
+    let fits: Vec<&Arc<Node>> = candidates
+        .iter()
+        .filter(|candidate| {
+            overload_of(candidate, name, context).is_some_and(|entry| entry.arity.takes(count))
+        })
+        .collect();
+    match fits.as_slice() {
+        [only] => Some(Arc::clone(only)),
+        _ => None,
+    }
+}
+
 /// How a C# overload takes a call's arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Form {

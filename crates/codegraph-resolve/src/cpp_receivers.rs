@@ -2317,23 +2317,6 @@ pub(crate) fn cpp_written_class(
     }
 }
 
-/// The type the C++ class `class` declares its data member `name` with, as
-/// written, in the class's scope (upstream #2492 `cppDataMemberType`):
-/// `std::vector<SubcompactionState>` for rocksdb's
-/// `CompactionState::sub_compact_states`, read by
-/// [`crate::cpp_members::data_member_in`] from the first of the class's
-/// declarations, in path order, that declares it. `None` when none does (a
-/// base class may).
-fn cpp_data_member_type(
-    class: &str,
-    name: &str,
-    context: &dyn ResolutionContext,
-) -> Option<CppWrittenType> {
-    crate::cpp_members::class_declarations(class, context)
-        .iter()
-        .find_map(|declaration| crate::cpp_members::data_member_in(declaration, name, context))
-}
-
 /// The type `*x` has when `x` has the type `written`: what a pointer points
 /// at, or what a standard smart pointer or optional holds. `None` for any
 /// other type.
@@ -2668,11 +2651,14 @@ pub(crate) fn cpp_expression_type(
         return Some(callers.with_text(format!("{created}*")));
     }
     if !text.ends_with(')') {
-        // `compact_->sub_compact_states`: a data member of the object's class.
+        // `compact_->sub_compact_states`: a data member of the object's
+        // class, read from the class C++ lookup found (upstream #2627): two
+        // files may each declare a class of that qualified name for
+        // themselves.
         let (object, arrow, member) = split_member_access(text)?;
         let object = cpp_member_object(object, arrow, reference, context, depth)?;
         let class = cpp_written_class(&object, reference, context)?;
-        return cpp_data_member_type(&class.qualified_name, member, context);
+        return crate::cpp_members::data_member_in(&class, member, context);
     }
     let open = cpp_opening_paren(text, text.len() - 1)?;
     let callee = text[..open].trim();

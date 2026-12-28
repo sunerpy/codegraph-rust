@@ -640,18 +640,24 @@ fn member_chain_in(text: &str, member: &str, method: &str) -> Option<(String, bo
 }
 
 /// A C++ call on a data member reached through a member chain
-/// ([`cpp_member_chain_receiver`]) calls no project method when that
-/// member's type is from outside the project: a library type or one under a
-/// namespace the project declares nothing in (upstream #2626
-/// `matchCppOutsideMemberChainCall`). By the member's name the call went to
-/// any project method of that name: rocksdb's
-/// `options.cf_paths.emplace_back(…)` on a `std::vector<DbPath>` reached
+/// ([`cpp_member_chain_receiver`]) calls a member of the class that member's
+/// type names, looked up as C++ looks it up where the type is written
+/// (upstream #2626, #2627 `matchCppMemberChainCall`). By the member's name
+/// the call went to whichever class had a method of that name: rocksdb's
+/// `thread->rnd.Next()` on a `Random rnd` reached `ArenaWrappedDBIter::Next`,
+/// and `options.cf_paths.emplace_back(…)` on a `std::vector<DbPath>`
 /// `autovector::emplace_back`. The operator is read where it is written, so
 /// `.` calls a member of `std::vector<T>` itself, and `->` on a
 /// `std::unique_ptr<T>` one of `T`.
-///  - [`CppTypedCall::NoEdge`] for such a member.
+///  - [`CppTypedCall::Call`]: the method of that class, or of a class it
+///    derives from; of the class's own overloads, the one the call's
+///    argument count fits, when one alone does.
+///  - [`CppTypedCall::NoEdge`]: no project method is called: a library type,
+///    one under a namespace the project declares nothing in, a template
+///    parameter's type the calling function writes, or a class that surely
+///    lacks the method.
 ///  - [`CppTypedCall::AsBefore`] for any other call, or a member whose type
-///    can't be read or is the project's.
+///    can't be read or placed.
 pub(crate) fn match_cpp_member_chain_call(
     reference: &RefView,
     context: &dyn ResolutionContext,
@@ -671,18 +677,88 @@ pub(crate) fn match_cpp_member_chain_call(
     if crate::name_matcher::is_cpp_library_type(&object.text, context) {
         return CppTypedCall::NoEdge;
     }
-    match crate::cpp_receivers::class_written(&object.text, &object.site, reference, context) {
-        crate::cpp_supertypes::CppWrittenClass::NotFound
-            if crate::cpp_chains::is_cpp_outside_qualified_type(
-                &object.text,
-                &object.site,
-                context,
-            ) =>
-        {
-            CppTypedCall::NoEdge
-        }
-        _ => CppTypedCall::AsBefore,
+    let class =
+        match crate::cpp_receivers::class_written(&object.text, &object.site, reference, context) {
+            crate::cpp_supertypes::CppWrittenClass::NotFound => {
+                return if crate::cpp_chains::is_cpp_outside_qualified_type(
+                    &object.text,
+                    &object.site,
+                    context,
+                ) {
+                    CppTypedCall::NoEdge
+                } else {
+                    CppTypedCall::AsBefore
+                };
+            }
+            // (A template parameter another template writes is what the call's
+            // specialization makes it.)
+            crate::cpp_supertypes::CppWrittenClass::NoClass => {
+                let callers = context
+                    .get_node_by_id_shared(&reference.from_node_id)
+                    .is_some_and(|caller| caller.qualified_name == object.site.scope);
+                return if crate::cpp_receivers::is_cpp_template_parameter_type(&object) && !callers
+                {
+                    CppTypedCall::AsBefore
+                } else {
+                    CppTypedCall::NoEdge
+                };
+            }
+            crate::cpp_supertypes::CppWrittenClass::Found { node, exact: true }
+                if is_class_kind(node.kind) =>
+            {
+                node
+            }
+            crate::cpp_supertypes::CppWrittenClass::Found { .. } => return CppTypedCall::AsBefore,
+        };
+    let method = reference
+        .reference_name
+        .rsplit_once('.')
+        .map_or(reference.reference_name.as_str(), |(_, method)| method);
+    if let Some(target) = chain_method(&class, method, reference, context) {
+        return CppTypedCall::Call(crate::types::ResolvedRef::new(
+            reference.clone(),
+            target.id.clone(),
+            0.9,
+            crate::types::ResolvedBy::InstanceMethod,
+        ));
     }
+    if crate::cpp_receivers::cpp_lacks_method(&class, context) {
+        CppTypedCall::NoEdge
+    } else {
+        CppTypedCall::AsBefore
+    }
+}
+
+/// The method `name` of the C++ class `class` a member chain's call
+/// reaches: of the class's own overloads, the one the call's argument count
+/// fits when one alone does, else as
+/// [`crate::cpp_receivers::cpp_method_of`] finds it (its own, else the
+/// nearest one a class it derives from has).
+fn chain_method(
+    class: &Node,
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    let mut own: Vec<Arc<Node>> = context
+        .get_nodes_by_qualified_name_shared(&format!("{}::{name}", class.qualified_name))
+        .into_iter()
+        .filter(|node| {
+            node.kind == NodeKind::Method
+                && crate::name_matcher::same_language_family(node.language, reference.language)
+        })
+        .collect();
+    if own.len() > 1 {
+        own.sort_by(|a, b| {
+            (&a.file_path, a.start_line, &a.id).cmp(&(&b.file_path, b.start_line, &b.id))
+        });
+        if let Some(chosen) =
+            crate::overloads::cpp_overload_by_arity(&own, name, reference, context)
+        {
+            return Some(chosen);
+        }
+    }
+    crate::cpp_receivers::cpp_method_of(class, name, reference, context)
 }
 
 #[cfg(test)]
