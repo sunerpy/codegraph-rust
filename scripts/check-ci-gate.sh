@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Prove that CI Success is strict, that the same-run release gate is wired, and
-# that the release waits for CI Success at least as long as CI can take.
+# Prove that CI Success is strict, that the same-run release gate is wired, that
+# the release waits for CI Success at least as long as CI can take, and that
+# every test split by scripts/ci-test-split.sh runs both of its parts in CI.
 set -euo pipefail
 repo_root="${1:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)}"
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
@@ -50,6 +51,12 @@ def needset(job):
     value=(rel_jobs.get(job) or {}).get('needs',[]); return {value} if isinstance(value,str) else set(map(str,value or []))
 def runs(job):
     return '\n'.join(str(s.get('run','')) for s in ((rel_jobs.get(job) or {}).get('steps') or []) if isinstance(s,dict))
+def ci_runs(job):
+    spec=ci_jobs.get(job); steps=spec.get('steps') if isinstance(spec,dict) else None
+    return '\n'.join(str(s.get('run','')) for s in (steps or []) if isinstance(s,dict))
+# make check, or one of the two parts CI runs it in (check-ci-main, check-ci-long).
+make_check_re=re.compile(r'(?:^|[\s;&|])make\s+(?:--no-print-directory\s+)?(check|check-ci-main|check-ci-long)(?=$|[\s;&|])',re.M)
+def make_checks(text): return {m.group(1) for m in make_check_re.finditer(text)}
 if 'release-please' not in needset('source-gate'): fail('release-gate','source-gate must need release-please')
 if 'scripts/check-workspace-versions.sh' not in runs('source-gate'): fail('release-gate','source-gate does not run the first-Cargo version gate')
 if 'release-please' not in needset('verify-ci'): fail('release-gate','verify-ci must need release-please')
@@ -80,7 +87,21 @@ else:
     if 'event=push' not in recheck_body or 'select(.name == "CI Success")' not in recheck_body or '= success' not in recheck_body:
         fail('release-gate','the publish-time re-check does not require CI Success of the exact-SHA push run')
 if not {'release-please','source-gate'} <= needset('verify'): fail('release-gate','verify must need release-please and source-gate')
-if 'make check' not in runs('verify'): fail('release-gate','verify does not run the complete local gate')
+if 'check' not in make_checks(runs('verify')): fail('release-gate','verify does not run the complete local gate')
+# The CI test split: a job that runs one part of a scope's tests needs a job
+# CI Success requires that runs the other part, or CI drops those tests.
+split={}
+for job in sorted(ci_jobs):
+    text=ci_runs(job)
+    for target in make_checks(text):
+        if target!='check': split.setdefault('make check',{}).setdefault(target[len('check-ci-'):],set()).add(job)
+    for m in re.finditer(r'ci-test-split\.sh\s+(?:run|print)\s+(main|long)\b([^\n>|;&]*)',text):
+        split.setdefault('ci-test-split.sh '+' '.join(m.group(2).split()),{}).setdefault(m.group(1),set()).add(job)
+for scope,parts in sorted(split.items()):
+    for part in ('main','long'):
+        if part not in parts: fail('ci-split',f'{scope}: no ci.yml job runs the {part} part, so CI drops its tests')
+        for job in sorted(parts.get(part,())):
+            if job not in actual: fail('ci-split',f'{scope}: job {job} runs the {part} part but CI Success does not need it')
 if not {'release-please','source-gate'} <= needset('build-binaries'): fail('release-gate','build-binaries bypasses source-gate')
 if not {'release-please','source-gate','verify-ci','verify','build-binaries'} <= needset('upload-assets'): fail('release-gate','upload-assets bypasses a required predecessor')
 if not {'release-please','upload-assets'} <= needset('publish-release'): fail('release-gate','publish-release must need upload-assets')
@@ -117,11 +138,11 @@ if len(exact_ci)==1:
         if wait<chain_total: fail('release-wait',f"CI_WAIT_MINUTES={wait} is shorter than CI's slowest required chain ({chain_text})")
         if verify_ci_limit<wait+15: fail('release-wait',f'verify-ci timeout-minutes {verify_ci_limit} is under CI_WAIT_MINUTES + 15 = {wait+15}')
     if re.search(r'\bseq\b',wait_body): fail('release-wait','the exact-SHA wait step polls a fixed seq count instead of within CI_WAIT_MINUTES')
-make_check={j:minutes('ci.yml',ci_jobs,j) for j,spec in sorted(ci_jobs.items()) if isinstance(spec,dict) and any(isinstance(s,dict) and 'make check' in str(s.get('run','')) for s in spec.get('steps') or [])}
+make_check={j:minutes('ci.yml',ci_jobs,j) for j in sorted(ci_jobs) if make_checks(ci_runs(j))}
 verify_limit=minutes('release.yml',rel_jobs,'verify')
-if not make_check: fail('release-wait','no ci.yml job runs make check for the release verify limit to match')
+if not make_check: fail('release-wait','no ci.yml job runs make check or a part of it for the release verify limit to match')
 elif verify_limit<max(make_check.values()):
-    fail('release-wait',f'verify timeout-minutes {verify_limit} is shorter than ci.yml gives the same make check ('+', '.join(f'{j} {m}' for j,m in make_check.items())+')')
+    fail('release-wait',f'verify timeout-minutes {verify_limit} is shorter than ci.yml gives make check or a part of it ('+', '.join(f'{j} {m}' for j,m in make_check.items())+')')
 if failures:
     for area,msg in failures: print(f'check-ci-gate: MISMATCH [{area}]: {msg}',file=sys.stderr)
     print(f'check-ci-gate: FAIL: {len(failures)} problem(s)',file=sys.stderr); raise SystemExit(1)
@@ -130,6 +151,8 @@ print('  required jobs      : '+', '.join(actual))
 print('  excluded            : coverage (informational)')
 print('  release topology    : source-gate + exact-SHA CI -> verify/build -> upload -> exact publish')
 print(f'  release wait        : CI_WAIT_MINUTES {wait} >= {chain_text}; verify-ci {verify_ci_limit} >= {wait} + 15; verify {verify_limit} >= make check {max(make_check.values())}')
+for scope,parts in sorted(split.items()):
+    print(f'  test split          : {scope}: main in '+', '.join(sorted(parts['main']))+'; long in '+', '.join(sorted(parts['long'])))
 PY
 required=()
 while IFS= read -r job || [ -n "$job" ]; do required+=("$job"); done <"$jobs_out"

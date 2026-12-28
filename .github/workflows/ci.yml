@@ -95,8 +95,46 @@ jobs:
             || python3 -m pip install --break-system-packages PyYAML==6.0.3 \
             || python3 -m pip install PyYAML==6.0.3
 
-      - name: Run the complete local gate
-        run: make check
+      # make check without the two test binaries Linux Long Tests runs
+      # (scripts/ci-test-split.sh).
+      - name: Run the local gate except the longest test binaries
+        run: make check-ci-main
+
+  # The two longest test binaries of make check, sync_convergence and probes
+  # of codegraph-rs, in parallel with the Linux job.
+  linux-long:
+    name: Linux Long Tests
+    needs: workspace-version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: 1.98.0
+          components: rustfmt,clippy
+
+      - name: Verify workspace version surfaces before Cargo/cache
+        run: bash scripts/check-workspace-versions.sh
+
+      - name: Cache Rust inputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: cargo-home-${{ runner.os }}-${{ runner.arch }}
+          cache-targets: false
+
+      - name: Configure compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: "v0.16.0"
+
+      - name: Run the longest test binaries
+        run: make check-ci-long
 
   windows-clippy:
     name: Windows Clippy
@@ -202,13 +240,28 @@ jobs:
         with:
           version: "v0.16.0"
 
+      # The workspace tests except the two binaries Windows Long Tests runs
+      # (scripts/ci-test-split.sh). The next step runs these cargo commands
+      # from PowerShell, as this job always ran its tests.
+      - name: List the tests outside the longest binaries
+        shell: bash
+        run: bash scripts/ci-test-split.sh print main --workspace --exclude codegraph-bench >"$RUNNER_TEMP/ci-test-commands.txt"
+
       # The runner context is not available in a job-level env, so each test
       # step sets TMP and TEMP itself.
       - name: Run native Windows tests
         env:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
-        run: cargo test --workspace --exclude codegraph-bench --locked
+        run: |
+          $commands = @(Get-Content -LiteralPath "$env:RUNNER_TEMP/ci-test-commands.txt")
+          if ($commands.Count -eq 0) { Write-Error 'no test commands were listed'; exit 1 }
+          foreach ($command in $commands) {
+            Write-Host "cargo $command"
+            $cargoArgs = $command -split ' '
+            cargo @cargoArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       # A retained SQLite handle makes the replacement rename fail with a
       # sharing violation, so this remains an explicit native acceptance gate.
@@ -217,6 +270,61 @@ jobs:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
         run: cargo test -p codegraph-rs --locked --test batch_m_long_lived_mcp
+
+  # The two longest test binaries of Windows Tests, sync_convergence and
+  # probes of codegraph-rs, in parallel with it. Their fixtures go to
+  # runner.temp for the reasons given at Windows Tests.
+  windows-test-long:
+    name: Windows Long Tests
+    needs: workspace-version
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: off
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master 2026-09-12
+        with:
+          toolchain: 1.98.0
+
+      - name: Verify workspace version surfaces before Cargo/cache
+        shell: bash
+        run: bash scripts/check-workspace-versions.sh
+
+      - name: Cache Rust inputs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: cargo-home-${{ runner.os }}-${{ runner.arch }}
+          cache-targets: false
+
+      - name: Configure compiler cache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: "v0.16.0"
+
+      - name: List the longest test binaries
+        shell: bash
+        run: bash scripts/ci-test-split.sh print long --workspace --exclude codegraph-bench >"$RUNNER_TEMP/ci-test-commands.txt"
+
+      - name: Run the longest test binaries
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: |
+          $commands = @(Get-Content -LiteralPath "$env:RUNNER_TEMP/ci-test-commands.txt")
+          if ($commands.Count -eq 0) { Write-Error 'no test commands were listed'; exit 1 }
+          foreach ($command in $commands) {
+            Write-Host "cargo $command"
+            $cargoArgs = $command -split ' '
+            cargo @cargoArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
   # FSEvents is the one native-recursive watcher backend no other job runs:
   # Linux uses inotify and Windows ReadDirectoryChangesW. This job runs the
@@ -379,7 +487,16 @@ jobs:
 
   ci-success:
     name: CI Success
-    needs: [workspace-version, linux, windows-clippy, windows-test, macos-watcher, ui, audit]
+    needs:
+      - workspace-version
+      - linux
+      - linux-long
+      - windows-clippy
+      - windows-test
+      - windows-test-long
+      - macos-watcher
+      - ui
+      - audit
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

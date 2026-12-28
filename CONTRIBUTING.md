@@ -98,6 +98,16 @@ build, formatting, workflow/shell lint, repository guardrails, and script
 fixtures. Coverage is informational; never delete or weaken tests to move a
 percentage.
 
+CI runs the same gate in parallel parts. `codegraph-rs`'s two longest test
+binaries, `sync_convergence` and `probes`, run in the `Linux Long Tests` job
+(`make check-ci-long`) while the `Linux` job runs the rest of `make check`
+(`make check-ci-main`); `Windows Tests` and `Windows Long Tests` split the
+native Windows tests the same way. `scripts/ci-test-split.sh` derives both
+parts from `cargo metadata` with the package selection of the single
+`cargo test`, so a new test target joins the main part by itself, and
+`scripts/check-ci-gate.sh` fails when a part has no required CI job. Locally,
+`make check` still runs every test in one `cargo test`.
+
 The tests expect the MCP servers' defaults. The Makefile keeps
 `CODEGRAPH_MCP_MAX_OUTPUT_BYTES`, `CODEGRAPH_MCP_NODE_IDS` and
 `CODEGRAPH_UI_BASE_URL` out of its recipes' environment, so a value you export
@@ -125,8 +135,8 @@ part of `make check`, keeps the release limits in step with `ci.yml`:
 - `CI_WAIT_MINUTES` covers CI's slowest required chain, the longest `needs` path
   of job `timeout-minutes` that ends at `CI Success`;
 - the `Verify CI Passed` job's limit is at least `CI_WAIT_MINUTES` plus 15;
-- the release `verify` job's limit is at least that of the `ci.yml` job that
-  runs the same `make check`.
+- the release `verify` job's limit is at least that of each `ci.yml` job that
+  runs `make check` or one of its parts (`check-ci-main`, `check-ci-long`).
 
 Raising a CI job's limit can therefore mean raising these release limits too.
 
