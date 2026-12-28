@@ -1041,6 +1041,49 @@ void Named() {
     }
 
     #[test]
+    fn a_call_chained_on_a_library_return_and_a_local_its_own_initializer_reads_give_no_typed_edge()
+    {
+        let project = index(&[&[
+            (
+                "slice.h",
+                r#"class Slice {
+ public:
+  int size() const { return 0; }
+  Slice* Next() { return this; }
+  void Touch() {}
+};
+"#,
+            ),
+            (
+                "list.cc",
+                r#"#include <vector>
+#include "slice.h"
+std::vector<int> Files() { return {}; }
+int Count() {
+  return Files().size();
+}
+void Loop() {
+  auto it = it->Next();
+  it->Touch();
+}
+"#,
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        // A `std::vector` calls none of the project's methods, whatever
+        // shares the method's name.
+        typed_holding(&mut expect, "Count", "::size", &[]);
+        // A local its own initializer reads has no type to read, and reading
+        // it ends.
+        let typed: Vec<String> = callees_shaped(expect.graph, "Loop", Shape::Confidence)
+            .into_iter()
+            .filter(|callee| callee.contains("@0.85") || callee.contains("@0.9"))
+            .collect();
+        expect.same("Loop typed", typed, &[]);
+        expect.done();
+    }
+
+    #[test]
     fn overloads_declared_to_return_different_classes_give_no_typed_guess() {
         let project = index(&[&[
             ("shapes.h", SHAPES),
