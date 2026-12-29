@@ -45,7 +45,7 @@ use codegraph_core::types::{Language, Node, NodeKind};
 use regex::Regex;
 
 use crate::cpp_supertypes::{
-    CppNameSite, CppUsingsRead, CppWrittenClass, cpp_class_written, usings_before,
+    CppNameSite, CppUsing, CppUsingsRead, CppWrittenClass, cpp_class_written, usings_before,
 };
 use crate::cpp_type_aliases::{
     CppAliased, cpp_template_arguments, cpp_type_segments, is_c_family, is_class_kind,
@@ -2766,24 +2766,57 @@ pub(crate) fn cpp_expression_type(
 /// What C++ finds first for a bare call `spelled(…)` made from `caller`,
 /// before the functions of the namespaces around it.
 enum BareCall {
-    /// The caller's class's own or inherited methods of the name, or the
-    /// functions a using-declaration before the call names.
+    /// The functions a using-declaration of the calling block names, the
+    /// caller's class's own or inherited methods of the name, or a
+    /// namespace's functions of the name with those its using-declarations
+    /// name.
     Functions(Vec<Arc<Node>>),
     /// One of those whose return type is not read: a method the class (or a
-    /// base) only declares, which no node holds, or a using-declaration's
-    /// function the index holds no node of.
+    /// base) only declares, which no node holds, a using-declaration's
+    /// function the index holds no node of, one of the caller's class body,
+    /// or one whose scope can't be told ([`place_usings`]).
     Hidden,
     /// Neither: the namespaces around the caller are looked in.
     Around,
 }
 
-/// [`BareCall`] for `spelled` called from `caller` on `reference`'s line.
+/// [`BareCall`] for `spelled` called from `caller` on `reference`'s line,
+/// as C++ looks an unqualified name up: the blocks around the call, then the
+/// caller's class, then each namespace around the caller, innermost first,
+/// a namespace's functions of the name and those its using-declarations
+/// before the call name (in any block of it) one overload set. A file with
+/// no using-declaration of the name before the call is read as before: its
+/// class, then the namespaces' functions alone ([`BareCall::Around`]).
 fn bare_call_in_scope(
     spelled: &str,
     caller: &Node,
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> BareCall {
+    let usings = usings_read(&reference.file_path, context);
+    let declared = usings.declarations_before(spelled, reference.line);
+    let placed = if declared.is_empty() {
+        PlacedUsings::default()
+    } else {
+        match place_usings(&declared, caller, reference, context) {
+            Some(placed) => placed,
+            None => return BareCall::Hidden,
+        }
+    };
+    let caller_scopes = crate::cpp_type_aliases::scopes_within(
+        crate::cpp_type_aliases::parent_scope(&caller.qualified_name),
+    );
+    // `{ using other::Make; Make(); }`: the block's, which hides the rest.
+    if !placed.block.is_empty() {
+        let mut functions = Vec::new();
+        for using in &placed.block {
+            match using_functions(using, &caller_scopes, context) {
+                Some(found) => functions.extend(found),
+                None => return BareCall::Hidden,
+            }
+        }
+        return BareCall::Functions(overload_set(functions));
+    }
     let owner = cpp_member_owner(caller, context)
         .or_else(|| crate::cpp_members::cpp_test_fixture(caller, reference, context));
     if let Some(owner) = owner.as_deref() {
@@ -2801,24 +2834,145 @@ fn bare_call_in_scope(
             return BareCall::Hidden;
         }
     }
-    let usings = usings_read(&reference.file_path, context);
-    let Some(using) = usings
-        .declarations_before(spelled, reference.line)
-        .into_iter()
-        .next()
-    else {
+    if placed.namespaces.is_empty() {
         return BareCall::Around;
-    };
-    // `using other::Make;`: the function its path names, looked up from the
-    // caller's scope outwards (from the global scope alone for `::other`).
+    }
+    // `using other::Make;` in a namespace around the caller: one overload
+    // set with that namespace's own `Make`, its path looked up from there
+    // outwards (from the global scope alone for `::other`).
+    for scope in &caller_scopes {
+        let qualified = if scope.is_empty() {
+            spelled.to_string()
+        } else {
+            format!("{scope}::{spelled}")
+        };
+        let mut functions: Vec<Arc<Node>> = context
+            .get_nodes_by_qualified_name_shared(&qualified)
+            .into_iter()
+            .filter(|node| is_cpp_function_node(node))
+            .collect();
+        for (path, using) in &placed.namespaces {
+            if path != scope {
+                continue;
+            }
+            match using_functions(
+                using,
+                &crate::cpp_type_aliases::scopes_within(scope),
+                context,
+            ) {
+                Some(found) => functions.extend(found),
+                None => return BareCall::Hidden,
+            }
+        }
+        if !functions.is_empty() {
+            return BareCall::Functions(overload_set(functions));
+        }
+    }
+    BareCall::Around
+}
+
+/// The using-declarations of a bare call's name before it that C++ reads
+/// there ([`place_usings`]).
+#[derive(Default)]
+struct PlacedUsings<'u> {
+    /// Those of the innermost block around the call that has any.
+    block: Vec<&'u CppUsing>,
+    /// Those written in a namespace (the file's own scope too), each with
+    /// the namespace's path.
+    namespaces: Vec<(String, &'u CppUsing)>,
+}
+
+/// Where each of `declared` (using-declarations before the call) is written,
+/// read from the file's braces ([`crate::cpp_scopes`]): one in a block
+/// around the call or in a namespace is read; one in a block or a class body
+/// that has ended, or a class body around no call, is not. `None`, which
+/// types no call, when one is written in the caller's class body (it brings
+/// in a member, which this reading does not follow), when the file's braces
+/// do not pair, a using's own line does not tell its scope, it sits in an
+/// unnamed or inline namespace or under other namespace macros than the
+/// call, or the call's own namespace is none of those its caller's name
+/// is in.
+fn place_usings<'u>(
+    declared: &[&'u CppUsing],
+    caller: &Node,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<PlacedUsings<'u>> {
+    use crate::cpp_scopes::{CppScopeKind, word_places};
+    let facts = context.source_facts(&reference.file_path)?;
+    let scopes = facts.cpp_scopes();
+    if !scopes.paired() {
+        return None;
+    }
+    let line = usize::try_from(reference.line).ok()?.checked_sub(1)?;
+    let column = usize::try_from(reference.column).ok()?;
+    let call = scopes.innermost((line, column));
+    let around_call = scopes.around(call);
+    let tables = context.cpp_namespace_tables();
+    let call_prefix = tables.macro_prefix(&reference.file_path, reference.line, context);
+    let mut placed = PlacedUsings::default();
+    let mut nearest_block: Option<usize> = None;
+    for &using in declared {
+        let index = usize::try_from(using.line).ok()?.checked_sub(1)?;
+        let mut held = word_places(&facts, index, "using")
+            .into_iter()
+            .map(|place| scopes.innermost(place));
+        let scope = held.next()?;
+        if held.any(|other| other != scope) {
+            return None;
+        }
+        match scope.map(|at| scopes.kind(at)) {
+            Some(CppScopeKind::Block) => {
+                let Some(depth) = around_call.iter().position(|&at| Some(at) == scope) else {
+                    continue;
+                };
+                match nearest_block {
+                    Some(nearest) if depth > nearest => {}
+                    Some(nearest) if depth == nearest => placed.block.push(using),
+                    _ => {
+                        nearest_block = Some(depth);
+                        placed.block = vec![using];
+                    }
+                }
+            }
+            Some(CppScopeKind::Class) => {
+                if scope.is_some_and(|at| around_call.contains(&at)) {
+                    return None;
+                }
+            }
+            _ => {
+                let path = scopes.namespace_path(scope)?;
+                if tables.macro_prefix(&reference.file_path, using.line, context) != call_prefix {
+                    return None;
+                }
+                placed.namespaces.push((path, using));
+            }
+        }
+    }
+    if !placed.namespaces.is_empty() {
+        let call_path = scopes.namespace_path(call)?;
+        if !crate::cpp_type_aliases::scopes_within(crate::cpp_type_aliases::parent_scope(
+            &caller.qualified_name,
+        ))
+        .contains(&call_path)
+        {
+            return None;
+        }
+    }
+    Some(placed)
+}
+
+/// The functions the using-declaration `using` names, its path looked up
+/// from each of `scopes` in turn (from the global scope alone for
+/// `::other`); `None` when the index holds none.
+fn using_functions(
+    using: &CppUsing,
+    scopes: &[String],
+    context: &dyn ResolutionContext,
+) -> Option<Vec<Arc<Node>>> {
     let (path, scopes) = match using.path.strip_prefix("::") {
         Some(global) => (global.to_string(), vec![String::new()]),
-        None => (
-            using.path.clone(),
-            crate::cpp_type_aliases::scopes_within(crate::cpp_type_aliases::parent_scope(
-                &caller.qualified_name,
-            )),
-        ),
+        None => (using.path.clone(), scopes.to_vec()),
     };
     for scope in scopes {
         let qualified = if scope.is_empty() {
@@ -2832,10 +2986,17 @@ fn bare_call_in_scope(
             .filter(|node| is_cpp_function_node(node))
             .collect();
         if !functions.is_empty() {
-            return BareCall::Functions(functions);
+            return Some(functions);
         }
     }
-    BareCall::Hidden
+    None
+}
+
+/// `functions` once each, in a fixed order.
+fn overload_set(mut functions: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+    functions.sort_by(|a, b| a.id.cmp(&b.id));
+    functions.dedup_by(|a, b| a.id == b.id);
+    functions
 }
 
 /// Whether the `auto` initializer `init`, a bare call (`Make()`, `Make<T>(x)`)

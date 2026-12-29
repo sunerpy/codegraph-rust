@@ -203,6 +203,7 @@ pub struct SourceFacts {
     cpp_class_bases: Mutex<HashMap<String, Arc<Vec<String>>>>,
     cpp_usings: OnceLock<Arc<Vec<crate::cpp_supertypes::CppUsing>>>,
     cpp_non_code: OnceLock<Arc<crate::cpp_receivers::CppNonCode>>,
+    cpp_scopes: OnceLock<Arc<crate::cpp_scopes::CppScopes>>,
     java_file_scope: OnceLock<Arc<crate::java_scope::JavaFileScope>>,
     java_heads: Mutex<HashMap<String, Arc<crate::java_scope::JavaHead>>>,
     kotlin_file_scope: OnceLock<Arc<crate::kotlin_scope::KotlinFileScope>>,
@@ -278,6 +279,7 @@ impl SourceFacts {
             cpp_class_bases: Mutex::new(HashMap::new()),
             cpp_usings: OnceLock::new(),
             cpp_non_code: OnceLock::new(),
+            cpp_scopes: OnceLock::new(),
             java_file_scope: OnceLock::new(),
             java_heads: Mutex::new(HashMap::new()),
             kotlin_file_scope: OnceLock::new(),
@@ -857,6 +859,15 @@ impl SourceFacts {
         Arc::clone(
             self.cpp_non_code
                 .get_or_init(|| Arc::new(crate::cpp_receivers::CppNonCode::read(&self.source))),
+        )
+    }
+
+    /// The brace scopes of a C++ file ([`crate::cpp_scopes::CppScopes`]),
+    /// read once, the first time a bare call's using-declaration asks.
+    pub(crate) fn cpp_scopes(&self) -> Arc<crate::cpp_scopes::CppScopes> {
+        Arc::clone(
+            self.cpp_scopes
+                .get_or_init(|| Arc::new(crate::cpp_scopes::CppScopes::read(self))),
         )
     }
 
