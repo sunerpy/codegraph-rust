@@ -8902,11 +8902,13 @@ fn extent_of<'g>(givens: impl Iterator<Item = &'g Given>) -> Option<Extent> {
 /// The variables `line` declares right after an `auto` (`auto x`, `const
 /// auto& x`, `auto* const x`, `auto [a, b]`), whose types receiver
 /// inference reads from their initializers, each a word as its `\w` reads
-/// one, outside ASCII too (`auto größe_it`); `None` when what follows an
-/// `auto` is no such name (`decltype(auto)`, an `auto` ending the line).
-/// The callers read them as a set: a `[` before the `]` that closed the
-/// last one read closes there too, its names among those read, so it reads
-/// nothing again, and the line is read once.
+/// one, outside ASCII too (`auto größe_it`), and those its statements
+/// declare after a comma outside brackets (`auto n = 0, b = Iterator();`,
+/// [`comma_declarators`]); `None` when what follows an `auto` is no such
+/// name (`decltype(auto)`, an `auto` ending the line). The callers read them
+/// as a set: a `[` before the `]` that closed the last one read closes there
+/// too, its names among those read, so it reads nothing again, and the line
+/// is read once more for the commas.
 fn auto_variables(line: &str) -> Option<Vec<&str>> {
     let bytes = line.as_bytes();
     let mut variables = Vec::new();
@@ -8950,7 +8952,79 @@ fn auto_variables(line: &str) -> Option<Vec<&str>> {
             }
         }
     }
+    comma_declarators(line, &mut variables);
     Some(variables)
+}
+
+/// The name a declarator starting at byte `at` of `line` declares, past
+/// white space, `*`, `&` and cv-qualifiers (`*const b`): a word as receiver
+/// inference's `\w` reads one, no digit starting it.
+fn declarator_name_at(line: &str, mut at: usize) -> Option<&str> {
+    let bytes = line.as_bytes();
+    loop {
+        let from = at;
+        while at < bytes.len()
+            && (bytes[at].is_ascii_whitespace() || matches!(bytes[at], b'*' | b'&'))
+        {
+            at += 1;
+        }
+        step!(at - from);
+        let byte = *bytes.get(at)?;
+        if byte.is_ascii_digit() || word_char_at(line, at).is_none() {
+            return None;
+        }
+        let start = at;
+        while let Some(len) = word_char_at(line, at) {
+            at += len;
+        }
+        step!(at - start);
+        let name = &line[start..at];
+        if !matches!(name, "const" | "volatile" | "__restrict" | "__restrict__") {
+            return Some(name);
+        }
+    }
+}
+
+/// Each variable an `auto` statement of `line` declares after a comma
+/// outside brackets (`auto n = 0, b = Iterator();`), which receiver
+/// inference reads as the first one's: the statement runs from its `auto`
+/// to the `;` at the brackets open there, or to the bracket that closes one
+/// of those. One pass over the line, the statements open kept by the
+/// brackets open where each began.
+fn comma_declarators<'l>(line: &'l str, variables: &mut Vec<&'l str>) {
+    let bytes = line.as_bytes();
+    let mut autos = identifiers(line)
+        .filter(|word| *word == "auto")
+        .map(|word| word.as_ptr() as usize - line.as_ptr() as usize)
+        .peekable();
+    step!(line.len());
+    let mut depth = 0i64;
+    let mut open: Vec<i64> = Vec::new();
+    for (at, &byte) in bytes.iter().enumerate() {
+        while autos.next_if(|&start| start <= at).is_some() {
+            open.push(depth);
+        }
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                while open.last().is_some_and(|&opened| opened > depth) {
+                    open.pop();
+                }
+            }
+            b';' => {
+                while open.last() == Some(&depth) {
+                    open.pop();
+                }
+            }
+            b',' if open.last() == Some(&depth) => {
+                if let Some(name) = declarator_name_at(line, at + 1) {
+                    variables.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The items of `a` and `b` (sorted multisets) that one has more of.
@@ -11042,6 +11116,18 @@ pub(crate) mod tests {
     fn only_the_variables_after_an_auto_carry_their_initializers() {
         assert_eq!(auto_variables("  auto x = Make();"), Some(vec!["x"]));
         assert_eq!(
+            auto_variables("  auto n = 0, b = Iterator();"),
+            Some(vec!["n", "b"])
+        );
+        assert_eq!(
+            auto_variables("  for (auto it = v.begin(), *const end = f(a, b); it;) {"),
+            Some(vec!["it", "end"])
+        );
+        assert_eq!(
+            auto_variables("  auto x = f(a, b); g(c, d);"),
+            Some(vec!["x"])
+        );
+        assert_eq!(
             auto_variables("const auto& a = f(); auto* const b = g();"),
             Some(vec!["a", "b"])
         );
@@ -11255,6 +11341,33 @@ pub(crate) mod tests {
                         break;
                     }
                     _ => return None,
+                }
+            }
+        }
+        // Each statement on its own: the brackets open at its `auto`, then
+        // its commas at those brackets up to its `;` or the bracket closing
+        // one of them.
+        for word in identifiers(line).filter(|word| *word == "auto") {
+            let start = word.as_ptr() as usize - line.as_ptr() as usize;
+            let depth_at = |end: usize| {
+                bytes[..end].iter().fold(0i64, |depth, &byte| match byte {
+                    b'(' | b'[' | b'{' => depth + 1,
+                    b')' | b']' | b'}' => depth - 1,
+                    _ => depth,
+                })
+            };
+            let opened = depth_at(start);
+            for at in start..bytes.len() {
+                let depth = depth_at(at);
+                match bytes[at] {
+                    b')' | b']' | b'}' if depth - 1 < opened => break,
+                    b';' if depth == opened => break,
+                    b',' if depth == opened => {
+                        if let Some(name) = declarator_name_at(line, at + 1) {
+                            variables.push(name);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
