@@ -1278,3 +1278,189 @@ pub fn cpp_auto_construction_in_namespaces_outside_ascii_loses_a_nearer_class() 
             "method 名::Iterator::Next",
         )
 }
+
+// ----- a namespace the project declared no type in gains or loses one (#2532) -----
+
+/// A project class of the name an outside library's type has.
+const UPB_STATUS_H: &str = "namespace upb {\nclass Status {\n public:\n  bool ok() const { return true; }\n};\n}  // namespace upb\n";
+/// A project type under `absl`, which then is no namespace from outside the
+/// project.
+const ABSL_CORD_H: &str =
+    "namespace absl {\nclass Cord {\n public:\n  void Clear() {}\n};\n}  // namespace absl\n";
+
+/// A caller in `app`, beside [`UPB_STATUS_H`], whose body is `body`.
+macro_rules! outside_use {
+    ($body:expr) => {
+        concat!(
+            "#include \"upb/status.h\"\nnamespace app {\n",
+            $body,
+            "\n}  // namespace app\n"
+        )
+    };
+}
+
+const OUTSIDE_USE_DECLARED: &str =
+    outside_use!("bool Passed(const absl::Status& status) {\n  return status.ok();\n}");
+const OUTSIDE_USE_RETURN: &str = outside_use!(
+    "absl::Status Parse(int p) { return absl::Status(); }\nbool Parsed(int p) {\n  return Parse(p).ok();\n}"
+);
+const OUTSIDE_USE_AUTO: &str = outside_use!(
+    "absl::Status MakeStatus() { return absl::Status(); }\nbool Run() {\n  auto status = MakeStatus();\n  return status.ok();\n}"
+);
+const OUTSIDE_USE_MEMBER: &str = outside_use!(
+    "class Holder {\n public:\n  bool Run();\n private:\n  absl::Status status_;\n};\nbool Holder::Run() {\n  return status_.ok();\n}"
+);
+const OUTSIDE_USE_CHAIN: &str = outside_use!(
+    "struct Box {\n  absl::Status status;\n};\nbool Run(Box& box) {\n  return box.status.ok();\n}"
+);
+/// The return type and the member written in a header the caller includes,
+/// so that the caller's own text writes no `absl`.
+const OUTSIDE_PARSE_H: &str =
+    "namespace app {\nabsl::Status Parse(int p) { return absl::Status(); }\n}  // namespace app\n";
+const OUTSIDE_USE_RETURN_OF_HEADER: &str = "#include \"upb/status.h\"\n#include \"app/parse.h\"\nnamespace app {\nbool Parsed(int p) {\n  return Parse(p).ok();\n}\n}  // namespace app\n";
+const OUTSIDE_HOLDER_H: &str = "namespace app {\nclass Holder {\n public:\n  bool Run();\n private:\n  absl::Status status_;\n};\n}  // namespace app\n";
+const OUTSIDE_USE_MEMBER_OF_HEADER: &str = "#include \"upb/status.h\"\n#include \"app/holder.h\"\nnamespace app {\nbool Holder::Run() {\n  return status_.ok();\n}\n}  // namespace app\n";
+
+/// Upstream #2532 `isCppOutsideQualifiedType`: a type written under a
+/// namespace the project declares no type in (`absl::Status`) is from
+/// outside it, and a call on it reaches none of the project's methods; a
+/// header nobody includes adds a type under `absl`, which makes `absl` one
+/// of the project's scopes, and the unchanged caller's call goes on to the
+/// name match (`upb::Status::ok`), as on a fresh index.
+fn cpp_outside_namespace_gains_a_type(
+    caller: &'static str,
+    files: &[(&'static str, &'static str)],
+) -> Case {
+    let mut case =
+        Case::new(Change::AddCompetitor, &[Language::Cpp]).file("upb/status.h", UPB_STATUS_H);
+    for &(path, text) in files {
+        case = case.file(path, text);
+    }
+    case.write("third/absl/cord.h", ABSL_CORD_H)
+        .no_edge_before(caller, "calls", "method upb::Status::ok")
+        .edge_after(caller, "calls", "method upb::Status::ok")
+}
+
+/// [`cpp_outside_namespace_gains_a_type`] the other way: the only type
+/// under `absl` goes, and the call reaches no project method again.
+fn cpp_outside_namespace_loses_its_type(
+    caller: &'static str,
+    files: &[(&'static str, &'static str)],
+) -> Case {
+    let mut case = Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("upb/status.h", UPB_STATUS_H)
+        .file("third/absl/cord.h", ABSL_CORD_H);
+    for &(path, text) in files {
+        case = case.file(path, text);
+    }
+    case.remove("third/absl/cord.h")
+        .edge_before(caller, "calls", "method upb::Status::ok")
+        .no_edge_after(caller, "calls", "method upb::Status::ok")
+}
+
+/// A declared parameter, `const absl::Status& status`.
+pub fn cpp_outside_declared_type_gains_a_project_namespace() -> Case {
+    cpp_outside_namespace_gains_a_type(
+        "function app::Passed",
+        &[("app/use.cc", OUTSIDE_USE_DECLARED)],
+    )
+}
+
+pub fn cpp_outside_declared_type_loses_its_project_namespace() -> Case {
+    cpp_outside_namespace_loses_its_type(
+        "function app::Passed",
+        &[("app/use.cc", OUTSIDE_USE_DECLARED)],
+    )
+}
+
+/// A call chained on a return type, `Parse(p).ok()`.
+pub fn cpp_outside_return_type_gains_a_project_namespace() -> Case {
+    cpp_outside_namespace_gains_a_type(
+        "function app::Parsed",
+        &[("app/use.cc", OUTSIDE_USE_RETURN)],
+    )
+}
+
+pub fn cpp_outside_return_type_loses_its_project_namespace() -> Case {
+    cpp_outside_namespace_loses_its_type(
+        "function app::Parsed",
+        &[("app/use.cc", OUTSIDE_USE_RETURN)],
+    )
+}
+
+/// An `auto` local typed by a return type, `auto status = MakeStatus();`.
+pub fn cpp_outside_auto_local_gains_a_project_namespace() -> Case {
+    cpp_outside_namespace_gains_a_type("function app::Run", &[("app/use.cc", OUTSIDE_USE_AUTO)])
+}
+
+pub fn cpp_outside_auto_local_loses_its_project_namespace() -> Case {
+    cpp_outside_namespace_loses_its_type("function app::Run", &[("app/use.cc", OUTSIDE_USE_AUTO)])
+}
+
+/// A data member of the caller's class, `absl::Status status_;`.
+pub fn cpp_outside_data_member_gains_a_project_namespace() -> Case {
+    cpp_outside_namespace_gains_a_type(
+        "method app::Holder::Run",
+        &[("app/use.cc", OUTSIDE_USE_MEMBER)],
+    )
+}
+
+pub fn cpp_outside_data_member_loses_its_project_namespace() -> Case {
+    cpp_outside_namespace_loses_its_type(
+        "method app::Holder::Run",
+        &[("app/use.cc", OUTSIDE_USE_MEMBER)],
+    )
+}
+
+/// A member chain, `box.status.ok()`.
+pub fn cpp_outside_member_chain_gains_a_project_namespace() -> Case {
+    cpp_outside_namespace_gains_a_type("function app::Run", &[("app/use.cc", OUTSIDE_USE_CHAIN)])
+}
+
+pub fn cpp_outside_member_chain_loses_its_project_namespace() -> Case {
+    cpp_outside_namespace_loses_its_type("function app::Run", &[("app/use.cc", OUTSIDE_USE_CHAIN)])
+}
+
+/// The return type written in a header the caller includes: the caller's
+/// text writes no `absl`.
+pub fn cpp_outside_return_type_of_a_header_gains_a_project_namespace() -> Case {
+    cpp_outside_namespace_gains_a_type(
+        "function app::Parsed",
+        &[
+            ("app/parse.h", OUTSIDE_PARSE_H),
+            ("app/use.cc", OUTSIDE_USE_RETURN_OF_HEADER),
+        ],
+    )
+}
+
+pub fn cpp_outside_return_type_of_a_header_loses_its_project_namespace() -> Case {
+    cpp_outside_namespace_loses_its_type(
+        "function app::Parsed",
+        &[
+            ("app/parse.h", OUTSIDE_PARSE_H),
+            ("app/use.cc", OUTSIDE_USE_RETURN_OF_HEADER),
+        ],
+    )
+}
+
+/// The data member declared in a header: the caller's text writes no
+/// `absl`.
+pub fn cpp_outside_data_member_of_a_header_gains_a_project_namespace() -> Case {
+    cpp_outside_namespace_gains_a_type(
+        "method app::Holder::Run",
+        &[
+            ("app/holder.h", OUTSIDE_HOLDER_H),
+            ("app/use.cc", OUTSIDE_USE_MEMBER_OF_HEADER),
+        ],
+    )
+}
+
+pub fn cpp_outside_data_member_of_a_header_loses_its_project_namespace() -> Case {
+    cpp_outside_namespace_loses_its_type(
+        "method app::Holder::Run",
+        &[
+            ("app/holder.h", OUTSIDE_HOLDER_H),
+            ("app/use.cc", OUTSIDE_USE_MEMBER_OF_HEADER),
+        ],
+    )
+}
