@@ -1199,3 +1199,76 @@ Node* Make() { return nullptr; }
         expect.done();
     }
 }
+
+mod chain_operators {
+    use super::*;
+
+    const ENGINE_H: &str = r#"#include <memory>
+namespace ns {
+class Engine {
+ public:
+  void Start() {}
+  Engine* get() { return this; }
+  void reset() {}
+};
+class Handle {
+ public:
+  Engine* operator->() { return nullptr; }
+  void Start() {}
+};
+Handle GetHandle() { return Handle(); }
+std::unique_ptr<Engine> MakeEngine() { return nullptr; }
+}  // namespace ns
+"#;
+
+    #[test]
+    fn a_chain_s_written_operator_reads_the_value_or_what_it_points_at() {
+        let project = index(&[&[
+            ("engine.h", ENGINE_H),
+            (
+                "use.cc",
+                r#"#include "engine.h"
+namespace ns {
+void Arrow() {
+  GetHandle()->Start();
+}
+void Dot() {
+  GetHandle().Start();
+}
+void Get() {
+  MakeEngine().get();
+}
+void Reset() {
+  MakeEngine().reset();
+}
+void Held() {
+  MakeEngine()->Start();
+}
+}  // namespace ns
+"#,
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        // `->` on a value is its class's `operator->`, which this reading
+        // does not follow: no typed edge to the value's own method.
+        typed_holding(&mut expect, "ns::Arrow", "::Start @0.85", &[]);
+        // `.` on a value is its own class's method.
+        typed_holding(
+            &mut expect,
+            "ns::Dot",
+            "::Start",
+            &["ns::Handle::Start @0.85"],
+        );
+        // `.` on a `std::unique_ptr` is the library's own member.
+        typed_holding(&mut expect, "ns::Get", "::get", &[]);
+        typed_holding(&mut expect, "ns::Reset", "::reset", &[]);
+        // `->` on it is the held class's.
+        typed_holding(
+            &mut expect,
+            "ns::Held",
+            "::Start",
+            &["ns::Engine::Start @0.85"],
+        );
+        expect.done();
+    }
+}
