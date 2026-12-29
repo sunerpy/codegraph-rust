@@ -1259,6 +1259,35 @@ mod negatives {
     use super::*;
 
     #[test]
+    fn a_member_each_preprocessor_branch_declares_with_another_type_gives_no_edge() {
+        // A class declares a name twice only in the branches of an `#if`,
+        // of which a build reads one, and which one is not told: no edge;
+        // branches agreeing on the type type the call.
+        let project = index(&[&[
+            (
+                "ab.h",
+                "namespace ns {\nclass Alpha {\n public:\n  void Touch() {}\n};\nclass Beta {\n public:\n  void Touch() {}\n};\n}  // namespace ns\n",
+            ),
+            (
+                "two.h",
+                "#include \"ab.h\"\nnamespace ns {\nclass Two {\n public:\n  void Run();\n#if defined(USE_BETA)\n  Beta* item_;\n#else\n  Alpha* item_;\n#endif\n};\n}  // namespace ns\n",
+            ),
+            (
+                "same.h",
+                "#include \"ab.h\"\nnamespace ns {\nclass Same {\n public:\n  void Run();\n#if defined(FAST)\n  Alpha* item_;\n#else\n  Alpha* item_;\n#endif\n};\n}  // namespace ns\n",
+            ),
+            (
+                "run.cc",
+                "#include \"two.h\"\n#include \"same.h\"\nnamespace ns {\nvoid Two::Run() {\n  item_->Touch();\n}\nvoid Same::Run() {\n  item_->Touch();\n}\n}  // namespace ns\n",
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        expect.typed("ns::Two::Run", &[]);
+        expect.typed("ns::Same::Run", &["ns::Alpha::Touch @0.9"]);
+        expect.done();
+    }
+
+    #[test]
     fn namesake_classes_inheriting_a_member_of_different_types_give_no_edge() {
         // Two `Holder`s, each in a header the caller's file does not
         // include, derive from bases declaring an `item_` of different
