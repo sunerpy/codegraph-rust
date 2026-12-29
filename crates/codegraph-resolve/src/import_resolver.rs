@@ -3662,15 +3662,25 @@ fn find_exported_symbol_with(
 
     // Direct hit (import-resolver.ts:1829-1853).
     if want.is_default {
-        // The binding an `export default NAME` statement names — a function,
-        // class, component, or a namespace object such as `const Api = { upload
-        // }` that is not exported at its declaration — is the default export
-        // (upstream F13 / `defaultExportBindingNode`). Without one, a component
-        // file IS its default export, and otherwise the first exported function
-        // or class is the guess. Upstream tries the component first, but the
-        // React resolver mints component nodes inside ordinary modules too, and
-        // one of those is not the module's default export when a statement says
-        // which binding is.
+        // A file of no JavaScript-family language (a Vue, Svelte or Astro
+        // component) IS its default export, whatever binding its script names
+        // as the default (upstream `esmDefaultExport`: its stated default is
+        // "unstated"). In a JavaScript-family file, the binding an `export
+        // default NAME` statement names — a function, class, component, or a
+        // namespace object such as `const Api = { upload }` that is not
+        // exported at its declaration — is the default export (upstream F13 /
+        // `defaultExportBindingNode`), and otherwise the first exported
+        // function or class is the guess. Upstream tries the component first
+        // there too, but the React resolver mints component nodes inside
+        // ordinary modules, and one of those is not the module's default
+        // export when a statement says which binding is.
+        if !is_js_family_file(file_path)
+            && let Some(component) = nodes_in_file
+                .iter()
+                .find(|n| n.is_exported && n.kind == NodeKind::Component)
+        {
+            return Some(component.as_ref().clone());
+        }
         let bound_name = re_exports.iter().find_map(|rex| match rex {
             ReExport::LocalAlias {
                 exported_name,
@@ -3687,16 +3697,16 @@ fn find_exported_symbol_with(
         };
         if want.stated_default {
             // A default an export clause hands on is what the module states
-            // and nothing else: the declaration or binding its `export
-            // default` statement writes or names, the binding its own export
-            // clause exports as `default` (`export { useToken as default }`,
-            // read as the statement's binding is: the module's own top-level
-            // declaration of the name), or the component a single-file
-            // component file is. A default the statement leaves unnamed (an
-            // anonymous function, an expression), a binding no top-level
-            // declaration answers, or no statement binds none of the module's
-            // exports: the name through the clause is no guess at its first
-            // export.
+            // and nothing else (a component file's component answered
+            // above): the declaration or binding its `export default`
+            // statement writes or names, or the binding its own export clause
+            // exports as `default` (`export { useToken as default }`, read as
+            // the statement's binding is: the module's own top-level
+            // declaration of the name). A default the statement leaves
+            // unnamed (an anonymous function, an expression), a binding no
+            // top-level declaration answers, or no statement binds none of the
+            // module's exports: the name through the clause is no guess at its
+            // first export.
             if let Some(stated) = stated_default_export(file_path, &nodes_in_file, context) {
                 return Some(stated);
             }
@@ -3708,13 +3718,6 @@ fn find_exported_symbol_with(
                 )
             }) {
                 return Some(clause.as_ref().clone());
-            }
-            if !is_js_family_file(file_path)
-                && let Some(component) = nodes_in_file
-                    .iter()
-                    .find(|n| n.is_exported && n.kind == NodeKind::Component)
-            {
-                return Some(component.as_ref().clone());
             }
         } else if let Some(direct) = bound()
             .or_else(|| {
