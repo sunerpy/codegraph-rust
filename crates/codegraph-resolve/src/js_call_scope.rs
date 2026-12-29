@@ -2249,6 +2249,62 @@ mod tests {
         assert_eq!(read.iter().map(|d| d.binds).collect::<Vec<_>>(), [false]);
     }
 
+    /// A line ends a statement with a type argument list's `>` only in a
+    /// TypeScript file (`.ts`, `.mts`, `.tsx`) and only at the line's end: in
+    /// JavaScript `a<b>` compares, a JSX closing tag (`</b>`) or a
+    /// self-closing one (`<br/>`) is no type argument list, and with no line
+    /// break no statement ends. A `function` after such a line binds its
+    /// name for the module only in the first case.
+    #[test]
+    fn a_line_of_type_arguments_ends_a_statement_only_in_typescript() {
+        for (file, source, binds) in [
+            ("src/m.ts", "a<b>\nfunction useToken() { return 0 }\n", true),
+            (
+                "src/m.mts",
+                "a<b>\nfunction useToken() { return 0 }\n",
+                true,
+            ),
+            (
+                "src/m.tsx",
+                "a<b>\nfunction useToken() { return 0 }\n",
+                true,
+            ),
+            (
+                "src/m.js",
+                "a<b>\nfunction useToken() { return 0 }\n",
+                false,
+            ),
+            (
+                "src/m.jsx",
+                "a<b>\nfunction useToken() { return 0 }\n",
+                false,
+            ),
+            (
+                "src/m.tsx",
+                "export const A = () => <b>x</b>\nfunction useToken() { return 0 }\n",
+                false,
+            ),
+            (
+                "src/m.tsx",
+                "export const A = () => <br/>\nfunction useToken() { return 0 }\n",
+                false,
+            ),
+            (
+                "src/m.ts",
+                "x = a<b> function useToken() { return 0 }\n",
+                false,
+            ),
+        ] {
+            let facts = SourceFacts::new(Arc::from(source));
+            let read = module_declarations(file, &facts, "useToken", None).unwrap();
+            assert_eq!(
+                read.iter().map(|d| d.binds).collect::<Vec<_>>(),
+                [binds],
+                "{file}: {source}"
+            );
+        }
+    }
+
     /// Every node extraction makes for a module-scope declaration of the
     /// name starts where the reader places one of the declaration's starts,
     /// by line and byte column: the keyword, an `async` or `abstract`
