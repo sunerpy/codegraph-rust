@@ -3249,28 +3249,39 @@ pub(crate) fn is_module_binding(
 /// X as default }` and `module.exports = X`): of the kinds
 /// [`may_be_named_default`] accepts, the module's own binding of the name
 /// ([`is_module_binding`], `declarations` being what the module's
-/// declarations of the name are), the first in source order, the node id
-/// deciding between two of one start. A function declared in another
-/// function or in a block, a function expression's own name, an object's
-/// method or a member of a namespace or module block of the name is none,
-/// nor an import binding, an interface, a type alias or a destructured
-/// binding with no node (no node of an accepted kind), and the module
-/// states no default by it. A function declared with overload signatures
-/// is one binding. Upstream's `moduleBindingsFirst` (#2945) takes a member
-/// when no binding of the module has the name (KNOWN_DIFFS).
+/// declarations of the name are), the first in source order of the nodes
+/// of that one declaration, the node id deciding between two of one start.
+/// Where two declarations bind the name (two functions, two `var`s), no
+/// place in the file decides which one the default is, and it is none. A
+/// function declared in another function or in a block, a function
+/// expression's own name, an object's method or a member of a namespace or
+/// module block of the name is none, nor an import binding, an interface,
+/// a type alias or a destructured binding with no node (no node of an
+/// accepted kind), and the module states no default by it. A function
+/// declared with overload signatures, or a function or class merged with a
+/// namespace or an interface of its name, is one binding. Upstream's
+/// `moduleBindingsFirst` (#2945) takes a member when no binding of the
+/// module has the name (KNOWN_DIFFS).
 fn stated_default_binding<'a>(
     nodes_in_file: &'a [Arc<Node>],
     name: &str,
     declarations: Option<&[crate::js_call_scope::ModuleDeclaration]>,
 ) -> Option<&'a Arc<Node>> {
-    nodes_in_file
-        .iter()
-        .filter(|n| {
-            n.name == name && may_be_named_default(n.kind) && is_module_binding(n, declarations)
-        })
-        .min_by(|a, b| {
-            (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
-        })
+    let binding = |n: &Node| {
+        let start = (n.start_line, n.start_column);
+        declarations?
+            .iter()
+            .position(|declaration| declaration.binds && declaration.starts.contains(&start))
+    };
+    let mut candidates = nodes_in_file.iter().filter(|n| {
+        n.name == name && may_be_named_default(n.kind) && is_module_binding(n, declarations)
+    });
+    let first = candidates.clone().min_by(|a, b| {
+        (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
+    })?;
+    candidates
+        .all(|n| binding(n) == binding(first))
+        .then_some(first)
 }
 
 /// What each declaration of `name` in `file_path` is for the module, read

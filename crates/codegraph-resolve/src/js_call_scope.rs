@@ -24,7 +24,8 @@
 //! - [`module_declarations`] reads each declaration of a name and whether
 //!   it binds the name for the module: at its top level, or where a
 //!   CommonJS `module.exports =` statement is written (a default an export
-//!   clause hands on binds only such a declaration).
+//!   clause hands on binds only such a declaration), in a file whose braces
+//!   balance as it reads them.
 //!
 //! The block, binding and statement-head readers answer from the calling
 //! file alone: an edit of it re-extracts and re-resolves it. The namespace
@@ -512,6 +513,11 @@ pub(crate) struct JsScopeFile {
     /// Whether the file is TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), whose
     /// type argument lists can end a line ([`ends_line_with_type_arguments`]).
     typescript: bool,
+    /// Whether the blocks' braces balance: every `}` closes a block, and
+    /// every block closes. Where they don't, a brace was hidden from the readers
+    /// (an apostrophe in JSX text, a division read as a regular expression)
+    /// and [`module_declarations`] trusts no reading of the file.
+    balanced: bool,
 }
 
 impl JsScopeFile {
@@ -534,6 +540,7 @@ impl JsScopeFile {
             parent: 0,
         }];
         let mut open = vec![0usize];
+        let mut balanced = true;
         for (at, byte) in code.bytes().enumerate() {
             match byte {
                 b'{' => {
@@ -549,6 +556,7 @@ impl JsScopeFile {
                         blocks[index].end = at;
                     }
                 }
+                b'}' => balanced = false,
                 _ => {}
             }
         }
@@ -561,6 +569,7 @@ impl JsScopeFile {
             typescript: [".ts", ".tsx", ".mts", ".cts"]
                 .iter()
                 .any(|extension| file_path.to_ascii_lowercase().ends_with(extension)),
+            balanced: balanced && open.len() == 1,
         })
     }
 
@@ -1404,14 +1413,18 @@ pub(crate) struct ModuleDeclaration {
 /// read as sloppy code. A declaration in a function, in a statement block,
 /// in a `namespace` or `module` block (any name) or a function expression's
 /// own name binds none at the top level. `None` for a file the readers
-/// don't read (past [`MAX_SCOPE_FILE`] bytes): none can be told to bind.
+/// don't read (past [`MAX_SCOPE_FILE`] bytes) or whose braces, as they read
+/// them, do not balance (a brace hidden from them misplaces every block
+/// after it): none can be told to bind.
 pub(crate) fn module_declarations(
     file_path: &str,
     facts: &SourceFacts,
     name: &str,
     commonjs_at: Option<usize>,
 ) -> Option<Vec<ModuleDeclaration>> {
-    let file = facts.js_scope_file(|source| JsScopeFile::read(file_path, source))?;
+    let file = facts
+        .js_scope_file(|source| JsScopeFile::read(file_path, source))
+        .filter(|file| file.balanced)?;
     let lines = facts.lines();
     let place = |offset: usize| {
         let index = lines.line_of(offset);
