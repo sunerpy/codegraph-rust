@@ -669,15 +669,20 @@ impl JsScopeFile {
         let code = self.code.as_str();
         let block = self.block_index_at(keyword_at);
         let lead = code[..keyword_at].trim_end();
-        let mut starts: Vec<usize> = ["async", "abstract"]
+        let prefix = ["async", "abstract"]
             .into_iter()
             .find(|word| ends_with_word(lead, &[*word]))
-            .map(|word| lead.len() - word.len())
+            .map(|word| lead.len() - word.len());
+        let decorated = (keyword == "class")
+            .then(|| decorators_start(code, prefix.unwrap_or(keyword_at)))
+            .flatten();
+        let mut starts: Vec<usize> = decorated
             .into_iter()
+            .chain(prefix)
             .chain([keyword_at, at])
             .collect();
         let scope = if matches!(keyword, "function" | "class") {
-            (!is_js_expression_at(code, keyword_at)).then(|| {
+            (!is_js_expression_at(code, starts[0])).then(|| {
                 if keyword == "function" && annex_b {
                     self.function_scope(block)
                 } else {
@@ -1350,9 +1355,10 @@ pub(crate) fn closes_statement_head(file: &JsScopeFile, close: usize) -> bool {
 /// A declaration of a name in a [`JsScopeFile`] ([`JsScopeFile::declarations_of`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NameDeclaration {
-    /// The offsets a node of it starts at: the `async` or `abstract` before
-    /// its keyword, its keyword, its name and the value a `const`, `let` or
-    /// `var` assigns (a destructured binding's name alone).
+    /// The offsets a node of it starts at: a class's first decorator, the
+    /// `async` or `abstract` before its keyword, its keyword, its name and
+    /// the value a `const`, `let` or `var` assigns (a destructured binding's
+    /// name alone).
     starts: Vec<usize>,
     /// The block whose code it binds the name for (0 for the file); `None`
     /// for one that binds it outside no block.
@@ -1402,6 +1408,35 @@ pub(crate) fn module_declarations(
             })
             .collect(),
     )
+}
+
+/// Where the decorators written directly before `at` start: `@dec`,
+/// `@dec()`, `@a.b({…})` or `@(…)`, one after another, over lines.
+/// Extraction starts a decorated class's node at the first; one written
+/// before `export` leaves it at the keyword. `None` for no decorator.
+fn decorators_start(code: &str, at: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let mut first = None;
+    let mut end = code[..at].trim_end().len();
+    while end > 0 {
+        let mut i = end;
+        if bytes[i - 1] == b')' {
+            match enclosing_open_paren(code, i - 1) {
+                Some(open) => i = open,
+                None => break,
+            }
+        }
+        while i > 0 && (is_js_word_byte(bytes[i - 1]) || bytes[i - 1] == b'.') {
+            step!(1);
+            i -= 1;
+        }
+        if i == end || i == 0 || bytes[i - 1] != b'@' {
+            break;
+        }
+        first = Some(i - 1);
+        end = code[..i - 1].trim_end().len();
+    }
+    first
 }
 
 /// Whether the `const`, `let` or `var` at `keyword_at` starts a `for` (or
