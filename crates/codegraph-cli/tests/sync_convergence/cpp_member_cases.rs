@@ -1829,3 +1829,121 @@ pub fn cpp_auto_second_declarator_gains_a_nearer_class() -> Case {
 pub fn cpp_auto_second_declarator_loses_a_nearer_class() -> Case {
     cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_SECOND_DECLARATOR)
 }
+
+// ----- the guards of the round's lane pieces -----
+
+/// The member's class with an alias of it, without `Touch` and with it.
+const ALIASED_ALPHA_LACKING_H: &str = "namespace ns {\nclass Alpha {\n public:\n  void Other() {}\n};\nusing Item = Alpha;\n}  // namespace ns\n";
+const ALIASED_ALPHA_TOUCHING_H: &str = "namespace ns {\nclass Alpha {\n public:\n  void Other() {}\n  void Touch() {}\n};\nusing Item = Alpha;\n}  // namespace ns\n";
+const ALIASED_HOLDER_H: &str = "#include \"alpha.h\"\nnamespace ns {\nclass Holder {\n public:\n  void Run();\n private:\n  Item* item_;\n};\n}  // namespace ns\n";
+
+/// [`cpp_data_member_class_gains_a_parked_method_past_the_tail_ceiling`]
+/// with the member written through an alias of its class (`Item* item_;`
+/// over `using Item = Alpha;`).
+pub fn cpp_aliased_data_member_class_gains_a_parked_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("alpha.h", ALIASED_ALPHA_LACKING_H)
+        .file("spare.h", MEMBER_SPARE_H)
+        .file("holder.h", ALIASED_HOLDER_H)
+        .file("run.cc", MEMBER_HOLDER_RUN_CC)
+        .file("noise.py", UNTYPED_PYTHON_TOUCH_CALLS.as_str())
+        .write("alpha.h", ALIASED_ALPHA_TOUCHING_H)
+        .no_edge_before("method ns::Holder::Run", "calls", "method ns::Spare::Touch")
+        .edge_after("method ns::Holder::Run", "calls", "method ns::Alpha::Touch")
+}
+
+/// Two `holder.h`s each declaring an `ns::Holder`, and a middle header
+/// including `holder.h` by its name alone: no file beside it is named so,
+/// so the include reaches neither. A `holder.h` beside it comes, including
+/// one of them: the caller now reads that one's member.
+const SPELLED_X_HOLDER_H: &str = INCLUDED_A_HOLDER_H;
+const SPELLED_Y_HOLDER_H: &str = INCLUDED_B_HOLDER_H;
+const SPELLED_MID_H: &str = "#include \"holder.h\"\n";
+const SPELLED_ROOT_HOLDER_H: &str = "#include \"x/holder.h\"\n";
+
+/// Upstream #2533 `cppScopeDeclarations` through an include whose target
+/// comes: the middle header's `#include "holder.h"` starts reaching a file,
+/// which includes one of two namesake class declarations, and the unchanged
+/// caller's member call follows, as on a fresh index.
+pub fn cpp_include_target_comes_to_pick_a_namesake_class_a_member_call_reads() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Cpp])
+        .file("x/holder.h", SPELLED_X_HOLDER_H)
+        .file("y/holder.h", SPELLED_Y_HOLDER_H)
+        .file("mid.h", SPELLED_MID_H)
+        .file("impl.cc", INCLUDED_IMPL_CC)
+        .write("holder.h", SPELLED_ROOT_HOLDER_H)
+        .no_edge_before("method ns::Holder::Run", "calls", "method ns::Alpha::Touch")
+        .edge_after("method ns::Holder::Run", "calls", "method ns::Alpha::Touch")
+}
+
+/// [`cpp_include_target_comes_to_pick_a_namesake_class_a_member_call_reads`]
+/// the other way.
+pub fn cpp_include_target_goes_from_a_namesake_class_a_member_call_reads() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Cpp])
+        .file("x/holder.h", SPELLED_X_HOLDER_H)
+        .file("y/holder.h", SPELLED_Y_HOLDER_H)
+        .file("mid.h", SPELLED_MID_H)
+        .file("impl.cc", INCLUDED_IMPL_CC)
+        .file("holder.h", SPELLED_ROOT_HOLDER_H)
+        .remove("holder.h")
+        .edge_before("method ns::Holder::Run", "calls", "method ns::Alpha::Touch")
+        .no_edge_after("method ns::Holder::Run", "calls", "method ns::Alpha::Touch")
+}
+
+/// Two `ns::Holder`s inheriting `item_` from bases of their own.
+const INHERITING_A_HOLDER_H: &str = "namespace ns {\nclass Alpha {\n public:\n  void Touch() {}\n};\nclass BaseA {\n protected:\n  Alpha* item_;\n};\nclass Holder : public BaseA {\n public:\n  void Run();\n};\n}  // namespace ns\n";
+const INHERITING_B_HOLDER_H: &str = "namespace ns {\nclass Beta {\n public:\n  void Touch() {}\n};\nclass BaseB {\n protected:\n  Beta* item_;\n};\nclass Holder : public BaseB {\n public:\n  void Run();\n};\n}  // namespace ns\n";
+
+/// [`cpp_middle_include_switches_the_namesake_class_a_member_call_reads`]
+/// with the member inherited from each declaration's own base.
+pub fn cpp_middle_include_switches_the_namesake_class_an_inherited_member_call_reads() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Cpp])
+        .file("a/holder.h", INHERITING_A_HOLDER_H)
+        .file("b/holder.h", INHERITING_B_HOLDER_H)
+        .file("mid.h", MID_INCLUDES_A_H)
+        .file("impl.cc", INCLUDED_IMPL_CC)
+        .write("mid.h", MID_INCLUDES_B_H)
+        .edge_before("method ns::Holder::Run", "calls", "method ns::Alpha::Touch")
+        .no_edge_after("method ns::Holder::Run", "calls", "method ns::Alpha::Touch")
+        .edge_after("method ns::Holder::Run", "calls", "method ns::Beta::Touch")
+}
+
+pub fn cpp_middle_include_switches_back_the_namesake_class_an_inherited_member_call_reads() -> Case
+{
+    Case::new(Change::AddImportTarget, &[Language::Cpp])
+        .file("a/holder.h", INHERITING_A_HOLDER_H)
+        .file("b/holder.h", INHERITING_B_HOLDER_H)
+        .file("mid.h", MID_INCLUDES_B_H)
+        .file("impl.cc", INCLUDED_IMPL_CC)
+        .write("mid.h", MID_INCLUDES_A_H)
+        .edge_before("method ns::Holder::Run", "calls", "method ns::Beta::Touch")
+        .no_edge_after("method ns::Holder::Run", "calls", "method ns::Beta::Touch")
+        .edge_after("method ns::Holder::Run", "calls", "method ns::Alpha::Touch")
+}
+
+/// A class template deriving from `B<T>`, which derives from a plain `C`
+/// declaring the member, and the same with `B<int>`.
+const DEEP_DEPENDENT_BASE_H: &str = "#include \"ab.h\"\nnamespace ns {\nclass C {\n public:\n  Alpha* item_;\n};\ntemplate <typename T>\nclass B : public C {\n};\ntemplate <typename T>\nclass D : public B<T> {\n public:\n  void Run();\n};\n}  // namespace ns\n";
+const DEEP_PLAIN_BASE_H: &str = "#include \"ab.h\"\nnamespace ns {\nclass C {\n public:\n  Alpha* item_;\n};\ntemplate <typename T>\nclass B : public C {\n};\ntemplate <typename T>\nclass D : public B<int> {\n public:\n  void Run();\n};\n}  // namespace ns\n";
+
+/// [`cpp_dependent_base_becomes_plain_under_an_unchanged_method`] with the
+/// member declared in a base of the base.
+pub fn cpp_dependent_base_becomes_plain_over_a_member_of_its_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Cpp])
+        .file("ab.h", DEPENDENT_ITEMS_H)
+        .file("d.h", DEEP_DEPENDENT_BASE_H)
+        .file("run.cc", DEPENDENT_RUN_CC)
+        .write("d.h", DEEP_PLAIN_BASE_H)
+        .no_edge_before("method ns::D::Run", "calls", "method ns::Alpha::Touch")
+        .edge_after("method ns::D::Run", "calls", "method ns::Alpha::Touch")
+}
+
+pub fn cpp_plain_base_becomes_dependent_over_a_member_of_its_base() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Cpp])
+        .file("ab.h", DEPENDENT_ITEMS_H)
+        .file("d.h", DEEP_PLAIN_BASE_H)
+        .file("run.cc", DEPENDENT_RUN_CC)
+        .write("d.h", DEEP_DEPENDENT_BASE_H)
+        .edge_before("method ns::D::Run", "calls", "method ns::Alpha::Touch")
+        .no_edge_after("method ns::D::Run", "calls", "method ns::Alpha::Touch")
+}
