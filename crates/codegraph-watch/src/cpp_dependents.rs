@@ -8364,31 +8364,20 @@ impl MemberSiteText {
     fn of(own: &str, seeds: &HashSet<String>) -> Self {
         let mut code = texts_code(&[own]);
         let (locals, ranges) = {
-            let read_texts = TextsRead::of(&code);
+            let read_texts = TextsRead::statements_of(&code);
             let locals = seeded_locals(&read_texts, seeds);
             // The lines writing a seed or such a local, and the three above
             // each: a chain read from there may reach it.
-            let mut ranges: Vec<(i64, i64)> = Vec::new();
-            let lines_of = &read_texts.lines_of[0];
-            let mut add = |lines: &[usize]| {
-                for &index in lines {
+            let mut names: HashSet<&str> = seeds.iter().map(String::as_str).collect();
+            names.extend(locals.keys().copied());
+            let ranges: Vec<(i64, i64)> = lines_writing(&code[0], &names)
+                .into_iter()
+                .map(|index| {
                     step!(1);
                     let line = i64::try_from(index + 1).unwrap_or(i64::MAX);
-                    ranges.push(((line - (CHAIN_LINES as i64 - 1)).max(1), line));
-                }
-            };
-            for name in seeds {
-                step!(1);
-                if let Some(lines) = lines_of.get(name.as_str()) {
-                    add(lines);
-                }
-            }
-            for name in locals.keys() {
-                step!(1);
-                if let Some(lines) = lines_of.get(name) {
-                    add(lines);
-                }
-            }
+                    ((line - (CHAIN_LINES as i64 - 1)).max(1), line)
+                })
+                .collect();
             let locals: HashMap<String, i64> = locals
                 .into_iter()
                 .map(|(name, line)| (name.to_string(), line))
@@ -8401,6 +8390,24 @@ impl MemberSiteText {
             ranges,
         }
     }
+}
+
+/// The indexes of the lines of `lines` that write one of `names` as the
+/// resolver reads a name ([`identifiers`]), in order. A line holding none of
+/// a few names as bytes is told apart before its names are read.
+fn lines_writing(lines: &[String], names: &HashSet<&str>) -> Vec<usize> {
+    let few = names.len() <= SCOPES_COMPARED;
+    let mut out = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        step!(1);
+        if few && !names.iter().any(|name| line.contains(name)) {
+            continue;
+        }
+        if identifiers(line).any(|word| names.contains(word)) {
+            out.push(index);
+        }
+    }
+    out
 }
 
 /// [`member_row_sites`] of one file, `text` what it read of its own text.
@@ -8802,6 +8809,20 @@ fn auto_statement_last(lines: &[String], index: usize) -> usize {
 
 impl<'c> TextsRead<'c> {
     fn of(code: &'c [Vec<String>]) -> Self {
+        Self::read(code, true)
+    }
+
+    /// The `auto` statements and range-`for` loops of the texts alone, as
+    /// [`Self::of`] reads them: no word's lines and no template argument
+    /// list, and a line that writes neither `auto` nor `for` as bytes is not
+    /// read (a word the resolver reads is a run of the line's bytes). What
+    /// the member-site lane reads ([`seeded_locals`]).
+    fn statements_of(code: &'c [Vec<String>]) -> Self {
+        Self::read(code, false)
+    }
+
+    /// [`Self::of`], or [`Self::statements_of`] unless `every_line`.
+    fn read(code: &'c [Vec<String>], every_line: bool) -> Self {
         let mut lines_of = Vec::with_capacity(code.len());
         let mut opens = Vec::with_capacity(code.len());
         let mut flows: Vec<Flow<'c>> = Vec::new();
@@ -8815,14 +8836,21 @@ impl<'c> TextsRead<'c> {
             let mut after = Vec::with_capacity(lines.len());
             let mut open = 0usize;
             for (index, line) in lines.iter().enumerate() {
+                if !every_line && !(line.contains("auto") || line.contains("for")) {
+                    continue;
+                }
                 step!(1);
-                open = open_template_arguments(line, open);
-                after.push(open);
+                if every_line {
+                    open = open_template_arguments(line, open);
+                    after.push(open);
+                }
                 let all: Vec<&'c str> = identifiers(line).collect();
-                for word in &all {
-                    let at = of.entry(*word).or_default();
-                    if at.last() != Some(&index) {
-                        at.push(index);
+                if every_line {
+                    for word in &all {
+                        let at = of.entry(*word).or_default();
+                        if at.last() != Some(&index) {
+                            at.push(index);
+                        }
                     }
                 }
                 let is_for = all.contains(&"for");
@@ -11753,6 +11781,48 @@ pub(crate) mod tests {
         // it, each from its own line; a declared type and what reads it are
         // no local's, nor an `auto` reading no seed.
         assert_eq!(locals, BTreeMap::from([("a", 2), ("b", 3), ("e", 4)]));
+    }
+
+    #[test]
+    fn the_member_site_lane_reads_a_file_as_every_line_read_would() {
+        let text = [
+            "void Run() {",
+            "  auto a = box.Make();",
+            "  auto b = a,",
+            "       c = before(Make());",
+            "  for (const auto& e : b.items()) {",
+            "    Item g = Make(); // auto",
+            "    format(e); auto f = c;",
+            "    for (auto& größe : f.Make()) { größe.Make(); }",
+            "    auto h = [&](Item* x) { return x->Make(); };",
+            "  }",
+            "  forward(autos, Make);",
+            "  auto a = Make<int>(",
+            "      2);",
+            "}",
+        ]
+        .join("\n");
+        let code = texts_code(&[text.as_str()]);
+        let every = TextsRead::of(&code);
+        let statements = TextsRead::statements_of(&code);
+        for seeds in [
+            ["Make"].as_slice(),
+            &["Make", "items", "x"],
+            &["größe", "nothing"],
+        ] {
+            let seeds: HashSet<String> = seeds.iter().map(|seed| seed.to_string()).collect();
+            let locals = seeded_locals(&every, &seeds);
+            assert_eq!(seeded_locals(&statements, &seeds), locals, "{seeds:?}");
+            let mut names: HashSet<&str> = seeds.iter().map(String::as_str).collect();
+            names.extend(locals.keys().copied());
+            let mut lines: Vec<usize> = names
+                .iter()
+                .flat_map(|name| every.lines_of[0].get(name).into_iter().flatten().copied())
+                .collect();
+            lines.sort_unstable();
+            lines.dedup();
+            assert_eq!(lines_writing(&code[0], &names), lines, "{seeds:?}");
+        }
     }
 
     #[test]
