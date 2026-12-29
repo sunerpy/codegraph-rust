@@ -1723,3 +1723,53 @@ pub fn cpp_own_class_stops_declaring_a_method_an_auto_local_calls() -> Case {
         .no_edge_before("method ns::Base::Run", "calls", "method ns::Other::Start")
         .edge_after("method ns::Base::Run", "calls", "method ns::Other::Start")
 }
+
+// ----- a class of the name a member's unplaced type writes comes or goes (#2533) -----
+
+const ONE_ITER_H: &str =
+    "namespace lib {\nclass Iter {\n public:\n  void Next() {}\n};\n}  // namespace lib\n";
+const SECOND_ITER_H: &str =
+    "namespace lib2 {\nclass Iter {\n public:\n  void Next() {}\n};\n}  // namespace lib2\n";
+const ITER_ALIASES_H: &str =
+    "#include \"libs.h\"\nnamespace app {\nusing lib::Iter;\n}  // namespace app\n";
+const ITER_HOLDER_H: &str = "#include \"aliases.h\"\nnamespace app {\nclass Holder {\n public:\n  void Run();\n private:\n  Iter* item_;\n};\n}  // namespace app\n";
+const ITER_RUN_CC: &str = "#include \"holder.h\"\nnamespace app {\nvoid Holder::Run() {\n  item_->Next();\n}\n}  // namespace app\n";
+
+/// Upstream #2533 failing closed: the member's `Iter` comes through a using
+/// in another header, which the lookup from the class does not read; with
+/// one class of that name the call reaches it, and a second one coming
+/// makes which one is meant untold, as on a fresh index.
+pub fn cpp_member_type_namesake_comes_beside_the_one_it_reached() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("libs.h", ONE_ITER_H)
+        .file("aliases.h", ITER_ALIASES_H)
+        .file("holder.h", ITER_HOLDER_H)
+        .file("run.cc", ITER_RUN_CC)
+        .write("lib2/iter.h", SECOND_ITER_H)
+        .edge_before("method app::Holder::Run", "calls", "method lib::Iter::Next")
+        .no_edge_after("method app::Holder::Run", "calls", "method lib::Iter::Next")
+        .no_edge_after(
+            "method app::Holder::Run",
+            "calls",
+            "method lib2::Iter::Next",
+        )
+}
+
+/// [`cpp_member_type_namesake_comes_beside_the_one_it_reached`] the other
+/// way.
+pub fn cpp_member_type_namesake_goes_from_beside_the_one_it_reaches() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("libs.h", ONE_ITER_H)
+        .file("aliases.h", ITER_ALIASES_H)
+        .file("holder.h", ITER_HOLDER_H)
+        .file("run.cc", ITER_RUN_CC)
+        .file("lib2/iter.h", SECOND_ITER_H)
+        .remove("lib2/iter.h")
+        .no_edge_before("method app::Holder::Run", "calls", "method lib::Iter::Next")
+        .no_edge_before(
+            "method app::Holder::Run",
+            "calls",
+            "method lib2::Iter::Next",
+        )
+        .edge_after("method app::Holder::Run", "calls", "method lib::Iter::Next")
+}

@@ -1259,6 +1259,36 @@ mod negatives {
     use super::*;
 
     #[test]
+    fn a_member_type_the_lookup_cannot_place_among_namesakes_gives_no_edge() {
+        // The member's `Iter` comes through a using in another header,
+        // which the lookup from the class does not read: of two classes of
+        // that name, which one is meant is not told. One of its name alone
+        // is still the one.
+        let project = index(&[&[
+            (
+                "libs.h",
+                "namespace lib {\nclass Iter {\n public:\n  void Next() {}\n};\n}  // namespace lib\nnamespace lib2 {\nclass Iter {\n public:\n  void Next() {}\n};\n}  // namespace lib2\nnamespace solo {\nclass Walker {\n public:\n  void Step() {}\n};\n}  // namespace solo\n",
+            ),
+            (
+                "aliases.h",
+                "#include \"libs.h\"\nnamespace app {\nusing lib2::Iter;\nusing solo::Walker;\n}  // namespace app\n",
+            ),
+            (
+                "holder.h",
+                "#include \"aliases.h\"\nnamespace app {\nclass Holder {\n public:\n  void Run();\n  void Walk();\n private:\n  Iter* item_;\n  Walker* walker_;\n};\n}  // namespace app\n",
+            ),
+            (
+                "run.cc",
+                "#include \"holder.h\"\nnamespace app {\nvoid Holder::Run() {\n  item_->Next();\n}\nvoid Holder::Walk() {\n  walker_->Step();\n}\n}  // namespace app\n",
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        expect.typed("app::Holder::Run", &[]);
+        expect.typed("app::Holder::Walk", &["solo::Walker::Step @0.9"]);
+        expect.done();
+    }
+
+    #[test]
     fn a_member_each_preprocessor_branch_declares_with_another_type_gives_no_edge() {
         // A class declares a name twice only in the branches of an `#if`,
         // of which a build reads one, and which one is not told: no edge;
