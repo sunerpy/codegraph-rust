@@ -1108,3 +1108,94 @@ void Draw() {
         expect.done();
     }
 }
+
+mod long_chains {
+    use super::*;
+
+    /// A class with `Next` and `Touch`, a namesake `Touch` no chain types,
+    /// and a function returning the first.
+    const NODE_H: &str = r#"namespace ns {
+class Node {
+ public:
+  Node* Next() { return this; }
+  void Touch() {}
+};
+class Other {
+ public:
+  void Touch() {}
+};
+Node* Make() { return nullptr; }
+}  // namespace ns
+"#;
+
+    /// A function `name` whose body declares `count` locals, the first
+    /// initialized by `first` and each later one by `next` of the one
+    /// before it (`{}` stands for its name), then calls `last` on the last.
+    fn chain(name: &str, count: usize, first: &str, next: &str, last: &str) -> String {
+        let mut body = format!("void {name}() {{\n  auto x0 = {first};\n");
+        for at in 1..count {
+            let before = format!("x{}", at - 1);
+            body.push_str(&format!(
+                "  auto x{at} = {};\n",
+                next.replace("{}", &before)
+            ));
+        }
+        body.push_str(&format!("  x{}{last};\n}}\n", count - 1));
+        body
+    }
+
+    #[test]
+    fn six_hundred_auto_locals_each_a_copy_of_the_one_before_are_indexed() {
+        let source = format!(
+            "#include \"node.h\"\nnamespace ns {{\n{}}}  // namespace ns\n",
+            chain("Run", 600, "Node()", "{}", ".Touch()")
+        );
+        let project = index(&[&[("node.h", NODE_H), ("use.cc", &source)]]);
+        let mut expect = Expect::new(&project);
+        // The index is built; a chain this long types nothing more than
+        // the name match does.
+        let typed: Vec<String> = callees_shaped(expect.graph, "ns::Run", Shape::Confidence)
+            .into_iter()
+            .filter(|callee| callee.contains("::Touch @0.85"))
+            .collect();
+        expect.same("ns::Run typed at 0.85", typed, &[]);
+        expect.done();
+    }
+
+    #[test]
+    fn five_thousand_auto_locals_each_a_call_on_the_one_before_are_indexed() {
+        let source = format!(
+            "#include \"node.h\"\nnamespace ns {{\n{}}}  // namespace ns\n",
+            chain("Run", 5000, "Make()", "{}->Next()", "->Touch()")
+        );
+        let project = index(&[&[("node.h", NODE_H), ("use.cc", &source)]]);
+        let mut expect = Expect::new(&project);
+        // The first calls, near the chain's start, are typed by it.
+        typed_holding(&mut expect, "ns::Run", "::Next", &["ns::Node::Next @0.9"]);
+        expect.done();
+    }
+
+    #[test]
+    fn a_chain_of_eight_auto_locals_types_its_last() {
+        let source = format!(
+            "#include \"node.h\"\nnamespace ns {{\n{}{}}}  // namespace ns\n",
+            chain("Copies", 8, "Node()", "{}", ".Touch()"),
+            chain("Calls", 8, "Make()", "{}->Next()", "->Touch()")
+        );
+        let project = index(&[&[("node.h", NODE_H), ("use.cc", &source)]]);
+        let mut expect = Expect::new(&project);
+        typed_holding(
+            &mut expect,
+            "ns::Copies",
+            "::Touch",
+            &["ns::Node::Touch @0.9"],
+        );
+        typed_holding(
+            &mut expect,
+            "ns::Calls",
+            "::Touch",
+            &["ns::Node::Touch @0.9"],
+        );
+        expect.done();
+    }
+}
