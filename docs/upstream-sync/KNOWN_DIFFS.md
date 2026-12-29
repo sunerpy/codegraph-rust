@@ -1034,6 +1034,38 @@ to match.
   a module, a `main.tsx` that builds `createBrowserRouter([...])` or a
   TanStack code route tree and renders it, is reached by no navigation from
   another file (`resolver.rs`).
+- **A default an export clause hands on (G24, OD-C172).** `import useToken
+  from './useToken'; export { useToken as useInternalToken }` passes on the
+  module's default, and the name binds only what the module states: the
+  declaration `export default function X` writes, the module's own
+  top-level declaration that `export default X`, `export { X as default }`
+  or `module.exports = X` names, or a Vue, Svelte or Astro file's component.
+  A binding is top-level when its qualified name is its name, no other node
+  of the file holds it and it is inside no `namespace`, `module`, `declare
+  module` or `declare global` block, read from the module's text since
+  extraction makes no node for a block; between two of one start the node
+  id decides, and a function with overload signatures is one binding.
+  colby's `statedDefaultExport` takes the module's own binding first and
+  then a member of another declaration of the name (`moduleBindingsFirst`,
+  #2945), an object's method, a nested function or a namespace member; here
+  the name stays unresolved (`import_resolver.rs`). colby's walk passes a
+  default request on through `export *` (`findExportedSymbolWalk`), which
+  in an ES module forwards every name but `default`; here a module that
+  states no default of its own hands on none, though the module its
+  `export *` forwards states one. A default import of the module itself
+  still reads through `export *`, as in colby. Sync follows the top-level
+  declarations through the module surface lane (`module_surface.rs`).
+- **A component file's re-exports (OD-C172).** A Vue, Svelte or Astro file's
+  `export { a as b }`, `export … from` and `export *` are read as
+  TypeScript's, from its whole text, for every importer, and a default
+  import of it, or a default handed on from it, is its component before any
+  binding its script names as the default, as colby's `esmDefaultExport`
+  answers. colby's `getReExports` caches a file's re-exports by its path but
+  reads a file outside the JavaScript family in the language of whoever
+  asks first, so a component importer read first leaves them empty for the
+  run, and what they bind depends on the order files resolve in; here the
+  path alone decides (`context.rs`, `snapshot_context.rs`,
+  `synthesis/context.rs`).
 - **A name or a path two Vue Router routes of one app carry (W7-11).** A
   navigation call matches only the routes of its own app, as in colby. Each
   table entry is a route of its own, listed once where it is written, its

@@ -1205,12 +1205,15 @@ fixtures, since a fixture's return type types that parameter; a
 JavaScript-family file whose module surface moved (its re-exports, export
 aliases and lists, CommonJS default, what its `export default` statements
 declare or name, the imports its own exports forward,
-sealed-ness or component scripts, kept as a digest per file in
+sealed-ness or component scripts, and where the namespace and module blocks of
+a module with a default name are, kept as a digest per file in
 `project_metadata`), a JavaScript-family file a name of whose default export
 (what an `export default` statement, an `export { X as default }` clause or
 `module.exports = X` names) gained or lost a declaration that can be the
 default (an interface `X` that becomes a class `X` leaves the digest as it
-was), and every file that came or went,
+was), or a top-level declaration that can be it where an export clause hands
+the default on (outside every such block, a member of no other declaration),
+and every file that came or went,
 sends the direct dependents of it and of the barrels that forward it (by the
 targets their rows recorded or what their sources resolve to now) down the
 whole-file lane and touches the names it declares, since no node records any

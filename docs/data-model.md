@@ -332,8 +332,12 @@ names, the constants that binding holds in turn, the import's specifier and
 imported name, as React reads them for a tag imported from the module), each
 namespace import an export clause hands on (`import * as z from './x'; export
 { z }`, which an importer of `z` reads as that module), the
-names its export lists give, whether it is a sealed module, and a Vue or Svelte
-component's `<script>` blocks. `js_module_surface:<path>` holds the JSON
+names its export lists give, whether it is a sealed module, a Vue or Svelte
+component's `<script>` blocks, and, for a module with a default name, the line
+and column of each brace of its top-level `namespace` and `module` blocks
+(which decide whether a declaration of the name is the module's own top-level
+one; a sync also compares that answer over the file's nodes before and after
+an edit). `js_module_surface:<path>` holds the JSON
 `{"digest", "sources", "targets"}`: the sha256 of the canonical encoding of
 those facts, the specifiers the module forwards (its re-exports' and those
 imports'), and every project file they
@@ -341,7 +345,7 @@ resolved to when the row was written, in each language an import following them
 can be written in (TypeScript, TSX, JavaScript, JSX, Vue, Svelte, Astro, ArkTS
 order extensions differently), sorted. A file whose surface is the default one
 (an ES module none of whose text another file reads) has no row.
-`js_module_surface_version` records the row format (4).
+`js_module_surface_version` records the row format (5).
 
 A full index and a migration write every row and the marker once the file rows
 are stored, before resolution. A sync withdraws the marker before its first
