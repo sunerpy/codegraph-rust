@@ -8901,14 +8901,14 @@ fn extent_of<'g>(givens: impl Iterator<Item = &'g Given>) -> Option<Extent> {
 
 /// The variables `line` declares right after an `auto` (`auto x`, `const
 /// auto& x`, `auto* const x`, `auto [a, b]`), whose types receiver
-/// inference reads from their initializers; `None` when what follows an
+/// inference reads from their initializers, each a word as its `\w` reads
+/// one, outside ASCII too (`auto größe_it`); `None` when what follows an
 /// `auto` is no such name (`decltype(auto)`, an `auto` ending the line).
 /// The callers read them as a set: a `[` before the `]` that closed the
 /// last one read closes there too, its names among those read, so it reads
 /// nothing again, and the line is read once.
 fn auto_variables(line: &str) -> Option<Vec<&str>> {
     let bytes = line.as_bytes();
-    let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
     let mut variables = Vec::new();
     // Past the `]` of the last `[` read.
     let mut read_to = 0usize;
@@ -8924,10 +8924,12 @@ fn auto_variables(line: &str) -> Option<Vec<&str>> {
             }
             step!(at - from);
             match bytes.get(at) {
-                Some(&byte) if byte == b'_' || byte.is_ascii_alphabetic() => {
+                // A name as receiver inference's `\w` reads one, outside
+                // ASCII too (`größe_it`, `ürsprung`): no digit starts it.
+                Some(&byte) if !byte.is_ascii_digit() && word_char_at(line, at).is_some() => {
                     let start = at;
-                    while at < bytes.len() && is_name(bytes[at]) {
-                        at += 1;
+                    while let Some(len) = word_char_at(line, at) {
+                        at += len;
                     }
                     step!(at - start);
                     let name = &line[start..at];
@@ -11056,6 +11058,19 @@ pub(crate) mod tests {
             Some(vec!["Walk"])
         );
         assert_eq!(auto_variables("decltype(auto) f = g();"), None);
+        // A name outside ASCII is one word, as receiver inference reads it.
+        assert_eq!(
+            auto_variables("  auto größe_it = Iterator();"),
+            Some(vec!["größe_it"])
+        );
+        assert_eq!(
+            auto_variables("auto* ürsprung = new Iterator();"),
+            Some(vec!["ürsprung"])
+        );
+        assert_eq!(
+            auto_variables("auto 迭代器 = Make();"),
+            Some(vec!["迭代器"])
+        );
         assert_eq!(auto_variables("int n = 0;"), Some(Vec::new()));
         let seeds = open_seeds(&["Iterator"]);
         let receivers = receivers_reading(
@@ -11213,7 +11228,6 @@ pub(crate) mod tests {
     /// the `]` after it: the account its reading once for a line is held to.
     fn auto_variables_alone(line: &str) -> Option<Vec<&str>> {
         let bytes = line.as_bytes();
-        let is_name = |byte: u8| byte == b'_' || byte.is_ascii_alphanumeric();
         let mut variables = Vec::new();
         for word in identifiers(line).filter(|word| *word == "auto") {
             let mut at = word.as_ptr() as usize - line.as_ptr() as usize + word.len();
@@ -11224,10 +11238,10 @@ pub(crate) mod tests {
                     at += 1;
                 }
                 match bytes.get(at) {
-                    Some(&byte) if byte == b'_' || byte.is_ascii_alphabetic() => {
+                    Some(&byte) if !byte.is_ascii_digit() && word_char_at(line, at).is_some() => {
                         let start = at;
-                        while at < bytes.len() && is_name(bytes[at]) {
-                            at += 1;
+                        while let Some(len) = word_char_at(line, at) {
+                            at += len;
                         }
                         let name = &line[start..at];
                         if !matches!(name, "const" | "volatile" | "__restrict" | "__restrict__") {
