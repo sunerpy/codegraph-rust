@@ -1211,6 +1211,30 @@ pub fn cpp_auto_constructions_namesakes_come_and_go_at_once() -> Case {
         .no_edge_after("function ns::inner::Walk", "calls", "method ns::Cursor::Seek")
 }
 
+const AUTO_WALK_VARIABLE_OUTSIDE_ASCII: &str =
+    auto_walk!("  auto größe_it = Iterator();\n  größe_it.Next();\n");
+const AUTO_WALK_VARIABLE_STARTING_OUTSIDE_ASCII: &str =
+    auto_walk!("  auto* ürsprung = new Iterator();\n  ürsprung->Next();\n");
+
+/// A local named outside ASCII (`größe_it`), which receiver inference reads
+/// as one word.
+pub fn cpp_auto_local_named_outside_ascii_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_VARIABLE_OUTSIDE_ASCII)
+}
+
+pub fn cpp_auto_local_named_outside_ascii_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_VARIABLE_OUTSIDE_ASCII)
+}
+
+/// A local whose name starts outside ASCII (`ürsprung`).
+pub fn cpp_auto_local_named_from_outside_ascii_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_VARIABLE_STARTING_OUTSIDE_ASCII)
+}
+
+pub fn cpp_auto_local_named_from_outside_ascii_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_VARIABLE_STARTING_OUTSIDE_ASCII)
+}
+
 const AUTO_OUTSIDE_ASCII_OUTER_H: &str =
     "namespace 名 {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace 名\n";
 const AUTO_OUTSIDE_ASCII_INNER_H: &str = "namespace 名 {\nnamespace 内 {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace 内\n}  // namespace 名\n";
