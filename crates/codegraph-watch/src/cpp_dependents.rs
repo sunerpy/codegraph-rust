@@ -1719,12 +1719,10 @@ impl CppChanges {
                 let member_sites = member_row_sites(
                     store,
                     &member_texts,
-                    &sources,
                     member_names,
                     stored_refs,
                     &mut whole,
                     &mut member_read,
-                    read,
                 )?;
                 Ok(Lanes {
                     whole,
@@ -8108,15 +8106,19 @@ fn gained_method_sites(
 /// call's column (`cpp_chains::CHAIN_LINES`, `cpp_members::CHAIN_LINES`).
 const CHAIN_LINES: usize = 4;
 
-/// The code a C++ reference starting at byte `col` of the 0-based line
-/// `line` of `code` reads as its receiver: from there over at most
-/// [`CHAIN_LINES`] lines, up to the first `;`, or the first `{`, `}`, `)` or
-/// `]` outside the brackets it opens (the resolver's chain readers stop at
-/// each; literals and comments are blanked already). Each byte once.
-fn chain_window(code: &[String], line: usize, col: usize) -> String {
+/// The code a C++ reference to `method` starting at byte `col` of the
+/// 0-based line `line` of `code` reads as its receiver, as the resolver's
+/// chain readers read it (`cpp_chains::cpp_call_chain_receiver`,
+/// `cpp_members::cpp_member_chain_receiver`): from there over at most
+/// [`CHAIN_LINES`] lines, up to the first `;` or a bracket the chain does not
+/// open, the text outside the brackets it opens (an argument list's or a
+/// subscript's contents are no receiver's: the readers count a call's
+/// arguments, never read their types), up to the last name `method` there.
+/// Literals and comments are blanked already. Each byte once.
+fn chain_window(code: &[String], line: usize, col: usize, method: &str) -> String {
     let mut out = String::new();
     let mut depth = 0usize;
-    for (at, text) in code.iter().enumerate().skip(line).take(CHAIN_LINES) {
+    'lines: for (at, text) in code.iter().enumerate().skip(line).take(CHAIN_LINES) {
         let from = if at == line {
             let mut from = col.min(text.len());
             while !text.is_char_boundary(from) {
@@ -8128,119 +8130,144 @@ fn chain_window(code: &[String], line: usize, col: usize) -> String {
         };
         let part = &text[from..];
         step!(part.len());
+        // The run of bytes outside brackets since the last one entered.
+        let mut kept = 0usize;
         for (offset, byte) in part.bytes().enumerate() {
             match byte {
                 b';' => {
-                    out.push_str(&part[..offset]);
-                    return out;
+                    if depth == 0 {
+                        out.push_str(&part[kept..offset]);
+                    }
+                    break 'lines;
                 }
-                b'(' | b'[' => depth += 1,
-                b'{' if depth > 0 => depth += 1,
-                b')' | b']' | b'}' if depth > 0 => depth -= 1,
+                b'(' | b'[' | b'{' if depth > 0 || byte != b'{' => {
+                    if depth == 0 {
+                        out.push_str(&part[kept..offset]);
+                        out.push(' ');
+                    }
+                    depth += 1;
+                }
+                b')' | b']' | b'}' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        kept = offset + 1;
+                    }
+                }
                 b'{' | b'}' | b')' | b']' => {
-                    out.push_str(&part[..offset]);
-                    return out;
+                    out.push_str(&part[kept..offset]);
+                    break 'lines;
                 }
                 _ => {}
             }
         }
-        out.push_str(part);
+        if depth == 0 {
+            out.push_str(&part[kept..]);
+        }
         out.push(' ');
+    }
+    // Up to the method's name, the last time it is written there.
+    if let Some(end) = identifiers(&out)
+        .filter(|word| *word == method)
+        .last()
+        .map(|word| word.as_ptr() as usize - out.as_ptr() as usize + word.len())
+    {
+        out.truncate(end);
+    }
+    out
+}
+
+/// The locals of the first text `read` reads whose type receiver inference
+/// may read through one of `seeds`, each with the first 1-based line it is
+/// declared on: an `auto` statement's variables, when a line of the
+/// statement writes a seed (`cpp_chains::cpp_auto_local_type` reads the
+/// initializer), a range-`for`'s over `auto` elements, when its range
+/// writes one (`cpp_receivers::cpp_auto_loop_element`), and so on through
+/// the locals so given (`auto jt = it;`). A declaration that writes its type
+/// is typed by it, whatever its initializer reads. Each statement and loop
+/// once.
+fn seeded_locals<'c>(read: &TextsRead<'c>, seeds: &HashSet<String>) -> HashMap<&'c str, i64> {
+    let mut out: HashMap<&'c str, i64> = HashMap::new();
+    let mut statements_read: HashSet<usize> = HashSet::new();
+    let mut flows_read: HashSet<usize> = HashSet::new();
+    let mut frontier: Vec<&str> = seeds.iter().map(String::as_str).collect();
+    fn give<'c: 'f, 'f>(
+        name: &'c str,
+        line: i64,
+        frontier: &mut Vec<&'f str>,
+        out: &mut HashMap<&'c str, i64>,
+    ) {
+        step!(1);
+        match out.get_mut(name) {
+            Some(first) if *first <= line => {}
+            Some(first) => *first = line,
+            None => {
+                out.insert(name, line);
+                frontier.push(name);
+            }
+        }
+    }
+    while let Some(word) = frontier.pop() {
+        step!(1);
+        for &(text, at) in read.statement_words.get(word).into_iter().flatten() {
+            if text != 0 || !statements_read.insert(at) {
+                continue;
+            }
+            let statement = &read.statements[0][at];
+            let line = i64::try_from(statement.first + 1).unwrap_or(i64::MAX);
+            for &variable in &statement.variables {
+                give(variable, line, &mut frontier, &mut out);
+            }
+        }
+        for &at in read.by_word.get(word).into_iter().flatten() {
+            let flow = &read.flows[at];
+            if flow.text != 0 || !flow.ranged || !flows_read.insert(at) {
+                continue;
+            }
+            let line = i64::try_from(flow.index + 1).unwrap_or(i64::MAX);
+            for &variable in &flow.given {
+                give(variable, line, &mut frontier, &mut out);
+            }
+        }
     }
     out
 }
 
 /// The member-site lane: of the unchanged C/C++ files whose text writes a
-/// member-row seed (`texts`, a header's same-stem sources besides), the
-/// references whose resolution may read one (a member's declaration, a
-/// function's written return type, a method a class declares, the bases a
-/// member lookup walks), at their sites. C++ resolution reads those through
-/// two things only: the chain a call is written on, from its column (an
-/// implicit `this` member, a member chain, a call chained on a call, read at
-/// most [`CHAIN_LINES`] lines on), and an `auto` local's, a range-`for`'s or
-/// a declaration's initializer, which a local of the file or of a same-stem
-/// header holds ([`receivers_reading_in`] with the seeds as open names: an
-/// `auto` statement or loop writing one, a copy of such a local). So a
-/// reference is re-resolved when its chain's code ([`chain_window`]) writes
-/// a seed, or a local the texts give a reading from a line at or above its
-/// own (any line of a header's). The references are read from the store, on
-/// the lines writing a seed or such a local and the three above each, not
-/// the whole file's. A file whose references are not read from the store
-/// (`stored_refs`) goes `whole`. `counted` adds the files whose references
-/// it read and how many.
-#[allow(clippy::too_many_arguments)]
+/// member-row seed (`texts`), the references whose resolution may read one
+/// (a member's declaration, a function's written return type, a method a
+/// class declares, the bases a member lookup walks), at their sites. C++
+/// resolution reads those through two things only: the chain a call is
+/// written on, from its column (an implicit `this` member, a member chain, a
+/// call chained on a call, read at most [`CHAIN_LINES`] lines on,
+/// [`chain_window`]), and the initializer of an `auto` local or the range of
+/// an `auto` loop of the calling file ([`seeded_locals`]; a same-stem header's
+/// declarations are read only when they write their type). So a reference is
+/// re-resolved when its chain writes a seed, or a local the file gives a
+/// reading from a line at or above its own. The references are read from the
+/// store, on the lines writing a seed or such a local and the three above
+/// each, not the whole file's. A file whose references are not read from the
+/// store (`stored_refs`) goes `whole`. `counted` adds the files whose
+/// references it read and how many.
 fn member_row_sites(
     store: &Store,
     texts: &BTreeMap<String, String>,
-    sources: &HashMap<&str, Vec<String>>,
     seeds: &HashSet<String>,
     stored_refs: &dyn Fn(&str) -> bool,
     whole: &mut BTreeSet<String>,
     counted: &mut (usize, usize),
-    read: impl Fn(&str) -> Option<String>,
 ) -> Result<BTreeMap<String, BTreeSet<ReferenceSite>>> {
     let mut out: BTreeMap<String, BTreeSet<ReferenceSite>> = BTreeMap::new();
-    if texts.is_empty() {
-        return Ok(out);
-    }
-    let open = Seeds {
-        targets: HashMap::new(),
-        open: OpenNames::from(seeds.clone()),
-        qualified: std::sync::OnceLock::new(),
-    };
-    count_kept(seeds.iter().map(|name| name.len() + ENTRY).sum::<usize>());
-    // The files to read: those writing a seed, and a header's same-stem
-    // sources, which read its declarations.
-    let mut files: BTreeSet<&str> = texts.keys().map(String::as_str).collect();
-    for path in texts.keys() {
-        if is_header_path(path) {
-            for source in sources.get(header_stem(path)).into_iter().flatten() {
-                step!(1);
-                files.insert(source.as_str());
-            }
-        }
-    }
-    for file in files {
+    for (file, own) in texts {
         if whole.contains(file) {
             continue;
         }
         if !stored_refs(file) {
-            whole.insert(file.to_string());
+            whole.insert(file.clone());
             continue;
         }
-        let read_own;
-        let own = match texts.get(file) {
-            Some(text) => text.as_str(),
-            None => match read(file) {
-                Some(text) => {
-                    read_own = text;
-                    read_own.as_str()
-                }
-                None => continue,
-            },
-        };
-        let headers: Vec<String> = same_stem_headers(file)
-            .into_iter()
-            .filter_map(|header| read(&header))
-            .collect();
-        let mut all = vec![own];
-        all.extend(headers.iter().map(String::as_str));
-        let code = texts_code(&all);
+        let code = texts_code(&[own.as_str()]);
         let read_texts = TextsRead::of(&code);
-        let receivers = receivers_reading_in(&read_texts, &open);
-        // Each local given a reading, from the first own line that gives
-        // it one (0 for a header's: any line).
-        let mut locals: HashMap<&str, i64> = HashMap::new();
-        for (name, givens) in &receivers {
-            step!(1);
-            let from = givens
-                .iter()
-                .map(|given| if given.text == 0 { given.line } else { 0 })
-                .min();
-            if let Some(from) = from {
-                locals.insert(name.as_str(), from);
-            }
-        }
+        let locals = seeded_locals(&read_texts, seeds);
         // The lines writing a seed or such a local, and the three above
         // each: a chain read from there may reach it.
         let mut ranges: Vec<(i64, i64)> = Vec::new();
@@ -8281,7 +8308,12 @@ fn member_row_sites(
             ) else {
                 continue;
             };
-            let window = chain_window(&code[0], line, col);
+            let method = reference
+                .reference_name
+                .rsplit(['.', ':', '>'])
+                .next()
+                .unwrap_or(&reference.reference_name);
+            let window = chain_window(&code[0], line, col, method);
             let reads = identifiers(&window).any(|word| {
                 seeds.contains(word)
                     || locals
@@ -8290,9 +8322,7 @@ fn member_row_sites(
             });
             if reads {
                 count_kept(reference.site.from_node_id.len() + ENTRY);
-                out.entry(file.to_string())
-                    .or_default()
-                    .insert(reference.site);
+                out.entry(file.clone()).or_default().insert(reference.site);
             }
         }
     }
@@ -11541,21 +11571,61 @@ pub(crate) mod tests {
             "  box",
             "      .item",
             "      ->Touch();",
+            "  out.append(key.data(), key.size());",
+            "  a.Touch().b->Touch(x);",
+            "  a.Touch(); b.Touch();",
+            "  if (box.item) { box.item->Touch(); }",
         ]
         .iter()
         .map(|line| (*line).to_string())
         .collect();
+        let words = |line: usize, col: usize, method: &str| -> Vec<String> {
+            identifiers(&chain_window(&code, line, col, method))
+                .map(str::to_string)
+                .collect()
+        };
         // A function's head ends at its body's `{`.
-        assert_eq!(chain_window(&code, 0, 5), "Holder::Run() ");
+        assert_eq!(words(0, 5, "Run"), ["Holder", "Run"]);
         // A statement ends at its `;`.
-        assert_eq!(chain_window(&code, 1, 2), "item_->Touch()");
-        // Brackets the chain opens hold `,`s and `;`-free text; one it does
+        assert_eq!(words(1, 2, "Touch"), ["item_", "Touch"]);
+        assert_eq!(words(8, 2, "Touch"), ["a", "Touch"]);
+        // An argument list's contents are no receiver's; one the chain does
         // not open ends it.
-        assert_eq!(chain_window(&code, 2, 2), "f(box.item, g)->Next()");
-        assert_eq!(chain_window(&code, 2, 4), "box.item, g");
+        assert_eq!(words(2, 2, "Next"), ["f", "Next"]);
+        assert_eq!(words(2, 4, "item"), ["box", "item"]);
+        assert_eq!(words(6, 2, "append"), ["out", "append"]);
+        assert_eq!(words(9, 6, "item"), ["box", "item"]);
         // A chain runs on over the lines below, four at most.
-        assert_eq!(chain_window(&code, 3, 2), "box       .item       ->Touch()");
-        assert_eq!(chain_window(&code, 2, 26), "h()");
+        assert_eq!(words(3, 2, "Touch"), ["box", "item", "Touch"]);
+        // Up to the last time the method is named.
+        assert_eq!(words(7, 2, "Touch"), ["a", "Touch", "b", "Touch"]);
+        assert_eq!(words(2, 26, "h"), ["h"]);
+    }
+
+    #[test]
+    fn the_locals_a_seed_types_are_the_autos_and_loops_reading_it_and_so_on() {
+        let text = [
+            "void Run() {",
+            "  auto a = box.Make();",
+            "  auto b = a;",
+            "  for (const auto& e : b.items()) {",
+            "    Item c = Make();",
+            "    auto d = Other();",
+            "    auto f = c;",
+            "    for (auto& g : d) {}",
+            "  }",
+            "  auto a = Make();",
+            "}",
+        ]
+        .join("\n");
+        let code = texts_code(&[text.as_str()]);
+        let read = TextsRead::of(&code);
+        let seeds: HashSet<String> = ["Make".to_string()].into();
+        let locals: BTreeMap<&str, i64> = seeded_locals(&read, &seeds).into_iter().collect();
+        // An `auto` reading the seed, one reading that local, a loop over
+        // it, each from its own line; a declared type and what reads it are
+        // no local's, nor an `auto` reading no seed.
+        assert_eq!(locals, BTreeMap::from([("a", 2), ("b", 3), ("e", 4)]));
     }
 
     #[test]
