@@ -39,8 +39,11 @@ pub const VERSION_KEY: &str = "js_module_surface_version";
 /// are among the sources (W7-09e). 4: the digest covers a namespace import
 /// the module exports by clause (`import * as z from './x'; export { z }`),
 /// whose specifier is among the sources (upstream #2951), and what each of
-/// the module's `export default` statements declares or names.
-pub const VERSION: &str = "4";
+/// the module's `export default` statements declares or names. 5: the
+/// digest covers where the namespace and module blocks of a module with a
+/// default name are, which decide whether a declaration of the name is the
+/// module's own top-level one.
+pub const VERSION: &str = "5";
 
 /// The canonical encoding of the default surface: an ES module none of whose
 /// text another file's resolution reads. No row records it.
@@ -63,6 +66,10 @@ pub struct ModuleSurface {
     /// The names its default export can be bound to, each once, in order of
     /// first appearance ([`DefaultName`]).
     pub defaults: Vec<DefaultName>,
+    /// Where its namespace and module blocks are, read when it has a default
+    /// name ([`crate::js_call_scope::module_block_spans`]; `None` for a file
+    /// the readers don't read that may write one): the digest covers them.
+    blocks: Option<Vec<crate::js_call_scope::BlockSpan>>,
 }
 
 /// A name a module's default export is bound to by its own text: what an
@@ -98,6 +105,31 @@ impl ModuleSurface {
                             import_resolver::may_be_named_default(node.kind)
                         }
                 })
+            })
+            .collect()
+    }
+
+    /// For each of [`Self::defaults`], whether a node of `nodes`, the file's,
+    /// that the module names as its default by a binding can be it where an
+    /// export clause hands the default on: the module's own top-level
+    /// declaration of the name, outside every namespace and module block
+    /// (`import_resolver::is_top_level_declaration`, read against the blocks
+    /// of the file's text after the change: a digest that held says they
+    /// are where they were). `false` for a declared default.
+    pub fn top_level_default_answers(&self, nodes: &[Node]) -> Vec<bool> {
+        self.defaults
+            .iter()
+            .map(|default| {
+                !default.declared
+                    && nodes.iter().any(|node| {
+                        node.name == default.name
+                            && import_resolver::may_be_named_default(node.kind)
+                            && import_resolver::is_top_level_declaration(
+                                node,
+                                nodes,
+                                self.blocks.as_deref(),
+                            )
+                    })
             })
             .collect()
     }
@@ -172,13 +204,15 @@ pub fn module_surface(
             digest: hash_content("surface/1\nunread\n"),
             sources: Vec::new(),
             defaults: Vec::new(),
+            blocks: None,
         });
     };
-    let (canonical, sources, defaults) = canonical_surface(file_path, text);
+    let (canonical, sources, defaults, blocks) = canonical_surface(file_path, text);
     (canonical != DEFAULT_CANONICAL).then(|| ModuleSurface {
         digest: hash_content(&canonical),
         sources,
         defaults,
+        blocks,
     })
 }
 
@@ -216,11 +250,20 @@ pub fn resolve_targets(
     targets.into_iter().collect()
 }
 
+/// A [`canonical_surface`]: the encoding, the forwarded specifiers, the
+/// default names and, for a module with one, where its blocks are.
+type Canonical = (
+    String,
+    Vec<String>,
+    Vec<DefaultName>,
+    Option<Vec<crate::js_call_scope::BlockSpan>>,
+);
+
 /// The canonical encoding of every fact, the forwarded specifiers and the
 /// names the default export is bound to. Each fact is computed by the
 /// function resolution itself calls, so whatever it reads differently moves
 /// the encoding.
-fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>, Vec<DefaultName>) {
+fn canonical_surface(file_path: &str, text: &str) -> Canonical {
     fn forward(source: &str, sources: &mut Vec<String>) {
         if !sources.iter().any(|known| known == source) {
             sources.push(source.to_string());
@@ -355,6 +398,27 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>, Vec<D
     if crate::name_matcher::is_sealed_by_text(&facts) {
         out.push_str("sealed\n");
     }
+    // Where the namespace and module blocks are decides whether a
+    // declaration of a default name is the module's top-level one, which
+    // extraction's nodes don't tell (no node for a block): a block that comes,
+    // goes or moves around a declaration moves the digest.
+    let blocks = if defaults.is_empty() {
+        None
+    } else {
+        let blocks = crate::js_call_scope::module_block_spans(file_path, &facts);
+        match &blocks {
+            None => out.push_str("module-blocks\tunread\n"),
+            Some(blocks) => {
+                for ((open_line, open_column), (close_line, close_column)) in blocks {
+                    let _ = writeln!(
+                        out,
+                        "module-block\t{open_line}:{open_column}\t{close_line}:{close_column}"
+                    );
+                }
+            }
+        }
+        blocks
+    };
     let svelte = file_path.ends_with(".svelte");
     if svelte || file_path.ends_with(".vue") {
         for block in crate::sfc_scripts::read_script_blocks(&facts, svelte) {
@@ -365,7 +429,7 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>, Vec<D
             );
         }
     }
-    (out, sources, defaults)
+    (out, sources, defaults, blocks)
 }
 
 #[cfg(test)]
@@ -679,6 +743,36 @@ mod tests {
                 "// \nexport function useToken() { return 0; }\nconst s = '';\nexport default useToken;\n"
             )
         );
+    }
+
+    /// A sync reads the answers of a file's nodes before and after its
+    /// change against the surface after it: a default whose declaration
+    /// moves into a namespace, or out of one, flips the top-level answer
+    /// though a node of the name and kind is there both times, and a
+    /// declared default, which no block decides, answers `false`. The nodes
+    /// are what extraction makes of each text.
+    #[test]
+    fn a_default_moving_into_a_namespace_flips_its_top_level_answer() {
+        let nodes = |text: &str| {
+            codegraph_extract::extract_source("src/m.ts", text, Some(Language::TypeScript)).nodes
+        };
+        let inside = "namespace api { export function useToken() { return 0; } }\nexport default useToken;\n";
+        let outside = "namespace api { export const x = 1; }\nfunction useToken() {\n  return 0;\n}\nexport default useToken;\n";
+        for (before, after) in [(outside, inside), (inside, outside)] {
+            let surface =
+                module_surface("src/m.ts", Language::TypeScript, Some(after)).expect("a surface");
+            let (old, new) = (nodes(before), nodes(after));
+            assert_eq!(surface.default_answers(&old), surface.default_answers(&new));
+            assert_ne!(
+                surface.top_level_default_answers(&old),
+                surface.top_level_default_answers(&new),
+                "{after}"
+            );
+        }
+        let declared = "namespace api {}\nexport default function useToken() {}\n";
+        let surface =
+            module_surface("src/m.ts", Language::TypeScript, Some(declared)).expect("a surface");
+        assert_eq!(surface.top_level_default_answers(&nodes(declared)), [false]);
     }
 
     #[test]

@@ -134,8 +134,11 @@ pub(crate) struct SurfaceChange {
     /// The names of its nodes before and after the change.
     pub(crate) names: BTreeSet<String>,
     /// Whether a name its new surface binds its default export to
-    /// ([`ModuleSurface::defaults`]) gained or lost a node that can be it:
-    /// the digest records the names, not the kinds of what they name.
+    /// ([`ModuleSurface::defaults`]) gained or lost a node that can be it, or
+    /// a top-level declaration that can be it where an export clause hands
+    /// the default on: the digest records the names and where the blocks
+    /// are, not the kinds, the qualified names or the spans of what they
+    /// name.
     pub(crate) defaults_moved: bool,
 }
 
@@ -152,8 +155,10 @@ impl SurfaceChange {
     /// are the same, so the new surface's serve for both.
     pub(crate) fn note_default_answers(&mut self, before: &[Node], after: &[Node]) {
         if let Some(surface) = &self.new {
-            self.defaults_moved |=
-                surface.default_answers(before) != surface.default_answers(after);
+            self.defaults_moved |= surface.default_answers(before)
+                != surface.default_answers(after)
+                || surface.top_level_default_answers(before)
+                    != surface.top_level_default_answers(after);
         }
     }
 
