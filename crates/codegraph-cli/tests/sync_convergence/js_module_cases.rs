@@ -1981,3 +1981,28 @@ pub fn typescript_default_destructured_binding_becomes_a_constant() -> Case {
         "constant useToken @src/theme/useToken.ts:2",
     )
 }
+
+// A destructured binding of the name, which extraction makes no node for,
+// and a block's function of it trade places, the function keeping its line,
+// column and node: the declarations read the same in order, binding then
+// not, as with a signature.
+const DEFAULT_DESTRUCTURED_BEFORE_A_BLOCK: &str = "const { useToken } = api;\n{\nfunction useToken() { return 0; }\n}\nexport default useToken;\n";
+const DEFAULT_DEFINED_BEFORE_A_DESTRUCTURING: &str = "// x\n\nfunction useToken() { return 0; }\n{ const { useToken } = api; }\nexport default useToken;\n";
+
+/// The renamed name comes to call the function.
+pub fn typescript_default_trades_places_with_a_destructured_binding() -> Case {
+    top_level_default(
+        DEFAULT_DESTRUCTURED_BEFORE_A_BLOCK,
+        DEFAULT_DEFINED_BEFORE_A_DESTRUCTURING,
+    )
+    .no_edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:3",
+    )
+    .edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:3",
+    )
+}

@@ -761,7 +761,8 @@ mod tests {
     /// A bodiless declaration of the default's name, which extraction makes
     /// no node for, that gains a body beside a nested function of the name
     /// moves the digest: only declarations with a body are read, so the
-    /// module comes to declare one that binds. A sync also reads the answers
+    /// module comes to declare one that binds; so do a destructured binding
+    /// and a block's function of the name that trade places. A sync also reads the answers
     /// of a file's nodes before and after its change against the surface
     /// after it: a destructured hook whose node extraction makes only once
     /// the module imports RTK Query flips the answer though the text's
@@ -778,6 +779,19 @@ mod tests {
         assert_ne!(
             digest("src/m.ts", declared_only),
             digest("src/m.ts", defined)
+        );
+        // A destructured binding (no node) and a block's function of the name
+        // that trade places move it too: the reading tells the one from the
+        // other.
+        assert_ne!(
+            digest(
+                "src/m.ts",
+                "const { useToken } = api;\n{\nfunction useToken() { return 0; }\n}\nexport default useToken;\n"
+            ),
+            digest(
+                "src/m.ts",
+                "// x\n\nfunction useToken() { return 0; }\n{ const { useToken } = api; }\nexport default useToken;\n"
+            )
         );
         let destructured = "const api = makeHooks();\nexport const { useToken } = api;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
         let constant = "const api = makeHooks();\nexport const useToken = api.useToken;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";

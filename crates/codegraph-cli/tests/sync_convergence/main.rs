@@ -4605,6 +4605,7 @@ matrix! {
     typescript_namespace_around_a_default_loses_its_non_ascii_name,
     typescript_default_trades_places_with_a_signature,
     typescript_default_destructured_binding_becomes_a_constant,
+    typescript_default_trades_places_with_a_destructured_binding,
     typescript_param_default_call_added,
     typescript_param_default_call_removed,
     typescript_initializer_function_value_renamed,
