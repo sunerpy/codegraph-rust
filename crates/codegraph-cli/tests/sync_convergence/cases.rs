@@ -43899,3 +43899,141 @@ pub fn typescript_property_namesake_added_beside_a_wrapped_parameter_call() -> C
         .edge_after("constant dto", "references", "interface DTO")
         .no_edge_after("file:src/raf.test.ts", "calls", "property DTO::callback")
 }
+
+// ----- B-RX2: a JSX tag's local bindings (upstream #2676, #2677, #2611) -----
+
+/// The component a destructured prop's namesake would guess at.
+const RX2_HEADER: &str = "export function Header() {\n  return <header />;\n}\n";
+
+/// B-RX2 (upstream #2676): the parent's parameter stops destructuring the
+/// tag's name; the tag goes back to the component by its name.
+pub fn tsx_parent_param_stops_destructuring() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Tsx])
+        .file(
+            "src/app/Layout.tsx",
+            "export const Layout = ({ Header }) => <div><Header /></div>;\n",
+        )
+        .file("src/blog/header.tsx", RX2_HEADER)
+        .no_edge_before("function Layout", "calls", "function Header")
+        .no_edge_before("function Layout", "references", "function Header")
+        .write(
+            "src/app/Layout.tsx",
+            "export const Layout = (props) => <div><Header /></div>;\n",
+        )
+        .edge_metadata_after(
+            ("function Layout", "calls", "function Header"),
+            "synthesizedBy",
+            "jsx-render",
+        )
+}
+
+/// B-RX2 (upstream #2677): the file's top-level destructuring of the tag's
+/// name goes; the tag renders the component of that name.
+pub fn tsx_top_level_destructure_removed() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Tsx])
+        .file(
+            "src/blog/show.tsx",
+            "import { Typography } from 'antd';\n\nconst { Title } = Typography;\n\nexport function PostShow() {\n  return <Title level={5} />;\n}\n",
+        )
+        .file(
+            "src/finefoods/title.tsx",
+            "export function Title() {\n  return <h1 />;\n}\n",
+        )
+        .no_edge_before("function PostShow", "references", "function Title")
+        .write(
+            "src/blog/show.tsx",
+            "import { Typography } from 'antd';\n\nexport function PostShow() {\n  return <Title level={5} />;\n}\n",
+        )
+        .edge_metadata_after(
+            ("function PostShow", "calls", "function Title"),
+            "synthesizedBy",
+            "jsx-render",
+        )
+}
+
+/// B-RX2 (upstream #2611): a test callback's local of the tag's name is
+/// renamed; the tag then names the component.
+pub fn tsx_test_callback_local_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Tsx])
+        .file(
+            "src/Card.tsx",
+            "export function Card() { return <div>card</div>; }\n",
+        )
+        .file(
+            "src/Card.test.tsx",
+            "import { it, vi } from \"vitest\";\nimport { render } from \"@testing-library/react\";\nit(\"renders a stub\", () => {\n  const Card = vi.fn(() => null);\n  render(<Card />);\n});\n",
+        )
+        .no_edge_before("file:src/Card.test.tsx", "references", "function Card")
+        .write(
+            "src/Card.test.tsx",
+            "import { it, vi } from \"vitest\";\nimport { render } from \"@testing-library/react\";\nit(\"renders a stub\", () => {\n  const Stub = vi.fn(() => null);\n  render(<Card />);\n});\n",
+        )
+        .edge_metadata_after(
+            ("file:src/Card.test.tsx", "calls", "function Card"),
+            "synthesizedBy",
+            "jsx-render",
+        )
+}
+
+// ----- B-RX3: wrapper components and .jsx value references (#2738, #2561) --
+
+/// B-RX3 (upstream #2738): the component a `.jsx` wrapper wraps is renamed
+/// in its file; the wrapper's render link follows it, and no function value
+/// of it appears.
+pub fn jsx_wrapped_component_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Jsx])
+        .file(
+            "src/ui.jsx",
+            "import { memo } from 'react';\nfunction Inner() {\n  return <i />;\n}\nexport const Outer = memo(Inner);\n",
+        )
+        .edge_metadata_before(
+            ("component Outer", "calls", "function Inner"),
+            "synthesizedBy",
+            "jsx-render",
+        )
+        .write(
+            "src/ui.jsx",
+            "import { memo } from 'react';\nfunction Core() {\n  return <i />;\n}\nexport const Outer = memo(Core);\n",
+        )
+        .edge_metadata_after(
+            ("component Outer", "calls", "function Core"),
+            "synthesizedBy",
+            "jsx-render",
+        )
+        .no_edge_after("file:src/ui.jsx", "references", "function Core")
+}
+
+/// B-RX3 (upstream #2738): the module a wrapper imports the component it
+/// wraps from appears; the unchanged wrapper renders it.
+pub fn jsx_wrapped_component_file_appears() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Jsx])
+        .file(
+            "src/ui.jsx",
+            "import styled from 'styled-components';\nimport Button from './Button';\nexport const Nude = styled(Button)`margin: 0;`;\n",
+        )
+        .write(
+            "src/Button.jsx",
+            "export default function Button() {\n  return <button />;\n}\n",
+        )
+        .edge_metadata_after(
+            ("component Nude", "calls", "function Button"),
+            "synthesizedBy",
+            "jsx-render",
+        )
+}
+
+/// B-RX3 (upstream #2561): a `.jsx` file's module constant is renamed with
+/// its reader's read; the value reference follows it.
+pub fn jsx_module_constant_renamed() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Jsx])
+        .file(
+            "src/nav.jsx",
+            "const NAV_ITEMS = [{ path: '/login', label: 'Login' }];\nexport function Nav() {\n  return <ul>{NAV_ITEMS.map((item) => <li key={item.path}>{item.label}</li>)}</ul>;\n}\n",
+        )
+        .edge_before("function Nav", "references", "constant NAV_ITEMS")
+        .write(
+            "src/nav.jsx",
+            "const MENU_ITEMS = [{ path: '/login', label: 'Login' }];\nexport function Nav() {\n  return <ul>{MENU_ITEMS.map((item) => <li key={item.path}>{item.label}</li>)}</ul>;\n}\n",
+        )
+        .edge_after("function Nav", "references", "constant MENU_ITEMS")
+}

@@ -109,11 +109,9 @@ async fn expo_router_attributes_a_tap_to_the_screen_it_is_on_with_the_chain_and_
 /// screen whose file holds it, not to the screen that started the round
 /// trip, and no Swift guard comes home with it.
 ///
-/// Upstream's chain runs `MemoizedCaptureComponent > CaptureComponent`.
-/// This port's graph takes the `memo(CaptureComponent)` reference from the
-/// file node, not from `MemoizedCaptureComponent` (a graph difference this
-/// endpoint does not change), so the walk reaches no component and the
-/// file's own screen takes the push with an empty `via`.
+/// The push is written in the screen's own file, reached through the memo
+/// wrapper it renders: `MemoizedCaptureComponent` renders the component it
+/// wraps (upstream `2c4a16d0`'s hunk of this test).
 #[tokio::test]
 async fn expo_router_files_a_push_on_the_screen_whose_file_holds_it_not_across_the_bridge() {
     let project = Project::indexed(fixtures::EXPO_BRIDGE);
@@ -128,7 +126,11 @@ async fn expo_router_files_a_push_on_the_screen_whose_file_holds_it_not_across_t
         .map(|link| name_of(&screens, link["from"].as_str().unwrap()))
         .collect();
     assert_eq!(from, ["/capture"], "{screens}");
-    assert!(via(into[0]).is_empty(), "{screens}");
+    assert_eq!(
+        via(into[0]),
+        ["MemoizedCaptureComponent", "CaptureComponent"],
+        "{screens}"
+    );
     assert!(
         items(&into[0]["via"])
             .iter()

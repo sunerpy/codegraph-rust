@@ -31,6 +31,8 @@ mod js_module_paths;
 mod js_reexports;
 mod js_workspaces;
 mod jsx_components;
+mod jsx_local_tags;
+mod jsx_wrappers;
 mod jvm_initializers;
 mod jvm_supertypes;
 mod kotlin_rewrites;

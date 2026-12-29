@@ -4796,6 +4796,12 @@ matrix! {
     java_field_initializer_function_value_renamed,
     kotlin_property_initializer_function_value_renamed,
     typescript_property_namesake_added_beside_a_wrapped_parameter_call,
+    tsx_parent_param_stops_destructuring,
+    tsx_top_level_destructure_removed,
+    tsx_test_callback_local_renamed,
+    jsx_wrapped_component_renamed,
+    jsx_wrapped_component_file_appears,
+    jsx_module_constant_renamed,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

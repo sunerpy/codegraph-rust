@@ -18719,9 +18719,8 @@ setTimeout((n = fallback()) => n, 0);
     /// The whole TSX group of upstream `param-default-calls.test.ts`: a
     /// wrapper with no render function of its own (`memo(forwardRef(…))`, a
     /// styled tag's `.attrs(…)`) runs its initializer as the component's
-    /// code, which this walker does not yet walk.
+    /// code, a style function's parameter defaults included (B 80).
     #[test]
-    #[ignore = "B-RX3: a wrapper with no render function walks its initializer (B 80)"]
     fn a_call_in_a_wrapper_initializers_parameter_default_is_the_components_call() {
         for crlf in [false, true] {
             let source = if crlf {
