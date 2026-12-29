@@ -2206,3 +2206,85 @@ pub fn cpp_derived_through_an_alias_member_class_loses_a_called_method_past_the_
 -> Case {
     cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_THROUGH_ALIAS, false)
 }
+
+// ----- a using-declaration read by its scope (#2532) -----
+
+static UNTYPED_PYTHON_START_CALLS: LazyLock<String> =
+    LazyLock::new(|| untyped_python_calls("Start"));
+
+const USING_ENGINES_H: &str = "namespace ns {\nclass Engine {\n public:\n  void Start() {}\n};\n}  // namespace ns\nnamespace other {\nclass Other {\n public:\n  void Start() {}\n};\n}  // namespace other\n";
+const USING_OTHER_MAKES_OTHER_H: &str = "#include \"engines.h\"\nnamespace other {\nOther* Make() { return nullptr; }\n}  // namespace other\n";
+const USING_OTHER_MAKES_ENGINE_H: &str = "#include \"engines.h\"\nnamespace other {\nns::Engine* Make() { return nullptr; }\n}  // namespace other\n";
+const USING_NS_LACKS_MAKE_H: &str =
+    "#include \"engines.h\"\nnamespace ns {\nvoid Unrelated() {}\n}  // namespace ns\n";
+const USING_NS_MAKES_H: &str = "#include \"engines.h\"\nnamespace ns {\nvoid Unrelated() {}\nEngine* Make() { return nullptr; }\n}  // namespace ns\n";
+const USING_FILE_SCOPE_CC: &str = "#include \"other.h\"\n#include \"make.h\"\nusing other::Make;\nnamespace ns {\nvoid Chain() {\n  Make()->Start();\n}\n}  // namespace ns\n";
+const USING_SAME_BLOCK_CC: &str = "#include \"other.h\"\nnamespace ns {\nEngine* Make() { return nullptr; }\nvoid Chain() {\n  using other::Make;\n  Make()->Start();\n}\n}  // namespace ns\n";
+
+/// A file-scope `using other::Make;` and a call `Make()->Start()` in
+/// namespace `ns`, where another header comes to declare `ns::Make`, which
+/// C++ finds first (or no longer does), among more parked `Start` calls
+/// than one tail retries: the unchanged caller follows as on a fresh index.
+fn cpp_namespace_function_beside_a_file_scope_using(gains: bool) -> Case {
+    let (before, after) = if gains {
+        (USING_NS_LACKS_MAKE_H, USING_NS_MAKES_H)
+    } else {
+        (USING_NS_MAKES_H, USING_NS_LACKS_MAKE_H)
+    };
+    let (from, to) = if gains {
+        ("method other::Other::Start", "method ns::Engine::Start")
+    } else {
+        ("method ns::Engine::Start", "method other::Other::Start")
+    };
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("engines.h", USING_ENGINES_H)
+        .file("other.h", USING_OTHER_MAKES_OTHER_H)
+        .file("make.h", before)
+        .file("use.cc", USING_FILE_SCOPE_CC)
+        .file("noise.py", UNTYPED_PYTHON_START_CALLS.as_str())
+        .write("make.h", after)
+        .edge_before("function ns::Chain", "calls", from)
+        .edge_after("function ns::Chain", "calls", to)
+        .no_edge_after("function ns::Chain", "calls", from)
+}
+
+pub fn cpp_namespace_function_comes_beside_a_file_scope_using() -> Case {
+    cpp_namespace_function_beside_a_file_scope_using(true)
+}
+
+pub fn cpp_namespace_function_goes_beside_a_file_scope_using() -> Case {
+    cpp_namespace_function_beside_a_file_scope_using(false)
+}
+
+/// A `using other::Make;` in the calling block, before the call: the
+/// function it names changes its return type in its header, and the
+/// unchanged caller follows.
+fn cpp_function_of_a_block_using_changes_its_return_type(to_engine: bool) -> Case {
+    let (before, after) = if to_engine {
+        (USING_OTHER_MAKES_OTHER_H, USING_OTHER_MAKES_ENGINE_H)
+    } else {
+        (USING_OTHER_MAKES_ENGINE_H, USING_OTHER_MAKES_OTHER_H)
+    };
+    let (from, to) = if to_engine {
+        ("method other::Other::Start", "method ns::Engine::Start")
+    } else {
+        ("method ns::Engine::Start", "method other::Other::Start")
+    };
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("engines.h", USING_ENGINES_H)
+        .file("other.h", before)
+        .file("use.cc", USING_SAME_BLOCK_CC)
+        .file("noise.py", UNTYPED_PYTHON_START_CALLS.as_str())
+        .write("other.h", after)
+        .edge_before("function ns::Chain", "calls", from)
+        .edge_after("function ns::Chain", "calls", to)
+        .no_edge_after("function ns::Chain", "calls", from)
+}
+
+pub fn cpp_function_of_a_block_using_comes_to_return_another_type() -> Case {
+    cpp_function_of_a_block_using_changes_its_return_type(true)
+}
+
+pub fn cpp_function_of_a_block_using_returns_its_type_again() -> Case {
+    cpp_function_of_a_block_using_changes_its_return_type(false)
+}

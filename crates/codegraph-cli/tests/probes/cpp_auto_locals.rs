@@ -1394,3 +1394,146 @@ void Run() {
         expect.done();
     }
 }
+
+/// A using-declaration brings its function in where C++ reads it: in the
+/// block or namespace it is written in, after it, and that namespace's
+/// other blocks; a function its lookup finds first, in a nearer namespace,
+/// is the one called (upstream #2532's `using` reading, by scope).
+mod using_declarations_by_scope {
+    use super::*;
+
+    const ENGINES_H: &str = r#"namespace ns {
+class Engine {
+ public:
+  void Start() {}
+};
+}  // namespace ns
+namespace other {
+class Other {
+ public:
+  void Start() {}
+};
+Other* Make() { return nullptr; }
+}  // namespace other
+"#;
+
+    /// Each caller of `body` (`ns::...::Run`, the `auto` form, and
+    /// `ns::...::Chain`, the chain form) reaches `expected`'s `Start` with
+    /// the confidence each form types it with, or none when `None`.
+    fn calls_reach(file: &str, run: &str, chain: &str, expected: Option<&str>) {
+        let project = index(&[&[("engines.h", ENGINES_H), ("use.cc", file)]]);
+        let mut expect = Expect::new(&project);
+        let auto = expected.map(|class| format!("{class}::Start @0.9"));
+        let chained = expected.map(|class| format!("{class}::Start @0.85"));
+        typed_holding(
+            &mut expect,
+            run,
+            "::Start @0.9",
+            auto.as_slice()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice(),
+        );
+        typed_holding(
+            &mut expect,
+            chain,
+            "::Start @0.85",
+            chained
+                .as_slice()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice(),
+        );
+        expect.done();
+    }
+
+    /// The two forms, in a namespace or block a test writes around them.
+    const RUN: &str = "void Run() {\n  auto* e = Make();\n  e->Start();\n}\nvoid Chain() {\n  Make()->Start();\n}\n";
+
+    #[test]
+    fn a_using_at_file_scope_yields_to_the_caller_s_namespace_function() {
+        let file = format!(
+            "#include \"engines.h\"\nusing other::Make;\nnamespace ns {{\nEngine* Make() {{ return nullptr; }}\n{RUN}}}  // namespace ns\n"
+        );
+        calls_reach(&file, "ns::Run", "ns::Chain", Some("ns::Engine"));
+    }
+
+    #[test]
+    fn a_using_in_a_closed_sibling_namespace_is_not_read() {
+        let file = format!(
+            "#include \"engines.h\"\nnamespace ns {{\nEngine* Make() {{ return nullptr; }}\nnamespace a {{\nusing other::Make;\n}}  // namespace a\nnamespace b {{\n{RUN}}}  // namespace b\n}}  // namespace ns\n"
+        );
+        calls_reach(&file, "ns::b::Run", "ns::b::Chain", Some("ns::Engine"));
+    }
+
+    #[test]
+    fn a_using_in_a_closed_function_body_or_block_is_not_read() {
+        let file = format!(
+            "#include \"engines.h\"\nnamespace ns {{\nEngine* Make() {{ return nullptr; }}\nvoid F() {{\n  using other::Make;\n  Make();\n}}\n{RUN}}}  // namespace ns\n"
+        );
+        calls_reach(&file, "ns::Run", "ns::Chain", Some("ns::Engine"));
+        let file = format!(
+            "#include \"engines.h\"\nnamespace ns {{\nEngine* Make() {{ return nullptr; }}\nvoid G() {{\n  {{\n    using other::Make;\n  }}\n}}\n{RUN}}}  // namespace ns\n"
+        );
+        calls_reach(&file, "ns::Run", "ns::Chain", Some("ns::Engine"));
+    }
+
+    #[test]
+    fn a_using_in_the_caller_s_own_block_is_read_first() {
+        let file = "#include \"engines.h\"\nnamespace ns {\nEngine* Make() { return nullptr; }\nvoid Run() {\n  using other::Make;\n  auto* e = Make();\n  e->Start();\n}\nvoid Chain() {\n  using other::Make;\n  Make()->Start();\n}\n}  // namespace ns\n";
+        calls_reach(file, "ns::Run", "ns::Chain", Some("other::Other"));
+    }
+
+    #[test]
+    fn a_using_in_the_caller_s_namespace_or_a_block_of_it_before_is_read() {
+        // In the same block of the namespace, and in a block before it of
+        // the same namespace reopened.
+        let file = format!(
+            "#include \"engines.h\"\nnamespace ns {{\nEngine* Make() {{ return nullptr; }}\nnamespace a {{\nusing other::Make;\n{RUN}}}  // namespace a\n}}  // namespace ns\n"
+        );
+        calls_reach(&file, "ns::a::Run", "ns::a::Chain", Some("other::Other"));
+        let file = format!(
+            "#include \"engines.h\"\nnamespace ns {{\nEngine* Make() {{ return nullptr; }}\nnamespace a {{\nusing other::Make;\n}}  // namespace a\nnamespace a {{\n{RUN}}}  // namespace a\n}}  // namespace ns\n"
+        );
+        calls_reach(&file, "ns::a::Run", "ns::a::Chain", Some("other::Other"));
+    }
+
+    #[test]
+    fn a_using_at_file_scope_is_read_when_no_nearer_namespace_has_the_function() {
+        let file = format!(
+            "#include \"engines.h\"\nusing other::Make;\nnamespace ns {{\n{RUN}}}  // namespace ns\n"
+        );
+        calls_reach(&file, "ns::Run", "ns::Chain", Some("other::Other"));
+    }
+
+    #[test]
+    fn a_using_beside_a_function_of_another_return_type_types_no_call() {
+        // `ns::a` brings `other::Make` in and declares its own `Make`: an
+        // overload set whose return types differ.
+        let file = format!(
+            "#include \"engines.h\"\nnamespace ns {{\nnamespace a {{\nusing other::Make;\n}}  // namespace a\nnamespace a {{\nEngine* Make() {{ return nullptr; }}\n{RUN}}}  // namespace a\n}}  // namespace ns\n"
+        );
+        calls_reach(&file, "ns::a::Run", "ns::a::Chain", None);
+    }
+
+    #[test]
+    fn a_using_whose_scope_braces_do_not_tell_types_no_call() {
+        // The branches of an `#if` each open a body: the file's braces no
+        // longer pair, so where the using is written can't be told.
+        let file = format!(
+            "#include \"engines.h\"\nusing other::Make;\nnamespace ns {{\nEngine* Make() {{ return nullptr; }}\n{RUN}}}  // namespace ns\n#if defined(ONE)\nvoid F(int) {{\n#else\nvoid F() {{\n#endif\n}}\n"
+        );
+        calls_reach(&file, "ns::Run", "ns::Chain", None);
+    }
+
+    #[test]
+    fn a_using_of_the_caller_s_class_body_types_no_call() {
+        // A class's using-declaration brings in a member of a base the index
+        // holds nothing of: the call is not typed, by the namespace's
+        // function of its name neither.
+        let file = "#include \"engines.h\"\nnamespace ns {\nEngine* Make() { return nullptr; }\nclass Holder : public lib::External {\n public:\n  using lib::External::Make;\n  void Run() {\n    auto* e = Make();\n    e->Start();\n  }\n  void Chain() {\n    Make()->Start();\n  }\n};\n}  // namespace ns\n";
+        calls_reach(file, "ns::Holder::Run", "ns::Holder::Chain", None);
+    }
+}
