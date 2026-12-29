@@ -613,9 +613,11 @@ impl JsScopeFile {
     }
 
     /// Every declaration of `name` in the file, in order: a `function` (a
-    /// generator's too) or `class` of the name, a `const`, `let` or `var`
-    /// of it, or its binding in an object pattern a `const`, `let` or `var`
-    /// destructures (`const { useGetTokenQuery } = api`). A `var` binds the
+    /// generator's too) with a body or a `class` of the name, a `const`,
+    /// `let` or `var` of it, or its binding in an object pattern a `const`,
+    /// `let` or `var` destructures (`const { useGetTokenQuery } = api`). A
+    /// signature with no body, which extraction makes no node for, is none
+    /// ([`Self::is_signature`]). A `var` binds the
     /// name in the function around it, through the statement blocks in
     /// between, and so does a function declared in a block when `annex_b`
     /// (sloppy code); any other declaration binds it in its own block, a
@@ -636,6 +638,11 @@ impl JsScopeFile {
                 .into_iter()
                 .find(|keyword| ends_with_word(head, &[*keyword]))
             {
+                Some("function")
+                    if self.is_signature(head.len() - "function".len(), at + name.len()) =>
+                {
+                    continue;
+                }
                 Some(keyword) => {
                     self.declaration(keyword, head.len() - keyword.len(), at, name, annex_b)
                 }
@@ -691,6 +698,23 @@ impl JsScopeFile {
             }
         };
         NameDeclaration { starts, scope }
+    }
+
+    /// Whether the `function` at `keyword_at`, whose name ends at `name_end`,
+    /// is a signature with no body: `declare`d, or with a `;` past its
+    /// parameter list and return type before any body (an overload's, or one
+    /// in a `declare module` block).
+    fn is_signature(&self, keyword_at: usize, name_end: usize) -> bool {
+        let code = self.code.as_str();
+        if ends_with_word(&code[..keyword_at], &["declare"]) {
+            return true;
+        }
+        let bytes = code.as_bytes();
+        let limit = bytes.len().min(name_end.saturating_add(MAX_LIST));
+        code[name_end..limit]
+            .find('(')
+            .and_then(|open| balanced_end(bytes, name_end + open))
+            .is_some_and(|close| body_after_list(bytes, close, limit, ReturnType::Loose).is_none())
     }
 
     /// The binding of `name` at `at` (after the code `before`) in an object
