@@ -1211,10 +1211,7 @@ default is bound to binds it for the module, kept as a digest per file in
 (what an `export default` statement, an `export { X as default }` clause or
 `module.exports = X` names) gained or lost a declaration that can be the
 default (an interface `X` that becomes a class `X` leaves the digest as it
-was), or a node that can be it where an export clause hands the default on
-(one that starts where a declaration that binds the name for the module
-starts),
-and every file that came or went,
+was), and every file that came or went,
 sends the direct dependents of it and of the barrels that forward it (by the
 targets their rows recorded or what their sources resolve to now) down the
 whole-file lane and touches the names it declares, since no node records any
