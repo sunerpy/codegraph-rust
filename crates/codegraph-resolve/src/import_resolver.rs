@@ -9470,4 +9470,30 @@ export default defaultTarget;
         // A file the readers don't read tells no declaration outside a block.
         assert_eq!(stated_default_binding(&nodes, "useToken", None), None);
     }
+
+    /// Two top-level declarations of a default's name that start at one
+    /// place, a function and the component the React resolver mints over it
+    /// (a node of the same span holds neither), are one answer whichever
+    /// comes first among the file's nodes: the node id decides.
+    #[test]
+    fn a_default_named_by_two_nodes_of_one_start_is_one_answer_in_either_order() {
+        let spanning = |id: &str, kind: NodeKind| {
+            let mut n = node(id, "useToken", kind, "src/m.tsx", Language::Tsx);
+            (n.start_line, n.start_column, n.end_line, n.end_column) = (7, 0, 9, 1);
+            Arc::new(n)
+        };
+        let function = spanning("function:own", NodeKind::Function);
+        let component = spanning("component:own", NodeKind::Component);
+        let no_blocks: &[crate::js_call_scope::BlockSpan] = &[];
+        let answers: BTreeSet<Option<String>> = [
+            vec![Arc::clone(&function), Arc::clone(&component)],
+            vec![component, function],
+        ]
+        .iter()
+        .map(|nodes| {
+            stated_default_binding(nodes, "useToken", Some(no_blocks)).map(|n| n.id.clone())
+        })
+        .collect();
+        assert_eq!(answers, BTreeSet::from([Some("component:own".to_string())]));
+    }
 }
