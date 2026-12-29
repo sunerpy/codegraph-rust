@@ -288,6 +288,11 @@ fn members_by_name(row: Option<&CppMemberRow>) -> BTreeMap<&str, Vec<(&str, &str
 pub(crate) struct CppMemberRefresh {
     /// Seeds for the C/C++ name lane: the changed readings' names.
     pub(crate) names: HashSet<String>,
+    /// The names of the classes one of whose bases started or stopped
+    /// depending on their template parameters, and of those bases
+    /// ([`dependent_flips_of`]): each member of a class of one of them, or of
+    /// a class it derives from, may now be found or no longer.
+    pub(crate) dependent: HashSet<String>,
     /// Rows to write once the sync's resolution is persisted (`None`
     /// deletes).
     rows: BTreeMap<String, Option<CppMemberRow>>,
@@ -320,27 +325,29 @@ impl CppMemberRefresh {
     /// every unchanged file's stored row and each changed file's new one: a
     /// return type written through an alias that changed, or naming a type
     /// that came or went, whose lookup from the declaration may now come out
-    /// otherwise, and each member of a class named as one of `changed`
-    /// (`written` names are matched as written only: a class that gained a
-    /// method). A row writing none of the names, read as text, is not
-    /// decoded.
+    /// otherwise, and each member of a class named as one of `changed` or
+    /// of `members_of` (`written` names are matched as written only: a class
+    /// that gained a method). A row writing none of the names, read as text,
+    /// is not decoded.
     pub(crate) fn mentioning(
         &self,
         store: &Store,
         changes: &CppMemberChanges,
         changed: &HashSet<String>,
         written: &HashSet<String>,
+        members_of: &HashSet<String>,
     ) -> Result<HashSet<String>> {
         let mut out = HashSet::new();
-        if (changed.is_empty() && written.is_empty()) || self.rebuilt {
+        if (changed.is_empty() && written.is_empty() && members_of.is_empty()) || self.rebuilt {
             return Ok(out);
         }
-        // A row's text holds every name its entries write.
-        let few = changed.len() + written.len() <= ROW_NAMES_LOOKED_FOR;
+        // A row's text holds every name its entries write, and its classes'.
+        let few = changed.len() + written.len() + members_of.len() <= ROW_NAMES_LOOKED_FOR;
         let may_write = |value: &str| {
             !few || changed
                 .iter()
                 .chain(written)
+                .chain(members_of)
                 .any(|name| value.contains(name.as_str()))
         };
         let stored = store.project_metadata_with_prefix(ROW_KEY_PREFIX)?;
@@ -373,6 +380,7 @@ impl CppMemberRefresh {
             for (name, class, reading) in &row.members {
                 let class_name = class.rsplit("::").next().unwrap_or(class);
                 if (changed.contains(class_name)
+                    || members_of.contains(class_name)
                     || identifiers(CppMemberRow::member_lines(reading)).any(writes))
                     && let Some(key) = scan_key(name)
                 {
@@ -392,6 +400,43 @@ fn read_text(project_root: &Path, path: &str, max_file_size: u64) -> Option<Stri
     match read_stored_source(project_root, path, max_file_size) {
         Ok((_, SourceText::Text(text))) => Some(text),
         _ => None,
+    }
+}
+
+/// The classes of one changed file, present before and after, one of whose
+/// bases started or stopped depending on the class's template parameters,
+/// with those bases' names: a bare name in the class's methods is looked up
+/// in such a base only when it does not depend on them (upstream #2533
+/// `isCppDependentBase`), so the members of the class and of the base may
+/// now be found or no longer.
+fn dependent_flips_of(change: &Change, flips: &mut HashSet<String>) {
+    let bases = |row: Option<&CppMemberRow>| -> BTreeMap<String, Vec<(String, bool)>> {
+        row.map(|row| row.bases.iter().cloned().collect())
+            .unwrap_or_default()
+    };
+    let (old, new) = (
+        bases(change.old_row.as_ref()),
+        bases(change.new_row.as_ref()),
+    );
+    for (class, old_bases) in &old {
+        let Some(new_bases) = new.get(class) else {
+            continue;
+        };
+        let mut flipped = false;
+        for (name, dependent) in old_bases.iter().chain(new_bases) {
+            let other = if old_bases.contains(&(name.clone(), *dependent)) {
+                new_bases
+            } else {
+                old_bases
+            };
+            if !other.contains(&(name.clone(), *dependent)) {
+                flipped = true;
+                flips.insert(name.clone());
+            }
+        }
+        if flipped {
+            flips.insert(class.rsplit("::").next().unwrap_or(class).to_string());
+        }
     }
 }
 
@@ -480,6 +525,7 @@ pub(crate) fn member_refresh(
             refresh.rows.insert(path.clone(), change.new_row.clone());
         }
         seeds_of(change, &mut seeds);
+        dependent_flips_of(change, &mut refresh.dependent);
     }
     refresh.names = seeds;
     Ok(refresh)
@@ -500,6 +546,7 @@ mod tests {
             members: Vec::new(),
             usings: usings.to_string(),
             declared: Vec::new(),
+            bases: Vec::new(),
         }
     }
 
@@ -628,6 +675,33 @@ mod tests {
         assert!(seeds(Some(new.clone()), Some(new.clone())).is_empty());
         // A class that came or went seeds none of its methods here.
         assert!(seeds(Some(row(&[], "")), Some(new)).is_empty());
+    }
+
+    #[test]
+    fn a_base_that_starts_depending_on_the_parameters_flips_the_class_and_the_base() {
+        let with = |dependent: bool| {
+            let mut row = row(&[], "");
+            row.bases
+                .push(("ns::D".to_string(), vec![("B".to_string(), dependent)]));
+            row
+        };
+        let flips = |old: CppMemberRow, new: CppMemberRow| {
+            let mut out = HashSet::new();
+            dependent_flips_of(
+                &Change {
+                    old_row: Some(old),
+                    new_row: Some(new),
+                },
+                &mut out,
+            );
+            let mut out: Vec<String> = out.into_iter().collect();
+            out.sort();
+            out
+        };
+        assert_eq!(flips(with(true), with(false)), ["B", "D"]);
+        assert_eq!(flips(with(false), with(true)), ["B", "D"]);
+        assert!(flips(with(true), with(true)).is_empty());
+        assert!(flips(row(&[], ""), with(true)).is_empty());
     }
 
     #[test]

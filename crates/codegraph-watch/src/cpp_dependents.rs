@@ -1160,6 +1160,43 @@ impl CppChanges {
         Ok(names)
     }
 
+    /// `names` with the names of the bases the classes of those names derive
+    /// from, by the bases' names, before the change and after it, four bases
+    /// deep: a member lookup walks that far.
+    pub(crate) fn with_bases(&self, names: &HashSet<String>) -> HashSet<String> {
+        let mut out = names.clone();
+        let Some(snapshot) = &self.snapshot else {
+            return out;
+        };
+        if names.is_empty() {
+            return out;
+        }
+        let mut bases_of: HashMap<&str, Vec<&str>> = HashMap::new();
+        for derivation in snapshot
+            .derivations
+            .iter()
+            .chain(self.derivations_after.values().flatten())
+        {
+            bases_of
+                .entry(derivation.class_name.as_str())
+                .or_default()
+                .push(derivation.base_name.as_str());
+        }
+        let mut frontier: Vec<String> = names.iter().cloned().collect();
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for name in &frontier {
+                for &base in bases_of.get(name.as_str()).into_iter().flatten() {
+                    if out.insert(base.to_string()) {
+                        next.push(base.to_string());
+                    }
+                }
+            }
+            frontier = next;
+        }
+        out
+    }
+
     /// The names the name lane seeds from the changed surfaces (an alias
     /// that changed, a class whose bases changed and every class deriving
     /// from it), with every type that came or went, by its name: what a

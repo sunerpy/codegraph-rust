@@ -92,6 +92,13 @@ pub struct CppMemberRow {
     /// its name around the class, whether or not a node holds it.
     #[serde(default, rename = "d", skip_serializing_if = "Vec::is_empty")]
     pub declared: Vec<(String, Vec<String>)>,
+    /// `(class qualified name, bases)` of each class writing a base, in file
+    /// order, each base as `(its last name, whether it depends on the
+    /// template parameters around the class)`, as
+    /// [`crate::cpp_members`]' member lookup reads them: a bare name is not
+    /// looked up in a dependent base.
+    #[serde(default, rename = "b", skip_serializing_if = "Vec::is_empty")]
+    pub bases: Vec<(String, Vec<(String, bool)>)>,
 }
 
 impl CppMemberRow {
@@ -169,6 +176,7 @@ impl CppMemberRow {
         });
         let mut members = Vec::new();
         let mut declared = Vec::new();
+        let mut bases = Vec::new();
         for class in classes_in_order {
             let last = class.end_line.max(class.start_line);
             let first = by_start.partition_point(|node| node.start_line < class.start_line);
@@ -177,6 +185,25 @@ impl CppMemberRow {
             let around = crate::cpp_type_aliases::template_parameters_in(class, &facts, &named);
             let around: Vec<&str> = around.iter().map(String::as_str).collect();
             let before = usings_before(class.start_line);
+            let specifiers = crate::cpp_receivers::base_specifiers_in(class, &facts);
+            count_steps(1 + specifiers.iter().map(String::len).sum::<usize>());
+            if !specifiers.is_empty() {
+                bases.push((
+                    class.qualified_name.clone(),
+                    specifiers
+                        .iter()
+                        .map(|specifier| {
+                            let name = crate::name_matcher::cpp_last_segment(
+                                crate::cpp_type_aliases::strip_template_arguments(specifier).trim(),
+                            )
+                            .to_string();
+                            let dependent = crate::cpp_chains::words_of(specifier)
+                                .any(|word| around.contains(&word));
+                            (name, dependent)
+                        })
+                        .collect(),
+                ));
+            }
             // Each name's lines, in the order the class writes them.
             let mut by_name: Vec<(String, String)> = Vec::new();
             let mut at: HashMap<String, usize> = HashMap::new();
@@ -232,6 +259,7 @@ impl CppMemberRow {
             members,
             usings,
             declared,
+            bases,
         }
     }
 
@@ -252,6 +280,7 @@ impl CppMemberRow {
             && self.members.is_empty()
             && self.usings.is_empty()
             && self.declared.is_empty()
+            && self.bases.is_empty()
     }
 
     pub fn encode(&self) -> String {

@@ -1556,6 +1556,15 @@ fn base_specifiers(declaration: &Node, context: &dyn ResolutionContext) -> Vec<S
     let Some(facts) = context.source_facts(&declaration.file_path) else {
         return Vec::new();
     };
+    base_specifiers_in(declaration, &facts)
+}
+
+/// [`cpp_base_specifiers`] of `declaration`, whose file's facts are
+/// `facts`: shared with the sync's member rows.
+pub(crate) fn base_specifiers_in(
+    declaration: &Node,
+    facts: &crate::source_facts::SourceFacts,
+) -> Vec<String> {
     let Ok(first) = usize::try_from(declaration.start_line - 1) else {
         return Vec::new();
     };

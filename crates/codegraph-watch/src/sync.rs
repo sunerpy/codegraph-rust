@@ -1927,11 +1927,16 @@ fn sync_paths_with_store(
             // And a class that gained a method a waiting call names: the
             // readings writing it, whose calls the tail retry may not reach.
             let gained = changed_names.cpp.gained_classes_waited_on(store)?;
+            // And a class one of whose bases started or stopped depending on
+            // its template parameters: the members of the class and of the
+            // bases a member lookup walks.
+            let dependent = changed_names.cpp.with_bases(&cpp_members.dependent);
             cpp_names.extend(cpp_members.mentioning(
                 store,
                 &changed_names.cpp_members,
                 &changed,
                 &gained,
+                &dependent,
             )?);
         }
         let cpp = changed_names.cpp.dependent_files(
