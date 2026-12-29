@@ -2041,6 +2041,7 @@ matrix! {
     cpp_middle_include_switches_back_the_namesake_class_an_inherited_member_call_reads,
     cpp_dependent_base_becomes_plain_over_a_member_of_its_base,
     cpp_plain_base_becomes_dependent_over_a_member_of_its_base,
+    cpp_member_chain_over_lines_type_moves_an_unchanged_call,
     cpp_header_raw_string_gains_a_declaration_text,
     cpp_declared_type_gains_a_nearer_class,
     cpp_declared_type_loses_a_nearer_class,

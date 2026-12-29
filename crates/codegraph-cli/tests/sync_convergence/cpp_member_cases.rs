@@ -1947,3 +1947,34 @@ pub fn cpp_plain_base_becomes_dependent_over_a_member_of_its_base() -> Case {
         .edge_before("method ns::D::Run", "calls", "method ns::Alpha::Touch")
         .no_edge_after("method ns::D::Run", "calls", "method ns::Alpha::Touch")
 }
+
+const SPLIT_CHAIN_BOX_A_H: &str = "#include \"db/items.h\"\nnamespace rocksdb {\nstruct Box {\n  ItemA* item;\n};\n}  // namespace rocksdb\n";
+const SPLIT_CHAIN_BOX_B_H: &str = "#include \"db/items.h\"\nnamespace rocksdb {\nstruct Box {\n  ItemB* item;\n};\n}  // namespace rocksdb\n";
+const SPLIT_CHAIN_USE_CC: &str = "#include \"db/box.h\"\nnamespace rocksdb {\nvoid Use(Box& box) {\n  box\n      .item\n      ->Touch();\n}\n}  // namespace rocksdb\n";
+
+/// Upstream #2626 over lines: a member chain written over three lines
+/// (`box` / `.item` / `->Touch()`), whose call starts on the line before
+/// the member's; the member's type changes in its header, and the unchanged
+/// call follows, as on a fresh index.
+pub fn cpp_member_chain_over_lines_type_moves_an_unchanged_call() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("db/items.h", ITEMS_H)
+        .file("db/box.h", SPLIT_CHAIN_BOX_A_H)
+        .file("db/use.cc", SPLIT_CHAIN_USE_CC)
+        .write("db/box.h", SPLIT_CHAIN_BOX_B_H)
+        .edge_before(
+            "function rocksdb::Use",
+            "calls",
+            "method rocksdb::ItemA::Touch",
+        )
+        .edge_after(
+            "function rocksdb::Use",
+            "calls",
+            "method rocksdb::ItemB::Touch",
+        )
+        .no_edge_after(
+            "function rocksdb::Use",
+            "calls",
+            "method rocksdb::ItemA::Touch",
+        )
+}

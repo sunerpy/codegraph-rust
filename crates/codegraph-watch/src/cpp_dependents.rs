@@ -11533,6 +11533,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_chain_window_ends_where_the_resolver_stops_reading_the_chain() {
+        let code: Vec<String> = [
+            "void Holder::Run() {",
+            "  item_->Touch();",
+            "  f(box.item, g)->Next(); h();",
+            "  box",
+            "      .item",
+            "      ->Touch();",
+        ]
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect();
+        // A function's head ends at its body's `{`.
+        assert_eq!(chain_window(&code, 0, 5), "Holder::Run() ");
+        // A statement ends at its `;`.
+        assert_eq!(chain_window(&code, 1, 2), "item_->Touch()");
+        // Brackets the chain opens hold `,`s and `;`-free text; one it does
+        // not open ends it.
+        assert_eq!(chain_window(&code, 2, 2), "f(box.item, g)->Next()");
+        assert_eq!(chain_window(&code, 2, 4), "box.item, g");
+        // A chain runs on over the lines below, four at most.
+        assert_eq!(chain_window(&code, 3, 2), "box       .item       ->Touch()");
+        assert_eq!(chain_window(&code, 2, 26), "h()");
+    }
+
+    #[test]
     fn only_the_variables_after_an_auto_carry_their_initializers() {
         assert_eq!(auto_variables("  auto x = Make();"), Some(vec!["x"]));
         assert_eq!(
