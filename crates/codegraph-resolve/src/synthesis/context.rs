@@ -43,7 +43,7 @@ use codegraph_core::types::{Language, Node, NodeKind};
 use super::footprint::keys;
 use super::shared_store::SharedStoreContext;
 use super::stage::View;
-use crate::context::reads_re_exports_as_typescript;
+use crate::context::re_export_language;
 use crate::frameworks::route_href::RouteTables;
 use crate::import_resolver::{extract_import_mappings, extract_re_exports};
 use crate::name_matcher::{FileCallables, FileMethods, NameMatcherTables, PatternCheck};
@@ -145,14 +145,11 @@ impl ResolutionContext for ViewContext<'_, '_> {
     }
 
     /// Read as [`StoreResolutionContext`](crate::context::StoreResolutionContext)
-    /// reads it: in the barrel file's own
-    /// language, TypeScript for every file of the JavaScript family and every
-    /// ArkTS `.ets` one.
-    fn get_re_exports(&self, file_path: &str, language: Language) -> Vec<ReExport> {
-        let language = if reads_re_exports_as_typescript(file_path) {
-            Language::TypeScript
-        } else {
-            language
+    /// reads it: in the barrel file's own language, by its path alone
+    /// ([`re_export_language`]), so every importer reads the same list.
+    fn get_re_exports(&self, file_path: &str, _language: Language) -> Vec<ReExport> {
+        let Some(language) = re_export_language(file_path) else {
+            return Vec::new();
         };
         let key = (file_path.to_string(), language);
         if let Some(re_exports) = self.re_exports.borrow().get(&key) {

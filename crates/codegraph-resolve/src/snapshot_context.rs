@@ -1367,7 +1367,7 @@ impl ResolutionContext for SnapshotResolutionContext {
         )
     }
 
-    fn get_re_exports(&self, file_path: &str, language: Language) -> Vec<ReExport> {
+    fn get_re_exports(&self, file_path: &str, _language: Language) -> Vec<ReExport> {
         self.caches
             .re_exports
             .get_or_init(file_path, || {
@@ -1376,20 +1376,16 @@ impl ResolutionContext for SnapshotResolutionContext {
                     .counters
                     .re_export_parses
                     .fetch_add(1, Ordering::Relaxed);
-                Arc::new(match self.read_file_cached(file_path) {
-                    Some(text) => {
-                        // Re-key on the BARREL file's own extension (matches the
-                        // store context: js-family and `.ets` files parse as
-                        // TypeScript).
-                        let lang = if crate::context::reads_re_exports_as_typescript(file_path) {
-                            Language::TypeScript
-                        } else {
-                            language
-                        };
-                        import_resolver::extract_re_exports(&text, lang)
-                    }
-                    None => Vec::new(),
-                })
+                // In the BARREL file's own language, by its path alone, as the
+                // store context reads it: the memo is keyed on the path.
+                Arc::new(
+                    crate::context::re_export_language(file_path)
+                        .and_then(|language| {
+                            self.read_file_cached(file_path)
+                                .map(|text| import_resolver::extract_re_exports(&text, language))
+                        })
+                        .unwrap_or_default(),
+                )
             })
             .as_ref()
             .clone()

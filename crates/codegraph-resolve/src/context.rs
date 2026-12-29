@@ -1545,25 +1545,21 @@ impl ResolutionContext for StoreResolutionContext<'_> {
         crates
     }
 
-    fn get_re_exports(&self, file_path: &str, language: Language) -> Vec<ReExport> {
+    fn get_re_exports(&self, file_path: &str, _language: Language) -> Vec<ReExport> {
         let mut c = self.caches.borrow_mut();
         if let Some(cached) = c.re_export_cache.get(file_path) {
             return cached;
         }
         drop(c);
-        let content = self.read_file(file_path);
-        // Re-key on the BARREL file's own extension (index.ts:489-498).
-        let re_exports = match content {
-            Some(text) => {
-                let lang = if reads_re_exports_as_typescript(file_path) {
-                    Language::TypeScript
-                } else {
-                    language
-                };
-                import_resolver::extract_re_exports(&text, lang)
-            }
-            None => Vec::new(),
-        };
+        // Read in the BARREL file's own language, by its path alone
+        // (index.ts:489-498): the cache is keyed on the path, so the
+        // importer's language must not decide what it holds.
+        let re_exports = re_export_language(file_path)
+            .and_then(|language| {
+                self.read_file(file_path)
+                    .map(|text| import_resolver::extract_re_exports(&text, language))
+            })
+            .unwrap_or_default();
         self.caches
             .borrow_mut()
             .re_export_cache
@@ -1577,11 +1573,21 @@ pub(crate) fn is_js_family_path_pub(file_path: &str) -> bool {
     is_js_family_path(file_path)
 }
 
-/// Whether a barrel at `file_path` has its re-exports read as TypeScript,
-/// whatever the importer's language: every JavaScript-family file and an
-/// ArkTS `.ets` one (upstream `b635dd46` index.ts:982, #1186).
-pub(crate) fn reads_re_exports_as_typescript(file_path: &str) -> bool {
-    is_js_family_path(file_path) || file_path.to_ascii_lowercase().ends_with(".ets")
+/// The language a barrel at `file_path` has its re-exports read in, by its
+/// path alone, whatever the importer's language: TypeScript for every
+/// JavaScript-family file, an ArkTS `.ets` one (upstream `b635dd46`
+/// index.ts:982, #1186) and a Vue, Svelte or Astro component, whose text is
+/// read whole, as the module surface's digest reads it. `None` for any other
+/// file, which has none. Upstream reads a component in the importer's
+/// language, so whoever reads it first decides its re-exports for every
+/// importer (KNOWN_DIFFS).
+pub(crate) fn re_export_language(file_path: &str) -> Option<Language> {
+    let lower = file_path.to_ascii_lowercase();
+    (is_js_family_path(file_path)
+        || [".ets", ".vue", ".svelte", ".astro"]
+            .iter()
+            .any(|extension| lower.ends_with(extension)))
+    .then_some(Language::TypeScript)
 }
 
 /// Shares [`load_go_module`] with the snapshot context.
@@ -1975,7 +1981,9 @@ mod tests {
     /// W7-24a1: an `.ets` barrel has its re-exports read as TypeScript, as
     /// the JavaScript family's are (upstream `b635dd46` index.ts:982); `.ets`
     /// stays out of the JavaScript family itself, whose other readers (the
-    /// module surface, the Vue router) key on it.
+    /// module surface, the Vue router) key on it. A Vue, Svelte or Astro
+    /// component's are read as TypeScript too, by its path; any other file
+    /// has none.
     #[test]
     fn w724a1_ets_barrels_read_re_exports_as_typescript() {
         for path in [
@@ -1984,11 +1992,18 @@ mod tests {
             "a.ts",
             "a.d.ts",
             "a.mjs",
+            "a.vue",
+            "A.Svelte",
+            "a.astro",
         ] {
-            assert!(reads_re_exports_as_typescript(path), "{path}");
+            assert_eq!(
+                re_export_language(path),
+                Some(Language::TypeScript),
+                "{path}"
+            );
         }
-        for path in ["a.py", "a.vue", "a.ets.bak"] {
-            assert!(!reads_re_exports_as_typescript(path), "{path}");
+        for path in ["a.py", "a.ets.bak", "notes.md", "a.vue.orig"] {
+            assert_eq!(re_export_language(path), None, "{path}");
         }
         assert!(!is_js_family_path("core/Index.ets"));
     }
