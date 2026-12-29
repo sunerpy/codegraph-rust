@@ -1423,8 +1423,9 @@ pub(crate) fn module_declarations(
 /// `<` follows a name: written without a semicolon, a statement ends there
 /// (TypeScript reads `a<b>` before a line break as an instantiation), so a
 /// `function` or `class` keyword on the next line starts a declaration. A
-/// `/` in the list (a JSX tag's) or a `<` after no name is none; nothing
-/// more than [`MAX_BACK`] bytes back is read.
+/// `/` in the list (a JSX tag's), a `<` after no name, and a line's `=>` or
+/// `>=` (no list open when a `<` is met) are none; nothing more than
+/// [`MAX_BACK`] bytes back is read.
 fn ends_line_with_type_arguments(code: &str, at: usize) -> bool {
     let before = code[..at].trim_end();
     if !before.ends_with('>') || !code[before.len()..at].contains('\n') {
@@ -1438,7 +1439,10 @@ fn ends_line_with_type_arguments(code: &str, at: usize) -> bool {
             b'>' if i > 0 && bytes[i - 1] == b'=' => {}
             b'>' => depth += 1,
             b'<' => {
-                depth -= 1;
+                let Some(open) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = open;
                 if depth == 0 {
                     return i > 0 && is_js_word_byte(bytes[i - 1]);
                 }
