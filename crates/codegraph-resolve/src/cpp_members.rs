@@ -594,13 +594,18 @@ fn is_dependent_base(declaration: &Node, base: &Node, context: &dyn ResolutionCo
 /// edges (upstream #2533 `cppInheritedDataMember`), not through a base that
 /// depends on the class's template parameters unless the class brings the
 /// name in with a using-declaration (#2628). Declarations that disagree on
-/// the member's type make it [`CallersMember::Ambiguous`].
+/// the member's type make it [`CallersMember::Ambiguous`], whether they
+/// declare it themselves or inherit it: each declaration's bases are walked
+/// on their own, past the classes `seen` holds, and the members found
+/// through them must agree. Upstream takes the first declaration's
+/// (`cppInheritedDataMember`), which the order of the files decides when the
+/// caller's file includes none of them (KEEP-RUST).
 pub(crate) fn inherited_data_member(
     declarations: &[Arc<Node>],
     name: &str,
     context: &dyn ResolutionContext,
     depth: u32,
-    seen: &mut HashSet<String>,
+    seen: &HashSet<String>,
 ) -> CallersMember {
     let mut own: Option<CppWrittenType> = None;
     for declaration in declarations {
@@ -620,23 +625,39 @@ pub(crate) fn inherited_data_member(
     if depth >= MAX_BASE_DEPTH || !context.reads_supertype_nodes() {
         return CallersMember::None;
     }
+    let mut inherited: Option<CppWrittenType> = None;
     for declaration in declarations {
+        let mut walked = seen.clone();
+        let mut found = CallersMember::None;
         for base in context.get_supertype_nodes(&declaration.id) {
             if !is_class_kind(base.kind)
-                || seen.contains(&base.qualified_name)
+                || walked.contains(&base.qualified_name)
                 || (is_dependent_base(declaration, &base, context)
                     && !using_declares(declaration, &base, name, context))
             {
                 continue;
             }
-            seen.insert(base.qualified_name.clone());
-            match inherited_data_member(&[Arc::clone(&base)], name, context, depth + 1, seen) {
+            walked.insert(base.qualified_name.clone());
+            match inherited_data_member(&[Arc::clone(&base)], name, context, depth + 1, &mut walked)
+            {
                 CallersMember::None => {}
-                found => return found,
+                other => {
+                    found = other;
+                    break;
+                }
             }
         }
+        match found {
+            CallersMember::Found(member) => match &inherited {
+                Some(first) if first.text != member.text => return CallersMember::Ambiguous,
+                Some(_) => {}
+                None => inherited = Some(member),
+            },
+            CallersMember::Ambiguous => return CallersMember::Ambiguous,
+            CallersMember::None => {}
+        }
     }
-    CallersMember::None
+    inherited.map_or(CallersMember::None, CallersMember::Found)
 }
 
 /// The type a data member `name` of the C++ class the calling function
@@ -661,8 +682,8 @@ pub(crate) fn cpp_callers_member(
                 return CallersMember::None;
             };
             let declarations = scope_declarations(&owner, caller, context);
-            let mut seen = HashSet::from([owner]);
-            inherited_data_member(&declarations, name, context, 0, &mut seen)
+            let seen = HashSet::from([owner]);
+            inherited_data_member(&declarations, name, context, 0, &seen)
         },
     )
 }

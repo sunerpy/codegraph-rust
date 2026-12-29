@@ -2664,14 +2664,9 @@ pub(crate) fn cpp_expression_type(
         let (object, arrow, member) = split_member_access(text)?;
         let object = cpp_member_object(object, arrow, reference, context, depth)?;
         let class = cpp_written_class(&object, reference, context)?;
-        let mut seen = HashSet::from([class.qualified_name.clone()]);
-        return match crate::cpp_members::inherited_data_member(
-            &[class],
-            member,
-            context,
-            0,
-            &mut seen,
-        ) {
+        let seen = HashSet::from([class.qualified_name.clone()]);
+        return match crate::cpp_members::inherited_data_member(&[class], member, context, 0, &seen)
+        {
             crate::cpp_members::CallersMember::Found(found) => Some(found),
             _ => None,
         };
