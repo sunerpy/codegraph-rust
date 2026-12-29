@@ -107,8 +107,8 @@ pub const VERSION_KEY: &str = "cpp_type_surface_version";
 /// ([`crate::cpp_member_rows`]): the return types functions are declared
 /// with. 5: the member rows hold each class's data member declarations. 6:
 /// an `auto` local's initializer is read as a declaration's type, from the
-/// local's line.
-pub const VERSION: &str = "6";
+/// local's line. 7: the member rows hold the methods each class declares.
+pub const VERSION: &str = "7";
 
 #[cfg(test)]
 thread_local! {

@@ -649,6 +649,12 @@ impl CppUsingsRead {
         self.usings.partition_point(|using| using.line < line)
     }
 
+    /// The using-declarations before `line` that bring in `name`, the
+    /// nearest first.
+    pub(crate) fn declarations_before(&self, name: &str, line: i64) -> Vec<&CppUsing> {
+        self.named(UsingKind::Declaration, name, self.before(line))
+    }
+
     /// The namespace aliases or using-declarations (`kind`) among the first
     /// `before` usings that bring in `name`, the nearest first.
     fn named(&self, kind: UsingKind, name: &str, before: usize) -> Vec<&CppUsing> {

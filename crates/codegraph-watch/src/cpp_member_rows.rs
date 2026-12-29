@@ -14,10 +14,11 @@
 //! C/C++ file whose text mentions one:
 //!
 //! - **Changed readings:** each name whose entries with a readable return
-//!   type came, went, moved to another qualified name or read otherwise, and
+//!   type came, went, moved to another qualified name or read otherwise,
 //!   each name a class's own lines may declare as a member whose lines came,
-//!   went or read otherwise; every such name of the file's rows when its
-//!   usings changed.
+//!   went or read otherwise, and each method a class's own lines came to
+//!   declare or no longer declare; every such name of the file's rows when
+//!   its usings changed.
 //! - **Mentions:** each name whose entry, in an unchanged file's row or a
 //!   changed file's new one, writes a name the other C/C++ lanes saw change
 //!   (an alias, a type that came or went, a class whose bases changed or
@@ -40,7 +41,7 @@
 //! asked only when another lane saw a change, decode every stored row once
 //! and read each entry's return type and lines once.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
@@ -399,6 +400,29 @@ fn seeds_of(change: &Change, seeds: &mut HashSet<String>) {
             seeds.insert(key);
         }
     }
+    // A method a class came to declare, or no longer declares, which a bare
+    // call in its methods finds before a function of its name around it. (A
+    // class that came or went is a type the other lanes follow.)
+    let declared = |row: Option<&CppMemberRow>| -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (class, methods) in row.map(|row| row.declared.as_slice()).unwrap_or_default() {
+            out.entry(class.clone())
+                .or_default()
+                .extend(methods.iter().cloned());
+        }
+        out
+    };
+    let (old_declared, new_declared) = (declared(old), declared(new));
+    for (class, old_methods) in &old_declared {
+        let Some(new_methods) = new_declared.get(class) else {
+            continue;
+        };
+        for name in old_methods.symmetric_difference(new_methods) {
+            if let Some(key) = scan_key(name) {
+                seeds.insert(key);
+            }
+        }
+    }
 }
 
 /// Read what the rows call for, after every changed file is re-extracted
@@ -457,6 +481,7 @@ mod tests {
                 .collect(),
             members: Vec::new(),
             usings: usings.to_string(),
+            declared: Vec::new(),
         }
     }
 
@@ -567,6 +592,24 @@ mod tests {
         assert_eq!(seeds(None, Some(op)), ["operator"]);
         let non_ascii = row(&[("Größe", "ns::Größe", "Foo*")], "");
         assert_eq!(seeds(None, Some(non_ascii)), ["Größe"]);
+    }
+
+    #[test]
+    fn a_method_a_class_comes_to_declare_seeds_its_name() {
+        let with = |methods: &[&str]| {
+            let mut row = row(&[], "");
+            row.declared.push((
+                "ns::Base".to_string(),
+                methods.iter().map(|method| (*method).to_string()).collect(),
+            ));
+            row
+        };
+        let (old, new) = (with(&["Run"]), with(&["Run", "Make"]));
+        assert_eq!(seeds(Some(old.clone()), Some(new.clone())), ["Make"]);
+        assert_eq!(seeds(Some(new.clone()), Some(old)), ["Make"]);
+        assert!(seeds(Some(new.clone()), Some(new.clone())).is_empty());
+        // A class that came or went seeds none of its methods here.
+        assert!(seeds(Some(row(&[], "")), Some(new)).is_empty());
     }
 
     #[test]

@@ -85,6 +85,13 @@ pub struct CppMemberRow {
     /// in order, as a class lookup from it reads them.
     #[serde(default, rename = "u", skip_serializing_if = "String::is_empty")]
     pub usings: String,
+    /// `(class qualified name, methods)` of each class, in file order, with
+    /// the methods its own lines declare
+    /// ([`crate::cpp_members::methods_declared_on`]) in the order they first
+    /// do: a bare call in the class's methods finds one before a function of
+    /// its name around the class, whether or not a node holds it.
+    #[serde(default, rename = "d", skip_serializing_if = "Vec::is_empty")]
+    pub declared: Vec<(String, Vec<String>)>,
 }
 
 impl CppMemberRow {
@@ -161,6 +168,7 @@ impl CppMemberRow {
             (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
         });
         let mut members = Vec::new();
+        let mut declared = Vec::new();
         for class in classes_in_order {
             let last = class.end_line.max(class.start_line);
             let first = by_start.partition_point(|node| node.start_line < class.start_line);
@@ -172,7 +180,14 @@ impl CppMemberRow {
             // Each name's lines, in the order the class writes them.
             let mut by_name: Vec<(String, String)> = Vec::new();
             let mut at: HashMap<String, usize> = HashMap::new();
+            let mut methods: Vec<&str> = Vec::new();
             for line in &lines {
+                for method in crate::cpp_members::methods_declared_on(line) {
+                    count_steps(1);
+                    if !methods.contains(&method) {
+                        methods.push(method);
+                    }
+                }
                 let reading = format!(
                     "{}\t{}\t{}",
                     line.depth,
@@ -202,6 +217,10 @@ impl CppMemberRow {
                     format!("{}{PART}{before}{PART}{read}", around.join(",")),
                 ));
             }
+            declared.push((
+                class.qualified_name.clone(),
+                methods.into_iter().map(str::to_string).collect(),
+            ));
         }
         let usings = usings
             .iter()
@@ -212,6 +231,7 @@ impl CppMemberRow {
             returns,
             members,
             usings,
+            declared,
         }
     }
 
@@ -225,9 +245,13 @@ impl CppMemberRow {
         reading.splitn(3, PART).nth(2).unwrap_or_default()
     }
 
-    /// No function, no member and no using: no row records it.
+    /// No function, no member, no using and no declared method: no row
+    /// records it.
     pub fn is_empty(&self) -> bool {
-        self.returns.is_empty() && self.members.is_empty() && self.usings.is_empty()
+        self.returns.is_empty()
+            && self.members.is_empty()
+            && self.usings.is_empty()
+            && self.declared.is_empty()
     }
 
     pub fn encode(&self) -> String {

@@ -2716,20 +2716,15 @@ pub(crate) fn cpp_expression_type(
         return None;
     }
     // `NewIterator(…)` in a method: its class's own or inherited method
-    // first.
-    let owner = cpp_member_owner(&caller, context)
-        .or_else(|| crate::cpp_members::cpp_test_fixture(&caller, reference, context));
-    if !spelled.contains("::")
-        && let Some(class) = owner.as_deref().and_then(|owner| {
-            context
-                .get_nodes_by_qualified_name_shared(owner)
-                .into_iter()
-                .find(|node| is_class_kind(node.kind) && is_c_family(node))
-        })
-    {
-        let own = cpp_methods_of(&class, &spelled, reference, context);
-        if !own.is_empty() {
-            return cpp_agreed_return_type_of(&own, context);
+    // first, then a function a using-declaration before the call brings in
+    // ([`cpp_bare_call_hidden`]).
+    if !spelled.contains("::") {
+        match bare_call_in_scope(&spelled, &caller, reference, context) {
+            BareCall::Functions(functions) => {
+                return cpp_agreed_return_type_of(&functions, context);
+            }
+            BareCall::Hidden => return None,
+            BareCall::Around => {}
         }
     }
     for scope in crate::cpp_type_aliases::scopes_within(crate::cpp_type_aliases::parent_scope(
@@ -2757,6 +2752,118 @@ pub(crate) fn cpp_expression_type(
         }
         _ => None,
     }
+}
+
+/// What C++ finds first for a bare call `spelled(…)` made from `caller`,
+/// before the functions of the namespaces around it.
+enum BareCall {
+    /// The caller's class's own or inherited methods of the name, or the
+    /// functions a using-declaration before the call names.
+    Functions(Vec<Arc<Node>>),
+    /// One of those whose return type is not read: a method the class (or a
+    /// base) only declares, which no node holds, or a using-declaration's
+    /// function the index holds no node of.
+    Hidden,
+    /// Neither: the namespaces around the caller are looked in.
+    Around,
+}
+
+/// [`BareCall`] for `spelled` called from `caller` on `reference`'s line.
+fn bare_call_in_scope(
+    spelled: &str,
+    caller: &Node,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> BareCall {
+    let owner = cpp_member_owner(caller, context)
+        .or_else(|| crate::cpp_members::cpp_test_fixture(caller, reference, context));
+    if let Some(owner) = owner.as_deref() {
+        if let Some(class) = context
+            .get_nodes_by_qualified_name_shared(owner)
+            .into_iter()
+            .find(|node| is_class_kind(node.kind) && is_c_family(node))
+        {
+            let own = cpp_methods_of(&class, spelled, reference, context);
+            if !own.is_empty() {
+                return BareCall::Functions(own);
+            }
+        }
+        if crate::cpp_members::cpp_class_declares_method(owner, spelled, context) {
+            return BareCall::Hidden;
+        }
+    }
+    let usings = usings_read(&reference.file_path, context);
+    let Some(using) = usings
+        .declarations_before(spelled, reference.line)
+        .into_iter()
+        .next()
+    else {
+        return BareCall::Around;
+    };
+    // `using other::Make;`: the function its path names, looked up from the
+    // caller's scope outwards (from the global scope alone for `::other`).
+    let (path, scopes) = match using.path.strip_prefix("::") {
+        Some(global) => (global.to_string(), vec![String::new()]),
+        None => (
+            using.path.clone(),
+            crate::cpp_type_aliases::scopes_within(crate::cpp_type_aliases::parent_scope(
+                &caller.qualified_name,
+            )),
+        ),
+    };
+    for scope in scopes {
+        let qualified = if scope.is_empty() {
+            path.clone()
+        } else {
+            format!("{scope}::{path}")
+        };
+        let functions: Vec<Arc<Node>> = context
+            .get_nodes_by_qualified_name_shared(&qualified)
+            .into_iter()
+            .filter(|node| is_cpp_function_node(node))
+            .collect();
+        if !functions.is_empty() {
+            return BareCall::Functions(functions);
+        }
+    }
+    BareCall::Hidden
+}
+
+/// Whether the `auto` initializer `init`, a bare call (`Make()`, `Make<T>(x)`)
+/// made from `reference`'s calling node, calls what C++ finds before the
+/// namespaces around the caller but whose return type is not read
+/// ([`BareCall::Hidden`]): no function of its name elsewhere stands for it.
+pub(crate) fn cpp_bare_call_hidden(
+    init: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    let mut text = init.trim();
+    while text.starts_with('(')
+        && text.ends_with(')')
+        && cpp_opening_paren(text, text.len() - 1) == Some(0)
+    {
+        text = text[1..text.len() - 1].trim();
+    }
+    if !text.ends_with(')') {
+        return false;
+    }
+    let Some(open) = cpp_opening_paren(text, text.len() - 1) else {
+        return false;
+    };
+    let spelled: String = crate::cpp_type_aliases::strip_template_arguments(text[..open].trim())
+        .split_whitespace()
+        .collect();
+    if !is_identifier(&spelled) {
+        return false;
+    }
+    let Some(caller) = context.get_node_by_id_shared(&reference.from_node_id) else {
+        return false;
+    };
+    matches!(
+        bare_call_in_scope(&spelled, &caller, reference, context),
+        BareCall::Hidden
+    )
 }
 
 /// `x` or `this->x`, the name `x`.

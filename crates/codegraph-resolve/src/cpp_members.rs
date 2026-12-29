@@ -404,6 +404,105 @@ fn read_data_member(
     })
 }
 
+/// The methods the class line `line` declares by name, as C++ reads a
+/// member declaration (`Engine* Make();`, `virtual Engine* Make() = 0;`,
+/// `static Iter* Begin() const;`): each ASCII name outside parentheses that
+/// an argument list follows, after a type (a name, `*`, `&` or a template's
+/// `>`, not `->`), so not a call in an initializer (`int n_ = Count();`) nor
+/// a macro written alone (`DISALLOW_COPY(Holder)`). A method defined in the
+/// class is a node, whose lines are none of the class's. Linear in the line.
+pub fn methods_declared_on(line: &MemberLine) -> Vec<&str> {
+    let bytes = line.code.as_bytes();
+    let mut out: Vec<&str> = Vec::new();
+    let mut depth = line.depth;
+    // The last byte before `at` that is no white space, outside a name.
+    let mut before: Option<usize> = None;
+    let mut at = line.from.min(bytes.len());
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte == b'_' || byte.is_ascii_alphabetic() {
+            let start = at;
+            while at < bytes.len() && (bytes[at] == b'_' || bytes[at].is_ascii_alphanumeric()) {
+                at += 1;
+            }
+            let mut next = at;
+            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            let after_type = before.is_some_and(|at| {
+                let byte = bytes[at];
+                byte == b'_'
+                    || byte.is_ascii_alphanumeric()
+                    || byte == b'*'
+                    || byte == b'&'
+                    || (byte == b'>' && (at == 0 || bytes[at - 1] != b'-'))
+            });
+            if depth <= 0 && after_type && bytes.get(next) == Some(&b'(') {
+                let name = &line.code[start..at];
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            before = Some(at - 1);
+            continue;
+        }
+        if byte.is_ascii_digit() {
+            // (A number is no name; its digits are read past.)
+            while at < bytes.len() && (bytes[at] == b'_' || bytes[at].is_ascii_alphanumeric()) {
+                at += 1;
+            }
+            before = Some(at - 1);
+            continue;
+        }
+        match byte {
+            b'/' if bytes.get(at + 1) == Some(&b'/') => break,
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            before = Some(at);
+        }
+        at += 1;
+    }
+    out
+}
+
+/// Whether the C++ class `class`, in one of its declarations' own lines, or
+/// a class it derives from through their base edges, four bases deep,
+/// declares a method `name` ([`methods_declared_on`]): C++ finds it before
+/// any function of that name around the class, whether or not the index
+/// holds a node of it.
+pub(crate) fn cpp_class_declares_method(
+    class: &str,
+    name: &str,
+    context: &dyn ResolutionContext,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut queue = vec![(class.to_string(), 0u32)];
+    while let Some((qualified, depth)) = queue.pop() {
+        if !seen.insert(qualified.clone()) {
+            continue;
+        }
+        for declaration in class_declarations(&qualified, context) {
+            if member_lines(&declaration, context).iter().any(|line| {
+                crate::name_matcher::writes_word(&line.code, name)
+                    && methods_declared_on(line).contains(&name)
+            }) {
+                return true;
+            }
+            if depth < MAX_BASE_DEPTH && context.reads_supertype_nodes() {
+                for base in context.get_supertype_nodes(&declaration.id) {
+                    if is_class_kind(base.kind) {
+                        queue.push((base.qualified_name.clone(), depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The C and C++ class, struct and union declarations of `qualified`.
 pub(crate) fn class_declarations(
     qualified: &str,
@@ -946,6 +1045,43 @@ mod tests {
             member_chain_in("h.table.template Put<int>(1, 2);", "table", "Put"),
             Some(("h.table".to_string(), false))
         );
+    }
+
+    fn declared(code: &str, depth: i64) -> Vec<String> {
+        let line = MemberLine {
+            index: 0,
+            code: code.to_string(),
+            depth,
+            from: 0,
+            above: None,
+        };
+        methods_declared_on(&line)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn a_class_line_declares_the_methods_an_argument_list_follows_after_a_type() {
+        assert_eq!(declared("  Engine* Make();", 0), ["Make"]);
+        assert_eq!(declared("  virtual Engine* Make() = 0;", 0), ["Make"]);
+        assert_eq!(declared("  static Iter* Begin() const;", 0), ["Begin"]);
+        assert_eq!(
+            declared("  std::unique_ptr<Engine> Make(int n);", 0),
+            ["Make"]
+        );
+        assert_eq!(
+            declared("  Engine& Get(); void Put(int v);", 0),
+            ["Get", "Put"]
+        );
+        // A call in an initializer, a macro written alone and a parameter
+        // list are none.
+        assert!(declared("  int n_ = Count();", 0).is_empty());
+        assert!(declared("  DISALLOW_COPY(Holder)", 0).is_empty());
+        assert!(declared("  Engine* e_{Make()};", 0).is_empty());
+        assert!(declared("  int x = p->Make();", 0).is_empty());
+        assert!(declared("      Engine* Make(),", 1).is_empty());
+        assert!(declared("  // Engine* Make();", 0).is_empty());
     }
 
     #[test]

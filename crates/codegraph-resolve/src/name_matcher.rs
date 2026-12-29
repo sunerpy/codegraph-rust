@@ -6026,8 +6026,9 @@ pub(crate) struct CppReceiverDeclaration {
     /// The receiver is a data member of the caller's class that the
     /// declarations the caller may be in declare with different types
     /// (upstream #2533's lookup, failing closed), or whose type the lookup
-    /// does not place among several classes of its name: no type, and no
-    /// guess.
+    /// does not place among several classes of its name; or an `auto` local
+    /// whose bare initializer call C++ finds where no return type is read
+    /// (`crate::cpp_receivers::cpp_bare_call_hidden`): no type, and no guess.
     pub(crate) ambiguous: bool,
     /// The first declaration the scan met is an `auto` local's, on this
     /// 1-based line, with this initializer: `vstorage->GetBlobFiles()` in
@@ -6668,6 +6669,29 @@ pub(crate) fn infer_cpp_receiver_type(
                         return cpp_declared_type(
                             &text, local_type, true, reference, context, found,
                         );
+                    }
+                    // A bare call C++ finds in the caller's class, which only
+                    // declares it, or through a using-declaration whose
+                    // function no node holds, is no function of that name
+                    // elsewhere: no type, and no guess.
+                    if let Some(init) = init.as_deref()
+                        && found.as_deref().is_some_and(|found| !found.shadowed)
+                        && is_cpp_callers_declaration(
+                            &reference.file_path,
+                            i as i64 + 1,
+                            reference,
+                            context,
+                        )
+                    {
+                        let mut at = reference.clone();
+                        at.line = i as i64 + 1;
+                        at.column = 0;
+                        if crate::cpp_receivers::cpp_bare_call_hidden(init, &at, context) {
+                            if let Some(found) = found.as_deref_mut() {
+                                found.ambiguous = true;
+                            }
+                            return None;
+                        }
                     }
                     if let Some(init_type) = init.as_deref().and_then(|init| {
                         infer_cpp_auto_initializer_type(init, reference, context, depth)
