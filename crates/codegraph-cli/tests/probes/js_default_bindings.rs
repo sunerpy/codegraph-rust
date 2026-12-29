@@ -871,3 +871,44 @@ fn a_default_inside_a_namespace_of_any_name_is_no_module_binding() {
         );
     }
 }
+
+/// A script whose extension is written in capitals (`Comp.JSX`) is a
+/// JavaScript-family file, as extraction reads it, not a single-file
+/// component: its default is never the first component the React resolver
+/// mints in it (`memo(…)`). Imported by default directly, the default is
+/// what its `export default` names; handed on by a barrel, it is not the
+/// component either.
+#[test]
+fn an_upper_case_script_extension_is_no_component_file() {
+    let project = Project::new()
+        .file(
+            "src/Comp.JSX",
+            "import React, { memo } from 'react';\nexport const Other = memo(() => <div/>);\nconst Main = () => <span/>;\nexport default Main;\n",
+        )
+        .file(
+            "src/app.jsx",
+            "import Main from './Comp.JSX';\nexport function app_direct() {\n  return Main();\n}\n",
+        )
+        .file(
+            "src/internal.js",
+            "import Main from './Comp.JSX';\nexport { Main as Primary };\n",
+        )
+        .file(
+            "src/use.jsx",
+            "import { Primary } from './internal';\nexport function app_handed() {\n  return Primary();\n}\n",
+        );
+    let indexed = project.index();
+    let graph = indexed.graph();
+    assert_eq!(
+        called_by(graph, "app_direct"),
+        ["function src/Comp.JSX:Main@3"],
+        "{}",
+        graph.report()
+    );
+    let handed = called_by(graph, "app_handed");
+    assert!(
+        !handed.iter().any(|target| target.starts_with("component ")),
+        "{handed:?}\n{}",
+        graph.report()
+    );
+}
