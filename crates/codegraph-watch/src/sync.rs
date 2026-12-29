@@ -1918,6 +1918,7 @@ fn sync_paths_with_store(
         // the sites their chains and locals read them.
         let cpp_names = namespaces.names.clone();
         let mut member_names = cpp_members.names.clone();
+        let mut member_readings = cpp_members.readings.clone();
         if !cpp_bootstrap {
             let mut changed = changed_names.cpp.changed_names(store)?;
             changed.extend(namespaces.names.iter().cloned());
@@ -1941,6 +1942,9 @@ fn sync_paths_with_store(
                 &changed_names.cpp_members,
                 &changed_names.cpp.namesake_classes(),
             )?;
+            for name in &included {
+                member_readings.call(name);
+            }
             member_names.extend(included);
             dependent.extend(included_bases);
             let dependent = changed_names.cpp.with_bases(&dependent);
@@ -1950,6 +1954,7 @@ fn sync_paths_with_store(
                 &changed,
                 &gained,
                 &dependent,
+                &mut member_readings,
             )?);
         }
         let cpp = changed_names.cpp.dependent_files(
@@ -1960,6 +1965,7 @@ fn sync_paths_with_store(
             cpp_bootstrap,
             &cpp_names,
             &member_names,
+            &member_readings.data_only(),
             // As `cpp_declared_type_sites` reads a file's sites.
             &|file: &str| {
                 stored_refs_marker.is_some()

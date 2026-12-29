@@ -1978,3 +1978,85 @@ pub fn cpp_member_chain_over_lines_type_moves_an_unchanged_call() -> Case {
             "method rocksdb::ItemA::Touch",
         )
 }
+
+// ----- a data member's seed against a call of its name -----
+
+const SEED_KINDS_TYPES_H: &str = "namespace ns {\nclass Alpha {\n public:\n  void Touch() {}\n};\nclass Beta {\n public:\n  void Touch() {}\n};\n}  // namespace ns\n";
+const SEED_KINDS_ALIAS_ALPHA_H: &str =
+    "#include \"types.h\"\nnamespace ns {\nusing ItemPtr = Alpha*;\n}  // namespace ns\n";
+const SEED_KINDS_ALIAS_BETA_H: &str =
+    "#include \"types.h\"\nnamespace ns {\nusing ItemPtr = Beta*;\n}  // namespace ns\n";
+const SEED_KINDS_HOLDER_H: &str = "#include \"alias.h\"\nnamespace ns {\nclass Holder {\n public:\n  void Run();\n private:\n  ItemPtr item_;\n};\n}  // namespace ns\n";
+const SEED_KINDS_MAKER_H: &str = "#include \"alias.h\"\nnamespace ns {\nclass Maker {\n public:\n  ItemPtr item_() { return nullptr; }\n};\n}  // namespace ns\n";
+const SEED_KINDS_RUN_CC: &str = "#include \"holder.h\"\n#include \"maker.h\"\nnamespace ns {\nvoid Holder::Run() {\n  item_->Touch();\n}\nvoid Use(Maker* maker) {\n  maker->item_()->Touch();\n}\n}  // namespace ns\n";
+
+/// A data member and a method of one name both write an alias that changes
+/// what it names: the member's seed is also a return type's, so a call of
+/// the method, at which the member's seed alone is not followed, re-resolves
+/// too.
+fn cpp_member_and_namesake_method_read_a_changed_alias(
+    from: (&'static str, &'static str),
+    to: (&'static str, &'static str),
+) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("types.h", SEED_KINDS_TYPES_H)
+        .file("alias.h", from.0)
+        .file("holder.h", SEED_KINDS_HOLDER_H)
+        .file("maker.h", SEED_KINDS_MAKER_H)
+        .file("run.cc", SEED_KINDS_RUN_CC)
+        .write("alias.h", to.0)
+        .edge_before("method ns::Holder::Run", "calls", from.1)
+        .edge_before("function ns::Use", "calls", from.1)
+        .edge_after("method ns::Holder::Run", "calls", to.1)
+        .edge_after("function ns::Use", "calls", to.1)
+        .no_edge_after("function ns::Use", "calls", from.1)
+}
+
+pub fn cpp_member_and_namesake_method_read_an_alias_moved_to_another_type() -> Case {
+    cpp_member_and_namesake_method_read_a_changed_alias(
+        (SEED_KINDS_ALIAS_ALPHA_H, "method ns::Alpha::Touch"),
+        (SEED_KINDS_ALIAS_BETA_H, "method ns::Beta::Touch"),
+    )
+}
+
+pub fn cpp_member_and_namesake_method_read_an_alias_moved_back() -> Case {
+    cpp_member_and_namesake_method_read_a_changed_alias(
+        (SEED_KINDS_ALIAS_BETA_H, "method ns::Beta::Touch"),
+        (SEED_KINDS_ALIAS_ALPHA_H, "method ns::Alpha::Touch"),
+    )
+}
+
+const MEMBER_TO_METHOD_FUNCS_H: &str =
+    "#include \"types.h\"\nnamespace ns {\nBeta* value() { return nullptr; }\n}  // namespace ns\n";
+const MEMBER_TO_METHOD_DATA_H: &str = "#include \"funcs.h\"\nnamespace ns {\nclass Holder {\n public:\n  void Run();\n private:\n  Alpha* value;\n};\n}  // namespace ns\n";
+const MEMBER_TO_METHOD_DECLARED_H: &str = "#include \"funcs.h\"\nnamespace ns {\nclass Holder {\n public:\n  void Run();\n private:\n  Alpha* value();\n};\n}  // namespace ns\n";
+const MEMBER_TO_METHOD_RUN_CC: &str = "#include \"holder.h\"\nnamespace ns {\nvoid Holder::Run() {\n  value()->Touch();\n}\n}  // namespace ns\n";
+
+/// A class's data member becomes a method it only declares, of the name a
+/// bare call in its method calls: the call's chain is no longer typed by the
+/// namespace's function of that name in another header (`Beta*`), and the
+/// unchanged caller follows; the member's seed is a declared method's too,
+/// which a call of it is followed at.
+pub fn cpp_data_member_becomes_a_declared_method_of_a_bare_call() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("types.h", SEED_KINDS_TYPES_H)
+        .file("funcs.h", MEMBER_TO_METHOD_FUNCS_H)
+        .file("holder.h", MEMBER_TO_METHOD_DATA_H)
+        .file("run.cc", MEMBER_TO_METHOD_RUN_CC)
+        .write("holder.h", MEMBER_TO_METHOD_DECLARED_H)
+        .edge_before("method ns::Holder::Run", "calls", "method ns::Beta::Touch")
+        .no_edge_after("method ns::Holder::Run", "calls", "method ns::Beta::Touch")
+}
+
+/// [`cpp_data_member_becomes_a_declared_method_of_a_bare_call`] the other
+/// way: the declared method becomes a data member again.
+pub fn cpp_declared_method_becomes_a_data_member_of_a_bare_call() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("types.h", SEED_KINDS_TYPES_H)
+        .file("funcs.h", MEMBER_TO_METHOD_FUNCS_H)
+        .file("holder.h", MEMBER_TO_METHOD_DECLARED_H)
+        .file("run.cc", MEMBER_TO_METHOD_RUN_CC)
+        .write("holder.h", MEMBER_TO_METHOD_DATA_H)
+        .no_edge_before("method ns::Holder::Run", "calls", "method ns::Beta::Touch")
+        .edge_after("method ns::Holder::Run", "calls", "method ns::Beta::Touch")
+}

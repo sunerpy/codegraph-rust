@@ -1575,6 +1575,8 @@ impl CppChanges {
     /// `stored_refs` says whether the declared-type lane's sites of a file
     /// come from its stored references (`cpp_declared_type_sites`), which
     /// the lane's file-level test then reads ([`Seeds::refs_may_change`]).
+    /// `data_only`: the member-row seeds only a data member's entries gave
+    /// ([`crate::cpp_member_rows::SeedReadings`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn dependent_files(
         &self,
@@ -1585,6 +1587,7 @@ impl CppChanges {
         bootstrap: bool,
         namespace_names: &HashSet<String>,
         member_names: &HashSet<String>,
+        data_only: &HashSet<String>,
         stored_refs: &dyn Fn(&str) -> bool,
     ) -> Result<CppDependents> {
         if !bootstrap
@@ -1737,6 +1740,7 @@ impl CppChanges {
                     store,
                     &member_texts,
                     member_names,
+                    data_only,
                     stored_refs,
                     &mut whole,
                     &mut member_read,
@@ -8161,7 +8165,9 @@ fn chain_window(code: &[String], line: usize, col: usize, method: &str) -> Strin
                 b'(' | b'[' | b'{' if depth > 0 || byte != b'{' => {
                     if depth == 0 {
                         out.push_str(&part[kept..offset]);
-                        out.push(' ');
+                        // (An argument list stays marked: a seed it follows
+                        // is called, [`read_as_object`].)
+                        out.push(if byte == b'(' { '(' } else { ' ' });
                     }
                     depth += 1;
                 }
@@ -8261,15 +8267,20 @@ fn seeded_locals<'c>(read: &TextsRead<'c>, seeds: &HashSet<String>) -> HashMap<&
 /// an `auto` loop of the calling file ([`seeded_locals`]; a same-stem header's
 /// declarations are read only when they write their type). So a reference is
 /// re-resolved when its chain writes a seed, or a local the file gives a
-/// reading from a line at or above its own. The references are read from the
-/// store, on the lines writing a seed or such a local and the three above
-/// each, not the whole file's. A file whose references are not read from the
-/// store (`stored_refs`) goes `whole`. `counted` adds the files whose
-/// references it read and how many.
+/// reading from a line at or above its own; a seed only a data member's
+/// entries gave (`data_only`) counts where the chain reads it as an object
+/// ([`read_as_object`]), the only way resolution reads a data member
+/// ([`crate::cpp_member_rows::SeedReadings`]). The references are read from
+/// the store, on the lines writing a seed or such a local and the three
+/// above each, not the whole file's. A file whose references are not read
+/// from the store (`stored_refs`) goes `whole`. `counted` adds the files
+/// whose references it read and how many.
+#[allow(clippy::too_many_arguments)]
 fn member_row_sites(
     store: &Store,
     texts: &BTreeMap<String, String>,
     seeds: &HashSet<String>,
+    data_only: &HashSet<String>,
     stored_refs: &dyn Fn(&str) -> bool,
     whole: &mut BTreeSet<String>,
     counted: &mut (usize, usize),
@@ -8296,7 +8307,7 @@ fn member_row_sites(
             .collect();
         for (&(file, _), (text, work)) in batch.iter().zip(read) {
             work.charge();
-            member_sites_of_file(store, file, &text, seeds, &mut out, counted)?;
+            member_sites_of_file(store, file, &text, seeds, data_only, &mut out, counted)?;
         }
     }
     Ok(out)
@@ -8410,12 +8421,23 @@ fn lines_writing(lines: &[String], names: &HashSet<&str>) -> Vec<usize> {
     out
 }
 
+/// Whether the chain `window` ([`chain_window`]) reads its name `word` as
+/// an object, as a data member is read: not as the method the reference
+/// calls, where the window ends, nor as a call, an argument list right
+/// after it.
+fn read_as_object(window: &str, word: &str, method: &str) -> bool {
+    let after = word.as_ptr() as usize - window.as_ptr() as usize + word.len();
+    let rest = &window[after..];
+    !((word == method && rest.trim().is_empty()) || rest.trim_start().starts_with('('))
+}
+
 /// [`member_row_sites`] of one file, `text` what it read of its own text.
 fn member_sites_of_file(
     store: &Store,
     file: &str,
     text: &MemberSiteText,
     seeds: &HashSet<String>,
+    data_only: &HashSet<String>,
     out: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
     counted: &mut (usize, usize),
 ) -> Result<()> {
@@ -8448,7 +8470,8 @@ fn member_sites_of_file(
             .unwrap_or(&reference.reference_name);
         let window = chain_window(code, line, col, method);
         let reads = identifiers(&window).any(|word| {
-            seeds.contains(word)
+            (seeds.contains(word)
+                && (!data_only.contains(word) || read_as_object(&window, word, method)))
                 || locals
                     .get(word)
                     .is_some_and(|&from| from <= reference.site.line)
@@ -11755,6 +11778,40 @@ pub(crate) mod tests {
         // Up to the last time the method is named.
         assert_eq!(words(7, 2, "Touch"), ["a", "Touch", "b", "Touch"]);
         assert_eq!(words(2, 26, "h"), ["h"]);
+    }
+
+    #[test]
+    fn a_data_member_seed_is_read_where_a_chain_reads_it_as_an_object() {
+        let code: Vec<String> = [
+            "  item_->Touch();",
+            "  iter_->user_key();",
+            "  user_key (x).Touch();",
+            "  box.user_key.Touch();",
+            "  user_key[0].Touch();",
+            "  this->user_key();",
+            "  user_key.user_key();",
+        ]
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect();
+        // Whether each time `seed` is written in the reference's window it
+        // is read as an object.
+        let reads = |line: usize, seed: &str, method: &str| -> Vec<bool> {
+            let window = chain_window(&code, line, 2, method);
+            identifiers(&window)
+                .filter(|word| *word == seed)
+                .map(|word| read_as_object(&window, word, method))
+                .collect()
+        };
+        assert_eq!(reads(0, "item_", "Touch"), [true]);
+        // The method called, and a call: no object.
+        assert_eq!(reads(1, "user_key", "user_key"), [false]);
+        assert_eq!(reads(2, "user_key", "Touch"), [false]);
+        assert_eq!(reads(5, "user_key", "user_key"), [false]);
+        // An object in a chain, and one a subscript follows.
+        assert_eq!(reads(3, "user_key", "Touch"), [true]);
+        assert_eq!(reads(4, "user_key", "Touch"), [true]);
+        assert_eq!(reads(6, "user_key", "user_key"), [true, false]);
     }
 
     #[test]

@@ -28,6 +28,14 @@
 //!   member is read through a type some text writes, so a base's own name
 //!   seeds nothing more.
 //!
+//! - **What gave a seed** ([`SeedReadings`]): a data member's entries
+//!   alone, or anything else. C++ resolution reads a data member only where
+//!   a chain or a receiver reads it as an object, so such a seed is followed
+//!   there only, never where a reference calls a method or a function of its
+//!   name. A rule that comes to read a data member otherwise (a callable
+//!   member's call, a method a class's using-declaration brings in) must
+//!   seed it as a call.
+//!
 //! A name that is no identifier (`operator<<`, `~Foo`) seeds its first
 //! identifier, which a call spelling it writes. The rows are written last,
 //! with the other rows; an index without the C/C++ marker at its version
@@ -283,11 +291,55 @@ fn members_by_name(row: Option<&CppMemberRow>) -> BTreeMap<&str, Vec<(&str, &str
     out
 }
 
+/// What gave the member-row seeds, which says where the member-site lane
+/// reads them ([`crate::cpp_dependents`]): a data member's entries alone
+/// (`data`), or a return type, a method a class declares, a member entry
+/// whose lines write a using-declaration, or a namesake class's readings
+/// (`calls`). C++ resolution reads a data member's declaration where a
+/// chain or a receiver reads the member as an object (the receiver of a
+/// call, an object in a member chain, an `auto` local's initializer or a
+/// range-`for`'s range, which the lane's locals follow), and through a
+/// class's using-declarations; never by the name of the method a call
+/// calls, nor as a call itself, which the method nodes and the methods a
+/// class declares answer. So a seed only a data member's entries gave is
+/// read nowhere a reference calls it.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SeedReadings {
+    data: HashSet<String>,
+    calls: HashSet<String>,
+}
+
+impl SeedReadings {
+    /// `key` seeded by a member entry read as `reading`.
+    fn member(&mut self, key: &str, reading: &str) {
+        if !self.data.contains(key) {
+            self.data.insert(key.to_string());
+        }
+        if CppMemberRow::member_lines(reading).contains("using") && !self.calls.contains(key) {
+            self.calls.insert(key.to_string());
+        }
+    }
+
+    /// `key` seeded by anything else.
+    pub(crate) fn call(&mut self, key: &str) {
+        if !self.calls.contains(key) {
+            self.calls.insert(key.to_string());
+        }
+    }
+
+    /// The seeds only a data member's entries gave.
+    pub(crate) fn data_only(&self) -> HashSet<String> {
+        self.data.difference(&self.calls).cloned().collect()
+    }
+}
+
 /// What a sync's C/C++ member rows call for.
 #[derive(Debug, Default)]
 pub(crate) struct CppMemberRefresh {
     /// Seeds for the C/C++ name lane: the changed readings' names.
     pub(crate) names: HashSet<String>,
+    /// What gave each of them.
+    pub(crate) readings: SeedReadings,
     /// The names of the classes one of whose bases started or stopped
     /// depending on their template parameters, and of those bases
     /// ([`dependent_flips_of`]): each member of a class of one of them, or of
@@ -336,6 +388,7 @@ impl CppMemberRefresh {
         changed: &HashSet<String>,
         written: &HashSet<String>,
         members_of: &HashSet<String>,
+        readings: &mut SeedReadings,
     ) -> Result<HashSet<String>> {
         let mut out = HashSet::new();
         if (changed.is_empty() && written.is_empty() && members_of.is_empty()) || self.rebuilt {
@@ -370,6 +423,7 @@ impl CppMemberRefresh {
                 if identifiers(returned).any(writes)
                     && let Some(key) = scan_key(name)
                 {
+                    readings.call(&key);
                     out.insert(key);
                 }
             }
@@ -384,6 +438,7 @@ impl CppMemberRefresh {
                     || identifiers(CppMemberRow::member_lines(reading)).any(writes))
                     && let Some(key) = scan_key(name)
                 {
+                    readings.member(&key, reading);
                     out.insert(key);
                 }
             }
@@ -605,7 +660,7 @@ fn dependent_flips_of(change: &Change, flips: &mut HashSet<String>) {
 
 /// The changed readings' names of one changed file: see the module
 /// documentation.
-fn seeds_of(change: &Change, seeds: &mut HashSet<String>) {
+fn seeds_of(change: &Change, seeds: &mut HashSet<String>, readings: &mut SeedReadings) {
     let (old, new) = (change.old_row.as_ref(), change.new_row.as_ref());
     let old_entries = entries_by_name(old);
     let new_entries = entries_by_name(new);
@@ -614,6 +669,7 @@ fn seeds_of(change: &Change, seeds: &mut HashSet<String>) {
         if (usings_changed || old_entries.get(name) != new_entries.get(name))
             && let Some(key) = scan_key(name)
         {
+            readings.call(&key);
             seeds.insert(key);
         }
     }
@@ -623,6 +679,14 @@ fn seeds_of(change: &Change, seeds: &mut HashSet<String>) {
         if (usings_changed || old_members.get(name) != new_members.get(name))
             && let Some(key) = scan_key(name)
         {
+            for (_, reading) in old_members
+                .get(name)
+                .into_iter()
+                .chain(new_members.get(name))
+                .flatten()
+            {
+                readings.member(&key, reading);
+            }
             seeds.insert(key);
         }
     }
@@ -645,6 +709,7 @@ fn seeds_of(change: &Change, seeds: &mut HashSet<String>) {
         };
         for name in old_methods.symmetric_difference(new_methods) {
             if let Some(key) = scan_key(name) {
+                readings.call(&key);
                 seeds.insert(key);
             }
         }
@@ -687,7 +752,7 @@ pub(crate) fn member_refresh(
         if change.old_row.is_some() || change.new_row.is_some() {
             refresh.rows.insert(path.clone(), change.new_row.clone());
         }
-        seeds_of(change, &mut seeds);
+        seeds_of(change, &mut seeds, &mut refresh.readings);
         dependent_flips_of(change, &mut refresh.dependent);
     }
     refresh.names = seeds;
@@ -769,17 +834,97 @@ mod tests {
     }
 
     fn seeds(old: Option<CppMemberRow>, new: Option<CppMemberRow>) -> Vec<String> {
+        seeds_read(old, new).0
+    }
+
+    /// The seeds of a change, and those only a data member's entries gave.
+    fn seeds_read(
+        old: Option<CppMemberRow>,
+        new: Option<CppMemberRow>,
+    ) -> (Vec<String>, Vec<String>) {
         let mut out = HashSet::new();
+        let mut readings = SeedReadings::default();
         seeds_of(
             &Change {
                 old_row: old,
                 new_row: new,
             },
             &mut out,
+            &mut readings,
         );
         let mut out: Vec<String> = out.into_iter().collect();
         out.sort();
-        out
+        let mut data: Vec<String> = readings.data_only().into_iter().collect();
+        data.sort();
+        (out, data)
+    }
+
+    #[test]
+    fn a_seed_only_a_data_member_gave_is_told_from_the_others() {
+        let with = |members: &[(&str, &str)], returns: &[(&str, &str, &str)], methods: &[&str]| {
+            let mut row = row(returns, "");
+            row.members = members
+                .iter()
+                .map(|(name, reading)| {
+                    (
+                        name.to_string(),
+                        "ns::Holder".to_string(),
+                        reading.to_string(),
+                    )
+                })
+                .collect();
+            row.declared.push((
+                "ns::Holder".to_string(),
+                methods.iter().map(|method| (*method).to_string()).collect(),
+            ));
+            row
+        };
+        // A member's reading: no template parameter, no using before the
+        // class, its line.
+        let member = |line: &str| format!("\u{1}0\u{1}{line}");
+        // A data member's type: read only where a chain reads it.
+        let (old, new) = (
+            with(&[("item_", &member("  Alpha* item_;"))], &[], &[]),
+            with(&[("item_", &member("  Beta* item_;"))], &[], &[]),
+        );
+        assert_eq!(
+            seeds_read(Some(old), Some(new)),
+            (vec!["item_".to_string()], vec!["item_".to_string()])
+        );
+        // A using-declaration brings it in: read as any seed.
+        let (old, new) = (
+            with(&[], &[], &[]),
+            with(&[("item_", &member("  using BaseB::item_;"))], &[], &[]),
+        );
+        assert_eq!(
+            seeds_read(Some(old), Some(new)),
+            (vec!["item_".to_string()], vec![])
+        );
+        // A member that became a method, and a function of a member's name.
+        let (old, new) = (
+            with(&[("value", &member("  Alpha* value;"))], &[], &["Run"]),
+            with(&[], &[], &["Run", "value"]),
+        );
+        assert_eq!(
+            seeds_read(Some(old), Some(new)),
+            (vec!["value".to_string()], vec![])
+        );
+        let (old, new) = (
+            with(
+                &[("item_", &member("  Alpha* item_;"))],
+                &[("item_", "ns::Maker::item_", "Alpha*")],
+                &[],
+            ),
+            with(
+                &[("item_", &member("  Beta* item_;"))],
+                &[("item_", "ns::Maker::item_", "Beta*")],
+                &[],
+            ),
+        );
+        assert_eq!(
+            seeds_read(Some(old), Some(new)),
+            (vec!["item_".to_string()], vec![])
+        );
     }
 
     #[test]
