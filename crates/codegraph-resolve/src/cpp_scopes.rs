@@ -187,12 +187,17 @@ fn kind_of(head: &str) -> CppScopeKind {
         .iter()
         .find(|(_, word)| matches!(*word, "class" | "struct" | "union" | "enum"))
     {
-        let before_paren = &head[at..paren.unwrap_or(head.len())];
-        let base_clause = before_paren
-            .as_bytes()
-            .windows(3)
-            .any(|three| three[1] == b':' && three[0] != b':' && three[2] != b':');
-        if paren.is_none_or(|paren| paren > at) && (paren.is_none() || base_clause) {
+        // A class head, or one whose base clause an argument list follows
+        // (`: Base<decltype(x)>`); a class key after an argument list's
+        // `(` is a parameter's (`void f(struct node* n)`).
+        let class_head = match paren {
+            None => true,
+            Some(paren) if paren > at => head.as_bytes()[at..paren]
+                .windows(3)
+                .any(|three| three[1] == b':' && three[0] != b':' && three[2] != b':'),
+            Some(_) => false,
+        };
+        if class_head {
             return CppScopeKind::Class;
         }
     }
@@ -280,6 +285,11 @@ mod tests {
         );
         // In the unnamed namespace, no path.
         assert_eq!(read.namespace_path(read.innermost((12, 0))), None);
+        // A class key in a parameter list is no class head.
+        let (_, read) =
+            scopes("void f(struct node* n) {\n}\nint g(const union u& v) { return 0; }\n");
+        assert_eq!(read.kind(0), &CppScopeKind::Block);
+        assert_eq!(read.kind(1), &CppScopeKind::Block);
         // At file scope.
         let (_, read) = scopes("int a;\nnamespace x {\n}\nint b;\n");
         assert_eq!(read.innermost((3, 0)), None);
