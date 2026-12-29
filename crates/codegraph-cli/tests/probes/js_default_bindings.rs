@@ -875,9 +875,8 @@ fn a_default_inside_a_namespace_of_any_name_is_no_module_binding() {
 /// A script whose extension is written in capitals (`Comp.JSX`) is a
 /// JavaScript-family file, as extraction reads it, not a single-file
 /// component: its default is never the first component the React resolver
-/// mints in it (`memo(…)`). Imported by default directly, the default is
-/// what its `export default` names; handed on by a barrel, it is not the
-/// component either.
+/// mints in it (`memo(…)`): imported by default directly or handed on by a
+/// barrel, the default is what its `export default` names.
 #[test]
 fn an_upper_case_script_extension_is_no_component_file() {
     let project = Project::new()
@@ -905,10 +904,10 @@ fn an_upper_case_script_extension_is_no_component_file() {
         "{}",
         graph.report()
     );
-    let handed = called_by(graph, "app_handed");
-    assert!(
-        !handed.iter().any(|target| target.starts_with("component ")),
-        "{handed:?}\n{}",
+    assert_eq!(
+        called_by(graph, "app_handed"),
+        ["function src/Comp.JSX:Main@3"],
+        "{}",
         graph.report()
     );
 }

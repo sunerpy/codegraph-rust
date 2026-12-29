@@ -1938,7 +1938,9 @@ mod tests {
     /// A declaration binds its name for the module at the module's top
     /// level: a function (async, a generator), a class (abstract), a
     /// `const`, `let` or `var`, a destructured binding, and a `var` in a
-    /// statement block or a `for` head, which it is hoisted out of. One in
+    /// `for` head or in any statement block (`if`, `else`, `try`, `catch`,
+    /// `finally`, `do`, `while`, `switch`, `case`, labelled, bare), which it
+    /// is hoisted out of, but not out of a function's body. One in
     /// a statement block, a function's body (a callback's, an immediately
     /// invoked one's), a namespace or module block of any name (`工具`,
     /// `café`, dotted, an escape, `declare module`, `declare global`), a
@@ -1956,6 +1958,19 @@ mod tests {
             ("let useToken;", Some(true)),
             ("if (ready) { var useToken = 1; }", Some(true)),
             ("for (var useToken of xs) {}", Some(true)),
+            ("try { var useToken = 1; } finally {}", Some(true)),
+            ("try {} catch (e) { var useToken = 1; }", Some(true)),
+            ("if (a) {} else { var useToken = 1; }", Some(true)),
+            ("do { var useToken = 1; } while (a);", Some(true)),
+            ("lbl: { var useToken = 1; }", Some(true)),
+            ("switch (1) { case 1: { var useToken = 1; } }", Some(true)),
+            ("while (a) { { var useToken = 1; } }", Some(true)),
+            ("function f(): void { var useToken = 1; }", Some(false)),
+            ("const f = () => { var useToken = 1; };", Some(false)),
+            (
+                "class A { m() { if (a) { var useToken = 1; } } }",
+                Some(false),
+            ),
             ("export const { useToken } = api;", Some(true)),
             ("const { a: useToken } = api;", Some(true)),
             ("if (ready) { function useToken() {} }", Some(false)),
