@@ -9148,29 +9148,6 @@ export default defaultTarget;
         )));
     }
 
-    /// A node of `src/theme/useToken.ts` spanning `start` to `end` (line,
-    /// column).
-    fn spanning(
-        id: &str,
-        name: &str,
-        qualified_name: &str,
-        kind: NodeKind,
-        start: (i64, i64),
-        end: (i64, i64),
-    ) -> Node {
-        let mut n = node(
-            id,
-            name,
-            kind,
-            "src/theme/useToken.ts",
-            Language::TypeScript,
-        );
-        n.qualified_name = qualified_name.to_string();
-        (n.start_line, n.start_column) = start;
-        (n.end_line, n.end_column) = end;
-        n
-    }
-
     /// Every ordering of `items`, by Heap's algorithm.
     fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
         fn heap<T: Clone>(k: usize, items: &mut Vec<T>, out: &mut Vec<Vec<T>>) {
@@ -9194,93 +9171,100 @@ export default defaultTarget;
         out
     }
 
+    /// A module whose default names `useToken` and whose nodes of the name
+    /// are, as extraction makes them, a TypeScript namespace member (named
+    /// `useToken`, as a top-level declaration is: extraction makes no node
+    /// for the namespace), an object's method, a nested function, its own
+    /// top-level function and an interface.
+    const TOP_LEVEL_DEFAULT_MODULE: &str = "namespace api { export function useToken() { return 0; } }\nexport const api2 = { useToken: function () { return 0; } };\nexport function outer() {\n  function useToken() { return 0; }\n  return useToken();\n}\nfunction useToken() {\n  return 1;\n}\ninterface useToken { x: number }\n";
+
     /// The binding a module names as its default (`export default useToken`,
-    /// `export { useToken as default }`) is its own top-level declaration of
-    /// the name, whatever order the file's nodes come in: never a member of
-    /// a TypeScript namespace (bare-named as a top-level declaration is, but
-    /// inside the namespace's range), an object's method or a nested
-    /// function, which come first in the file, nor an interface of the name.
-    /// The top-level function and a component of the same span are one
-    /// answer for every order.
+    /// `export { useToken as default }`), reached through an export clause
+    /// that hands it on, is its own top-level declaration of the name,
+    /// whatever order the file's nodes come in: never the member of a
+    /// TypeScript namespace, an object's method or a nested function, which
+    /// come first in the file, nor an interface of the name. The nodes are
+    /// what extraction makes of the module; the candidates of the name are
+    /// tried in every order, before and after the rest.
     #[test]
     fn stated_default_binding_is_the_top_level_declaration_whatever_the_node_order() {
-        let nodes = [
-            spanning(
-                "namespace:api",
-                "api",
-                "api",
-                NodeKind::Namespace,
-                (1, 0),
-                (1, 60),
+        const FILE: &str = "src/theme/useToken.ts";
+        for (form, tail, re_exports) in [
+            ("statement", "export default useToken;\n", Vec::new()),
+            (
+                "clause",
+                "export { useToken as default };\n",
+                vec![ReExport::LocalAlias {
+                    exported_name: "default".to_string(),
+                    original_name: "useToken".to_string(),
+                }],
             ),
-            spanning(
-                "function:ns",
-                "useToken",
-                "useToken",
-                NodeKind::Function,
-                (1, 23),
-                (1, 58),
-            ),
-            spanning(
-                "function:member",
-                "useToken",
-                "api2::useToken",
-                NodeKind::Function,
-                (2, 31),
-                (2, 55),
-            ),
-            spanning(
-                "function:outer",
-                "outer",
-                "outer",
-                NodeKind::Function,
-                (3, 0),
-                (6, 1),
-            ),
-            spanning(
-                "function:nested",
-                "useToken",
-                "outer::useToken",
-                NodeKind::Function,
-                (4, 2),
-                (4, 34),
-            ),
-            spanning(
-                "function:own",
-                "useToken",
-                "useToken",
-                NodeKind::Function,
-                (7, 0),
-                (9, 1),
-            ),
-            spanning(
-                "component:own",
-                "useToken",
-                "useToken",
-                NodeKind::Component,
-                (7, 0),
-                (9, 1),
-            ),
-            spanning(
-                "interface:useToken",
-                "useToken",
-                "useToken",
-                NodeKind::Interface,
-                (10, 0),
-                (10, 30),
-            ),
-        ]
-        .map(Arc::new);
-        let mut answers = BTreeSet::new();
-        for order in permutations(&nodes) {
-            answers.insert(stated_default_binding(&order, "useToken").map(|n| n.id.clone()));
+        ] {
+            let source = format!("{TOP_LEVEL_DEFAULT_MODULE}{tail}");
+            let extracted =
+                codegraph_extract::extract_source(FILE, &source, Some(Language::TypeScript)).nodes;
+            let (named, rest): (Vec<Node>, Vec<Node>) =
+                extracted.into_iter().partition(|n| n.name == "useToken");
+            let own = named
+                .iter()
+                .find(|n| n.kind == NodeKind::Function && n.start_line == 7)
+                .map(|n| n.id.clone());
+            assert!(
+                own.is_some(),
+                "{form}: extraction keeps the top-level function: {named:#?}"
+            );
+            assert!(
+                named
+                    .iter()
+                    .any(|n| n.start_line == 1 && n.qualified_name == "useToken"),
+                "{form}: the namespace member is bare-named: {named:#?}"
+            );
+            assert!(
+                !rest.iter().any(|n| n.kind == NodeKind::Namespace),
+                "{form}: extraction makes no node for the namespace: {rest:#?}"
+            );
+            let mut answers = BTreeSet::new();
+            for order in permutations(&named) {
+                for first in [true, false] {
+                    let nodes = if first {
+                        order.iter().chain(&rest).cloned().collect()
+                    } else {
+                        rest.iter().chain(&order).cloned().collect()
+                    };
+                    let ctx = TestContext {
+                        project_root: "/proj".to_string(),
+                        existing_files: std::iter::once(FILE.to_string()).collect(),
+                        file_contents: std::iter::once((FILE.to_string(), source.clone()))
+                            .collect(),
+                        re_exports: std::iter::once((FILE.to_string(), re_exports.clone()))
+                            .collect(),
+                        nodes,
+                        ..Default::default()
+                    };
+                    let want = Want {
+                        is_default: true,
+                        is_namespace: false,
+                        exported_name: "default".to_string(),
+                        member_name: None,
+                        stated_default: true,
+                    };
+                    let found = find_exported_symbol(
+                        FILE,
+                        &want,
+                        Language::TypeScript,
+                        &ctx,
+                        &mut BTreeSet::new(),
+                        0,
+                    );
+                    answers.insert(found.map(|n| n.id));
+                }
+            }
+            assert_eq!(
+                answers,
+                BTreeSet::from([own]),
+                "{form}: the top-level declaration, for every order"
+            );
         }
-        assert_eq!(answers.len(), 1, "one answer for every order: {answers:?}");
-        let answer = answers.into_iter().next().flatten();
-        assert!(
-            matches!(answer.as_deref(), Some("function:own" | "component:own")),
-            "the top-level declaration: {answer:?}"
-        );
     }
 
     /// A default an export clause hands on (`import d from './m'; export {

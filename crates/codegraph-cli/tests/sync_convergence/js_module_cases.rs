@@ -1525,6 +1525,108 @@ pub fn typescript_default_moves_into_a_namespace() -> Case {
         )
 }
 
+// The declaration keeps its line and column whether a block is around it,
+// and extraction makes no node for the block: the nodes are the same either
+// way, and only the module's text says the default is a block's member.
+const DEFAULT_OUTSIDE_A_BLOCK: &str =
+    "// api\nexport function useToken() { return 0; }\n//\nexport default useToken;\n";
+const DEFAULT_INSIDE_A_BLOCK: &str =
+    "namespace api {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n";
+const DEFAULT_INSIDE_A_DOTTED_BLOCK: &str = "namespace api.inner {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n";
+const DEFAULT_INSIDE_A_MODULE_BLOCK: &str = "declare module 'api' {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n";
+
+/// A namespace block comes around the default's declaration, which keeps
+/// its node: the renamed name comes to bind nothing.
+pub fn typescript_default_gains_a_namespace_block_around_it() -> Case {
+    top_level_default(DEFAULT_OUTSIDE_A_BLOCK, DEFAULT_INSIDE_A_BLOCK)
+        .edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .no_edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+}
+
+/// And the block goes: the renamed name comes to call the declaration.
+pub fn typescript_default_loses_the_namespace_block_around_it() -> Case {
+    top_level_default(DEFAULT_INSIDE_A_BLOCK, DEFAULT_OUTSIDE_A_BLOCK)
+        .no_edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+}
+
+/// A `declare module` block comes around the declaration: the same.
+pub fn typescript_default_gains_a_module_block_around_it() -> Case {
+    top_level_default(DEFAULT_OUTSIDE_A_BLOCK, DEFAULT_INSIDE_A_MODULE_BLOCK)
+        .edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .no_edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+}
+
+/// And it goes.
+pub fn typescript_default_loses_the_module_block_around_it() -> Case {
+    top_level_default(DEFAULT_INSIDE_A_MODULE_BLOCK, DEFAULT_OUTSIDE_A_BLOCK)
+        .no_edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+}
+
+/// The namespace around the default is renamed to a dotted name: still a
+/// block's member, the renamed name binds nothing before and after.
+pub fn typescript_namespace_around_a_default_gets_a_dotted_name() -> Case {
+    top_level_default(DEFAULT_INSIDE_A_BLOCK, DEFAULT_INSIDE_A_DOTTED_BLOCK)
+        .no_edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .no_edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+}
+
+/// And back to a plain name.
+pub fn typescript_namespace_around_a_default_loses_its_dotted_name() -> Case {
+    top_level_default(DEFAULT_INSIDE_A_DOTTED_BLOCK, DEFAULT_INSIDE_A_BLOCK)
+        .no_edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .no_edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+}
+
 const STAR_NO_DEFAULT: &str = "export function f() {\n  return 0;\n}\nexport * from './other';\n";
 const STAR_CLAUSE_DEFAULT: &str = "export function f() {\n  return 0;\n}\nfunction hidden() {\n  return 1;\n}\nexport { hidden as default };\nexport * from './other';\n";
 

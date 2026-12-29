@@ -80,7 +80,7 @@ fn assert_hands_on_nothing(graph: &Graph, dir: &str) {
 }
 
 /// Modules whose default names no top-level declaration of the module.
-const NO_TOP_LEVEL: [(&str, &str); 7] = [
+const NO_TOP_LEVEL: [(&str, &str); 12] = [
     (
         "only_member",
         "export const api = { useToken: function () { return 0; } };\n",
@@ -109,6 +109,26 @@ const NO_TOP_LEVEL: [(&str, &str); 7] = [
         "ns_only",
         "namespace api { export function useToken() { return 0; } }\n",
     ),
+    (
+        "ns_nested",
+        "namespace a {\n  export namespace b { export function useToken() { return 0; } }\n}\n",
+    ),
+    (
+        "module_kw",
+        "module api { export function useToken() { return 0; } }\n",
+    ),
+    (
+        "ns_dotted",
+        "export namespace a.b { export function useToken() { return 0; } }\n",
+    ),
+    (
+        "declare_module",
+        "declare module 'x' {\n  export function useToken() { return 0; }\n}\n",
+    ),
+    (
+        "declare_global",
+        "declare global {\n  function useToken() { return 0; }\n}\n",
+    ),
 ];
 
 /// The name each [`NO_TOP_LEVEL`] module's default names.
@@ -123,12 +143,14 @@ fn default_name(dir: &str) -> &'static str {
 /// `export default X`, where the module has no top-level declaration of
 /// `X`: only an object's method, a nested function, an import binding (with
 /// an object's method of its name), an interface or a type alias beside a
-/// member, a destructured binding or a namespace member. None is the
-/// module's default, so the name handed on binds nothing (upstream's
-/// `moduleBindingsFirst` would take the member). Where the module also
-/// declares `X` at its top level, after a namespace member, an object's
-/// method or a nested function of the name, that declaration is the
-/// default.
+/// member, a destructured binding or a member of a namespace or module
+/// block (nested, dotted, `module`, `declare module`, `declare global`).
+/// None is the module's default, so the name handed on binds nothing
+/// (upstream's `moduleBindingsFirst` would take the member). Where the
+/// module also declares `X` at its top level, after a namespace member, an
+/// object's method, a nested function or a `declare module` block's
+/// function of the name, that declaration is the default; so is a function
+/// declared with overload signatures, one binding.
 #[test]
 fn a_statement_default_is_only_a_top_level_declaration_of_its_name() {
     let mut project = Project::new();
@@ -151,6 +173,16 @@ fn a_statement_default_is_only_a_top_level_declaration_of_its_name() {
     );
     project = handed_on(
         project,
+        "overload",
+        "export function useToken(a: string): string;\nexport function useToken(a: number): number;\nexport function useToken(a: any) { return a; }\nexport default useToken;\n",
+    );
+    project = handed_on(
+        project,
+        "after_module",
+        "declare module 'x' {\n  export function useToken() { return 0; }\n}\nfunction useToken() { return 1; }\nexport default useToken;\n",
+    );
+    project = handed_on(
+        project,
         "nested_first",
         "export function outer() {\n  function useToken() { return 0; }\n  return useToken();\n}\nconst useToken = () => outer();\nexport default useToken;\n",
     );
@@ -159,7 +191,13 @@ fn a_statement_default_is_only_a_top_level_declaration_of_its_name() {
     for (dir, _) in NO_TOP_LEVEL {
         assert_hands_on_nothing(graph, dir);
     }
-    for (dir, line) in [("ns_first", 2), ("member_first", 2), ("nested_first", 5)] {
+    for (dir, line) in [
+        ("ns_first", 2),
+        ("member_first", 2),
+        ("nested_first", 5),
+        ("overload", 3),
+        ("after_module", 4),
+    ] {
         assert_eq!(
             called_by(graph, &format!("app_{dir}")),
             [format!("function src/{dir}/useToken.ts:useToken@{line}")],
@@ -169,7 +207,8 @@ fn a_statement_default_is_only_a_top_level_declaration_of_its_name() {
     }
 }
 
-/// The clause form, `export { X as default }`, reads the same rule.
+/// The clause form, `export { X as default }`, reads the same rule: a
+/// function declared with overload signatures is one binding.
 #[test]
 fn a_clause_default_is_only_a_top_level_declaration_of_its_name() {
     let mut project = Project::new();
@@ -185,17 +224,24 @@ fn a_clause_default_is_only_a_top_level_declaration_of_its_name() {
         "ns_first",
         "namespace api { export function useToken() { return 0; } }\nfunction useToken() { return 1; }\nexport { useToken as default };\n",
     );
+    project = handed_on(
+        project,
+        "overload",
+        "export function useToken(a: string): string;\nexport function useToken(a: number): number;\nexport function useToken(a: any) { return a; }\nexport { useToken as default };\n",
+    );
     let indexed = project.index();
     let graph = indexed.graph();
     for (dir, _) in NO_TOP_LEVEL {
         assert_hands_on_nothing(graph, dir);
     }
-    assert_eq!(
-        called_by(graph, "app_ns_first"),
-        ["function src/ns_first/useToken.ts:useToken@2"],
-        "{}",
-        graph.report()
-    );
+    for (dir, line) in [("ns_first", 2), ("overload", 3)] {
+        assert_eq!(
+            called_by(graph, &format!("app_{dir}")),
+            [format!("function src/{dir}/useToken.ts:useToken@{line}")],
+            "{dir}\n{}",
+            graph.report()
+        );
+    }
 }
 
 /// The CommonJS form, `module.exports = X`, in JavaScript: an object's

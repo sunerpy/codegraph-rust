@@ -638,6 +638,49 @@ mod tests {
         );
     }
 
+    /// A module whose default names `useToken` declares it inside a
+    /// namespace or module block, or outside one: its nodes can be the same
+    /// either way (extraction makes no node for the block, and the
+    /// declaration keeps its line and column), so the digest is what tells
+    /// a block that comes or goes around it, or moves.
+    #[test]
+    fn a_block_around_a_default_moves_the_digest() {
+        let outside =
+            "// api\nexport function useToken() { return 0; }\n//\nexport default useToken;\n";
+        let variants = [
+            "namespace api {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
+            "module api {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
+            "namespace a.b {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
+            "declare module 'x' {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
+            "declare global {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
+        ];
+        let base = digest("src/m.ts", outside);
+        assert!(base.is_some());
+        for variant in variants {
+            assert_ne!(digest("src/m.ts", variant), base, "{variant}");
+        }
+        // A block whose `{` moves to another line around the same
+        // declaration moves it too.
+        assert_ne!(
+            digest("src/m.ts", variants[0]),
+            digest(
+                "src/m.ts",
+                "namespace api\n{\nexport function useToken() { return 0; }\n}\nexport default useToken;\n"
+            )
+        );
+        // The words in a comment or a string are no block.
+        assert_eq!(
+            digest(
+                "src/m.ts",
+                "// namespace api {\nexport function useToken() { return 0; }\nconst s = 'module x {';\nexport default useToken;\n"
+            ),
+            digest(
+                "src/m.ts",
+                "// \nexport function useToken() { return 0; }\nconst s = '';\nexport default useToken;\n"
+            )
+        );
+    }
+
     #[test]
     fn a_row_round_trips_and_rejects_another_format() {
         let row = SurfaceRow {
