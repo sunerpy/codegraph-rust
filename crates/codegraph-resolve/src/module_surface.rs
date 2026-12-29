@@ -758,15 +758,16 @@ mod tests {
         );
     }
 
-    /// A sync reads the answers of a file's nodes before and after its
-    /// change against the surface after it. A bodiless declaration of the
-    /// default's name that gains a body beside a nested function of the
-    /// name leaves the digest as it was (the declarations read the same)
-    /// and a node of the name is there both times, but only the node after
-    /// starts where a declaration that binds the name starts. A default that
-    /// moves out of a namespace flips the answer too; a declared default is
-    /// read by no binding. The nodes are what extraction makes of each
-    /// text.
+    /// A bodiless declaration of the default's name, which extraction makes
+    /// no node for, that gains a body beside a nested function of the name
+    /// moves the digest: only declarations with a body are read, so the
+    /// module comes to declare one that binds. A sync also reads the answers
+    /// of a file's nodes before and after its change against the surface
+    /// after it: a destructured hook whose node extraction makes only once
+    /// the module imports RTK Query flips the answer though the text's
+    /// declarations read the same, as does a default that moves out of a
+    /// namespace. A declared default is read by no binding. The nodes are
+    /// what extraction makes of each text.
     #[test]
     fn a_default_gaining_a_module_binding_flips_its_answer() {
         let nodes = |text: &str| {
@@ -774,13 +775,22 @@ mod tests {
         };
         let declared_only = "declare function useToken(): number;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
         let defined = "function useToken(): number { return 1; }\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
-        assert_eq!(
+        assert_ne!(
             digest("src/m.ts", declared_only),
             digest("src/m.ts", defined)
         );
+        let hooks = |import: &str| {
+            format!(
+                "export const api = createApi({{ endpoints: () => ({{}}) }});\nexport const {{ useGetTokenQuery }} = api;\n(function () {{\n  function useGetTokenQuery() {{ return 0; }}\n}})();\nexport default useGetTokenQuery;\n{import}\n"
+            )
+        };
+        let (plain, rtk) = (
+            hooks("// rtk"),
+            hooks("import { createApi } from '@reduxjs/toolkit/query/react';"),
+        );
         let inside = "namespace api { export function useToken() { return 0; } }\nexport default useToken;\n";
         let outside = "namespace api { export const x = 1; }\nfunction useToken() {\n  return 0;\n}\nexport default useToken;\n";
-        for (before, after) in [(declared_only, defined), (inside, outside)] {
+        for (before, after) in [(plain.as_str(), rtk.as_str()), (inside, outside)] {
             let surface =
                 module_surface("src/m.ts", Language::TypeScript, Some(after)).expect("a surface");
             let (old, new) = (nodes(before), nodes(after));

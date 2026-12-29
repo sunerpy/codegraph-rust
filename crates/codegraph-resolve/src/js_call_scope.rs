@@ -1945,8 +1945,10 @@ mod tests {
     /// invoked one's), a namespace or module block of any name (`工具`,
     /// `café`, dotted, an escape, `declare module`, `declare global`), a
     /// function or class expression's own name and a `for` head's `let`
-    /// binds none; a catch clause's parameter, a key of a pattern, and the
-    /// words in a comment or a string declare none.
+    /// binds none; a function signature with no body (an overload's, a
+    /// `declare`d one, one in a `declare module` or `declare global` block),
+    /// which extraction makes no node for, a catch clause's parameter, a key
+    /// of a pattern, and the words in a comment or a string declare none.
     #[test]
     fn a_declaration_binds_its_name_for_the_module_only_at_module_scope() {
         let lines = [
@@ -2001,9 +2003,12 @@ mod tests {
             ),
             (
                 "declare module 'x' { export function useToken(): void; }",
-                Some(false),
+                None,
             ),
-            ("declare global { function useToken(): void; }", Some(false)),
+            ("declare global { function useToken(): void; }", None),
+            ("export function useToken(a: string): string;", None),
+            ("declare function useToken(): number;", None),
+            ("export declare function* useToken(): Generator", None),
             ("const { useToken: other } = api;", None),
             ("// function useToken() {}", None),
             ("const s = 'function useToken() {}';", None),

@@ -1930,3 +1930,60 @@ pub fn typescript_namespace_around_a_default_loses_its_non_ascii_name() -> Case 
             "function useToken @src/theme/useToken.ts:2",
         )
 }
+
+// A bodiless declaration of the name and a block's function of it trade
+// places: the function keeps its line, column and node, the block now holds
+// the signature, and the declarations read the same, binding then not.
+const DEFAULT_DECLARED_BEFORE_A_BLOCK: &str = "declare function useToken(): number;\n{\nfunction useToken() { return 0; }\n}\nexport default useToken;\n";
+const DEFAULT_DEFINED_BEFORE_A_BLOCK: &str = "// x\n\nfunction useToken() { return 0; }\n{ declare function useToken(): number; }\nexport default useToken;\n";
+
+/// The block's function comes out of the block as the signature goes into
+/// it: the renamed name comes to call the function.
+pub fn typescript_default_trades_places_with_a_signature() -> Case {
+    top_level_default(
+        DEFAULT_DECLARED_BEFORE_A_BLOCK,
+        DEFAULT_DEFINED_BEFORE_A_BLOCK,
+    )
+    .no_edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:3",
+    )
+    .edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:3",
+    )
+}
+
+// RTK Query's destructured hook is a node only once the module imports
+// `createApi` from RTK Query; the text's declarations read the same before
+// and after, and a nested function of the name is there both times.
+const HOOK_WITHOUT_RTK: &str = "export const api = createApi({ endpoints: () => ({}) });\nexport const { useGetTokenQuery } = api;\n(function () {\n  function useGetTokenQuery() { return 0; }\n})();\nexport default useGetTokenQuery;\n// rtk\n";
+const HOOK_WITH_RTK: &str = "export const api = createApi({ endpoints: () => ({}) });\nexport const { useGetTokenQuery } = api;\n(function () {\n  function useGetTokenQuery() { return 0; }\n})();\nexport default useGetTokenQuery;\nimport { createApi } from '@reduxjs/toolkit/query/react';\n";
+
+/// The module comes to import RTK Query: the renamed name comes to call the
+/// hook, never the nested function.
+pub fn typescript_default_hook_gains_its_node() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/theme/useToken.ts", HOOK_WITHOUT_RTK)
+        .file(
+            "src/theme/internal.ts",
+            "import useToken from './useToken';\nexport { useToken as useInternalToken };\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { useInternalToken } from './theme/internal';\nexport function consume() {\n  useInternalToken();\n}\n",
+        )
+        .write("src/theme/useToken.ts", HOOK_WITH_RTK)
+        .no_edge_before(
+            "function consume",
+            "calls",
+            "function useGetTokenQuery @src/theme/useToken.ts:4",
+        )
+        .edge_after(
+            "function consume",
+            "calls",
+            "function useGetTokenQuery @src/theme/useToken.ts:2",
+        )
+}

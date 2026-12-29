@@ -4603,6 +4603,8 @@ matrix! {
     javascript_module_exports_moves_into_the_iife,
     typescript_namespace_around_a_default_gets_a_non_ascii_name,
     typescript_namespace_around_a_default_loses_its_non_ascii_name,
+    typescript_default_trades_places_with_a_signature,
+    typescript_default_hook_gains_its_node,
     typescript_param_default_call_added,
     typescript_param_default_call_removed,
     typescript_initializer_function_value_renamed,
