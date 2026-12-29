@@ -632,40 +632,31 @@ pub(crate) fn cpp_test_fixture(
     }
 }
 
-/// Whether the C++ class declaration `declaration` brings `name` in from
-/// its base `base` with a using-declaration (upstream `cppUsingDeclares`):
-/// `using Base<T>::mutex_;`, `using T::motor;` with `T` the base's template
-/// parameter, read from the class's own lines.
-fn using_declares(
-    declaration: &Node,
-    base: &Node,
-    name: &str,
-    context: &dyn ResolutionContext,
-) -> bool {
-    let parameters = template_parameters_around(declaration, context);
-    member_lines(declaration, context).iter().any(|line| {
-        let code = line.code.trim();
-        let Some(rest) = code.strip_prefix("using") else {
-            return false;
-        };
-        let Some(path) = rest
-            .trim()
-            .strip_suffix(';')
-            .map(str::trim)
-            .filter(|path| !path.starts_with("namespace"))
-        else {
-            return false;
-        };
-        let path: String = path.split_whitespace().collect();
-        let Some((qualifier, member)) = path.rsplit_once("::") else {
-            return false;
-        };
-        let owner = crate::name_matcher::cpp_last_segment(
-            &crate::cpp_type_aliases::strip_template_arguments(qualifier),
-        )
-        .to_string();
-        member == name && (owner == base.name || parameters.contains(&owner))
-    })
+/// The owners the C++ class declaration `declaration`'s using-declarations
+/// of `name` bring it in from (upstream `cppUsingDeclares`): `Base` of
+/// `using Base<T>::mutex_;`, `T` of `using T::motor;`, read from the class's
+/// own lines, each by its last name. Empty when the class writes none.
+fn using_owners(declaration: &Node, name: &str, context: &dyn ResolutionContext) -> Vec<String> {
+    member_lines(declaration, context)
+        .iter()
+        .filter_map(|line| {
+            let code = line.code.trim();
+            let rest = code.strip_prefix("using")?;
+            let path = rest
+                .trim()
+                .strip_suffix(';')
+                .map(str::trim)
+                .filter(|path| !path.starts_with("namespace"))?;
+            let path: String = path.split_whitespace().collect();
+            let (qualifier, member) = path.rsplit_once("::")?;
+            (member == name).then(|| {
+                crate::name_matcher::cpp_last_segment(
+                    &crate::cpp_type_aliases::strip_template_arguments(qualifier),
+                )
+                .to_string()
+            })
+        })
+        .collect()
 }
 
 /// Whether `base`, a base of the C++ class declaration `declaration`,
@@ -692,13 +683,20 @@ fn is_dependent_base(declaration: &Node, base: &Node, context: &dyn ResolutionCo
 /// `declarations` or else in a class it derives from through their base
 /// edges (upstream #2533 `cppInheritedDataMember`), not through a base that
 /// depends on the class's template parameters unless the class brings the
-/// name in with a using-declaration (#2628). Declarations that disagree on
-/// the member's type make it [`CallersMember::Ambiguous`], whether they
-/// declare it themselves or inherit it: each declaration's bases are walked
-/// on their own, past the classes `seen` holds, and the members found
-/// through them must agree. Upstream takes the first declaration's
+/// name in with a using-declaration (#2628). A class whose own lines write a
+/// using-declaration of the name reads it from the bases that declaration
+/// names alone, a dependent one too, and none when it names no base the
+/// index holds ([`CallersMember::Ambiguous`]); otherwise from every base the
+/// lookup reads, and found through two of them the name is ambiguous in
+/// C++, whatever its types, a base two of them share included (no virtual
+/// base is told apart): [`CallersMember::Ambiguous`], whatever order the
+/// bases are written in. Declarations that disagree on the member's type
+/// make it [`CallersMember::Ambiguous`] too, whether they declare it
+/// themselves or inherit it: each declaration's bases are walked on their
+/// own, past the classes `seen` holds, and the members found through them
+/// must agree. Upstream takes the first declaration's
 /// (`cppInheritedDataMember`), which the order of the files decides when the
-/// caller's file includes none of them (KEEP-RUST).
+/// caller's file includes none of them, and the first base's (KEEP-RUST).
 pub(crate) fn inherited_data_member(
     declarations: &[Arc<Node>],
     name: &str,
@@ -726,24 +724,45 @@ pub(crate) fn inherited_data_member(
     }
     let mut inherited: Option<CppWrittenType> = None;
     for declaration in declarations {
+        let owners = using_owners(declaration, name, context);
+        let parameters = if owners.is_empty() {
+            Default::default()
+        } else {
+            template_parameters_around(declaration, context)
+        };
         let mut walked = seen.clone();
         let mut found = CallersMember::None;
+        let mut named_a_base = false;
         for base in context.get_supertype_nodes(&declaration.id) {
-            if !is_class_kind(base.kind)
-                || walked.contains(&base.qualified_name)
-                || (is_dependent_base(declaration, &base, context)
-                    && !using_declares(declaration, &base, name, context))
+            if !is_class_kind(base.kind) || walked.contains(&base.qualified_name) {
+                continue;
+            }
+            if owners.is_empty() {
+                if is_dependent_base(declaration, &base, context) {
+                    continue;
+                }
+            } else if owners
+                .iter()
+                .any(|owner| *owner == base.name || parameters.contains(owner))
             {
+                named_a_base = true;
+            } else {
                 continue;
             }
             walked.insert(base.qualified_name.clone());
             match inherited_data_member(&[Arc::clone(&base)], name, context, depth + 1, &walked) {
                 CallersMember::None => {}
-                other => {
-                    found = other;
-                    break;
+                CallersMember::Ambiguous => return CallersMember::Ambiguous,
+                CallersMember::Found(member) => {
+                    if matches!(found, CallersMember::Found(_)) {
+                        return CallersMember::Ambiguous;
+                    }
+                    found = CallersMember::Found(member);
                 }
             }
+        }
+        if !owners.is_empty() && !named_a_base {
+            return CallersMember::Ambiguous;
         }
         match found {
             CallersMember::Found(member) => match &inherited {

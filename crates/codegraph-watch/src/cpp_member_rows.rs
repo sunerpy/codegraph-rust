@@ -859,6 +859,53 @@ mod tests {
         (out, data)
     }
 
+    /// A class's using-declaration of a base's member (`using
+    /// BaseB::item_;`) is one of its member entries, so the class coming to
+    /// write it, or no longer writing it, seeds the member's name, and the
+    /// entry seeds it as a call too ([`SeedReadings`]).
+    #[test]
+    fn a_class_s_using_declaration_of_a_base_member_is_a_member_entry() {
+        let text = "namespace ns {\nclass Holder : public BaseA, public BaseB {\n public:\n  using BaseB::item_;\n  void Run();\n};\n}  // namespace ns\n";
+        let class = Node {
+            id: "class:holder".to_string(),
+            kind: codegraph_core::types::NodeKind::Class,
+            name: "Holder".to_string(),
+            qualified_name: "ns::Holder".to_string(),
+            file_path: "h.h".to_string(),
+            language: Language::Cpp,
+            start_line: 2,
+            end_line: 6,
+            start_column: 0,
+            end_column: 2,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        };
+        let row = row_of_text(Language::Cpp, text, &[class]).expect("row");
+        let entries: Vec<&(String, String, String)> = row
+            .members
+            .iter()
+            .filter(|(name, class, _)| name == "item_" && class == "ns::Holder")
+            .collect();
+        assert_eq!(entries.len(), 1, "{:?}", row.members);
+        assert!(
+            CppMemberRow::member_lines(&entries[0].2).contains("using BaseB::item_;"),
+            "{:?}",
+            entries[0]
+        );
+        let (seeds, data_only) = seeds_read(None, Some(row));
+        assert!(seeds.contains(&"item_".to_string()), "{seeds:?}");
+        assert!(!data_only.contains(&"item_".to_string()), "{data_only:?}");
+    }
+
     #[test]
     fn a_seed_only_a_data_member_gave_is_told_from_the_others() {
         let with = |members: &[(&str, &str)], returns: &[(&str, &str, &str)], methods: &[&str]| {
