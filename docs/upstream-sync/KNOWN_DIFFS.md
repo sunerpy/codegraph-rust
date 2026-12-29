@@ -1049,16 +1049,27 @@ to match.
   through any statement block, a function in a block binds there only (for
   `module.exports`, read as sloppy code, it is hoisted to its function, as
   Annex B reads it), and a function or class expression binds only inside
-  itself. A node is the binding when it starts where such a declaration
-  starts (a decorated class's at its first decorator) and extraction names
-  it by no container: a function in a named function (`App::useToken`)
-  never binds, also where an apostrophe in JSX text, a division read as a
-  regular expression or a nested template hides a brace from the reader,
-  though one in an anonymous function after such text still can. Written
-  without semicolons, a function or class on the line after a type
-  argument list's `>` is a declaration, and after another operator an
-  expression. Between two nodes of one start the node id decides, and a
-  function with overload signatures is one binding. colby's
+  itself; a `var` in a C-style `for` body (`for (let i = 0; i < n; i++)`)
+  is read as bound in the body, so it does not bind. A node is the binding
+  when it starts where such a declaration starts (a decorated class's at
+  its first decorator) and extraction names it by no container, and only
+  when one declaration at module scope binds the name: with two (two
+  functions, two `var`s) no place in the file decides, and the name stays
+  unresolved. A function in a named function (`App::useToken`) never
+  binds. Where an apostrophe in JSX text, a JSX closing tag's `/`, a
+  division read as a regular expression or a nested template hides a brace
+  so that the braces the reader reads do not balance (a `}` that closes no
+  block, a block that never closes), no declaration of the file binds, a
+  top-level one after such text included; where they still balance, a
+  declaration a hidden `}` moves into a block reads as nested, and one in
+  an anonymous function or in an object's method passed to a call can
+  still read as the module's. Written without semicolons in a `.ts`,
+  `.tsx`, `.mts` or `.cts` file, a function or class on the line after a
+  type argument list's `>` is a declaration, and after an arrow's `=>`
+  (whatever type arguments come before it) or another operator an
+  expression. Between two nodes of one start the node id decides; a
+  function with overload signatures, or a function or class merged with a
+  namespace or an interface of its name, is one binding. colby's
   `statedDefaultExport` takes the module's own binding first and then a
   member of another declaration of the name (`moduleBindingsFirst`, #2945),
   an object's method, a nested function or a namespace member; here the
