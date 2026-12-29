@@ -21,6 +21,10 @@
 //!   the list, which it reads no further than [`MAX_LIST`] bytes.
 //! - [`namespace_members`] lists what each `namespace` block at a file's
 //!   top level declares directly in it (upstream #3345's `typeMemberIn`).
+//! - [`module_block_spans`] places every namespace and module block at a
+//!   file's top level (`namespace a.b`, `module a`, `declare module 'a'`,
+//!   `declare global`), so a declaration in one is no top-level declaration
+//!   of the module (a default an export clause hands on binds only one).
 //!
 //! The block, binding and statement-head readers answer from the calling
 //! file alone: an edit of it re-extracts and re-resolves it. The namespace
@@ -28,7 +32,9 @@
 //! written in another: sync's lane B digests each file's top-level
 //! namespaces and their members (`codegraph-watch` `binding_facts.rs`), so
 //! an edit that moves them re-resolves the calls through the imports of
-//! the file.
+//! the file. The module-block reader answers for an imported module's
+//! default: sync's module surface digests where the blocks are, beside the
+//! names the default is bound to (`module_surface.rs`).
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -503,6 +509,8 @@ pub(crate) struct JsScopeFile {
     rebindings: Mutex<HashMap<String, Arc<[Rebinding]>>>,
     /// [`Self::top_level_namespaces`], read once.
     namespaces: OnceLock<Vec<(String, usize)>>,
+    /// [`Self::top_level_module_blocks`], read once.
+    module_blocks: OnceLock<Vec<(usize, usize)>>,
 }
 
 impl JsScopeFile {
@@ -549,6 +557,7 @@ impl JsScopeFile {
             sites: Mutex::new(HashMap::new()),
             rebindings: Mutex::new(HashMap::new()),
             namespaces: OnceLock::new(),
+            module_blocks: OnceLock::new(),
         })
     }
 
@@ -600,6 +609,39 @@ impl JsScopeFile {
                 let after = spaced[name_len..].trim_start();
                 if after.starts_with('{') {
                     found.push((spaced[..name_len].to_string(), code.len() - after.len()));
+                }
+            }
+            found
+        })
+    }
+
+    /// The `{…}` blocks of the namespace and module declarations written at
+    /// the file's top level, each as the offsets of its `{` and its `}` (the
+    /// file's end for one left open), in order: `namespace a`, `namespace
+    /// a.b`, `module a`, `module 'a'`, `declare global`, with an `export` or
+    /// a `declare` before one or not, the name on the keyword's line. A
+    /// declaration nested in one, in a namespace inside it say, is in its
+    /// block. Read once per file, by one regex over the blanked code: in time
+    /// linear in the file's length.
+    pub(crate) fn top_level_module_blocks(&self) -> &[(usize, usize)] {
+        static HEAD: OnceLock<regex::Regex> = OnceLock::new();
+        self.module_blocks.get_or_init(|| {
+            let head = HEAD.get_or_init(|| {
+                regex::Regex::new(
+                    r#"(?-u:\b)(?:(?:namespace|module)[ \t]+(?:[A-Za-z_$][0-9A-Za-z_$]*(?:[ \t]*\.[ \t]*[A-Za-z_$][0-9A-Za-z_$]*)*|'[^'\n]*'|"[^"\n]*")|declare\s+global)\s*\{"#,
+                )
+                .expect("module block head")
+            });
+            step!(self.code.len());
+            let mut found = Vec::new();
+            for head in head.find_iter(&self.code) {
+                step!(1);
+                let open = head.end() - 1;
+                let index = self.blocks.partition_point(|block| block.start < open);
+                if self.block_index_at(head.start()) == 0
+                    && let Some(block) = self.blocks.get(index).filter(|block| block.start == open)
+                {
+                    found.push((open, block.end));
                 }
             }
             found
@@ -1117,6 +1159,70 @@ pub(crate) fn closes_statement_head(file: &JsScopeFile, close: usize) -> bool {
         }
     }
     false
+}
+
+/// A namespace or module block's `{` and `}`, each placed as a node's start
+/// is: its 1-based line and its byte column.
+pub(crate) type BlockSpan = ((i64, i64), (i64, i64));
+
+/// Whether `text` may write a namespace or module block: a whole word
+/// `namespace`, `module` or `global` that a name, a quote, a `{` or a
+/// comment follows past white space. Read over the raw text, comments and strings too, in
+/// one pass: a necessary condition for [`JsScopeFile::top_level_module_blocks`]
+/// to find one.
+fn may_open_module_block(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    ["namespace", "module", "global"].iter().any(|keyword| {
+        text.match_indices(keyword).any(|(at, _)| {
+            step!(1);
+            if !is_whole_name_at(text, at, keyword) {
+                return false;
+            }
+            let mut i = at + keyword.len();
+            while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                step!(1);
+                i += 1;
+            }
+            bytes
+                .get(i)
+                .is_some_and(|&b| is_js_word_byte(b) || matches!(b, b'\'' | b'"' | b'{' | b'/'))
+        })
+    })
+}
+
+/// [`JsScopeFile::top_level_module_blocks`] of `file_path`'s source, placed
+/// as [`BlockSpan`]s, in order: empty for a file whose text writes none
+/// ([`may_open_module_block`]), and `None` for one that may write one but
+/// that the readers don't read (past [`MAX_SCOPE_FILE`] bytes), so none of
+/// its declarations can be told to be outside every block. Linear in the
+/// file's length, the blocks read once per file.
+pub(crate) fn module_block_spans(file_path: &str, facts: &SourceFacts) -> Option<Vec<BlockSpan>> {
+    if !may_open_module_block(facts.source()) {
+        return Some(Vec::new());
+    }
+    let file = facts.js_scope_file(|source| JsScopeFile::read(file_path, source))?;
+    let lines = facts.lines();
+    let place = |offset: usize| {
+        let index = lines.line_of(offset);
+        let start = lines.raw_line_start(index).unwrap_or(0);
+        (
+            i64::try_from(index + 1).unwrap_or(i64::MAX),
+            i64::try_from(offset - start).unwrap_or(i64::MAX),
+        )
+    };
+    Some(
+        file.top_level_module_blocks()
+            .iter()
+            .map(|&(open, close)| (place(open), place(close)))
+            .collect(),
+    )
+}
+
+/// Whether `start`, a node's start, is inside one of `blocks` (in order, none
+/// inside another), in steps logarithmic in their number.
+pub(crate) fn is_inside_a_block(blocks: &[BlockSpan], start: (i64, i64)) -> bool {
+    let index = blocks.partition_point(|(open, _)| *open < start);
+    index > 0 && start < blocks[index - 1].1
 }
 
 /// The declarations among `nodes` written directly in each `namespace`
@@ -1681,5 +1787,87 @@ mod tests {
             large <= small * 32,
             "steps grew faster than n log n: {small} for 250 lines, {large} for 4000"
         );
+    }
+
+    /// The blocks of `source` (`src/m.ts`), as the text between each `{`
+    /// and its `}`, trimmed.
+    fn module_blocks(path: &str, source: &str) -> Vec<String> {
+        let file = JsScopeFile::read(path, source).unwrap();
+        file.top_level_module_blocks()
+            .iter()
+            .map(|&(open, close)| source[open + 1..close].trim().to_string())
+            .collect()
+    }
+
+    /// Every namespace and module declaration at a file's top level has its
+    /// block read: dotted, `module`, a string-named `declare module`,
+    /// `declare global`, exported or declared, the brace on a later line;
+    /// a nested one is inside its outer block. A keyword in a comment or a
+    /// string, a `module.exports`, a name on the next line, an object's
+    /// `module:` key, `global` without `declare` and a namespace inside a
+    /// function's block are none.
+    #[test]
+    fn every_top_level_namespace_and_module_block_is_read() {
+        let source = "namespace a { f1 }\nexport namespace a.b . c { f2 }\nmodule m { f3 }\ndeclare module 'x' { f4 }\ndeclare module \"y/z\" { f5 }\ndeclare global { f6 }\nexport declare namespace d\n{ f7 }\nnamespace outer { namespace inner { f8 } }\n// namespace c { no }\nconst s = 'module q { no }';\nmodule.exports = { no };\nnamespace\nn { no }\nconst o = { module: { no } };\nglobal { no }\nfunction g() { namespace h { no } }\n";
+        assert_eq!(
+            module_blocks("src/m.ts", source),
+            [
+                "f1",
+                "f2",
+                "f3",
+                "f4",
+                "f5",
+                "f6",
+                "f7",
+                "namespace inner { f8 }"
+            ]
+        );
+        let vue = "<template>namespace t { no }</template>\n<script lang=\"ts\">\nnamespace v { f9 }\n</script>\n";
+        assert_eq!(module_blocks("src/C.vue", vue), ["f9"]);
+    }
+
+    /// The spans place each block's braces as node starts are placed, and a
+    /// file that writes no block, or one past the readers' size that may,
+    /// answers as [`module_block_spans`] says.
+    #[test]
+    fn module_block_spans_place_the_braces_by_line_and_column() {
+        let facts = |text: &str| SourceFacts::new(Arc::from(text));
+        let source = "export const x = 1;\nnamespace api {\n  export function f() {}\n}\n";
+        let spans = module_block_spans("src/m.ts", &facts(source)).unwrap();
+        assert_eq!(spans, [((2, 14), (4, 0))]);
+        assert!(is_inside_a_block(&spans, (3, 2)));
+        assert!(!is_inside_a_block(&spans, (1, 0)));
+        assert!(!is_inside_a_block(&spans, (2, 0)));
+        assert!(!is_inside_a_block(&spans, (4, 1)));
+        assert_eq!(
+            module_block_spans("src/m.js", &facts("module.exports = f;\n// global\n")),
+            Some(Vec::new())
+        );
+        let big = format!("namespace api {{}}\n{}", " ".repeat(MAX_SCOPE_FILE));
+        assert_eq!(module_block_spans("src/m.ts", &facts(&big)), None);
+        let big_plain = format!("export const x = 1;\n{}", " ".repeat(MAX_SCOPE_FILE));
+        assert_eq!(
+            module_block_spans("src/m.ts", &facts(&big_plain)),
+            Some(Vec::new())
+        );
+    }
+
+    /// The block reader scans the file once and looks at each head it finds
+    /// once, after the file's one read, and so does the prefilter at each
+    /// keyword: linear in the file however many keywords it writes.
+    #[test]
+    fn the_module_block_reader_is_linear_in_the_file() {
+        for count in [100usize, 1000] {
+            let source = "namespace a.b.c { x }\nmodule.exports = 1;\nglobal;\n".repeat(count);
+            let file = JsScopeFile::read("src/m.ts", &source).unwrap();
+            reset();
+            assert_eq!(file.top_level_module_blocks().len(), count);
+            let taken = steps();
+            assert!(taken <= source.len() + 4 * count, "{count}: {taken} steps");
+            let plain = "module.exports = global;\n// namespace;\n".repeat(count);
+            reset();
+            assert!(!may_open_module_block(&plain));
+            assert!(steps() <= 4 * count, "{count}: {} steps", steps());
+        }
     }
 }

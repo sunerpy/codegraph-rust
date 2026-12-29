@@ -18,6 +18,7 @@ use crate::types::{ImportMapping, ReExport, RefView, ResolutionContext, Resolved
 use crate::workspace_packages::resolve_workspace_import;
 use codegraph_core::types::{Language, Node, NodeKind};
 use regex::Regex;
+use std::borrow::Borrow;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
@@ -3204,17 +3205,90 @@ pub(crate) fn may_be_named_default(kind: NodeKind) -> bool {
     may_be_declared_default(kind) || matches!(kind, NodeKind::Constant | NodeKind::Variable)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The nodes [`is_top_level_declaration`] has looked at on this thread.
+    static TOP_LEVEL_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether `node` is a top-level declaration of its file, `nodes` being the
+/// file's and `blocks` where its namespace and module blocks are
+/// ([`crate::js_call_scope::module_block_spans`]): no member of something
+/// else (its qualified name is its name; an object's method or a nested
+/// function is `outer::name`), inside no other node of the file, and inside
+/// no block (extraction makes no node for a `namespace` or `module` block,
+/// and names its members as top-level declarations are named). A node of
+/// the same span, a component extraction makes beside a function, say, does
+/// not hold it. With no `blocks` (a file the readers don't read) nothing is
+/// one. One pass over `nodes`, a binary search over `blocks`.
+pub(crate) fn is_top_level_declaration<N: Borrow<Node>>(
+    node: &Node,
+    nodes: &[N],
+    blocks: Option<&[crate::js_call_scope::BlockSpan]>,
+) -> bool {
+    if node.qualified_name != node.name {
+        return false;
+    }
+    let start = (node.start_line, node.start_column);
+    let end = (node.end_line, node.end_column);
+    if blocks.is_none_or(|blocks| crate::js_call_scope::is_inside_a_block(blocks, start)) {
+        return false;
+    }
+    !nodes.iter().any(|other| {
+        #[cfg(test)]
+        TOP_LEVEL_STEPS.with(|steps| steps.set(steps.get() + 1));
+        let other = other.borrow();
+        let (other_start, other_end) = (
+            (other.start_line, other.start_column),
+            (other.end_line, other.end_column),
+        );
+        other.kind != NodeKind::File
+            && other_start <= start
+            && end <= other_end
+            && (other_start, other_end) != (start, end)
+    })
+}
+
 /// The node a module states as its default by naming the binding `name`
-/// (`export default X`; `export { X as default }` in the walk through an
-/// export clause): of the kinds [`may_be_named_default`] accepts, the
-/// module's own binding before a member of something else of that name (an
-/// object's method, a nested function; upstream `moduleBindingsFirst`),
-/// then the first in source order.
-fn stated_default_binding<'a>(nodes_in_file: &'a [Arc<Node>], name: &str) -> Option<&'a Arc<Node>> {
+/// (`export default X`; in the walk through an export clause also `export {
+/// X as default }` and `module.exports = X`): of the kinds
+/// [`may_be_named_default`] accepts, the module's own top-level declaration
+/// of the name ([`is_top_level_declaration`], `blocks` being the module's
+/// namespace and module blocks), the first in source order, the node id
+/// deciding between two of one start. An object's method, a nested
+/// function or a member of a namespace or module block of the name is none,
+/// nor an import binding, an interface, a type alias or a destructured
+/// binding (no node of an accepted kind), and the module states no default
+/// by it. A function declared with overload signatures is one binding.
+/// Upstream's `moduleBindingsFirst` (#2945) takes a member when no binding
+/// of the module has the name (KNOWN_DIFFS). Linear in the file's nodes for
+/// each node of the name and an accepted kind.
+fn stated_default_binding<'a>(
+    nodes_in_file: &'a [Arc<Node>],
+    name: &str,
+    blocks: Option<&[crate::js_call_scope::BlockSpan]>,
+) -> Option<&'a Arc<Node>> {
     nodes_in_file
         .iter()
-        .filter(|n| n.name == name && may_be_named_default(n.kind))
-        .min_by_key(|n| (n.qualified_name != n.name, n.start_line, n.start_column))
+        .filter(|n| {
+            n.name == name
+                && may_be_named_default(n.kind)
+                && is_top_level_declaration(n, nodes_in_file, blocks)
+        })
+        .min_by(|a, b| {
+            (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
+        })
+}
+
+/// The namespace and module blocks of `file_path`
+/// ([`crate::js_call_scope::module_block_spans`]): `None` for a file that
+/// can't be read, as for one the readers don't read.
+fn module_blocks_of(
+    file_path: &str,
+    context: &dyn ResolutionContext,
+) -> Option<Vec<crate::js_call_scope::BlockSpan>> {
+    let facts = context.source_facts(file_path)?;
+    crate::js_call_scope::module_block_spans(file_path, &facts)
 }
 
 /// The [`DefaultStatement`]s of `code`, a JS-family file's comment-free
@@ -3288,9 +3362,9 @@ pub fn default_statements(code: &str) -> Vec<DefaultStatement> {
 /// [`default_statements`], the first that names a node of the file. A
 /// declaration is the function, class or component of that name starting
 /// between the statement's line and its name's (`export default\nfunction
-/// X`); a binding is the function, class, component, constant or variable
-/// of that name, the module's own before a member of something else, first
-/// in source order, exported at its declaration or not (`const Home = () =>
+/// X`); a binding is the module's own top-level function, class, component,
+/// constant or variable of that name ([`stated_default_binding`]), first in
+/// source order, exported at its declaration or not (`const Home = () =>
 /// …; export default Home`). `None` for a file that is no JS-family file, or
 /// that states no default a node answers.
 fn stated_default_export(
@@ -3307,6 +3381,12 @@ fn stated_default_export(
     }
     let statements =
         facts.js_default_statements(|facts| default_statements(facts.ts_comment_free().0));
+    // Read only for a statement that names a binding.
+    let blocks = statements
+        .iter()
+        .any(|statement| !statement.declared)
+        .then(|| crate::js_call_scope::module_block_spans(file_path, &facts))
+        .flatten();
     statements.iter().find_map(|statement| {
         let node = if statement.declared {
             nodes_in_file
@@ -3318,7 +3398,7 @@ fn stated_default_export(
                 })
                 .min_by_key(|n| (n.start_line, n.start_column))
         } else {
-            stated_default_binding(nodes_in_file, &statement.name)
+            stated_default_binding(nodes_in_file, &statement.name, blocks.as_deref())
         };
         node.map(|n| n.as_ref().clone())
     })
@@ -3609,17 +3689,23 @@ fn find_exported_symbol_with(
             // and nothing else: the declaration or binding its `export
             // default` statement writes or names, the binding its own export
             // clause exports as `default` (`export { useToken as default }`,
-            // read as the statement's binding is), or the component a
-            // single-file component file is. A default the statement leaves
-            // unnamed (an anonymous function, an expression) or no statement
-            // binds none of the module's exports: the name through the clause
-            // is no guess at its first export.
+            // read as the statement's binding is: the module's own top-level
+            // declaration of the name), or the component a single-file
+            // component file is. A default the statement leaves unnamed (an
+            // anonymous function, an expression), a binding no top-level
+            // declaration answers, or no statement binds none of the module's
+            // exports: the name through the clause is no guess at its first
+            // export.
             if let Some(stated) = stated_default_export(file_path, &nodes_in_file, context) {
                 return Some(stated);
             }
-            if let Some(clause) =
-                bound_name.and_then(|name| stated_default_binding(&nodes_in_file, name))
-            {
+            if let Some(clause) = bound_name.and_then(|name| {
+                stated_default_binding(
+                    &nodes_in_file,
+                    name,
+                    module_blocks_of(file_path, context).as_deref(),
+                )
+            }) {
                 return Some(clause.as_ref().clone());
             }
             if !is_js_family_file(file_path)
@@ -3660,11 +3746,22 @@ fn find_exported_symbol_with(
                 }
             }
             Some(CommonJsDefault::Binding(name)) => {
-                if let Some(bound) = nodes_in_file
-                    .iter()
-                    .filter(|n| n.name == name && may_be_named_default(n.kind))
-                    .min_by_key(|n| (n.start_line, n.start_column))
-                {
+                // Through an export clause, the binding is the module's own
+                // top-level declaration, as a stated one is; a default
+                // import of the module keeps the first node of the name.
+                let bound = if want.stated_default {
+                    stated_default_binding(
+                        &nodes_in_file,
+                        &name,
+                        module_blocks_of(file_path, context).as_deref(),
+                    )
+                } else {
+                    nodes_in_file
+                        .iter()
+                        .filter(|n| n.name == name && may_be_named_default(n.kind))
+                        .min_by_key(|n| (n.start_line, n.start_column))
+                };
+                if let Some(bound) = bound {
                     return Some(bound.as_ref().clone());
                 }
             }
@@ -9157,7 +9254,7 @@ export default defaultTarget;
             }
             heap(k - 1, items, out);
             for i in 0..k - 1 {
-                if k % 2 == 0 {
+                if k.is_multiple_of(2) {
                     items.swap(i, k - 1);
                 } else {
                     items.swap(0, k - 1);
@@ -9324,5 +9421,41 @@ export default defaultTarget;
             0,
         );
         assert_eq!(found.map(|n| n.id), None);
+    }
+
+    /// [`is_top_level_declaration`] reads each node of the file once per
+    /// node it is asked about: 400 nodes and 40 asked about, 16,000 steps.
+    #[test]
+    fn a_top_level_reading_looks_at_each_node_once_per_node_asked_about() {
+        let nodes: Vec<Arc<Node>> = (0..400)
+            .map(|i| {
+                let name = if i % 10 == 0 { "useToken" } else { "other" };
+                let mut n = node(
+                    &format!("function:{i}"),
+                    name,
+                    NodeKind::Function,
+                    "src/m.ts",
+                    Language::TypeScript,
+                );
+                (n.start_line, n.start_column, n.end_line, n.end_column) = (i + 1, 0, i + 1, 20);
+                Arc::new(n)
+            })
+            .collect();
+        let blocks: &[crate::js_call_scope::BlockSpan] = &[((401, 0), (402, 0))];
+        TOP_LEVEL_STEPS.with(|steps| steps.set(0));
+        let asked = nodes
+            .iter()
+            .filter(|n| n.name == "useToken" && is_top_level_declaration(n, &nodes, Some(blocks)))
+            .count();
+        assert_eq!(asked, 40);
+        assert_eq!(TOP_LEVEL_STEPS.with(Cell::get), 40 * 400);
+        TOP_LEVEL_STEPS.with(|steps| steps.set(0));
+        assert_eq!(
+            stated_default_binding(&nodes, "useToken", Some(blocks)).map(|n| n.id.as_str()),
+            Some("function:0")
+        );
+        assert!(TOP_LEVEL_STEPS.with(Cell::get) <= 40 * 400);
+        // A file the readers don't read tells no declaration outside a block.
+        assert_eq!(stated_default_binding(&nodes, "useToken", None), None);
     }
 }
