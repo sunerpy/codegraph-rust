@@ -1570,3 +1570,83 @@ pub fn cpp_member_chain_class_loses_a_called_method_past_the_tail_ceiling() -> C
         "function ns::Run",
     )
 }
+
+// ----- a header's includes pick another of two namesake class declarations (#2533) -----
+
+/// Two headers each declaring an `ns::Holder` with an `item_` of its own
+/// class, and the caller's file, which includes only `mid.h`.
+const INCLUDED_A_HOLDER_H: &str = "namespace ns {\nclass Alpha {\n public:\n  void Touch() {}\n};\nclass Holder {\n public:\n  void Run();\n private:\n  Alpha* item_;\n};\n}  // namespace ns\n";
+const INCLUDED_B_HOLDER_H: &str = "namespace ns {\nclass Beta {\n public:\n  void Touch() {}\n};\nclass Holder {\n public:\n  void Run();\n private:\n  Beta* item_;\n};\n}  // namespace ns\n";
+const INCLUDED_IMPL_CC: &str = "#include \"mid.h\"\nnamespace ns {\nvoid Holder::Run() {\n  item_->Touch();\n}\n}  // namespace ns\n";
+const MID_INCLUDES_A_H: &str = "#include \"a/holder.h\"\n";
+const MID_INCLUDES_B_H: &str = "#include \"b/holder.h\"\n";
+const MID_INCLUDES_NOTHING_H: &str = "// nothing\n";
+
+/// Upstream #2533 `cppScopeDeclarations`: of two namesake class
+/// declarations, the caller's member lookup reads the one its file
+/// includes; a header the caller includes switches its include from one to
+/// the other, and the unchanged caller's call follows, as on a fresh index.
+fn cpp_middle_include_moves_a_member_call(
+    before: &'static str,
+    after: &'static str,
+    edge_before: Option<&'static str>,
+    edge_after: Option<&'static str>,
+) -> Case {
+    let mut case = Case::new(Change::AddImportTarget, &[Language::Cpp])
+        .file("a/holder.h", INCLUDED_A_HOLDER_H)
+        .file("b/holder.h", INCLUDED_B_HOLDER_H)
+        .file("mid.h", before)
+        .file("impl.cc", INCLUDED_IMPL_CC)
+        .write("mid.h", after);
+    for target in ["method ns::Alpha::Touch", "method ns::Beta::Touch"] {
+        case = if edge_before == Some(target) {
+            case.edge_before("method ns::Holder::Run", "calls", target)
+        } else {
+            case.no_edge_before("method ns::Holder::Run", "calls", target)
+        };
+        case = if edge_after == Some(target) {
+            case.edge_after("method ns::Holder::Run", "calls", target)
+        } else {
+            case.no_edge_after("method ns::Holder::Run", "calls", target)
+        };
+    }
+    case
+}
+
+pub fn cpp_middle_include_switches_the_namesake_class_a_member_call_reads() -> Case {
+    cpp_middle_include_moves_a_member_call(
+        MID_INCLUDES_A_H,
+        MID_INCLUDES_B_H,
+        Some("method ns::Alpha::Touch"),
+        Some("method ns::Beta::Touch"),
+    )
+}
+
+pub fn cpp_middle_include_switches_back_the_namesake_class_a_member_call_reads() -> Case {
+    cpp_middle_include_moves_a_member_call(
+        MID_INCLUDES_B_H,
+        MID_INCLUDES_A_H,
+        Some("method ns::Beta::Touch"),
+        Some("method ns::Alpha::Touch"),
+    )
+}
+
+/// The middle header gains the include: of the two declarations, the
+/// caller reads the included one rather than neither.
+pub fn cpp_middle_include_comes_to_pick_a_namesake_class_a_member_call_reads() -> Case {
+    cpp_middle_include_moves_a_member_call(
+        MID_INCLUDES_NOTHING_H,
+        MID_INCLUDES_A_H,
+        None,
+        Some("method ns::Alpha::Touch"),
+    )
+}
+
+pub fn cpp_middle_include_goes_from_a_namesake_class_a_member_call_reads() -> Case {
+    cpp_middle_include_moves_a_member_call(
+        MID_INCLUDES_A_H,
+        MID_INCLUDES_NOTHING_H,
+        Some("method ns::Alpha::Touch"),
+        None,
+    )
+}
