@@ -1999,10 +1999,14 @@ mod tests {
     /// invoked one's), a namespace or module block of any name (`工具`,
     /// `café`, dotted, an escape, `declare module`, `declare global`), a
     /// function or class expression's own name (a decorated one's too) and a
-    /// `for` head's `let` binds none; a function signature with no body (an overload's, a
-    /// `declare`d one, one in a `declare module` or `declare global` block),
-    /// which extraction makes no node for, a catch clause's parameter, a key
-    /// of a pattern, and the words in a comment or a string declare none.
+    /// `for` head's `let` binds none; a function signature with no body (an
+    /// overload's, a `declare`d one, one in a `declare module` or `declare
+    /// global` block), which extraction makes no node for, a catch clause's
+    /// parameter, a key of a pattern, and the words in a comment or a string
+    /// declare none. Written without a semicolon, a function or class on the
+    /// line after a type argument list's `>` (`type P = Array<string>`) is a
+    /// declaration, and one after a line that ends in another operator (a
+    /// regular expression's `/`, a comparison's `>`) an expression.
     #[test]
     fn a_declaration_binds_its_name_for_the_module_only_at_module_scope() {
         let lines = [
@@ -2086,6 +2090,16 @@ mod tests {
             ("const { useToken: other } = api;", None),
             ("// function useToken() {}", None),
             ("const s = 'function useToken() {}';", None),
+            ("type P = Array<string>", None),
+            ("function useToken() {}", Some(true)),
+            ("type M = Map<string, Array<{ a: 1; b: () => void }>>", None),
+            ("class useToken {}", Some(true)),
+            ("type Q = Record<string, () => Promise<number>>", None),
+            ("async function useToken() {}", Some(true)),
+            ("const re = /a+/", None),
+            ("function useToken() {}", Some(false)),
+            ("const c = a < b >", None),
+            ("function useToken() {}", Some(false)),
         ];
         let answers = top_level_answers(&lines.map(|(line, _)| line));
         let wrong: Vec<String> = lines
@@ -2151,7 +2165,8 @@ mod tests {
     /// starts there), a class's first decorator directly before it (`@dec`,
     /// `@dec()`, `@a.b({…})`, `@(…)`, over lines and after `export`; one
     /// before `export` leaves the node at the keyword), across a non-ASCII
-    /// comment and CRLF line ends. A file past the readers' size is not
+    /// comment and CRLF line ends, and on the line after a type argument
+    /// list's `>` with no semicolon. A file past the readers' size is not
     /// read.
     #[test]
     fn a_module_declaration_starts_where_its_node_starts() {
@@ -2181,6 +2196,9 @@ mod tests {
             "declare const useToken: () => number;\n",
             "const a = 1;\r\nexport function useToken() { return 0; }\r\n",
             "export default function useToken() { return 0; }\n",
+            "type P = Array<string>\nfunction useToken() { return 0 }\n",
+            "type F = () => Promise<number>\nclass useToken { run() {} }\n",
+            "type R = Record<\n  string,\n  number\n>\nasync function useToken() { return 0 }\n",
             "import { createApi } from '@reduxjs/toolkit/query/react';\nexport const api = createApi({ endpoints: () => ({}) });\nexport const { useGetTokenQuery } = api;\n",
         ] {
             let name = if source.contains("useGetTokenQuery") {

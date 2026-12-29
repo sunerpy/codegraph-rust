@@ -2189,3 +2189,47 @@ pub fn typescript_default_class_loses_its_decorator_line() -> Case {
         "class useToken @src/theme/useToken.ts:2",
     )
 }
+
+// A module written without semicolons declares the name on the line after a
+// type alias whose type ends with type arguments, and the alias gains or
+// loses its semicolon: a statement ends there either way.
+const DEFAULT_AFTER_TYPE_ARGUMENTS_AND_A_SEMICOLON: &str =
+    "type P = Array<string>;\nfunction useToken() { return 0 }\nexport default useToken;\n";
+const DEFAULT_AFTER_TYPE_ARGUMENTS: &str =
+    "type P = Array<string>\nfunction useToken() { return 0 }\nexport default useToken;\n";
+
+/// The renamed name calls the function before and after.
+pub fn typescript_default_after_type_arguments_loses_a_semicolon() -> Case {
+    top_level_default(
+        DEFAULT_AFTER_TYPE_ARGUMENTS_AND_A_SEMICOLON,
+        DEFAULT_AFTER_TYPE_ARGUMENTS,
+    )
+    .edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:2",
+    )
+    .edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:2",
+    )
+}
+
+/// And gains it back.
+pub fn typescript_default_after_type_arguments_gains_a_semicolon() -> Case {
+    top_level_default(
+        DEFAULT_AFTER_TYPE_ARGUMENTS,
+        DEFAULT_AFTER_TYPE_ARGUMENTS_AND_A_SEMICOLON,
+    )
+    .edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:2",
+    )
+    .edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:2",
+    )
+}

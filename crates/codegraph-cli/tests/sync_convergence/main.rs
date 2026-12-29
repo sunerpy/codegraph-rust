@@ -4614,6 +4614,8 @@ matrix! {
     typescript_default_class_loses_its_decorator,
     typescript_default_class_gains_a_decorator_line,
     typescript_default_class_loses_its_decorator_line,
+    typescript_default_after_type_arguments_loses_a_semicolon,
+    typescript_default_after_type_arguments_gains_a_semicolon,
     typescript_param_default_call_added,
     typescript_param_default_call_removed,
     typescript_initializer_function_value_renamed,

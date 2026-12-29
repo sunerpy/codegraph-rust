@@ -1168,3 +1168,96 @@ fn a_decorated_class_is_a_module_binding() {
         assert!(wrong.is_empty(), "{form}: {wrong:#?}\n{}", graph.report());
     }
 }
+
+/// Modules written without semicolons whose function or class of the
+/// default's name follows a line that ends with a type argument list's `>`
+/// (a type alias's, a function type's return, `satisfies`, nested, over
+/// lines, before `async`, in TSX): a statement ends there, so it is the
+/// module's declaration. With each module's extension, the declaration's
+/// kind and line.
+const AFTER_TYPE_ARGUMENTS: [(&str, &str, &str, &str, u32); 8] = [
+    (
+        "type_arguments",
+        "ts",
+        "export type Props = Array<string>\nfunction useToken() { return 0 }\n",
+        "function",
+        2,
+    ),
+    (
+        "promise_return",
+        "ts",
+        "type F = () => Promise<void>\nfunction useToken() { return 0 }\n",
+        "function",
+        2,
+    ),
+    (
+        "satisfies_record",
+        "ts",
+        "export const cfg = { a: 1 } satisfies Record<string, number>\nfunction useToken() { return 0 }\n",
+        "function",
+        2,
+    ),
+    (
+        "class_after_type_arguments",
+        "ts",
+        "type Fn = () => Promise<number>\nclass useToken { run() { return 0 } }\n",
+        "class",
+        2,
+    ),
+    (
+        "nested_type_arguments",
+        "ts",
+        "type M = Map<string, Array<{ a: number; b: () => void }>>\nfunction useToken() { return 0 }\n",
+        "function",
+        2,
+    ),
+    (
+        "type_arguments_over_lines",
+        "ts",
+        "type R = Record<\n  string,\n  number\n>\nfunction useToken() { return 0 }\n",
+        "function",
+        5,
+    ),
+    (
+        "async_after_type_arguments",
+        "ts",
+        "type P = Array<string>\nasync function useToken() { return 0 }\n",
+        "function",
+        2,
+    ),
+    (
+        "tsx_type_arguments",
+        "tsx",
+        "export type Props = Array<string>\nfunction useToken() { return 0 }\n",
+        "function",
+        2,
+    ),
+];
+
+/// `export default useToken` and `export { useToken as default }` where the
+/// module's declaration of the name follows a line ending in type arguments
+/// with no semicolon ([`AFTER_TYPE_ARGUMENTS`]): that declaration is the
+/// module's binding.
+#[test]
+fn a_declaration_after_a_line_of_type_arguments_is_a_module_binding() {
+    for (form, tail) in [
+        ("statement", "export default useToken;\n"),
+        ("clause", "export { useToken as default };\n"),
+    ] {
+        let mut project = Project::new();
+        for (dir, extension, module, _, _) in AFTER_TYPE_ARGUMENTS {
+            project = handed_on_ext(project, dir, extension, &format!("{module}{tail}"));
+        }
+        let indexed = project.index();
+        let graph = indexed.graph();
+        let wrong: Vec<String> = AFTER_TYPE_ARGUMENTS
+            .iter()
+            .filter_map(|&(dir, extension, _, kind, line)| {
+                let found = called_by(graph, &format!("app_{dir}"));
+                let want = format!("{kind} src/{dir}/useToken.{extension}:useToken@{line}");
+                (found != [want.clone()]).then(|| format!("{dir}: {found:?}, want [{want}]"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{form}: {wrong:#?}\n{}", graph.report());
+    }
+}
