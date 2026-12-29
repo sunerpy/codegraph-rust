@@ -2087,9 +2087,10 @@ mod tests {
     /// `const`, `let` or `var`, a destructured binding, and a `var` in a
     /// `for` head or in any statement block (`if`, `else`, `try`, `catch`,
     /// `finally`, `do`, `while`, `switch`, `case`, labelled, bare, one after
-    /// another block), which it is hoisted out of, but not out of a
-    /// function's body (one whose return type is an object type, a named
-    /// function's, a method's, an anonymous one's, a union's). One in
+    /// another block or after an arrow's body), which it is hoisted out of,
+    /// but not out of a function's body (one whose return type is an object
+    /// type, a named function's, a method's, an anonymous one's, a union's,
+    /// or a function type's object result, curried too). One in
     /// a statement block, a function's body (a callback's, an immediately
     /// invoked one's), a namespace or module block of any name (`工具`,
     /// `café`, dotted, an escape, `declare module`, `declare global`), a
@@ -2137,8 +2138,20 @@ mod tests {
                 "(function (): { a: number } | { b: 1 } { var useToken = 1; })();",
                 Some(false),
             ),
+            (
+                "wrap(function (): () => { a: number } { var useToken = 1; });",
+                Some(false),
+            ),
+            (
+                "function h(): (n: number) => () => { a: 1 } { var useToken = 1; }",
+                Some(false),
+            ),
             ("if (a) {} { var useToken = 1; }", Some(true)),
             ("lbl: {} { var useToken = 1; }", Some(true)),
+            ("const f = () => { return 1 }", None),
+            ("{ var useToken = 1; }", Some(true)),
+            ("const g = (): void => {}", None),
+            ("{ var useToken = 1; }", Some(true)),
             ("const f = () => { var useToken = 1; };", Some(false)),
             (
                 "class A { m() { if (a) { var useToken = 1; } } }",

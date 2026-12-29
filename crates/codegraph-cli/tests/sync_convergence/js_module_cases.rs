@@ -2272,3 +2272,45 @@ pub fn typescript_default_an_arrows_body_becomes_a_declaration() -> Case {
             "function useToken @src/theme/useToken.ts:2",
         )
 }
+
+// A `var` of the name in an anonymous function whose return type is a
+// function type with an object type for its result moves out of the
+// function to the module's top level.
+const DEFAULT_IN_A_FUNCTION_TYPE_RETURNING_CALLBACK: &str = "wrap(function (): () => { a: number } {\nvar useToken = () => 0;\nreturn () => ({ a: 1 });\n});\nexport default useToken;\n";
+const DEFAULT_AFTER_A_FUNCTION_TYPE_RETURNING_CALLBACK: &str = "wrap(function (): () => { a: number } {\nreturn () => ({ a: 1 });\n});\nvar useToken = () => 0;\nexport default useToken;\n";
+
+/// The renamed name comes to call it.
+pub fn typescript_default_moves_out_of_a_function_type_returning_callback() -> Case {
+    top_level_default(
+        DEFAULT_IN_A_FUNCTION_TYPE_RETURNING_CALLBACK,
+        DEFAULT_AFTER_A_FUNCTION_TYPE_RETURNING_CALLBACK,
+    )
+    .no_edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:2",
+    )
+    .edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:4",
+    )
+}
+
+/// And back into it: the renamed name calls nothing.
+pub fn typescript_default_moves_into_a_function_type_returning_callback() -> Case {
+    top_level_default(
+        DEFAULT_AFTER_A_FUNCTION_TYPE_RETURNING_CALLBACK,
+        DEFAULT_IN_A_FUNCTION_TYPE_RETURNING_CALLBACK,
+    )
+    .edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:4",
+    )
+    .no_edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:2",
+    )
+}

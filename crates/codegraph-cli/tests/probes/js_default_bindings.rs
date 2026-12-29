@@ -956,10 +956,11 @@ fn handed_on_ext(project: Project, dir: &str, extension: &str, module: &str) -> 
 /// followed by another `/` on its line reads as a regular expression, a
 /// template nested in another hides a brace, and a function's object return
 /// type made its body read as a statement block (a named function's, one
-/// in an `if` block, a method's, an anonymous one's, a union's); and the same
+/// in an `if` block, a method's, an anonymous one's, a union's, a function
+/// type's object result); and the same
 /// beside an import of the name, where the program runs and its default is
 /// the import's binding. With each module's extension.
-const MISREAD_NESTED: [(&str, &str, &str); 15] = [
+const MISREAD_NESTED: [(&str, &str, &str); 17] = [
     (
         "jsx_apostrophe",
         "tsx",
@@ -1011,6 +1012,11 @@ const MISREAD_NESTED: [(&str, &str, &str); 15] = [
         "(function (): { a: number } | { b: string } {\n  var useToken = () => 0;\n  return { a: 1 };\n})();\n",
     ),
     (
+        "function_type_object_return",
+        "ts",
+        "wrap(function (): () => { a: number } {\n  var useToken = () => 0;\n  return () => ({ a: 1 });\n});\n",
+    ),
+    (
         "imp_jsx_apostrophe",
         "tsx",
         "import useToken from './real';\nexport function App(props: any) {\n  const el = <p>Don't go <a onClick={() => {\n    props.go();\n  }}>here</a></p>;\n  function useToken() { return 0; }\n  return el;\n}\n",
@@ -1034,6 +1040,11 @@ const MISREAD_NESTED: [(&str, &str, &str); 15] = [
         "imp_object_return_callback",
         "ts",
         "import useToken from './real';\nwrap(function (): { a: number } {\n  var useToken = () => 0;\n  return { a: 1 };\n});\n",
+    ),
+    (
+        "imp_function_type_object_return",
+        "ts",
+        "import useToken from './real';\nwrap(function (): () => { a: number } {\n  var useToken = () => 0;\n  return () => ({ a: 1 });\n});\n",
     ),
 ];
 

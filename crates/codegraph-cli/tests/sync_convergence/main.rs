@@ -4618,6 +4618,8 @@ matrix! {
     typescript_default_after_type_arguments_gains_a_semicolon,
     typescript_default_after_type_arguments_becomes_an_arrows_body,
     typescript_default_an_arrows_body_becomes_a_declaration,
+    typescript_default_moves_out_of_a_function_type_returning_callback,
+    typescript_default_moves_into_a_function_type_returning_callback,
     typescript_param_default_call_added,
     typescript_param_default_call_removed,
     typescript_initializer_function_value_renamed,
