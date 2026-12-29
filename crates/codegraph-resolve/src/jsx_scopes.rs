@@ -22,6 +22,12 @@
 //!   candidate element is judged in steps logarithmic in the brackets plus
 //!   their nesting.
 //!
+//! - A tag outside every function, whose reference the file or a top-level
+//!   value makes, is that owner's local when a binding of the name written
+//!   before it holds at it below the file's top (a test callback's `const
+//!   Card = vi.fn()`; upstream #2611 `ownLinesBind`), or when the file
+//!   destructures the name at its top.
+//!
 //! The readers read the referencing file's [`JsScopeFile`] (B-TS7's
 //! blanked code: comments and literal contents are spaces) and its nodes
 //! alone: an edit of the file re-extracts and re-resolves its references,
@@ -32,7 +38,7 @@ use std::sync::{Arc, OnceLock};
 
 use codegraph_core::types::{Node, NodeKind};
 
-use crate::js_call_scope::{JsScopeFile, is_js_word_byte, scope_file};
+use crate::js_call_scope::{JsScopeFile, is_js_word_byte, reference_offset, scope_file};
 use crate::source_facts::SourceFacts;
 use crate::types::{RefView, ResolutionContext};
 
@@ -98,6 +104,12 @@ pub(crate) fn binder(
     }
     let parent = context.get_node_by_id_shared(&reference.from_node_id)?;
     let facts = context.source_facts(&reference.file_path)?;
+    if matches!(
+        parent.kind,
+        NodeKind::File | NodeKind::Constant | NodeKind::Variable
+    ) {
+        return owner_binder(name, reference, parent, context, &facts);
+    }
     if !is_function_kind(parent.kind)
         || parent.file_path != reference.file_path
         || parent.start_line > reference.line
@@ -144,6 +156,39 @@ pub(crate) fn binder(
         return Some(around.last().cloned().unwrap_or(parent));
     }
     None
+}
+
+/// [`binder`] for a tag outside every function, whose reference the file or
+/// a top-level value makes (upstream #2611): `owner` when a binding of the
+/// name that shadows ([`crate::js_call_scope::Site::shadows`]) is written
+/// before the tag and holds at it, in a block below the file's top (a test
+/// callback's `const Card = vi.fn()`, a callback's parameter), or when the
+/// file destructures the name at its top. A binding at the file's top is
+/// the file's own value, which the tag's resolution already reads.
+/// KEEP-RUST: colby reads every line the owner owns for a `const`, `let`
+/// or `var` of the name, wherever it holds.
+fn owner_binder(
+    name: &str,
+    reference: &RefView,
+    owner: Arc<Node>,
+    context: &dyn ResolutionContext,
+    facts: &SourceFacts,
+) -> Option<Arc<Node>> {
+    if owner.file_path != reference.file_path {
+        return None;
+    }
+    let file = scope_file(&reference.file_path, context)?;
+    let at = reference_offset(reference, facts)?;
+    let whole = file.code().len();
+    let local = file.sites(name).iter().any(|site| {
+        site.shadows() && site.at < at && site.holds(at) && !(site.from == 0 && site.to == whole)
+    });
+    (local
+        || facts
+            .jsx_tag_scopes()
+            .patterns(&file)
+            .destructures_at_top(name))
+    .then_some(owner)
 }
 
 /// Whether `function`'s code from its first line through `line` declares
