@@ -41,6 +41,11 @@ pub(crate) const SQLITE_PARAM_CHUNK_SIZE: usize = 500;
 /// and leaves 300 of [`SQLITE_PARAM_CHUNK_SIZE`] parameters for paths.
 pub(crate) const NEEDLES_PER_STATEMENT: usize = 200;
 
+/// The line ranges one statement of [`Store::stored_ref_names_of_file_in_lines`]
+/// tests: two parameters each, the file one more, and an `OR` of their tests
+/// inside SQLite's expression depth.
+pub(crate) const LINE_RANGES_PER_STATEMENT: usize = 200;
+
 /// Env var name (#1231): set to `1` to opt out of bulk-index WAL-checkpoint
 /// deferral and keep SQLite's default `wal_autocheckpoint` interval.
 pub const CODEGRAPH_NO_WAL_DEFER: &str = "CODEGRAPH_NO_WAL_DEFER";
@@ -2574,6 +2579,73 @@ impl Store {
             })
         })?;
         rows.collect()
+    }
+
+    /// [`Self::stored_ref_names_of_file`]'s rows of `file_path` on the lines
+    /// of `ranges` (1-based, inclusive), each row once however many ranges
+    /// hold its line, in no particular order: for a lane that reads the
+    /// references near the lines writing a name, not a whole file's. The
+    /// ranges are merged first, and a statement tests at most
+    /// [`LINE_RANGES_PER_STATEMENT`] of them.
+    pub fn stored_ref_names_of_file_in_lines(
+        &self,
+        file_path: &str,
+        ranges: &[(i64, i64)],
+    ) -> rusqlite::Result<Vec<StoredRefName>> {
+        let mut merged: Vec<(i64, i64)> = ranges
+            .iter()
+            .filter(|(first, last)| first <= last)
+            .copied()
+            .collect();
+        merged.sort_unstable();
+        let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(merged.len());
+        for (first, last) in merged {
+            match ranges.last_mut() {
+                Some(open) if first <= open.1.saturating_add(1) => open.1 = open.1.max(last),
+                _ => ranges.push((first, last)),
+            }
+        }
+        let mut out = Vec::new();
+        for chunk in ranges.chunks(LINE_RANGES_PER_STATEMENT) {
+            let lines = (0..chunk.len())
+                .map(|at| format!("line BETWEEN ?{} AND ?{}", 2 + 2 * at, 3 + 2 * at))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let sql = format!(
+                "SELECT from_node_id, reference_name, reference_kind, line, col FROM \
+                 unresolved_refs WHERE file_path = ?1 AND ({lines}) UNION ALL SELECT \
+                 from_node_id, reference_name, reference_kind, line, col FROM resolved_refs \
+                 WHERE file_path = ?1 AND ({lines})"
+            );
+            let mut params: Vec<&dyn ToSql> = Vec::with_capacity(1 + 2 * chunk.len());
+            params.push(&file_path);
+            for (first, last) in chunk {
+                params.push(first);
+                params.push(last);
+            }
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params.as_slice(), |row| {
+                let raw_kind = row.get::<_, String>(2)?;
+                let reference_kind = if raw_kind == "function_ref" {
+                    EdgeKind::References
+                } else {
+                    parse_edge_kind(raw_kind)?
+                };
+                Ok(StoredRefName {
+                    site: ReferenceSite {
+                        from_node_id: row.get(0)?,
+                        line: row.get(3)?,
+                        col: row.get(4)?,
+                    },
+                    reference_name: row.get(1)?,
+                    reference_kind,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 
     /// [`Self::stored_ref_names_of_file`]'s rows of each of `file_paths` whose

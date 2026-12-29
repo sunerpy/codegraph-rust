@@ -1575,12 +1575,14 @@ impl CppChanges {
         reindexed: &HashSet<String>,
         bootstrap: bool,
         namespace_names: &HashSet<String>,
+        member_names: &HashSet<String>,
         stored_refs: &dyn Fn(&str) -> bool,
     ) -> Result<CppDependents> {
         if !bootstrap
             && self.headers.is_empty()
             && self.snapshot.is_none()
             && namespace_names.is_empty()
+            && member_names.is_empty()
         {
             return Ok(CppDependents::default());
         }
@@ -1590,6 +1592,7 @@ impl CppChanges {
         let mut lookups = Lookups::default();
         let mut reads = BTreeMap::new();
         let mut gained_sites = BTreeMap::new();
+        let mut member_sites = BTreeMap::new();
         if bootstrap {
             out.extend(
                 files
@@ -1645,6 +1648,9 @@ impl CppChanges {
                 // The texts of the files mentioning a declared type's name, for
                 // the declared-type lane.
                 let mut mentioning: BTreeMap<String, String> = BTreeMap::new();
+                // The texts of the files writing a member-row seed, for the
+                // member-site lane.
+                let mut member_texts: BTreeMap<String, String> = BTreeMap::new();
                 // Many names are read in one pass over a text's names.
                 let writes_declared = |text: &str| {
                     if declared_names.len() <= SCOPES_COMPARED {
@@ -1653,7 +1659,7 @@ impl CppChanges {
                         mentions(text, &declared_names)
                     }
                 };
-                if !names.is_empty() || !declared_names.is_empty() {
+                if !names.is_empty() || !declared_names.is_empty() || !member_names.is_empty() {
                     let candidates: Vec<&str> = files
                         .iter()
                         .filter(|file| {
@@ -1675,6 +1681,10 @@ impl CppChanges {
                         };
                         budget::read_file(path, text.len());
                         budget::charge(text.len());
+                        if !member_names.is_empty() && mentions(&text, member_names) {
+                            count_kept(text.len());
+                            member_texts.insert(path.to_string(), text.clone());
+                        }
                         if !names.is_empty() && mentions(&text, &names) {
                             whole.insert(path.to_string());
                             if is_header_path(path) {
@@ -1704,12 +1714,22 @@ impl CppChanges {
                     read,
                 )?;
                 let gained_sites = gained_method_sites(store, &touched.gained, &lookups, read)?;
+                let member_sites = member_row_sites(
+                    store,
+                    &member_texts,
+                    &sources,
+                    member_names,
+                    stored_refs,
+                    &mut whole,
+                    read,
+                )?;
                 Ok(Lanes {
                     whole,
                     reads,
                     declared,
                     lookups,
                     gained_sites,
+                    member_sites,
                 })
             });
             match lanes {
@@ -1726,6 +1746,7 @@ impl CppChanges {
                                 &files,
                                 &sources,
                                 namespace_names,
+                                member_names,
                                 reindexed,
                                 read,
                             )
@@ -1737,6 +1758,7 @@ impl CppChanges {
                             .iter()
                             .chain(lanes.reads.keys())
                             .chain(lanes.gained_sites.keys())
+                            .chain(lanes.member_sites.keys())
                         {
                             assert!(
                                 reindexed.contains(file)
@@ -1751,6 +1773,7 @@ impl CppChanges {
                     declared = lanes.declared;
                     lookups = lanes.lookups;
                     gained_sites = lanes.gained_sites;
+                    member_sites = lanes.member_sites;
                 }
                 // Past the budget: every file the change may reach, whole.
                 Err(budget::Spent) => out.extend(self.reached_files(
@@ -1758,6 +1781,7 @@ impl CppChanges {
                     &files,
                     &sources,
                     namespace_names,
+                    member_names,
                     reindexed,
                     read,
                 )?),
@@ -1766,12 +1790,14 @@ impl CppChanges {
         out.retain(|file| !reindexed.contains(file));
         reads.retain(|file, _| !reindexed.contains(file) && !out.contains(file));
         gained_sites.retain(|file, _| !reindexed.contains(file) && !out.contains(file));
+        member_sites.retain(|file, _| !reindexed.contains(file) && !out.contains(file));
         Ok(CppDependents {
             files: out,
             reads,
             declared,
             lookups,
             gained_sites,
+            member_sites,
         })
     }
 
@@ -1793,19 +1819,23 @@ impl CppChanges {
         files: &[codegraph_core::types::FileRecord],
         sources: &HashMap<&str, Vec<String>>,
         namespace_names: &HashSet<String>,
+        member_names: &HashSet<String>,
         reindexed: &HashSet<String>,
         read: impl Fn(&str) -> Option<String>,
     ) -> Result<BTreeSet<String>> {
         let mut out = BTreeSet::new();
-        let Some(snapshot) = &self.snapshot else {
-            return Ok(out);
+        let mut names = HashSet::new();
+        let (aliases, changed_types) = match &self.snapshot {
+            Some(snapshot) => {
+                let lane = self.name_lane(snapshot, store)?;
+                names = lane.names;
+                (lane.aliases, lane.changed_types)
+            }
+            None => (Vec::new(), BTreeSet::new()),
         };
-        let NameLane {
-            mut names,
-            aliases,
-            changed_types,
-        } = self.name_lane(snapshot, store)?;
         names.extend(namespace_names.iter().cloned());
+        // (The member-site lane's files are those writing its seeds.)
+        names.extend(member_names.iter().cloned());
         #[cfg(test)]
         tests::LAST_NAMES.with(|last| {
             let mut sorted: Vec<String> = names.iter().cloned().collect();
@@ -1826,9 +1856,10 @@ impl CppChanges {
                     .map(|owner| owner.rsplit("::").next().unwrap_or(owner)),
             )
             .collect();
-        let bases: Vec<&Derivation> = snapshot
-            .derivations
+        let bases: Vec<&Derivation> = self
+            .snapshot
             .iter()
+            .flat_map(|snapshot| snapshot.derivations.iter())
             .chain(self.derivations_after.values().flatten())
             .collect();
         let joins = Joins::of(&bases, &aliases);
@@ -1935,6 +1966,9 @@ pub(crate) struct CppDependents {
     /// The parked calls of a method a class gained whose receivers may be
     /// typed with it, at their sites ([`gained_method_sites`]).
     pub(crate) gained_sites: BTreeMap<String, BTreeSet<ReferenceSite>>,
+    /// The references whose chain or local reads a member-row seed, at
+    /// their sites ([`member_row_sites`]).
+    pub(crate) member_sites: BTreeMap<String, BTreeSet<ReferenceSite>>,
 }
 
 impl CppDependents {
@@ -2047,6 +2081,7 @@ struct Lanes {
     declared: Seeds,
     lookups: Lookups,
     gained_sites: BTreeMap<String, BTreeSet<ReferenceSite>>,
+    member_sites: BTreeMap<String, BTreeSet<ReferenceSite>>,
 }
 
 /// The names of [`CppChanges::touched_names`].
@@ -8053,6 +8088,197 @@ fn gained_method_sites(
                     line: reference.line,
                     col: reference.col,
                 });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// How many lines of code a chained call's receiver is read over from the
+/// call's column (`cpp_chains::CHAIN_LINES`, `cpp_members::CHAIN_LINES`).
+const CHAIN_LINES: usize = 4;
+
+/// The code a C++ reference starting at byte `col` of the 0-based line
+/// `line` of `code` reads as its receiver: from there over at most
+/// [`CHAIN_LINES`] lines, up to the first `;`, or the first `{`, `}`, `)` or
+/// `]` outside the brackets it opens (the resolver's chain readers stop at
+/// each; literals and comments are blanked already). Each byte once.
+fn chain_window(code: &[String], line: usize, col: usize) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for (at, text) in code.iter().enumerate().skip(line).take(CHAIN_LINES) {
+        let from = if at == line {
+            let mut from = col.min(text.len());
+            while !text.is_char_boundary(from) {
+                from -= 1;
+            }
+            from
+        } else {
+            0
+        };
+        let part = &text[from..];
+        step!(part.len());
+        for (offset, byte) in part.bytes().enumerate() {
+            match byte {
+                b';' => {
+                    out.push_str(&part[..offset]);
+                    return out;
+                }
+                b'(' | b'[' => depth += 1,
+                b'{' if depth > 0 => depth += 1,
+                b')' | b']' | b'}' if depth > 0 => depth -= 1,
+                b'{' | b'}' | b')' | b']' => {
+                    out.push_str(&part[..offset]);
+                    return out;
+                }
+                _ => {}
+            }
+        }
+        out.push_str(part);
+        out.push(' ');
+    }
+    out
+}
+
+/// The member-site lane: of the unchanged C/C++ files whose text writes a
+/// member-row seed (`texts`, a header's same-stem sources besides), the
+/// references whose resolution may read one (a member's declaration, a
+/// function's written return type, a method a class declares, the bases a
+/// member lookup walks), at their sites. C++ resolution reads those through
+/// two things only: the chain a call is written on, from its column (an
+/// implicit `this` member, a member chain, a call chained on a call, read at
+/// most [`CHAIN_LINES`] lines on), and an `auto` local's, a range-`for`'s or
+/// a declaration's initializer, which a local of the file or of a same-stem
+/// header holds ([`receivers_reading_in`] with the seeds as open names: an
+/// `auto` statement or loop writing one, a copy of such a local). So a
+/// reference is re-resolved when its chain's code ([`chain_window`]) writes
+/// a seed, or a local the texts give a reading from a line at or above its
+/// own (any line of a header's). The references are read from the store, on
+/// the lines writing a seed or such a local and the three above each, not
+/// the whole file's. A file whose references are not read from the store
+/// (`stored_refs`) goes `whole`.
+#[allow(clippy::too_many_arguments)]
+fn member_row_sites(
+    store: &Store,
+    texts: &BTreeMap<String, String>,
+    sources: &HashMap<&str, Vec<String>>,
+    seeds: &HashSet<String>,
+    stored_refs: &dyn Fn(&str) -> bool,
+    whole: &mut BTreeSet<String>,
+    read: impl Fn(&str) -> Option<String>,
+) -> Result<BTreeMap<String, BTreeSet<ReferenceSite>>> {
+    let mut out: BTreeMap<String, BTreeSet<ReferenceSite>> = BTreeMap::new();
+    if texts.is_empty() {
+        return Ok(out);
+    }
+    let open = Seeds {
+        targets: HashMap::new(),
+        open: OpenNames::from(seeds.clone()),
+        qualified: std::sync::OnceLock::new(),
+    };
+    count_kept(seeds.iter().map(|name| name.len() + ENTRY).sum::<usize>());
+    // The files to read: those writing a seed, and a header's same-stem
+    // sources, which read its declarations.
+    let mut files: BTreeSet<&str> = texts.keys().map(String::as_str).collect();
+    for path in texts.keys() {
+        if is_header_path(path) {
+            for source in sources.get(header_stem(path)).into_iter().flatten() {
+                step!(1);
+                files.insert(source.as_str());
+            }
+        }
+    }
+    for file in files {
+        if whole.contains(file) {
+            continue;
+        }
+        if !stored_refs(file) {
+            whole.insert(file.to_string());
+            continue;
+        }
+        let read_own;
+        let own = match texts.get(file) {
+            Some(text) => text.as_str(),
+            None => match read(file) {
+                Some(text) => {
+                    read_own = text;
+                    read_own.as_str()
+                }
+                None => continue,
+            },
+        };
+        let headers: Vec<String> = same_stem_headers(file)
+            .into_iter()
+            .filter_map(|header| read(&header))
+            .collect();
+        let mut all = vec![own];
+        all.extend(headers.iter().map(String::as_str));
+        let code = texts_code(&all);
+        let read_texts = TextsRead::of(&code);
+        let receivers = receivers_reading_in(&read_texts, &open);
+        // Each local given a reading, from the first own line that gives
+        // it one (0 for a header's: any line).
+        let mut locals: HashMap<&str, i64> = HashMap::new();
+        for (name, givens) in &receivers {
+            step!(1);
+            let from = givens
+                .iter()
+                .map(|given| if given.text == 0 { given.line } else { 0 })
+                .min();
+            if let Some(from) = from {
+                locals.insert(name.as_str(), from);
+            }
+        }
+        // The lines writing a seed or such a local, and the three above
+        // each: a chain read from there may reach it.
+        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        let lines_of = &read_texts.lines_of[0];
+        let mut add = |lines: &[usize]| {
+            for &index in lines {
+                step!(1);
+                let line = i64::try_from(index + 1).unwrap_or(i64::MAX);
+                ranges.push(((line - (CHAIN_LINES as i64 - 1)).max(1), line));
+            }
+        };
+        for name in seeds {
+            step!(1);
+            if let Some(lines) = lines_of.get(name.as_str()) {
+                add(lines);
+            }
+        }
+        for name in locals.keys() {
+            step!(1);
+            if let Some(lines) = lines_of.get(name) {
+                add(lines);
+            }
+        }
+        if ranges.is_empty() {
+            continue;
+        }
+        let references = store.stored_ref_names_of_file_in_lines(file, &ranges)?;
+        budget::read(references.len());
+        for reference in references {
+            if reference.reference_kind == EdgeKind::Imports {
+                continue;
+            }
+            let (Ok(line), Ok(col)) = (
+                usize::try_from(reference.site.line - 1),
+                usize::try_from(reference.site.col),
+            ) else {
+                continue;
+            };
+            let window = chain_window(&code[0], line, col);
+            let reads = identifiers(&window).any(|word| {
+                seeds.contains(word)
+                    || locals
+                        .get(word)
+                        .is_some_and(|&from| from <= reference.site.line)
+            });
+            if reads {
+                count_kept(reference.site.from_node_id.len() + ENTRY);
+                out.entry(file.to_string())
+                    .or_default()
+                    .insert(reference.site);
             }
         }
     }

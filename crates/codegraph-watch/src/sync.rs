@@ -1914,8 +1914,10 @@ fn sync_paths_with_store(
         // The C/C++ lanes' work, limited in proportion to what they read: past
         // it, every file a change may reach goes whole.
         let cpp_budget = changed_names.cpp.budget();
-        let mut cpp_names = namespaces.names.clone();
-        cpp_names.extend(cpp_members.names.iter().cloned());
+        // The namespace rows' names go whole; the member rows' are read at
+        // the sites their chains and locals read them.
+        let cpp_names = namespaces.names.clone();
+        let mut member_names = cpp_members.names.clone();
         if !cpp_bootstrap {
             let mut changed = changed_names.cpp.changed_names(store)?;
             changed.extend(namespaces.names.iter().cloned());
@@ -1939,10 +1941,10 @@ fn sync_paths_with_store(
                 &changed_names.cpp_members,
                 &changed_names.cpp.namesake_classes(),
             )?;
-            cpp_names.extend(included);
+            member_names.extend(included);
             dependent.extend(included_bases);
             let dependent = changed_names.cpp.with_bases(&dependent);
-            cpp_names.extend(cpp_members.mentioning(
+            member_names.extend(cpp_members.mentioning(
                 store,
                 &changed_names.cpp_members,
                 &changed,
@@ -1957,6 +1959,7 @@ fn sync_paths_with_store(
             &reindexed,
             cpp_bootstrap,
             &cpp_names,
+            &member_names,
             // As `cpp_declared_type_sites` reads a file's sites.
             &|file: &str| {
                 stored_refs_marker.is_some()
@@ -1979,6 +1982,22 @@ fn sync_paths_with_store(
             &mut dependent_sites,
             &mut dependent_fallbacks,
         )?;
+        // And the references whose chains or locals read a member-row seed.
+        for (file, sites) in &cpp.member_sites {
+            if !is_stored_form(file) {
+                continue;
+            }
+            for site in sites {
+                merge_dependent_site(
+                    &mut dependent_sites,
+                    &mut dependent_fallbacks,
+                    FileReferenceSite {
+                        file_path: file.clone(),
+                        site: Some(site.clone()),
+                    },
+                );
+            }
+        }
         // And the parked calls of a method a class gained whose receivers
         // may be typed with that class, however many share its name's tail.
         for (file, sites) in &cpp.gained_sites {
@@ -17019,12 +17038,14 @@ pub(crate) mod tests {
         "namespace db {\nnamespace table {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace table\n}  // namespace db\n",
     );
 
-    /// A data member whose declared type changes in a header re-resolves
-    /// whole the unchanged C++ files whose text mentions the member, and no
-    /// other file including the header goes whole: `use.cc` calls the same
-    /// method on a local of each class and never names the member.
+    /// A data member whose declared type changes in a header re-resolves,
+    /// in the unchanged C++ files whose text mentions the member, the
+    /// references whose chain reads it, at their sites, and no file goes
+    /// whole: `run.cc`'s one call on the member is the one site the member
+    /// rows send, and `use.cc` calls the same method on a local of each class
+    /// and never names the member.
     #[test]
-    fn a_member_type_change_re_resolves_only_the_files_mentioning_the_member() {
+    fn a_member_type_change_re_resolves_only_the_sites_reading_the_member() {
         let header = |member: &str| {
             format!(
                 "class Item {{\n public:\n  void Touch() {{}}\n}};\nclass Other {{\n public:\n  void Touch() {{}}\n}};\nclass Holder {{\n public:\n  void Run();\n  {member}* item_;\n}};\n"
@@ -17045,6 +17066,7 @@ pub(crate) mod tests {
             &[("holder.h", before.as_str()), run, other],
         );
         take_dependent_refreshes();
+        take_dependent_sites();
 
         write_files(dir.path(), &[("holder.h", after.as_str())]);
         sync_changed_paths(dir.path(), &db, ["holder.h"]).unwrap();
@@ -17056,7 +17078,10 @@ pub(crate) mod tests {
             .filter(|refreshed| refreshed.whole)
             .map(|refreshed| refreshed.file)
             .collect();
-        assert_eq!(whole, ["run.cc"]);
+        assert!(whole.is_empty(), "files sent whole: {whole:?}");
+        // The call on the member, and the include of the changed header,
+        // which every file including it re-resolves.
+        assert_eq!(take_dependent_sites().get("run.cc"), Some(&2));
         assert_eq!(
             edge_projection(&db),
             fresh_edges(
