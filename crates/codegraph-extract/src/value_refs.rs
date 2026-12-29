@@ -28,6 +28,7 @@ pub(crate) fn has_value_refs(language: Language) -> bool {
         Language::TypeScript
             | Language::JavaScript
             | Language::Tsx
+            | Language::Jsx
             | Language::ArkTs
             | Language::Go
             | Language::Python
