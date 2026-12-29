@@ -2320,6 +2320,56 @@ mod tests {
         }
     }
 
+    /// A line that ends in an arrow's `=>` ends no statement, whatever type
+    /// argument list is written before the arrow (its return type's
+    /// `Handler<Req>`, a parameter's `Box<number>`, an async arrow's
+    /// `Promise<Fn>`, in TSX too): the function or class on the next line is
+    /// the arrow's body, an expression, which binds nothing for the module;
+    /// a top-level declaration of the name after it does.
+    #[test]
+    fn a_line_ending_in_an_arrow_is_followed_by_its_body() {
+        for (file, source, binds) in [
+            (
+                "src/m.ts",
+                "register((): Handler<Req> =>\n  function useToken() { return 0 }\n);\n",
+                &[false][..],
+            ),
+            (
+                "src/m.ts",
+                "register((x: Box<number>) =>\n  function useToken() { return 0 }\n);\n",
+                &[false],
+            ),
+            (
+                "src/m.tsx",
+                "register((x: Box<number>) =>\n  function useToken() { return 0 }\n);\n",
+                &[false],
+            ),
+            (
+                "src/m.ts",
+                "app.use(async (): Promise<Fn> =>\n  function useToken() { return 0 }\n);\n",
+                &[false],
+            ),
+            (
+                "src/m.ts",
+                "register((Base: Ctor): Ctor<Base> =>\n  class useToken extends Base {}\n);\n",
+                &[false],
+            ),
+            (
+                "src/m.ts",
+                "register((): Handler<Req> =>\n  function useToken() { return 0 }\n);\nfunction useToken() { return 1 }\n",
+                &[false, true],
+            ),
+        ] {
+            let facts = SourceFacts::new(Arc::from(source));
+            let read = module_declarations(file, &facts, "useToken", None).unwrap();
+            assert_eq!(
+                read.iter().map(|d| d.binds).collect::<Vec<_>>(),
+                binds,
+                "{file}: {source}"
+            );
+        }
+    }
+
     /// Every node extraction makes for a module-scope declaration of the
     /// name starts where the reader places one of the declaration's starts,
     /// by line and byte column: the keyword, an `async` or `abstract`

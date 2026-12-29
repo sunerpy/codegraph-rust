@@ -2233,3 +2233,42 @@ pub fn typescript_default_after_type_arguments_gains_a_semicolon() -> Case {
         "function useToken @src/theme/useToken.ts:2",
     )
 }
+
+// A function of the name follows a line that ends in type arguments, and the
+// line becomes an anonymous arrow's head ending in `=>` after the same type
+// arguments: the function, at the same line and column and named bare both
+// times, becomes the arrow's body, an expression.
+const DEFAULT_AFTER_A_TYPE_ARGUMENT_LINE: &str =
+    "type P = Box<number>\nfunction useToken() { return 0 }\nexport default useToken;\n";
+const DEFAULT_AN_ARROWS_BODY: &str =
+    "register((): Box<number> =>\nfunction useToken() { return 0 }\n);\nexport default useToken;\n";
+
+/// The renamed name stops calling it.
+pub fn typescript_default_after_type_arguments_becomes_an_arrows_body() -> Case {
+    top_level_default(DEFAULT_AFTER_A_TYPE_ARGUMENT_LINE, DEFAULT_AN_ARROWS_BODY)
+        .edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .no_edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+}
+
+/// And comes to call it again.
+pub fn typescript_default_an_arrows_body_becomes_a_declaration() -> Case {
+    top_level_default(DEFAULT_AN_ARROWS_BODY, DEFAULT_AFTER_A_TYPE_ARGUMENT_LINE)
+        .no_edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+}

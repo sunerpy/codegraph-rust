@@ -1261,3 +1261,85 @@ fn a_declaration_after_a_line_of_type_arguments_is_a_module_binding() {
         assert!(wrong.is_empty(), "{form}: {wrong:#?}\n{}", graph.report());
     }
 }
+
+/// Modules whose function or class of the default's name is the body of an
+/// anonymous arrow passed to a call, written on the line after the arrow's
+/// `=>` with a type argument list before it (the arrow's return type, a
+/// parameter's annotation, an async arrow's `Promise<…>`, in TSX too):
+/// extraction names it bare, but it is an expression and no binding of the
+/// module; and the same beside an import of the name. With each module's
+/// extension.
+const AN_ARROWS_BODY: [(&str, &str, &str); 6] = [
+    (
+        "arrow_return_type",
+        "ts",
+        "register((): Handler<Req> =>\n  function useToken() { return 0 }\n);\n",
+    ),
+    (
+        "arrow_parameter_type",
+        "ts",
+        "register((x: Box<number>) =>\n  function useToken() { return 0 }\n);\n",
+    ),
+    (
+        "arrow_parameter_type_tsx",
+        "tsx",
+        "register((x: Box<number>) =>\n  function useToken() { return 0 }\n);\n",
+    ),
+    (
+        "async_arrow_return_type",
+        "ts",
+        "app.use(async (): Promise<Fn> =>\n  function useToken() { return 0 }\n);\n",
+    ),
+    (
+        "arrow_returns_a_class",
+        "ts",
+        "register((Base: Ctor): Ctor<Base> =>\n  class useToken extends Base { run() { return 0 } }\n);\n",
+    ),
+    (
+        "imp_arrow_return_type",
+        "ts",
+        "import useToken from './real';\nregister((): Handler<Req> =>\n  function useToken() { return 0 }\n);\n",
+    ),
+];
+
+/// `export default useToken` and `export { useToken as default }` where the
+/// module's function or class of the name is an arrow's body
+/// ([`AN_ARROWS_BODY`]): the name handed on binds nothing; where a top-level
+/// function of the name follows the arrow, that function is the default.
+#[test]
+fn a_function_an_arrow_returns_after_type_arguments_is_no_module_binding() {
+    let before_the_top = "register((): Handler<Req> =>\n  function useToken() { return 0 }\n);\nfunction useToken() { return 1 }\n";
+    for (form, tail) in [
+        ("statement", "export default useToken;\n"),
+        ("clause", "export { useToken as default };\n"),
+    ] {
+        let mut project = Project::new();
+        for (dir, extension, module) in AN_ARROWS_BODY {
+            project = handed_on_ext(project, dir, extension, &format!("{module}{tail}"));
+        }
+        project = handed_on(
+            project,
+            "arrow_before_the_top",
+            &format!("{before_the_top}{tail}"),
+        );
+        let indexed = project.index();
+        let graph = indexed.graph();
+        let want = ["function src/arrow_before_the_top/useToken.ts:useToken@4".to_string()];
+        let wrong: Vec<String> = AN_ARROWS_BODY
+            .iter()
+            .filter_map(|&(dir, _, _)| {
+                let found = called_by(graph, &format!("app_{dir}"));
+                (!found.is_empty()).then(|| format!("{dir}: {found:?}"))
+            })
+            .chain(
+                Some(called_by(graph, "app_arrow_before_the_top"))
+                    .filter(|found| found != &want)
+                    .map(|found| format!("arrow_before_the_top: {found:?}, want {want:?}")),
+            )
+            .collect();
+        assert!(wrong.is_empty(), "{form}: {wrong:#?}\n{}", graph.report());
+        for (dir, _, _) in AN_ARROWS_BODY {
+            graph.assert_unresolved(&format!("function app_{dir}"), "calls", "useInternalToken");
+        }
+    }
+}
