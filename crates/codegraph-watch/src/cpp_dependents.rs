@@ -1817,6 +1817,7 @@ impl CppChanges {
     /// file holding a waiting C/C++ call of a method a class gained. A lane
     /// sends sites of those files only, and files only of those, so these
     /// are every file it would send, and more. Linear in what it reads.
+    #[allow(clippy::too_many_arguments)]
     fn reached_files(
         &self,
         store: &Store,
@@ -11873,9 +11874,9 @@ pub(crate) mod tests {
                 })
             };
             let opened = depth_at(start);
-            for at in start..bytes.len() {
+            for (at, &byte) in bytes.iter().enumerate().skip(start) {
                 let depth = depth_at(at);
-                match bytes[at] {
+                match byte {
                     b')' | b']' | b'}' if depth - 1 < opened => break,
                     b';' if depth == opened => break,
                     b',' if depth == opened => {

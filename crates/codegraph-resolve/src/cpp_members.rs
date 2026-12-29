@@ -737,8 +737,7 @@ pub(crate) fn inherited_data_member(
                 continue;
             }
             walked.insert(base.qualified_name.clone());
-            match inherited_data_member(&[Arc::clone(&base)], name, context, depth + 1, &mut walked)
-            {
+            match inherited_data_member(&[Arc::clone(&base)], name, context, depth + 1, &walked) {
                 CallersMember::None => {}
                 other => {
                     found = other;
