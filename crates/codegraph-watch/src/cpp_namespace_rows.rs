@@ -31,8 +31,8 @@ use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node};
 use codegraph_resolve::cpp_namespaces::{
-    self, CppNamespaceFacts, MACRO_NAMESPACED_KINDS, NamespaceMacros, NamespaceRow, ROW_KEY_PREFIX,
-    UsageLine, macro_prefix_in,
+    self, CppNamespaceFacts, CppNamespaceTables, MACRO_NAMESPACED_KINDS, NamespaceMacros,
+    NamespaceRow, ROW_KEY_PREFIX, UsageLine, macro_prefix_in,
 };
 use codegraph_store::Store;
 
@@ -204,6 +204,12 @@ fn read_row(store: &Store, path: &str) -> Result<Option<NamespaceRow>> {
 pub(crate) struct NamespaceRefresh {
     /// Seeds for the C/C++ name lane.
     pub(crate) names: HashSet<String>,
+    /// The namespace tables of the tree as the sync leaves it, built from
+    /// the facts of every indexed file's row (the changed files' new ones)
+    /// in path order, as a pass reads them from the files: `None` when no
+    /// C/C++ file changed or the rows were rebuilt, and the passes read the
+    /// files.
+    pub(crate) tables: Option<CppNamespaceTables>,
     /// Rows to write once the sync's resolution is persisted (`None`
     /// deletes).
     rows: BTreeMap<String, Option<NamespaceRow>>,
@@ -394,6 +400,19 @@ pub(crate) fn namespace_refresh(
     }
     let old_macros = NamespaceMacros::from_facts(old_rows.values().map(|row| &row.facts));
     let new_macros = NamespaceMacros::from_facts(new_facts.values().copied());
+    // The tables a pass reads: every indexed file's facts, in path order (a
+    // row of a file no longer indexed is not read).
+    let indexed: HashSet<String> = store
+        .all_files()?
+        .into_iter()
+        .map(|file| file.path)
+        .collect();
+    refresh.tables = Some(CppNamespaceTables::from_facts(
+        new_facts
+            .iter()
+            .filter(|(path, _)| indexed.contains(**path))
+            .map(|(_, facts)| *facts),
+    ));
 
     // Seeds: what the changed files define and use.
     let mut seeds: HashSet<String> = HashSet::new();

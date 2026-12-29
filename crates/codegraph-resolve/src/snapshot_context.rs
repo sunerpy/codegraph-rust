@@ -450,6 +450,9 @@ pub struct SnapshotResolutionContext {
     /// The project's custom Lua module loaders and roots
     /// ([`Self::with_lua_loaders`]); none by default.
     lua_loaders: Arc<codegraph_extract::LuaLoaders>,
+    /// The C/C++ namespace tables a sync built from the namespace rows
+    /// ([`Self::with_recorded_namespace_tables`]), else read from the files.
+    recorded_namespace_tables: Option<Arc<crate::cpp_namespaces::CppNamespaceTables>>,
     /// The lookups this context answers from first: a mockless or
     /// class-expression-free twin's ([`ResolutionContext::mockless_view`],
     /// [`ResolutionContext::class_expression_free_view`]), `None` otherwise.
@@ -617,6 +620,7 @@ impl SnapshotResolutionContext {
             max_file_size: codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
             edges: Arc::new(HashMap::new()),
             lua_loaders: codegraph_extract::LuaLoaders::empty(),
+            recorded_namespace_tables: None,
             hidden: None,
             twin: OnceLock::new(),
             class_expression_twin: OnceLock::new(),
@@ -634,6 +638,7 @@ impl SnapshotResolutionContext {
             max_file_size: self.max_file_size,
             edges: Arc::clone(&self.edges),
             lua_loaders: Arc::clone(&self.lua_loaders),
+            recorded_namespace_tables: self.recorded_namespace_tables.clone(),
             hidden: Some(Arc::clone(hidden)),
             twin: OnceLock::new(),
             class_expression_twin: OnceLock::new(),
@@ -714,6 +719,7 @@ impl SnapshotResolutionContext {
             max_file_size: self.max_file_size,
             edges,
             lua_loaders: Arc::clone(&self.lua_loaders),
+            recorded_namespace_tables: self.recorded_namespace_tables.clone(),
             hidden: self.hidden.clone(),
             twin: OnceLock::new(),
             class_expression_twin: OnceLock::new(),
@@ -727,6 +733,19 @@ impl SnapshotResolutionContext {
     pub fn with_lua_loaders(mut self, lua_loaders: Arc<codegraph_extract::LuaLoaders>) -> Self {
         debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.lua_loaders = lua_loaders;
+        self
+    }
+
+    /// Answer the C/C++ namespace tables with `tables`, as
+    /// [`crate::context::StoreResolutionContext::with_recorded_namespace_tables`]
+    /// does. Set it before the first read: per-chunk clones share one cache.
+    #[must_use]
+    pub fn with_recorded_namespace_tables(
+        mut self,
+        tables: Option<Arc<crate::cpp_namespaces::CppNamespaceTables>>,
+    ) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
+        self.recorded_namespace_tables = tables;
         self
     }
 
@@ -1086,11 +1105,11 @@ impl ResolutionContext for SnapshotResolutionContext {
     }
 
     fn cpp_namespace_tables(&self) -> Arc<crate::cpp_namespaces::CppNamespaceTables> {
-        Arc::clone(
-            self.caches
-                .cpp_namespace_tables
-                .get_or_init(|| Arc::new(crate::cpp_namespaces::CppNamespaceTables::new())),
-        )
+        Arc::clone(self.caches.cpp_namespace_tables.get_or_init(|| {
+            self.recorded_namespace_tables
+                .clone()
+                .unwrap_or_else(|| Arc::new(crate::cpp_namespaces::CppNamespaceTables::new()))
+        }))
     }
 
     fn kotlin_tables(&self) -> Arc<crate::kotlin_scope::KotlinTables> {

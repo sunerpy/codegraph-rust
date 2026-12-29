@@ -236,7 +236,7 @@ pub fn facts_of(path: &str, source: &str) -> CppNamespaceFacts {
 }
 
 /// The project's namespace macros.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct NamespaceMacros {
     /// Each object-like opener and the namespaces it opens, macro aliases
     /// followed, inline namespaces skipped.
@@ -494,6 +494,15 @@ impl CppNamespaceTables {
                 .collect();
             NamespaceMacros::from_facts(&facts)
         })
+    }
+
+    /// Whether these tables read the project's aliases and macros as `other`
+    /// does, each read through `context` where it was not given: what a
+    /// sync's tables built from the rows must do ([`Self::from_facts`]).
+    #[doc(hidden)]
+    pub fn agrees_with(&self, other: &Self, context: &dyn ResolutionContext) -> bool {
+        self.aliases(context) == other.aliases(context)
+            && self.macros(context) == other.macros(context)
     }
 
     /// The outermost namespaces the project's namespace-opening macros open,

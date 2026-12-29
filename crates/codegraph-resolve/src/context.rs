@@ -48,6 +48,9 @@ pub struct StoreResolutionContext<'a> {
     /// The files whose bridge-facts rows are not to be read, when the rows
     /// are trusted at all ([`Self::with_recorded_bridge_rows`]).
     recorded_bridge_stale: Option<Arc<std::collections::HashSet<String>>>,
+    /// The C/C++ namespace tables a sync built from the namespace rows
+    /// ([`Self::with_recorded_namespace_tables`]), else read from the files.
+    recorded_namespace_tables: Option<Arc<crate::cpp_namespaces::CppNamespaceTables>>,
     /// The store's bridge-facts rows by path, read the first time a bridge
     /// asks.
     bridge_rows: std::cell::OnceCell<Arc<BridgeRows>>,
@@ -250,6 +253,7 @@ impl<'a> StoreResolutionContext<'a> {
             caches: RefCell::new(Caches::new()),
             recorded_heads_stale: None,
             recorded_bridge_stale: None,
+            recorded_namespace_tables: None,
             bridge_rows: std::cell::OnceCell::new(),
             lua_loaders: codegraph_extract::LuaLoaders::empty(),
             hides_mocks: false,
@@ -272,6 +276,7 @@ impl<'a> StoreResolutionContext<'a> {
             caches: RefCell::new(Caches::new()),
             recorded_heads_stale: self.recorded_heads_stale.clone(),
             recorded_bridge_stale: self.recorded_bridge_stale.clone(),
+            recorded_namespace_tables: self.recorded_namespace_tables.clone(),
             bridge_rows: std::cell::OnceCell::new(),
             lua_loaders: Arc::clone(&self.lua_loaders),
             hides_mocks: true,
@@ -295,6 +300,7 @@ impl<'a> StoreResolutionContext<'a> {
             caches: RefCell::new(Caches::new()),
             recorded_heads_stale: self.recorded_heads_stale.clone(),
             recorded_bridge_stale: self.recorded_bridge_stale.clone(),
+            recorded_namespace_tables: self.recorded_namespace_tables.clone(),
             bridge_rows: std::cell::OnceCell::new(),
             lua_loaders: Arc::clone(&self.lua_loaders),
             hides_mocks: self.hides_mocks,
@@ -431,6 +437,20 @@ impl<'a> StoreResolutionContext<'a> {
     ) -> Self {
         debug_assert!(self.twin.get().is_none(), "a setting after the twin");
         self.recorded_bridge_stale = stale;
+        self
+    }
+
+    /// Answer the C/C++ namespace tables with `tables`, which a sync built
+    /// from its namespace rows (the unchanged files' as stored, the changed
+    /// files' new ones), instead of reading every file's text the first time
+    /// a pass asks: the rows record what the tables read of each file.
+    #[must_use]
+    pub fn with_recorded_namespace_tables(
+        mut self,
+        tables: Option<Arc<crate::cpp_namespaces::CppNamespaceTables>>,
+    ) -> Self {
+        debug_assert!(self.twin.get().is_none(), "a setting after the twin");
+        self.recorded_namespace_tables = tables;
         self
     }
 
@@ -1109,7 +1129,11 @@ impl ResolutionContext for StoreResolutionContext<'_> {
             self.caches
                 .borrow_mut()
                 .cpp_namespace_tables
-                .get_or_insert_with(|| Arc::new(crate::cpp_namespaces::CppNamespaceTables::new())),
+                .get_or_insert_with(|| {
+                    self.recorded_namespace_tables.clone().unwrap_or_else(|| {
+                        Arc::new(crate::cpp_namespaces::CppNamespaceTables::new())
+                    })
+                }),
         )
     }
 
@@ -1767,6 +1791,7 @@ pub(crate) struct DetachedContext {
     caches: RefCell<Caches>,
     recorded_heads_stale: Option<Arc<std::collections::HashSet<String>>>,
     recorded_bridge_stale: Option<Arc<std::collections::HashSet<String>>>,
+    recorded_namespace_tables: Option<Arc<crate::cpp_namespaces::CppNamespaceTables>>,
     bridge_rows: std::cell::OnceCell<Arc<BridgeRows>>,
     lua_loaders: Arc<codegraph_extract::LuaLoaders>,
     hides_mocks: bool,
@@ -1789,6 +1814,7 @@ impl StoreResolutionContext<'_> {
             caches,
             recorded_heads_stale,
             recorded_bridge_stale,
+            recorded_namespace_tables,
             bridge_rows,
             lua_loaders,
             hides_mocks,
@@ -1803,6 +1829,7 @@ impl StoreResolutionContext<'_> {
             caches,
             recorded_heads_stale,
             recorded_bridge_stale,
+            recorded_namespace_tables,
             bridge_rows,
             lua_loaders,
             hides_mocks,
@@ -1829,6 +1856,7 @@ impl DetachedContext {
             caches,
             recorded_heads_stale,
             recorded_bridge_stale,
+            recorded_namespace_tables,
             bridge_rows,
             lua_loaders,
             hides_mocks,
@@ -1844,6 +1872,7 @@ impl DetachedContext {
             caches,
             recorded_heads_stale,
             recorded_bridge_stale,
+            recorded_namespace_tables,
             bridge_rows,
             lua_loaders,
             hides_mocks,
@@ -1894,6 +1923,62 @@ mod tests {
         ));
         let other = StoreResolutionContext::new(&store, root.to_string_lossy());
         assert!(!Arc::ptr_eq(&context.route_tables(), &other.route_tables()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The C/C++ namespace tables a sync builds from its rows' facts, in
+    /// path order, read the project as a pass reading every file's text
+    /// does: the first alias and macro definition by path wins either way,
+    /// a file the tables do not read (a source's macros) adds nothing, and a
+    /// recorded set is what every context the resolver builds answers.
+    #[test]
+    fn namespace_tables_from_the_rows_read_as_the_files_do() {
+        let root = temp_root("namespace-rows");
+        let store = open_store(&root);
+        let files = [
+            (
+                "a/base.h",
+                "#define NS_ALIAS realns\n#define BEGIN namespace NS_ALIAS { inline namespace v1 {\n#define END } }\nnamespace py = ::pybind11;\n",
+            ),
+            (
+                "b/other.hpp",
+                "#define BEGIN namespace other {\n#define BEGIN_FN(name) namespace name {\n#define END_FN(name) }\nnamespace py = other;\nnamespace fs = std::filesystem;\n",
+            ),
+            (
+                "src/use.cc",
+                "#define LOCAL namespace local {\nnamespace al = x;\n",
+            ),
+            ("src/plain.cc", "int f() { return 0; }\n"),
+        ];
+        for (path, text) in files {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, text).unwrap();
+            let mut record = file_record(path, 0);
+            record.language = Language::Cpp;
+            store.upsert_file(&record).unwrap();
+        }
+        let mut facts: Vec<(&str, crate::cpp_namespaces::CppNamespaceFacts)> = files
+            .iter()
+            .map(|(path, text)| (*path, crate::cpp_namespaces::facts_of(path, text)))
+            .collect();
+        facts.sort_by(|a, b| a.0.cmp(b.0));
+        let recorded = Arc::new(crate::cpp_namespaces::CppNamespaceTables::from_facts(
+            facts.iter().map(|(_, facts)| facts),
+        ));
+        let context = StoreResolutionContext::new(&store, root.to_string_lossy());
+        let read = context.cpp_namespace_tables();
+        assert!(recorded.agrees_with(&read, &context));
+        assert_eq!(
+            read.namespace_alias("py", &context).as_deref(),
+            Some("pybind11")
+        );
+        // A recorded set answers, through clearing the pass's caches too.
+        let trusting = StoreResolutionContext::new(&store, root.to_string_lossy())
+            .with_recorded_namespace_tables(Some(Arc::clone(&recorded)));
+        assert!(Arc::ptr_eq(&trusting.cpp_namespace_tables(), &recorded));
+        trusting.clear_caches();
+        assert!(Arc::ptr_eq(&trusting.cpp_namespace_tables(), &recorded));
         let _ = std::fs::remove_dir_all(&root);
     }
 

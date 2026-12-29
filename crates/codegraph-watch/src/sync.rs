@@ -1892,7 +1892,7 @@ fn sync_paths_with_store(
         // file's text: its same-stem header, or the aliases and class heads
         // an alias lookup walks (W4-CPP-04), or the namespace aliases and
         // macros a qualified name reads (W4-CPP-07).
-        let namespaces = crate::cpp_namespace_rows::namespace_refresh(
+        let mut namespaces = crate::cpp_namespace_rows::namespace_refresh(
             store,
             project_root,
             scope.options.max_file_size,
@@ -3170,6 +3170,12 @@ fn sync_paths_with_store(
                     .cloned()
                     .collect(),
             );
+        }
+        // And the namespace rows: the C/C++ namespace tables are built from
+        // them, the changed files' new ones included, not read again from
+        // every file's text.
+        if let Some(tables) = namespaces.tables.take() {
+            resolver.trust_recorded_namespace_tables(tables);
         }
         // So were the bridge-facts rows: a file the sync did not change is
         // read from its row (W7-21).

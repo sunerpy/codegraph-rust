@@ -1586,6 +1586,9 @@ pub struct ReferenceResolver {
     /// The files whose bridge-facts rows the contexts must not read, when
     /// the rows are trusted ([`Self::trust_recorded_bridge_rows`]).
     recorded_bridge_stale: Option<Arc<std::collections::HashSet<String>>>,
+    /// The C/C++ namespace tables a sync built from its namespace rows
+    /// ([`Self::trust_recorded_namespace_tables`]).
+    recorded_namespace_tables: Option<Arc<crate::cpp_namespaces::CppNamespaceTables>>,
     /// Detected `FrameworkResolver` implementations (`frameworks` field,
     /// `index.ts:264`). Empty until [`Self::initialize`] detects react/vue/nestjs.
     framework_resolver_extensions: Vec<Box<dyn FrameworkResolver>>,
@@ -1652,6 +1655,7 @@ impl ReferenceResolver {
             max_file_size: codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
             recorded_heads_stale: None,
             recorded_bridge_stale: None,
+            recorded_namespace_tables: None,
             framework_resolver_extensions: Vec::new(),
             app_gating: std::sync::Mutex::default(),
             framework_gating: None,
@@ -1717,6 +1721,7 @@ impl ReferenceResolver {
             .with_max_file_size(self.max_file_size)
             .with_recorded_class_heads(self.recorded_heads_stale.clone())
             .with_recorded_bridge_rows(self.recorded_bridge_stale.clone())
+            .with_recorded_namespace_tables(self.recorded_namespace_tables.clone())
             .with_lua_loaders(Arc::clone(&self.lua_loaders))
     }
 
@@ -1733,6 +1738,17 @@ impl ReferenceResolver {
     /// began passes the files it changed.
     pub fn trust_recorded_bridge_rows(&mut self, stale: std::collections::HashSet<String>) {
         self.recorded_bridge_stale = Some(Arc::new(stale));
+    }
+
+    /// Answer the C/C++ namespace tables with `tables` in the contexts this
+    /// resolver builds: a sync whose namespace rows were current when it
+    /// began builds them from the rows ([`crate::cpp_namespaces::CppNamespaceTables::from_facts`]),
+    /// instead of each pass reading every file's text for them.
+    pub fn trust_recorded_namespace_tables(
+        &mut self,
+        tables: crate::cpp_namespaces::CppNamespaceTables,
+    ) {
+        self.recorded_namespace_tables = Some(Arc::new(tables));
     }
 
     /// Detect the project's frameworks and populate the resolver's
@@ -4116,6 +4132,7 @@ impl ReferenceResolver {
                 node_snapshot.insert(
                     SnapshotResolutionContext::from_store(store, &self.project_root)?
                         .with_max_file_size(self.max_file_size)
+                        .with_recorded_namespace_tables(self.recorded_namespace_tables.clone())
                         .with_lua_loaders(Arc::clone(&self.lua_loaders)),
                 )
             }
