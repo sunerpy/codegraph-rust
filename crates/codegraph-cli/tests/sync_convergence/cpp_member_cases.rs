@@ -797,6 +797,10 @@ const AUTO_WALK_AUTO_OF_DECLARED: &str =
 const AUTO_WALK_USING_AFTER: &str =
     auto_walk!("  auto it = Iterator();\n  using ns::Iterator;\n  it.Next();\n");
 const AUTO_WALK_BRACES: &str = auto_walk!("  auto it = Iterator{};\n  it.Next();\n");
+const AUTO_WALK_FOR_INIT: &str =
+    auto_walk!("  for (auto it = Iterator(); base; base = nullptr) {\n    it.Next();\n  }\n");
+const AUTO_WALK_IF_INIT: &str =
+    auto_walk!("  if (auto* it = new Iterator(); it) {\n    it->Next();\n  }\n");
 
 /// Upstream #2532: `walk`'s `auto` local has the type its initializer
 /// writes, looked up from the walker; a header no file includes gains a
@@ -966,6 +970,24 @@ pub fn cpp_auto_initializer_above_a_using_gains_a_nearer_class() -> Case {
 
 pub fn cpp_auto_initializer_above_a_using_loses_a_nearer_class() -> Case {
     cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_USING_AFTER)
+}
+
+/// A `for` statement's own `auto` local, `for (auto it = Iterator(); …)`.
+pub fn cpp_auto_for_statement_local_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_FOR_INIT)
+}
+
+pub fn cpp_auto_for_statement_local_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_FOR_INIT)
+}
+
+/// An `if` statement's own `auto` local, `if (auto* it = new Iterator(); it)`.
+pub fn cpp_auto_if_statement_local_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_IF_INIT)
+}
+
+pub fn cpp_auto_if_statement_local_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_IF_INIT)
 }
 
 /// A braced construction, `auto it = Iterator{};`, gives the local no
