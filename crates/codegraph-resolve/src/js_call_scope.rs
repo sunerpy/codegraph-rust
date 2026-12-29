@@ -790,13 +790,15 @@ impl JsScopeFile {
     /// Whether block `index` is a statement's: a bare or a labelled block, a
     /// `case`'s, or the block of an `if`, `else`, `for`, `while`, `do`,
     /// `switch`, `with`, `try`, `catch` or `finally` (a `for` head with a
-    /// `;` reads as none: [`enclosing_open_paren`]). A function's body, a
+    /// `;` reads as none: [`enclosing_open_paren`]). A function's body (one
+    /// after an object return type too: [`Self::closes_a_return_type`]), a
     /// class's, a namespace's or an object is none.
     fn is_statement_block(&self, index: usize) -> bool {
         let code = self.code.as_str();
         let before = code[..self.blocks[index].start].trim_end();
         if before.is_empty()
-            || before.ends_with([';', '{', '}', ':'])
+            || before.ends_with([';', '{', ':'])
+            || (before.ends_with('}') && !self.closes_a_return_type(before.len() - 1))
             || ends_with_word(before, &["else", "try", "finally", "do", "catch"])
         {
             return true;
@@ -805,6 +807,20 @@ impl JsScopeFile {
             && enclosing_open_paren(code, before.len() - 1).is_some_and(|open| {
                 is_control_head(code, open) || ends_with_word(&code[..open], &["catch"])
             })
+    }
+
+    /// Whether the `}` at `close` ends an object type a return type
+    /// annotation writes (`): { a: number } {`, or a union's or an
+    /// intersection's member, `| { b: string } {`): the block after it is a
+    /// function's body.
+    fn closes_a_return_type(&self, close: usize) -> bool {
+        let block = self.blocks[self.block_index_at(close)];
+        let head = self.code[..block.start].trim_end();
+        block.end == close
+            && (head.ends_with(['|', '&'])
+                || head
+                    .strip_suffix(':')
+                    .is_some_and(|head| head.trim_end().ends_with(')')))
     }
 
     /// Whether `declaration` binds its name for the code at `at`: its block
