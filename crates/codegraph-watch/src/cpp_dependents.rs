@@ -1160,6 +1160,36 @@ impl CppChanges {
         Ok(names)
     }
 
+    /// Each C/C++ class, struct or union qualified name declared in two
+    /// files or more, before the change or after it, with those files.
+    pub(crate) fn namesake_classes(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let Some(snapshot) = &self.snapshot else {
+            return out;
+        };
+        for (qualified, declarations) in &snapshot.declarations {
+            let files: BTreeSet<String> = declarations
+                .iter()
+                .filter(|declaration| declaration.class_like)
+                .map(|declaration| declaration.file.clone())
+                .collect();
+            if !files.is_empty() {
+                out.insert(qualified.clone(), files);
+            }
+        }
+        for (path, surface) in &self.after {
+            for (kind, qualified, _) in &surface.types {
+                if *kind != NodeKind::Enum.as_str() {
+                    out.entry(qualified.clone())
+                        .or_default()
+                        .insert(path.clone());
+                }
+            }
+        }
+        out.retain(|_, files| files.len() >= 2);
+        out
+    }
+
     /// `names` with the names of the bases the classes of those names derive
     /// from, by the bases' names, before the change and after it, four bases
     /// deep: a member lookup walks that far.

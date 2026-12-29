@@ -1930,7 +1930,18 @@ fn sync_paths_with_store(
             // And a class one of whose bases started or stopped depending on
             // its template parameters: the members of the class and of the
             // bases a member lookup walks.
-            let dependent = changed_names.cpp.with_bases(&cpp_members.dependent);
+            let mut dependent = cpp_members.dependent.clone();
+            // And a file whose includes changed, or that includes a file
+            // that came or went: of namesake class declarations, the one a
+            // caller's member lookup reads may now be another.
+            let (included, included_bases) = cpp_members.included_namesakes(
+                store,
+                &changed_names.cpp_members,
+                &changed_names.cpp.namesake_classes(),
+            )?;
+            cpp_names.extend(included);
+            dependent.extend(included_bases);
+            let dependent = changed_names.cpp.with_bases(&dependent);
             cpp_names.extend(cpp_members.mentioning(
                 store,
                 &changed_names.cpp_members,

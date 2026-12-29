@@ -99,6 +99,12 @@ pub struct CppMemberRow {
     /// looked up in a dependent base.
     #[serde(default, rename = "b", skip_serializing_if = "Vec::is_empty")]
     pub bases: Vec<(String, Vec<(String, bool)>)>,
+    /// What the file's `#include`s spell, in order, as its import nodes
+    /// record them: which of several declarations of a class a caller's
+    /// member lookup reads is the one its file includes
+    /// ([`crate::cpp_members`]).
+    #[serde(default, rename = "i", skip_serializing_if = "Vec::is_empty")]
+    pub includes: Vec<String>,
 }
 
 impl CppMemberRow {
@@ -254,12 +260,22 @@ impl CppMemberRow {
             .map(|using| format!("{:?} {} {}", using.kind, using.name, using.path))
             .collect::<Vec<_>>()
             .join(";");
+        let mut includes: Vec<&Node> = nodes
+            .iter()
+            .filter(|node| node.kind == NodeKind::Import && has_row(node.language))
+            .collect();
+        includes.sort_by(|a, b| {
+            (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
+        });
+        count_steps(includes.len());
+        let includes = includes.into_iter().map(|node| node.name.clone()).collect();
         Self {
             returns,
             members,
             usings,
             declared,
             bases,
+            includes,
         }
     }
 
@@ -281,6 +297,7 @@ impl CppMemberRow {
             && self.usings.is_empty()
             && self.declared.is_empty()
             && self.bases.is_empty()
+            && self.includes.is_empty()
     }
 
     pub fn encode(&self) -> String {

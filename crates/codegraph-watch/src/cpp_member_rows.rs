@@ -41,7 +41,7 @@
 //! asked only when another lane saw a change, decode every stored row once
 //! and read each entry's return type and lines once.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
@@ -392,6 +392,169 @@ impl CppMemberRefresh {
     }
 }
 
+impl CppMemberRefresh {
+    /// What a change to a file's includes calls for: of several
+    /// declarations of a class (`namesakes`: each class's qualified name
+    /// with the files declaring it, before the change or after it, those of
+    /// two files or more), a caller's member lookup reads the one its file
+    /// includes (upstream #2533 `cppScopeDeclarations`), so a file whose
+    /// includes changed, or one whose include spells the name or stem of a
+    /// C/C++ file that came or went, may now include another of them. For
+    /// each such file, the files its includes may reach, by what they spell
+    /// (a file named so, wherever it is: more than the include edge reaches),
+    /// before the change and after it; and for each class of `namesakes`
+    /// declared in one of those, the names whose member readings differ
+    /// among its declarations (the seeds), and the bases of its declarations
+    /// when they differ (whose members the lookup walks). Rows are read only
+    /// when a file's includes changed or a file came or went.
+    pub(crate) fn included_namesakes(
+        &self,
+        store: &Store,
+        changes: &CppMemberChanges,
+        namesakes: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<(HashSet<String>, HashSet<String>)> {
+        let mut seeds = HashSet::new();
+        let mut bases = HashSet::new();
+        if self.rebuilt || namesakes.is_empty() {
+            return Ok((seeds, bases));
+        }
+        let includes = |row: Option<&CppMemberRow>| -> Vec<String> {
+            row.map(|row| row.includes.clone()).unwrap_or_default()
+        };
+        let mut triggers: BTreeSet<String> = BTreeSet::new();
+        let mut came_or_went: HashSet<String> = HashSet::new();
+        for (path, change) in &changes.changes {
+            if includes(change.old_row.as_ref()) != includes(change.new_row.as_ref()) {
+                triggers.insert(path.clone());
+            }
+            if change.old_row.is_some() != change.new_row.is_some() {
+                let name = file_name(path);
+                came_or_went.insert(name.to_string());
+                came_or_went.insert(file_stem(name).to_string());
+            }
+        }
+        if triggers.is_empty() && came_or_went.is_empty() {
+            return Ok((seeds, bases));
+        }
+        // Every row as the sync leaves it, the changed files' old ones too.
+        let mut rows: BTreeMap<String, Vec<CppMemberRow>> = BTreeMap::new();
+        for (key, value) in store.project_metadata_with_prefix(ROW_KEY_PREFIX)? {
+            let Some(path) = key.strip_prefix(ROW_KEY_PREFIX) else {
+                continue;
+            };
+            if changes.changes.contains_key(path) {
+                continue;
+            }
+            if let Some(row) = CppMemberRow::decode(&value) {
+                rows.insert(path.to_string(), vec![row]);
+            }
+        }
+        for (path, change) in &changes.changes {
+            let both: Vec<CppMemberRow> = change
+                .new_row
+                .iter()
+                .chain(change.old_row.iter())
+                .cloned()
+                .collect();
+            rows.insert(path.clone(), both);
+        }
+        // A file whose include spells a file that came or went.
+        if !came_or_went.is_empty() {
+            for (path, read) in &rows {
+                if read.iter().flat_map(|row| &row.includes).any(|spelled| {
+                    let name = file_name(spelled);
+                    came_or_went.contains(name) || came_or_went.contains(file_stem(name))
+                }) {
+                    triggers.insert(path.clone());
+                }
+            }
+        }
+        // The files an include may reach, by the name it spells or its stem.
+        let mut by_name: HashMap<String, BTreeSet<&str>> = HashMap::new();
+        for path in rows
+            .keys()
+            .map(String::as_str)
+            .chain(namesakes.values().flatten().map(String::as_str))
+        {
+            let name = file_name(path);
+            by_name.entry(name.to_string()).or_default().insert(path);
+            by_name
+                .entry(file_stem(name).to_string())
+                .or_default()
+                .insert(path);
+        }
+        let mut reached: HashSet<&str> = HashSet::new();
+        let mut queue: Vec<&str> = triggers.iter().map(String::as_str).collect();
+        while let Some(path) = queue.pop() {
+            for spelled in rows
+                .get(path)
+                .into_iter()
+                .flatten()
+                .flat_map(|row| &row.includes)
+            {
+                for &target in by_name.get(file_name(spelled)).into_iter().flatten() {
+                    if reached.insert(target) {
+                        queue.push(target);
+                    }
+                }
+            }
+        }
+        // Each namesake class declared where an include may reach: the
+        // names its declarations read otherwise.
+        for (class, files) in namesakes {
+            if !files.iter().any(|file| reached.contains(file.as_str())) {
+                continue;
+            }
+            let mut readings: Vec<BTreeMap<&str, Vec<&str>>> = Vec::new();
+            let mut written_bases: Vec<Vec<&(String, bool)>> = Vec::new();
+            for file in files {
+                for row in rows.get(file).into_iter().flatten() {
+                    let mut of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+                    for (name, owner, reading) in &row.members {
+                        if owner == class {
+                            of.entry(name.as_str()).or_default().push(reading.as_str());
+                        }
+                    }
+                    readings.push(of);
+                    written_bases.push(
+                        row.bases
+                            .iter()
+                            .filter(|(owner, _)| owner == class)
+                            .flat_map(|(_, of)| of)
+                            .collect(),
+                    );
+                }
+            }
+            let names: BTreeSet<&str> = readings.iter().flat_map(|of| of.keys().copied()).collect();
+            for name in names {
+                let first = readings.first().and_then(|of| of.get(name));
+                if readings.iter().any(|of| of.get(name) != first)
+                    && let Some(key) = scan_key(name)
+                {
+                    seeds.insert(key);
+                }
+            }
+            if written_bases.windows(2).any(|pair| pair[0] != pair[1]) {
+                bases.extend(written_bases.iter().flatten().map(|(name, _)| name.clone()));
+            }
+        }
+        Ok((seeds, bases))
+    }
+}
+
+/// The last `/` segment of a path, as an include spells a file.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// A file name without its last extension.
+fn file_stem(name: &str) -> &str {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => &name[..dot],
+        _ => name,
+    }
+}
+
 /// How many names [`CppMemberRefresh::mentioning`] looks for in each row's
 /// text before decoding it; past that every row is decoded.
 const ROW_NAMES_LOOKED_FOR: usize = 64;
@@ -547,6 +710,7 @@ mod tests {
             usings: usings.to_string(),
             declared: Vec::new(),
             bases: Vec::new(),
+            includes: Vec::new(),
         }
     }
 
