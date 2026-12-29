@@ -1593,6 +1593,7 @@ impl CppChanges {
         let mut reads = BTreeMap::new();
         let mut gained_sites = BTreeMap::new();
         let mut member_sites = BTreeMap::new();
+        let mut member_read = (0, 0);
         if bootstrap {
             out.extend(
                 files
@@ -1714,6 +1715,7 @@ impl CppChanges {
                     read,
                 )?;
                 let gained_sites = gained_method_sites(store, &touched.gained, &lookups, read)?;
+                let mut member_read = (0, 0);
                 let member_sites = member_row_sites(
                     store,
                     &member_texts,
@@ -1721,6 +1723,7 @@ impl CppChanges {
                     member_names,
                     stored_refs,
                     &mut whole,
+                    &mut member_read,
                     read,
                 )?;
                 Ok(Lanes {
@@ -1730,6 +1733,7 @@ impl CppChanges {
                     lookups,
                     gained_sites,
                     member_sites,
+                    member_read,
                 })
             });
             match lanes {
@@ -1774,6 +1778,7 @@ impl CppChanges {
                     lookups = lanes.lookups;
                     gained_sites = lanes.gained_sites;
                     member_sites = lanes.member_sites;
+                    member_read = lanes.member_read;
                 }
                 // Past the budget: every file the change may reach, whole.
                 Err(budget::Spent) => out.extend(self.reached_files(
@@ -1798,6 +1803,7 @@ impl CppChanges {
             lookups,
             gained_sites,
             member_sites,
+            member_read,
         })
     }
 
@@ -1969,6 +1975,9 @@ pub(crate) struct CppDependents {
     /// The references whose chain or local reads a member-row seed, at
     /// their sites ([`member_row_sites`]).
     pub(crate) member_sites: BTreeMap<String, BTreeSet<ReferenceSite>>,
+    /// The files the member-site lane read and the references it read of
+    /// them, for the lanes' debug line.
+    pub(crate) member_read: (usize, usize),
 }
 
 impl CppDependents {
@@ -2082,6 +2091,7 @@ struct Lanes {
     lookups: Lookups,
     gained_sites: BTreeMap<String, BTreeSet<ReferenceSite>>,
     member_sites: BTreeMap<String, BTreeSet<ReferenceSite>>,
+    member_read: (usize, usize),
 }
 
 /// The names of [`CppChanges::touched_names`].
@@ -8156,7 +8166,8 @@ fn chain_window(code: &[String], line: usize, col: usize) -> String {
 /// own (any line of a header's). The references are read from the store, on
 /// the lines writing a seed or such a local and the three above each, not
 /// the whole file's. A file whose references are not read from the store
-/// (`stored_refs`) goes `whole`.
+/// (`stored_refs`) goes `whole`. `counted` adds the files whose references
+/// it read and how many.
 #[allow(clippy::too_many_arguments)]
 fn member_row_sites(
     store: &Store,
@@ -8165,6 +8176,7 @@ fn member_row_sites(
     seeds: &HashSet<String>,
     stored_refs: &dyn Fn(&str) -> bool,
     whole: &mut BTreeSet<String>,
+    counted: &mut (usize, usize),
     read: impl Fn(&str) -> Option<String>,
 ) -> Result<BTreeMap<String, BTreeSet<ReferenceSite>>> {
     let mut out: BTreeMap<String, BTreeSet<ReferenceSite>> = BTreeMap::new();
@@ -8257,6 +8269,8 @@ fn member_row_sites(
         }
         let references = store.stored_ref_names_of_file_in_lines(file, &ranges)?;
         budget::read(references.len());
+        counted.0 += 1;
+        counted.1 += references.len();
         for reference in references {
             if reference.reference_kind == EdgeKind::Imports {
                 continue;

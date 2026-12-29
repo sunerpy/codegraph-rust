@@ -2029,6 +2029,9 @@ fn sync_paths_with_store(
             grown_per_mille = lanes.grown_peak,
             watermark = lanes.watermark,
             whole = cpp.files.len(),
+            member_files = cpp.member_read.0,
+            member_refs_read = cpp.member_read.1,
+            member_sites = cpp.member_sites.values().map(BTreeSet::len).sum::<usize>(),
             "C/C++ lanes' work budget"
         );
         #[cfg(test)]
