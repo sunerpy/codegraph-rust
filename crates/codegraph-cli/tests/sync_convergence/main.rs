@@ -2027,6 +2027,8 @@ matrix! {
     cpp_middle_include_goes_from_a_namesake_class_a_member_call_reads,
     cpp_dependent_base_becomes_plain_under_an_unchanged_method,
     cpp_plain_base_becomes_dependent_under_an_unchanged_method,
+    cpp_own_class_comes_to_declare_a_method_an_auto_local_calls,
+    cpp_own_class_stops_declaring_a_method_an_auto_local_calls,
     cpp_header_raw_string_gains_a_declaration_text,
     cpp_declared_type_gains_a_nearer_class,
     cpp_declared_type_loses_a_nearer_class,

@@ -1272,3 +1272,119 @@ void Held() {
         expect.done();
     }
 }
+
+mod functions_cpp_finds_first {
+    use super::*;
+
+    const ENGINES_H: &str = r#"namespace ns {
+class Engine {
+ public:
+  void Start() {}
+};
+class Other {
+ public:
+  void Start() {}
+};
+}  // namespace ns
+"#;
+
+    #[test]
+    fn a_method_the_caller_s_class_only_declares_hides_a_namespace_function_of_its_name() {
+        let project = index(&[&[
+            ("engines.h", ENGINES_H),
+            (
+                "base.cc",
+                r#"#include "engines.h"
+namespace ns {
+class Base {
+ public:
+  Engine* Make();
+  void Run();
+  void Chain();
+};
+Other* Make() { return nullptr; }
+void Base::Run() {
+  auto* e = Make();
+  e->Start();
+}
+void Base::Chain() {
+  Make()->Start();
+}
+}  // namespace ns
+"#,
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        // C++ calls `Base::Make`, which the index holds no node of: its
+        // type is not read, and no namespace function of its name stands
+        // for it.
+        typed_holding(&mut expect, "ns::Base::Run", "::Start", &[]);
+        typed_holding(&mut expect, "ns::Base::Chain", "ns::Other::Start", &[]);
+        expect.done();
+    }
+
+    #[test]
+    fn a_pure_virtual_method_of_the_caller_s_class_types_its_call() {
+        let project = index(&[&[
+            ("engines.h", ENGINES_H),
+            (
+                "base.cc",
+                r#"#include "engines.h"
+namespace ns {
+class Base {
+ public:
+  virtual Engine* Make() = 0;
+  void Run();
+};
+Other* Make() { return nullptr; }
+void Base::Run() {
+  auto* e = Make();
+  e->Start();
+}
+}  // namespace ns
+"#,
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        typed_holding(
+            &mut expect,
+            "ns::Base::Run",
+            "::Start",
+            &["ns::Engine::Start @0.9"],
+        );
+        expect.done();
+    }
+
+    #[test]
+    fn a_using_declaration_before_the_call_brings_in_the_function_it_names() {
+        let project = index(&[&[
+            ("engines.h", ENGINES_H),
+            (
+                "use.cc",
+                r#"#include "engines.h"
+namespace ns {
+namespace other {
+Other* Make() { return nullptr; }
+}  // namespace other
+Engine* Make() { return nullptr; }
+namespace inner {
+using other::Make;
+void Run() {
+  auto* e = Make();
+  e->Start();
+}
+}  // namespace inner
+}  // namespace ns
+"#,
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        typed_holding(
+            &mut expect,
+            "ns::inner::Run",
+            "::Start",
+            &["ns::Other::Start @0.9"],
+        );
+        expect.done();
+    }
+}

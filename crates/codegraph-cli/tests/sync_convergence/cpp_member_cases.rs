@@ -1687,3 +1687,39 @@ pub fn cpp_plain_base_becomes_dependent_under_an_unchanged_method() -> Case {
         .edge_before("method ns::D::Run", "calls", "method ns::Alpha::Touch")
         .no_edge_after("method ns::D::Run", "calls", "method ns::Alpha::Touch")
 }
+
+// ----- a class comes to declare, or stops declaring, a method its methods call bare (#2532) -----
+
+const OWN_ENGINES_H: &str = "namespace ns {\nclass Engine {\n public:\n  void Start() {}\n};\nclass Other {\n public:\n  void Start() {}\n};\n}  // namespace ns\n";
+/// The caller's class without and with a method of the namespace
+/// function's name, declared only.
+const OWN_BASE_H: &str = "#include \"engines.h\"\nnamespace ns {\nclass Base {\n public:\n  void Run();\n};\nOther* Make() { return nullptr; }\n}  // namespace ns\n";
+const OWN_BASE_DECLARING_H: &str = "#include \"engines.h\"\nnamespace ns {\nclass Base {\n public:\n  Engine* Make();\n  void Run();\n};\nOther* Make() { return nullptr; }\n}  // namespace ns\n";
+const OWN_RUN_CC: &str = "#include \"base.h\"\nnamespace ns {\nvoid Base::Run() {\n  auto* e = Make();\n  e->Start();\n}\n}  // namespace ns\n";
+
+/// Upstream #2532 read as C++ looks a name up: an `auto` local's bare
+/// initializer call finds the caller's class's method before a namespace
+/// function; the class's header comes to declare `Make` (no node holds a
+/// declaration alone), and the unchanged method's call no longer reaches
+/// what the namespace function returns, as on a fresh index.
+pub fn cpp_own_class_comes_to_declare_a_method_an_auto_local_calls() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("engines.h", OWN_ENGINES_H)
+        .file("base.h", OWN_BASE_H)
+        .file("run.cc", OWN_RUN_CC)
+        .write("base.h", OWN_BASE_DECLARING_H)
+        .edge_before("method ns::Base::Run", "calls", "method ns::Other::Start")
+        .no_edge_after("method ns::Base::Run", "calls", "method ns::Other::Start")
+}
+
+/// [`cpp_own_class_comes_to_declare_a_method_an_auto_local_calls`] the
+/// other way.
+pub fn cpp_own_class_stops_declaring_a_method_an_auto_local_calls() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("engines.h", OWN_ENGINES_H)
+        .file("base.h", OWN_BASE_DECLARING_H)
+        .file("run.cc", OWN_RUN_CC)
+        .write("base.h", OWN_BASE_H)
+        .no_edge_before("method ns::Base::Run", "calls", "method ns::Other::Start")
+        .edge_after("method ns::Base::Run", "calls", "method ns::Other::Start")
+}
