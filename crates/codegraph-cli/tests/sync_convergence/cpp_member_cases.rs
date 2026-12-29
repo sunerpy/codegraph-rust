@@ -580,10 +580,10 @@ pub fn cpp_member_chain_type_moves_an_unchanged_call() -> Case {
         .no_edge_after("function rocksdb::Use", "calls", "method rocksdb::ItemA::Touch")
 }
 
-/// Upstream #2533: only the order of two declarations of the member
-/// changes, each under its own preprocessor branch, and the first one
-/// read is the member's type.
-pub fn cpp_member_declarations_reordered_move_an_unchanged_method() -> Case {
+/// Upstream #2533 failing closed: only the order of two declarations of
+/// the member changes, each under its own preprocessor branch. A build reads
+/// one branch, and which one is not told, so neither order types the call.
+pub fn cpp_member_declarations_reordered_keep_no_edge_under_an_unchanged_method() -> Case {
     Case::new(Change::BodyEdit, &[Language::Cpp])
         .file("db/items.h", ITEMS_H)
         .file(
@@ -595,12 +595,53 @@ pub fn cpp_member_declarations_reordered_move_an_unchanged_method() -> Case {
             "db/holder.h",
             "#include \"db/items.h\"\nnamespace rocksdb {\nclass Holder {\n public:\n  void Run();\n private:\n#ifdef USE_B\n  ItemB* item_;\n#else\n  ItemA* item_;\n#endif\n};\n}  // namespace rocksdb\n",
         )
+        .no_edge_before(
+            "method rocksdb::Holder::Run @db/holder_run.cc",
+            "calls",
+            "method rocksdb::ItemA::Touch",
+        )
+        .no_edge_before(
+            "method rocksdb::Holder::Run @db/holder_run.cc",
+            "calls",
+            "method rocksdb::ItemB::Touch",
+        )
+        .no_edge_after(
+            "method rocksdb::Holder::Run @db/holder_run.cc",
+            "calls",
+            "method rocksdb::ItemA::Touch",
+        )
+        .no_edge_after(
+            "method rocksdb::Holder::Run @db/holder_run.cc",
+            "calls",
+            "method rocksdb::ItemB::Touch",
+        )
+}
+
+/// The two branches declare the member with one type, and one branch's
+/// type changes: the call's edge goes, as on a fresh index.
+pub fn cpp_member_declaration_branches_come_to_disagree_under_an_unchanged_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("db/items.h", ITEMS_H)
+        .file(
+            "db/holder.h",
+            "#include \"db/items.h\"\nnamespace rocksdb {\nclass Holder {\n public:\n  void Run();\n private:\n#ifdef USE_A\n  ItemA* item_;\n#else\n  ItemA* item_;\n#endif\n};\n}  // namespace rocksdb\n",
+        )
+        .file("db/holder_run.cc", HOLDER_RUN_CC)
+        .write(
+            "db/holder.h",
+            "#include \"db/items.h\"\nnamespace rocksdb {\nclass Holder {\n public:\n  void Run();\n private:\n#ifdef USE_A\n  ItemA* item_;\n#else\n  ItemB* item_;\n#endif\n};\n}  // namespace rocksdb\n",
+        )
         .edge_before(
             "method rocksdb::Holder::Run @db/holder_run.cc",
             "calls",
             "method rocksdb::ItemA::Touch",
         )
-        .edge_after(
+        .no_edge_after(
+            "method rocksdb::Holder::Run @db/holder_run.cc",
+            "calls",
+            "method rocksdb::ItemA::Touch",
+        )
+        .no_edge_after(
             "method rocksdb::Holder::Run @db/holder_run.cc",
             "calls",
             "method rocksdb::ItemB::Touch",
