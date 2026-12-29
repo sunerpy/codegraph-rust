@@ -1464,3 +1464,109 @@ pub fn cpp_outside_data_member_of_a_header_loses_its_project_namespace() -> Case
         ],
     )
 }
+
+// ----- a member's class gains the method a parked call names, past the tail ceiling (#2530, #2533) -----
+
+/// The member's class, without `Touch` and with it, and a namesake method
+/// no typed call may fall back to.
+const MEMBER_ALPHA_LACKING_H: &str =
+    "namespace ns {\nclass Alpha {\n public:\n  void Other() {}\n};\n}  // namespace ns\n";
+const MEMBER_ALPHA_TOUCHING_H: &str = "namespace ns {\nclass Alpha {\n public:\n  void Other() {}\n  void Touch() {}\n};\n}  // namespace ns\n";
+const MEMBER_SPARE_H: &str =
+    "namespace ns {\nclass Spare {\n public:\n  void Touch() {}\n};\n}  // namespace ns\n";
+const MEMBER_HOLDER_H: &str = "#include \"alpha.h\"\nnamespace ns {\nclass Holder {\n public:\n  void Run();\n private:\n  Alpha* item_;\n};\n}  // namespace ns\n";
+const MEMBER_BASE_HOLDER_H: &str = "#include \"alpha.h\"\nnamespace ns {\nclass Base {\n protected:\n  Alpha* item_;\n};\nclass Holder : public Base {\n public:\n  void Run();\n};\n}  // namespace ns\n";
+const MEMBER_HOLDER_RUN_CC: &str = "#include \"holder.h\"\n#include \"spare.h\"\nnamespace ns {\nvoid Holder::Run() {\n  item_->Touch();\n}\n}  // namespace ns\n";
+const MEMBER_BOX_H: &str =
+    "#include \"alpha.h\"\nnamespace ns {\nstruct Box {\n  Alpha item;\n};\n}  // namespace ns\n";
+const MEMBER_BOX_RUN_CC: &str = "#include \"box.h\"\n#include \"spare.h\"\nnamespace ns {\nvoid Run(Box& box) {\n  box.item.Touch();\n}\n}  // namespace ns\n";
+
+/// Upstream #2530 and #2533 past the retry ceiling: a call on a data member
+/// (or a member chain) whose class surely lacks `Touch` waits unresolved
+/// among more parked `Touch` calls than one tail retries; the member's
+/// class gains `Touch` in its own header, and the unchanged caller links as
+/// on a fresh index.
+fn cpp_member_class_gains_a_parked_method(
+    holder: (&'static str, &'static str),
+    run: &'static str,
+    caller: &'static str,
+) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("alpha.h", MEMBER_ALPHA_LACKING_H)
+        .file("spare.h", MEMBER_SPARE_H)
+        .file(holder.0, holder.1)
+        .file("run.cc", run)
+        .file("noise.py", UNTYPED_PYTHON_TOUCH_CALLS.as_str())
+        .write("alpha.h", MEMBER_ALPHA_TOUCHING_H)
+        .no_edge_before(caller, "calls", "method ns::Spare::Touch")
+        .edge_after(caller, "calls", "method ns::Alpha::Touch")
+}
+
+/// [`cpp_member_class_gains_a_parked_method`] the other way: the member's
+/// class loses `Touch`, and the call reaches no namesake.
+fn cpp_member_class_loses_a_called_method(
+    holder: (&'static str, &'static str),
+    run: &'static str,
+    caller: &'static str,
+) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("alpha.h", MEMBER_ALPHA_TOUCHING_H)
+        .file("spare.h", MEMBER_SPARE_H)
+        .file(holder.0, holder.1)
+        .file("run.cc", run)
+        .file("noise.py", UNTYPED_PYTHON_TOUCH_CALLS.as_str())
+        .write("alpha.h", MEMBER_ALPHA_LACKING_H)
+        .edge_before(caller, "calls", "method ns::Alpha::Touch")
+        .no_edge_after(caller, "calls", "method ns::Spare::Touch")
+}
+
+/// `item_->Touch()` on the caller's own class's `Alpha* item_`.
+pub fn cpp_data_member_class_gains_a_parked_method_past_the_tail_ceiling() -> Case {
+    cpp_member_class_gains_a_parked_method(
+        ("holder.h", MEMBER_HOLDER_H),
+        MEMBER_HOLDER_RUN_CC,
+        "method ns::Holder::Run",
+    )
+}
+
+pub fn cpp_data_member_class_loses_a_called_method_past_the_tail_ceiling() -> Case {
+    cpp_member_class_loses_a_called_method(
+        ("holder.h", MEMBER_HOLDER_H),
+        MEMBER_HOLDER_RUN_CC,
+        "method ns::Holder::Run",
+    )
+}
+
+/// The member declared in a base of the caller's class.
+pub fn cpp_base_data_member_class_gains_a_parked_method_past_the_tail_ceiling() -> Case {
+    cpp_member_class_gains_a_parked_method(
+        ("holder.h", MEMBER_BASE_HOLDER_H),
+        MEMBER_HOLDER_RUN_CC,
+        "method ns::Holder::Run",
+    )
+}
+
+pub fn cpp_base_data_member_class_loses_a_called_method_past_the_tail_ceiling() -> Case {
+    cpp_member_class_loses_a_called_method(
+        ("holder.h", MEMBER_BASE_HOLDER_H),
+        MEMBER_HOLDER_RUN_CC,
+        "method ns::Holder::Run",
+    )
+}
+
+/// A member chain, `box.item.Touch()`.
+pub fn cpp_member_chain_class_gains_a_parked_method_past_the_tail_ceiling() -> Case {
+    cpp_member_class_gains_a_parked_method(
+        ("box.h", MEMBER_BOX_H),
+        MEMBER_BOX_RUN_CC,
+        "function ns::Run",
+    )
+}
+
+pub fn cpp_member_chain_class_loses_a_called_method_past_the_tail_ceiling() -> Case {
+    cpp_member_class_loses_a_called_method(
+        ("box.h", MEMBER_BOX_H),
+        MEMBER_BOX_RUN_CC,
+        "function ns::Run",
+    )
+}
