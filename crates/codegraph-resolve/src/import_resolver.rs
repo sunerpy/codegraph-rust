@@ -9572,4 +9572,48 @@ export default defaultTarget;
             }
         }
     }
+
+    /// A member of a namespace named by any identifier (`工具`, `café`, a
+    /// dotted `a.工具`, an escape) is no binding of the module: a default an
+    /// export clause hands on, named by statement, states nothing.
+    #[test]
+    fn a_default_inside_a_namespace_of_any_name_states_nothing() {
+        const FILE: &str = "src/theme/useToken.ts";
+        for name in ["工具", "café", "a.工具", "\\u0061pi"] {
+            let source = format!(
+                "namespace {name} {{\n  export function useToken() {{ return 0; }}\n}}\nexport default useToken;\n"
+            );
+            let nodes =
+                codegraph_extract::extract_source(FILE, &source, Some(Language::TypeScript)).nodes;
+            assert!(
+                nodes
+                    .iter()
+                    .any(|n| n.name == "useToken" && n.qualified_name == "useToken"),
+                "{name}: the member is bare-named: {nodes:#?}"
+            );
+            let ctx = TestContext {
+                project_root: "/proj".to_string(),
+                existing_files: std::iter::once(FILE.to_string()).collect(),
+                file_contents: std::iter::once((FILE.to_string(), source.clone())).collect(),
+                nodes,
+                ..Default::default()
+            };
+            let want = Want {
+                is_default: true,
+                is_namespace: false,
+                exported_name: "default".to_string(),
+                member_name: None,
+                stated_default: true,
+            };
+            let found = find_exported_symbol(
+                FILE,
+                &want,
+                Language::TypeScript,
+                &ctx,
+                &mut BTreeSet::new(),
+                0,
+            );
+            assert_eq!(found.map(|n| n.id), None, "{name}");
+        }
+    }
 }

@@ -811,3 +811,63 @@ fn a_commonjs_default_handed_on_binds_where_module_exports_is_written() {
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}\n{}", graph.report());
 }
+
+/// Namespaces named by identifiers beyond ASCII words: TypeScript takes any
+/// Unicode identifier, and an escape, as a name, dotted or not.
+const NON_ASCII_NAMESPACES: [(&str, &str); 4] = [
+    (
+        "ns_cjk",
+        "namespace 工具 {\n  export function useToken() { return 0; }\n}\n",
+    ),
+    (
+        "ns_latin1",
+        "namespace café {\n  export function useToken() { return 0; }\n}\n",
+    ),
+    (
+        "ns_dotted_cjk",
+        "namespace a.工具 {\n  export function useToken() { return 0; }\n}\n",
+    ),
+    (
+        "ns_escape",
+        "namespace \\u0061pi {\n  export function useToken() { return 0; }\n}\n",
+    ),
+];
+
+/// A member of a namespace whatever its name is no binding of the module,
+/// by statement and by clause: the name handed on binds nothing. A
+/// top-level function after such a namespace is the default.
+#[test]
+fn a_default_inside_a_namespace_of_any_name_is_no_module_binding() {
+    for (form, tail) in [
+        ("statement", "export default useToken;\n"),
+        ("clause", "export { useToken as default };\n"),
+    ] {
+        let mut project = Project::new();
+        for (dir, module) in NON_ASCII_NAMESPACES {
+            project = handed_on(project, dir, &format!("{module}{tail}"));
+        }
+        project = handed_on(
+            project,
+            "ns_cjk_first",
+            &format!(
+                "namespace 工具 {{\n  export function useToken() {{ return 0; }}\n}}\nfunction useToken() {{ return 1; }}\n{tail}"
+            ),
+        );
+        let indexed = project.index();
+        let graph = indexed.graph();
+        let wrong: Vec<String> = NON_ASCII_NAMESPACES
+            .iter()
+            .filter_map(|&(dir, _)| {
+                let found = called_by(graph, &format!("app_{dir}"));
+                (!found.is_empty()).then(|| format!("{dir}: {found:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{form}: {wrong:#?}\n{}", graph.report());
+        assert_eq!(
+            called_by(graph, "app_ns_cjk_first"),
+            ["function src/ns_cjk_first/useToken.ts:useToken@4"],
+            "{form}\n{}",
+            graph.report()
+        );
+    }
+}

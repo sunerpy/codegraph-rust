@@ -4601,6 +4601,8 @@ matrix! {
     typescript_default_declaration_beside_an_iife_loses_its_body,
     javascript_module_exports_moves_out_of_the_iife,
     javascript_module_exports_moves_into_the_iife,
+    typescript_namespace_around_a_default_gets_a_non_ascii_name,
+    typescript_namespace_around_a_default_loses_its_non_ascii_name,
     typescript_param_default_call_added,
     typescript_param_default_call_removed,
     typescript_initializer_function_value_renamed,

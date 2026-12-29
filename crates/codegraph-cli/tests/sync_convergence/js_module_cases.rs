@@ -1896,3 +1896,37 @@ pub fn javascript_module_exports_moves_into_the_iife() -> Case {
         .no_edge_before("function consume", "calls", "function useToken @src/m.js:2")
         .edge_after("function consume", "calls", "function useToken @src/m.js:2")
 }
+
+const DEFAULT_INSIDE_A_CJK_BLOCK: &str =
+    "namespace 工具 {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n";
+
+/// The namespace around the default is renamed to a name beyond ASCII
+/// words: still a namespace's member, the renamed name binds nothing.
+pub fn typescript_namespace_around_a_default_gets_a_non_ascii_name() -> Case {
+    top_level_default(DEFAULT_INSIDE_A_BLOCK, DEFAULT_INSIDE_A_CJK_BLOCK)
+        .no_edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .no_edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+}
+
+/// And back to an ASCII name.
+pub fn typescript_namespace_around_a_default_loses_its_non_ascii_name() -> Case {
+    top_level_default(DEFAULT_INSIDE_A_CJK_BLOCK, DEFAULT_INSIDE_A_BLOCK)
+        .no_edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .no_edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+}
