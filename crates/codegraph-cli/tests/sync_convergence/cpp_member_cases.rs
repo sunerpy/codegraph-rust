@@ -1,11 +1,12 @@
 //! The C++ cases of the plan's PR-CPP2: what an `auto` local's initializer
 //! and a chained call read of the return type another file's function
-//! writes (upstream #2532, #2556), and what a call on a data member reads of
-//! the class another file declares (#2533, #2626, #2627, #2628, #2731). Each
-//! edit is made in one direction and the other, with names outside ASCII,
-//! with an alias or an order alone changed, and past the ceiling of the
-//! sync's retry by a name's tail. `cases.rs` re-exports them, so `main.rs`
-//! registers them in its `matrix!` list like the rest.
+//! writes (upstream #2532, #2556), what it reads of a class it writes whose
+//! namesake comes or goes nearer the caller, and what a call on a data member
+//! reads of the class another file declares (#2533, #2626, #2627, #2628,
+//! #2731). Each edit is made in one direction and the other, with names
+//! outside ASCII, with an alias or an order alone changed, and past the
+//! ceiling of the sync's retry by a name's tail. `cases.rs` re-exports them,
+//! so `main.rs` registers them in its `matrix!` list like the rest.
 
 use std::sync::LazyLock;
 
@@ -744,3 +745,436 @@ pub fn cpp_member_chain_type_wakes_a_parked_call_past_the_tail_ceiling() -> Case
 
 static UNTYPED_PYTHON_EMPLACE_CALLS: LazyLock<String> =
     LazyLock::new(|| untyped_python_calls("emplace_back"));
+
+// ----- an auto local's initializer writes a class whose namesake comes or goes (#2532) -----
+
+/// The outer class an `auto` local's initializer writes, with `Next`, and a
+/// registry whose member template returns what its argument names.
+const AUTO_OUTER_H: &str = "namespace ns {\nclass Iterator {\n public:\n  void Next() {}\n};\nclass Registry {\n public:\n  template <typename T>\n  T* Get() { return nullptr; }\n};\n}  // namespace ns\n";
+/// A class of the same name nearer the walker, without `Next`, which no
+/// file includes.
+const AUTO_INNER_H: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+/// [`AUTO_INNER_H`] with `Next`.
+const AUTO_INNER_WITH_NEXT_H: &str = "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+/// [`AUTO_INNER_H`] with its class under another name.
+const AUTO_INNER_RENAMED_H: &str = "namespace ns {\nnamespace inner {\nclass Cursor {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n";
+
+/// A walker in `ns::inner` whose body is `body`, including the header of
+/// the outer `ns::Iterator`.
+macro_rules! auto_walk {
+    ($body:expr) => {
+        concat!(
+            "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nvoid Walk(void* base, Registry* reg) {\n",
+            $body,
+            "}\n}  // namespace inner\n}  // namespace ns\n"
+        )
+    };
+}
+
+const AUTO_WALK_CONSTRUCTION: &str = auto_walk!("  auto it = Iterator();\n  it.Next();\n");
+const AUTO_WALK_NEW: &str = auto_walk!("  auto* it = new Iterator();\n  it->Next();\n");
+const AUTO_WALK_MAKE_UNIQUE: &str =
+    auto_walk!("  auto it = std::make_unique<Iterator>();\n  it->Next();\n");
+const AUTO_WALK_MAKE_SHARED: &str =
+    auto_walk!("  auto it = std::make_shared<Iterator>();\n  it->Next();\n");
+const AUTO_WALK_HOLDER: &str =
+    auto_walk!("  auto it = std::unique_ptr<Iterator>(nullptr);\n  it->Next();\n");
+const AUTO_WALK_STATIC_CAST: &str =
+    auto_walk!("  auto* it = static_cast<Iterator*>(base);\n  it->Next();\n");
+const AUTO_WALK_DYNAMIC_CAST: &str =
+    auto_walk!("  auto* it = dynamic_cast<Iterator*>(base);\n  it->Next();\n");
+const AUTO_WALK_CONST_CAST: &str =
+    auto_walk!("  auto* it = const_cast<Iterator*>(base);\n  it->Next();\n");
+const AUTO_WALK_REINTERPRET_CAST: &str =
+    auto_walk!("  auto* it = reinterpret_cast<Iterator*>(base);\n  it->Next();\n");
+const AUTO_WALK_MEMBER_TEMPLATE: &str =
+    auto_walk!("  auto* it = reg->Get<Iterator>();\n  it->Next();\n");
+const AUTO_WALK_TWO_LINES: &str = auto_walk!("  auto it =\n      Iterator();\n  it.Next();\n");
+const AUTO_WALK_AUTO_OF_AUTO: &str =
+    auto_walk!("  auto it = Iterator();\n  auto jt = it;\n  jt.Next();\n");
+const AUTO_WALK_AUTO_OF_DECLARED: &str =
+    auto_walk!("  Iterator* p = nullptr;\n  auto q = p;\n  q->Next();\n");
+const AUTO_WALK_USING_AFTER: &str =
+    auto_walk!("  auto it = Iterator();\n  using ns::Iterator;\n  it.Next();\n");
+const AUTO_WALK_BRACES: &str = auto_walk!("  auto it = Iterator{};\n  it.Next();\n");
+
+/// Upstream #2532: `walk`'s `auto` local has the type its initializer
+/// writes, looked up from the walker; a header no file includes gains a
+/// class of that name nearer the walker, which lacks `Next`, so the
+/// unchanged walker's call has no edge, as on a fresh index.
+fn cpp_auto_initializer_gains_a_nearer_class(walk: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", AUTO_OUTER_H)
+        .file("ns/inner/walk.cc", walk)
+        .write("ns/inner/iter2.h", AUTO_INNER_H)
+        .edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// [`cpp_auto_initializer_gains_a_nearer_class`] the other way: the nearer
+/// class goes, and the call reaches the outer class's method.
+fn cpp_auto_initializer_loses_a_nearer_class(walk: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", AUTO_OUTER_H)
+        .file("ns/inner/walk.cc", walk)
+        .file("ns/inner/iter2.h", AUTO_INNER_H)
+        .remove("ns/inner/iter2.h")
+        .no_edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// A construction, `auto it = Iterator();`.
+pub fn cpp_auto_construction_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_CONSTRUCTION)
+}
+
+pub fn cpp_auto_construction_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_CONSTRUCTION)
+}
+
+/// `auto* it = new Iterator();`.
+pub fn cpp_auto_new_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_NEW)
+}
+
+pub fn cpp_auto_new_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_NEW)
+}
+
+/// `auto it = std::make_unique<Iterator>();`.
+pub fn cpp_auto_make_unique_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_MAKE_UNIQUE)
+}
+
+pub fn cpp_auto_make_unique_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_MAKE_UNIQUE)
+}
+
+/// `auto it = std::make_shared<Iterator>();`.
+pub fn cpp_auto_make_shared_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_MAKE_SHARED)
+}
+
+pub fn cpp_auto_make_shared_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_MAKE_SHARED)
+}
+
+/// A smart pointer written out, `auto it = std::unique_ptr<Iterator>(…);`.
+pub fn cpp_auto_held_pointer_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_HOLDER)
+}
+
+pub fn cpp_auto_held_pointer_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_HOLDER)
+}
+
+/// `auto* it = static_cast<Iterator*>(base);`.
+pub fn cpp_auto_static_cast_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_STATIC_CAST)
+}
+
+pub fn cpp_auto_static_cast_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_STATIC_CAST)
+}
+
+/// `auto* it = dynamic_cast<Iterator*>(base);`.
+pub fn cpp_auto_dynamic_cast_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_DYNAMIC_CAST)
+}
+
+pub fn cpp_auto_dynamic_cast_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_DYNAMIC_CAST)
+}
+
+/// `auto* it = const_cast<Iterator*>(base);`.
+pub fn cpp_auto_const_cast_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_CONST_CAST)
+}
+
+pub fn cpp_auto_const_cast_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_CONST_CAST)
+}
+
+/// `auto* it = reinterpret_cast<Iterator*>(base);`.
+pub fn cpp_auto_reinterpret_cast_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_REINTERPRET_CAST)
+}
+
+pub fn cpp_auto_reinterpret_cast_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_REINTERPRET_CAST)
+}
+
+/// Upstream #2556: a member template called with an explicit argument,
+/// `auto* it = reg->Get<Iterator>();`, returns what the argument names.
+pub fn cpp_auto_member_template_argument_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_MEMBER_TEMPLATE)
+}
+
+pub fn cpp_auto_member_template_argument_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_MEMBER_TEMPLATE)
+}
+
+/// An initializer that goes on past the `auto`'s line.
+pub fn cpp_auto_initializer_on_the_next_line_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_TWO_LINES)
+}
+
+pub fn cpp_auto_initializer_on_the_next_line_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_TWO_LINES)
+}
+
+/// An `auto` local initialized from another, `auto jt = it;`, has its type.
+pub fn cpp_auto_local_of_an_auto_local_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_AUTO_OF_AUTO)
+}
+
+pub fn cpp_auto_local_of_an_auto_local_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_AUTO_OF_AUTO)
+}
+
+/// An `auto` local initialized from a local whose type is written,
+/// `auto q = p;`, has its type.
+pub fn cpp_auto_local_of_a_declared_local_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_AUTO_OF_DECLARED)
+}
+
+pub fn cpp_auto_local_of_a_declared_local_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_AUTO_OF_DECLARED)
+}
+
+/// The initializer's type is looked up from the `auto`'s line, above a
+/// using-declaration of the outer class that the call comes after.
+pub fn cpp_auto_initializer_above_a_using_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_USING_AFTER)
+}
+
+pub fn cpp_auto_initializer_above_a_using_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_USING_AFTER)
+}
+
+/// A braced construction, `auto it = Iterator{};`, gives the local no
+/// type either way: the nearer class coming moves nothing.
+pub fn cpp_auto_braced_construction_keeps_no_edge_as_a_nearer_class_comes() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", AUTO_OUTER_H)
+        .file("ns/inner/walk.cc", AUTO_WALK_BRACES)
+        .write("ns/inner/iter2.h", AUTO_INNER_H)
+        .no_edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+static UNTYPED_PYTHON_NEXT_CALLS: LazyLock<String> = LazyLock::new(|| untyped_python_calls("Next"));
+
+/// Upstream #2532 and #2530 past the retry ceiling: the nearer class the
+/// construction names lacks `Next`, so `it.Next()` waits unresolved among
+/// more parked `Next` calls than one tail retries; the class gains `Next`,
+/// and the unchanged walker links to it, as on a fresh index.
+pub fn cpp_auto_construction_nearer_class_gains_the_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("ns/iter.h", AUTO_OUTER_H)
+        .file("ns/inner/walk.cc", AUTO_WALK_CONSTRUCTION)
+        .file("ns/inner/iter2.h", AUTO_INNER_H)
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .write("ns/inner/iter2.h", AUTO_INNER_WITH_NEXT_H)
+        .no_edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::inner::Iterator::Next",
+        )
+}
+
+/// [`cpp_auto_construction_nearer_class_gains_the_method_past_the_tail_ceiling`]
+/// the other way: the nearer class loses `Next`, and the call has no edge.
+pub fn cpp_auto_construction_nearer_class_loses_the_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("ns/iter.h", AUTO_OUTER_H)
+        .file("ns/inner/walk.cc", AUTO_WALK_CONSTRUCTION)
+        .file("ns/inner/iter2.h", AUTO_INNER_WITH_NEXT_H)
+        .file("noise.py", UNTYPED_PYTHON_NEXT_CALLS.as_str())
+        .write("ns/inner/iter2.h", AUTO_INNER_H)
+        .edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::inner::Iterator::Next",
+        )
+        .no_edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// The nearer class is renamed, so the construction names the outer class
+/// again: the unchanged walker's call reaches its method.
+pub fn cpp_auto_construction_nearer_class_renamed_away() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Cpp])
+        .file("ns/iter.h", AUTO_OUTER_H)
+        .file("ns/inner/walk.cc", AUTO_WALK_CONSTRUCTION)
+        .file("ns/inner/iter2.h", AUTO_INNER_H)
+        .write("ns/inner/iter2.h", AUTO_INNER_RENAMED_H)
+        .no_edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// [`cpp_auto_construction_nearer_class_renamed_away`] the other way: a
+/// nearer class is renamed to the construction's name, then back, then
+/// again.
+pub fn cpp_auto_construction_nearer_class_renamed_to_its_name() -> Case {
+    Case::new(Change::RenameSymbol, &[Language::Cpp])
+        .file("ns/iter.h", AUTO_OUTER_H)
+        .file("ns/inner/walk.cc", AUTO_WALK_CONSTRUCTION)
+        .file("ns/inner/iter2.h", AUTO_INNER_RENAMED_H)
+        .write("ns/inner/iter2.h", AUTO_INNER_H)
+        .then()
+        .write("ns/inner/iter2.h", AUTO_INNER_RENAMED_H)
+        .then()
+        .write("ns/inner/iter2.h", AUTO_INNER_H)
+        .edge_before(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+        .no_edge_after(
+            "function ns::inner::Walk",
+            "calls",
+            "method ns::Iterator::Next",
+        )
+}
+
+/// Only the order of the nearer header's classes changes: the walker keeps
+/// no edge, as on a fresh index.
+pub fn cpp_auto_construction_nearer_classes_reordered_keep_no_edge() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("ns/iter.h", AUTO_OUTER_H)
+        .file("ns/inner/walk.cc", AUTO_WALK_CONSTRUCTION)
+        .file(
+            "ns/inner/iter2.h",
+            "namespace ns {\nnamespace inner {\nclass Cursor {\n public:\n  void Prev() {}\n};\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n",
+        )
+        .write(
+            "ns/inner/iter2.h",
+            "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Prev() {}\n};\nclass Cursor {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n",
+        )
+        .no_edge_before("function ns::inner::Walk", "calls", "method ns::Iterator::Next")
+        .no_edge_after("function ns::inner::Walk", "calls", "method ns::Iterator::Next")
+}
+
+/// Two `auto` locals construct two classes whose nearer namesakes come in
+/// one edit, and go in the next: both unchanged calls follow, as on a
+/// fresh index.
+pub fn cpp_auto_constructions_namesakes_come_and_go_at_once() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file(
+            "ns/iter.h",
+            "namespace ns {\nclass Iterator {\n public:\n  void Next() {}\n};\nclass Cursor {\n public:\n  void Seek() {}\n};\n}  // namespace ns\n",
+        )
+        .file(
+            "ns/inner/walk.cc",
+            "#include \"ns/iter.h\"\nnamespace ns {\nnamespace inner {\nvoid Walk() {\n  auto it = Iterator();\n  auto* c = new Cursor();\n  it.Next();\n  c->Seek();\n}\n}  // namespace inner\n}  // namespace ns\n",
+        )
+        .write(
+            "ns/inner/iter2.h",
+            "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n",
+        )
+        .write(
+            "ns/inner/cursor.h",
+            "namespace ns {\nnamespace inner {\nclass Cursor {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n",
+        )
+        .then()
+        .remove("ns/inner/iter2.h")
+        .remove("ns/inner/cursor.h")
+        .then()
+        .write(
+            "ns/inner/iter2.h",
+            "namespace ns {\nnamespace inner {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n",
+        )
+        .write(
+            "ns/inner/cursor.h",
+            "namespace ns {\nnamespace inner {\nclass Cursor {\n public:\n  void Prev() {}\n};\n}  // namespace inner\n}  // namespace ns\n",
+        )
+        .edge_before("function ns::inner::Walk", "calls", "method ns::Iterator::Next")
+        .edge_before("function ns::inner::Walk", "calls", "method ns::Cursor::Seek")
+        .no_edge_after("function ns::inner::Walk", "calls", "method ns::Iterator::Next")
+        .no_edge_after("function ns::inner::Walk", "calls", "method ns::Cursor::Seek")
+}
+
+const AUTO_OUTSIDE_ASCII_OUTER_H: &str =
+    "namespace 名 {\nclass Iterator {\n public:\n  void Next() {}\n};\n}  // namespace 名\n";
+const AUTO_OUTSIDE_ASCII_INNER_H: &str = "namespace 名 {\nnamespace 内 {\nclass Iterator {\n public:\n  void Prev() {}\n};\n}  // namespace 内\n}  // namespace 名\n";
+const AUTO_OUTSIDE_ASCII_WALK: &str = "#include \"ns/iter.h\"\nnamespace 名 {\nnamespace 内 {\nvoid Walk() {\n  auto it = Iterator();\n  it.Next();\n}\n}  // namespace 内\n}  // namespace 名\n";
+
+/// [`cpp_auto_construction_gains_a_nearer_class`] in namespaces named
+/// outside ASCII.
+pub fn cpp_auto_construction_in_namespaces_outside_ascii_gains_a_nearer_class() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", AUTO_OUTSIDE_ASCII_OUTER_H)
+        .file("ns/inner/walk.cc", AUTO_OUTSIDE_ASCII_WALK)
+        .write("ns/inner/iter2.h", AUTO_OUTSIDE_ASCII_INNER_H)
+        .edge_before(
+            "function 名::内::Walk",
+            "calls",
+            "method 名::Iterator::Next",
+        )
+        .no_edge_after(
+            "function 名::内::Walk",
+            "calls",
+            "method 名::Iterator::Next",
+        )
+}
+
+/// [`cpp_auto_construction_in_namespaces_outside_ascii_gains_a_nearer_class`]
+/// the other way.
+pub fn cpp_auto_construction_in_namespaces_outside_ascii_loses_a_nearer_class() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", AUTO_OUTSIDE_ASCII_OUTER_H)
+        .file("ns/inner/walk.cc", AUTO_OUTSIDE_ASCII_WALK)
+        .file("ns/inner/iter2.h", AUTO_OUTSIDE_ASCII_INNER_H)
+        .remove("ns/inner/iter2.h")
+        .no_edge_before(
+            "function 名::内::Walk",
+            "calls",
+            "method 名::Iterator::Next",
+        )
+        .edge_after(
+            "function 名::内::Walk",
+            "calls",
+            "method 名::Iterator::Next",
+        )
+}
