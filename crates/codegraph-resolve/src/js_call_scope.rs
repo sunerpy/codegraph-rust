@@ -823,15 +823,29 @@ impl JsScopeFile {
     }
 
     /// Whether the `}` at `close` ends an object type a return type
-    /// annotation writes (`): { a: number } {`, or a union's or an
-    /// intersection's member, `| { b: string } {`): the block after it is a
-    /// function's body.
+    /// annotation writes (`): { a: number } {`, a union's or an
+    /// intersection's member, `| { b: string } {`, or the result of a
+    /// function type it writes, `(): () => { a: number } {`, curried too):
+    /// the block after it is a function's body. A function type's
+    /// parameter lists are read back over within [`MAX_BACK`] bytes.
     fn closes_a_return_type(&self, close: usize) -> bool {
         let block = self.blocks[self.block_index_at(close)];
         let head = self.code[..block.start].trim_end();
+        let mut result = head;
+        while let Some(list) = result.strip_suffix("=>").map(str::trim_end) {
+            match list
+                .strip_suffix(')')
+                .and_then(|_| enclosing_open_paren(&self.code, list.len() - 1))
+            {
+                Some(open) if block.start - open <= MAX_BACK => {
+                    result = self.code[..open].trim_end();
+                }
+                _ => return false,
+            }
+        }
         block.end == close
             && (head.ends_with(['|', '&'])
-                || head
+                || result
                     .strip_suffix(':')
                     .is_some_and(|head| head.trim_end().ends_with(')')))
     }
