@@ -2060,3 +2060,149 @@ pub fn cpp_declared_method_becomes_a_data_member_of_a_bare_call() -> Case {
         .no_edge_before("method ns::Holder::Run", "calls", "method ns::Beta::Touch")
         .edge_after("method ns::Holder::Run", "calls", "method ns::Beta::Touch")
 }
+
+// ----- a class deriving from one that gains a parked method, past the tail ceiling (#2530, #2533) -----
+
+const DERIVED_H: &str = "#include \"alpha.h\"\nnamespace ns {\nclass Derived : public Alpha {\n public:\n  void Own() {}\n};\nusing DerivedPtr = Derived*;\n}  // namespace ns\n";
+const DERIVED_TWICE_H: &str = "#include \"alpha.h\"\nnamespace ns {\nclass Derived : public Alpha {};\nclass Derived2 : public Derived {};\n}  // namespace ns\n";
+const DERIVED_THROUGH_ALIAS_H: &str = "#include \"alpha.h\"\nnamespace ns {\nusing AlphaT = Alpha;\nclass Derived : public AlphaT {};\n}  // namespace ns\n";
+const DERIVED_HOLDER_H: &str = "#include \"derived.h\"\nnamespace ns {\nclass Holder {\n public:\n  void Run();\n private:\n  Derived* item_;\n};\n}  // namespace ns\n";
+const DERIVED_PTR_HOLDER_H: &str = "#include \"derived.h\"\nnamespace ns {\nclass Holder {\n public:\n  void Run();\n private:\n  DerivedPtr item_;\n};\n}  // namespace ns\n";
+const DERIVED2_HOLDER_H: &str = "#include \"derived.h\"\nnamespace ns {\nclass Holder {\n public:\n  void Run();\n private:\n  Derived2* item_;\n};\n}  // namespace ns\n";
+const DERIVED_BOX_H: &str = "#include \"derived.h\"\nnamespace ns {\nstruct Box {\n  Derived item;\n};\n}  // namespace ns\n";
+const DERIVED_MAKE_H: &str = "#include \"derived.h\"\nnamespace ns {\nDerived* Make() { return nullptr; }\n}  // namespace ns\n";
+const DERIVED_MAKE_RUN_CC: &str = "#include \"make.h\"\n#include \"spare.h\"\nnamespace ns {\nvoid Run() {\n  auto* d = Make();\n  d->Touch();\n}\n}  // namespace ns\n";
+
+/// Each way a receiver is typed with a class deriving from `Alpha`: the
+/// derived class's header, the header typing the receiver, the caller and
+/// the calling node.
+type DerivedForm = (
+    &'static str,
+    (&'static str, &'static str),
+    &'static str,
+    &'static str,
+);
+
+/// Upstream #2530 and #2533 past the retry ceiling, through a derived
+/// class: a call on a receiver of a class deriving from `Alpha`, which
+/// surely lacks `Touch`, waits unresolved among more parked `Touch` calls
+/// than one tail retries; `Alpha` gains `Touch` in its own header, and the
+/// unchanged caller links to it as on a fresh index (`gains`), or `Alpha`
+/// loses it and the call reaches no namesake.
+fn cpp_derived_class_gains_or_loses_a_parked_method(form: DerivedForm, gains: bool) -> Case {
+    let (derived, typed, run, caller) = form;
+    let (before, after) = if gains {
+        (MEMBER_ALPHA_LACKING_H, MEMBER_ALPHA_TOUCHING_H)
+    } else {
+        (MEMBER_ALPHA_TOUCHING_H, MEMBER_ALPHA_LACKING_H)
+    };
+    let case = Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("alpha.h", before)
+        .file("spare.h", MEMBER_SPARE_H)
+        .file("derived.h", derived)
+        .file(typed.0, typed.1)
+        .file("run.cc", run)
+        .file("noise.py", UNTYPED_PYTHON_TOUCH_CALLS.as_str())
+        .write("alpha.h", after);
+    if gains {
+        case.no_edge_before(caller, "calls", "method ns::Spare::Touch")
+            .edge_after(caller, "calls", "method ns::Alpha::Touch")
+    } else {
+        case.edge_before(caller, "calls", "method ns::Alpha::Touch")
+            .no_edge_after(caller, "calls", "method ns::Spare::Touch")
+    }
+}
+
+const DERIVED_MEMBER: DerivedForm = (
+    DERIVED_H,
+    ("holder.h", DERIVED_HOLDER_H),
+    MEMBER_HOLDER_RUN_CC,
+    "method ns::Holder::Run",
+);
+const DERIVED_CHAIN: DerivedForm = (
+    DERIVED_H,
+    ("box.h", DERIVED_BOX_H),
+    MEMBER_BOX_RUN_CC,
+    "function ns::Run",
+);
+const DERIVED_ALIAS: DerivedForm = (
+    DERIVED_H,
+    ("holder.h", DERIVED_PTR_HOLDER_H),
+    MEMBER_HOLDER_RUN_CC,
+    "method ns::Holder::Run",
+);
+const DERIVED_AUTO: DerivedForm = (
+    DERIVED_H,
+    ("make.h", DERIVED_MAKE_H),
+    DERIVED_MAKE_RUN_CC,
+    "function ns::Run",
+);
+const DERIVED_TWICE: DerivedForm = (
+    DERIVED_TWICE_H,
+    ("holder.h", DERIVED2_HOLDER_H),
+    MEMBER_HOLDER_RUN_CC,
+    "method ns::Holder::Run",
+);
+const DERIVED_THROUGH_ALIAS: DerivedForm = (
+    DERIVED_THROUGH_ALIAS_H,
+    ("holder.h", DERIVED_HOLDER_H),
+    MEMBER_HOLDER_RUN_CC,
+    "method ns::Holder::Run",
+);
+
+/// `item_->Touch()` on a `Derived* item_`.
+pub fn cpp_derived_member_class_gains_a_parked_method_past_the_tail_ceiling() -> Case {
+    cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_MEMBER, true)
+}
+
+pub fn cpp_derived_member_class_loses_a_called_method_past_the_tail_ceiling() -> Case {
+    cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_MEMBER, false)
+}
+
+/// `box.item.Touch()` on a `Derived item`.
+pub fn cpp_derived_member_chain_class_gains_a_parked_method_past_the_tail_ceiling() -> Case {
+    cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_CHAIN, true)
+}
+
+pub fn cpp_derived_member_chain_class_loses_a_called_method_past_the_tail_ceiling() -> Case {
+    cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_CHAIN, false)
+}
+
+/// `item_->Touch()` on a `DerivedPtr item_`, `using DerivedPtr = Derived*;`.
+pub fn cpp_derived_alias_member_class_gains_a_parked_method_past_the_tail_ceiling() -> Case {
+    cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_ALIAS, true)
+}
+
+pub fn cpp_derived_alias_member_class_loses_a_called_method_past_the_tail_ceiling() -> Case {
+    cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_ALIAS, false)
+}
+
+/// `auto* d = Make(); d->Touch();`, `Derived* Make()` in another header.
+pub fn cpp_derived_auto_local_class_gains_a_parked_method_past_the_tail_ceiling() -> Case {
+    cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_AUTO, true)
+}
+
+pub fn cpp_derived_auto_local_class_loses_a_called_method_past_the_tail_ceiling() -> Case {
+    cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_AUTO, false)
+}
+
+/// Two bases deep: `Derived2 : Derived : Alpha`, a `Derived2* item_`.
+pub fn cpp_twice_derived_member_class_gains_a_parked_method_past_the_tail_ceiling() -> Case {
+    cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_TWICE, true)
+}
+
+pub fn cpp_twice_derived_member_class_loses_a_called_method_past_the_tail_ceiling() -> Case {
+    cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_TWICE, false)
+}
+
+/// Through an alias of the base: `class Derived : public AlphaT`,
+/// `using AlphaT = Alpha;`.
+pub fn cpp_derived_through_an_alias_member_class_gains_a_parked_method_past_the_tail_ceiling()
+-> Case {
+    cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_THROUGH_ALIAS, true)
+}
+
+pub fn cpp_derived_through_an_alias_member_class_loses_a_called_method_past_the_tail_ceiling()
+-> Case {
+    cpp_derived_class_gains_or_loses_a_parked_method(DERIVED_THROUGH_ALIAS, false)
+}
