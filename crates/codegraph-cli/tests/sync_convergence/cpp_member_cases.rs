@@ -1773,3 +1773,18 @@ pub fn cpp_member_type_namesake_goes_from_beside_the_one_it_reaches() -> Case {
         )
         .edge_after("method app::Holder::Run", "calls", "method lib::Iter::Next")
 }
+
+// ----- an auto local declared after a comma (#2532) -----
+
+const AUTO_WALK_SECOND_DECLARATOR: &str =
+    auto_walk!("  auto n = 0, b = Iterator();\n  b.Next();\n");
+
+/// A local declared after a comma in an `auto` statement, `auto n = 0, b =
+/// Iterator();`, whose initializer receiver inference reads as the first's.
+pub fn cpp_auto_second_declarator_gains_a_nearer_class() -> Case {
+    cpp_auto_initializer_gains_a_nearer_class(AUTO_WALK_SECOND_DECLARATOR)
+}
+
+pub fn cpp_auto_second_declarator_loses_a_nearer_class() -> Case {
+    cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_SECOND_DECLARATOR)
+}
