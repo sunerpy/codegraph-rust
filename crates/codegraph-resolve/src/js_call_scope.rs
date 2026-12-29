@@ -685,11 +685,8 @@ impl JsScopeFile {
                 }
             })
         } else {
-            let name_end = at + name.len();
-            let end = self.body_end(name_end);
-            if let Some(assign) = first_top_level_assignment(code.as_bytes(), name_end, end) {
-                let value = &code[assign + 1..];
-                starts.push(code.len() - value.trim_start().len());
+            if let Some(value) = self.initializer_at(at + name.len()) {
+                starts.push(value);
             }
             match (keyword, is_for_head(code, keyword_at)) {
                 ("var", _) => Some(self.function_scope(block)),
@@ -715,6 +712,37 @@ impl JsScopeFile {
             .find('(')
             .and_then(|open| balanced_end(bytes, name_end + open))
             .is_some_and(|close| body_after_list(bytes, close, limit, ReturnType::Loose).is_none())
+    }
+
+    /// Where the value a `const`, `let` or `var` whose name ends at
+    /// `name_end` assigns starts: past a type annotation (a type argument
+    /// list's `<…>` read as brackets, a function type's `=>` not), the first
+    /// `=` that assigns, before the declarator ends at a `,` or `;` outside
+    /// brackets. Nothing past [`MAX_LIST`] bytes is read.
+    fn initializer_at(&self, name_end: usize) -> Option<usize> {
+        let bytes = self.code.as_bytes();
+        let limit = bytes.len().min(name_end.saturating_add(MAX_LIST));
+        let (mut depth, mut angles) = (0usize, 0usize);
+        for i in name_end..limit {
+            step!(1);
+            match bytes[i] {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+                b'<' => angles += 1,
+                b'>' if bytes[i - 1] != b'=' => angles = angles.saturating_sub(1),
+                b',' | b';' if depth == 0 && angles == 0 => return None,
+                b'=' if depth == 0
+                    && angles == 0
+                    && !matches!(bytes.get(i + 1), Some(b'=' | b'>'))
+                    && !b"=!<>+-*/%&|^?".contains(&bytes[i - 1]) =>
+                {
+                    let value = &self.code[i + 1..];
+                    return Some(self.code.len() - value.trim_start().len());
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// The binding of `name` at `at` (after the code `before`) in an object
