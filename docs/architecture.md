@@ -1254,8 +1254,13 @@ past the digits a run starts with right after a character outside ASCII, as a
 range-`for` type is read, and as any when the path starts outside ASCII,
 which the declarator pattern reads from its first ASCII name character on), a `::` that white space parts from the name
 before it read both as global (past a keyword, `static ::ns::Slice`) and through
-that name, a variable right after `auto` taking its
-initializer's type rather than one,
+that name, a variable right after `auto` taking the types its initializer
+writes (the statement read on, as receiver inference reads an `auto`
+local's initializer, from the `auto` to the `;` that ends it outside
+brackets, at most four more lines, and looked up from the `auto`'s line,
+so a reading that may find a type otherwise there may on every line past
+it, whatever usings come between) and any type when its initializer reads
+another variable so declared (`auto jt = it;`, until none is added),
 with the line after it and the lines a template argument list left open since
 the last statement end runs on to, a declaration whose type a line above opens
 read also as the text receiver inference joins for it (by the resolver's own

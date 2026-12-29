@@ -105,8 +105,10 @@ pub const VERSION_KEY: &str = "cpp_type_surface_version";
 /// type that came or went re-resolves the references that may read it as a
 /// declared type or a base. 4: the member rows exist
 /// ([`crate::cpp_member_rows`]): the return types functions are declared
-/// with. 5: the member rows hold each class's data member declarations.
-pub const VERSION: &str = "5";
+/// with. 5: the member rows hold each class's data member declarations. 6:
+/// an `auto` local's initializer is read as a declaration's type, from the
+/// local's line.
+pub const VERSION: &str = "6";
 
 #[cfg(test)]
 thread_local! {
@@ -5978,12 +5980,22 @@ struct Readings {
     /// `auto` range-`for` on line `line` (1-based) of text `text` over the
     /// name `range` ([`element_may_change`]).
     elements: Vec<(String, usize, i64)>,
+    /// The 1-based line its paths are looked up from, when that is not the
+    /// site's: an `auto` local's initializer, which receiver inference reads
+    /// where the local is declared (`cpp_auto_local_type`), so the sure
+    /// usings it reads are those before that line ([`site_may_change`]).
+    declared_at: Option<i64>,
 }
 
 impl Readings {
     fn add(&mut self, other: &Readings) {
         self.any |= other.any;
         self.non_element |= other.non_element;
+        // The earlier line reads the fewer usings.
+        self.declared_at = match (self.declared_at, other.declared_at) {
+            (Some(own), Some(other)) => Some(own.min(other)),
+            (own, other) => own.or(other),
+        };
         self.written.extend(other.written.iter().cloned());
         for element in &other.elements {
             if !self.elements.contains(element) {
@@ -6752,6 +6764,12 @@ fn site_may_change(
             })
         {
             return Some(i64::MAX);
+        }
+        // Looked up from a line above the site (an `auto` local's
+        // initializer), past the sure usings before that line only: once a
+        // path may be found otherwise there, on every line.
+        if let Some(at) = reading.declared_at {
+            return (paths >= Some(at)).then_some(i64::MAX);
         }
         paths
     };
@@ -8061,8 +8079,8 @@ struct Flow<'t> {
 /// over-approximation read from each line as receiver inference reads it
 /// ([`resolver_code_lines`]): every
 /// identifier from the first seed on a line that writes one but the
-/// variables right after an `auto` ([`auto_variables`]), which only carry
-/// their initializers' types, of the line after it when it ends no
+/// variables right after an `auto` ([`auto_variables`]), which take their
+/// initializers' types, of the line after it when it ends no
 /// statement (a type written alone above its name, upstream #2555) and,
 /// when a template argument list is open after it (one it opens or one
 /// opened on a line above, since the last `;`, `{` or `}`), of the
@@ -8077,7 +8095,13 @@ struct Flow<'t> {
 /// names one of those, and every identifier of an `auto` line that does,
 /// until none is added: the loop's variable has its range's element type
 /// (upstream #2492), the local its initializer's; a loop that writes its
-/// variable's type is read as any declaration. Each reading keeps the line
+/// variable's type is read as any declaration. The variables of an `auto`
+/// statement ([`AutoStatement`], a `for` or an `if` statement's own
+/// included) are given the seeds its lines write (past its `auto` on its
+/// first line) as a declaration's, looked up from the `auto`'s line
+/// ([`Readings::declared_at`], upstream #2532), and any when its lines
+/// read another variable given a reading ([`give_through_auto_locals`]).
+/// Each reading keeps the line
 /// that gives it ([`Given`]), for [`may_read`]. The joining is linear in the
 /// texts: a line holding a `>` is read once more with the
 /// [`DECLARATION_LINES`] lines above it, and once for each text its names
@@ -8125,6 +8149,78 @@ struct TextsRead<'c> {
     flows: Vec<Flow<'c>>,
     /// The flows reading each word.
     by_word: HashMap<&'c str, Vec<usize>>,
+    /// For each text, its `auto` declarations' statements, by their first
+    /// lines ([`AutoStatement`]).
+    statements: Vec<Vec<AutoStatement<'c>>>,
+    /// The statements (text, index) whose lines write each word,
+    /// [`NOT_RECEIVERS`] aside.
+    statement_words: HashMap<&'c str, Vec<(usize, usize)>>,
+    /// For each text, the variables each line its statements begin on
+    /// declares right after an `auto` ([`auto_variables`]), by the line's
+    /// index: read once for every set of seeds.
+    autos: Vec<HashMap<usize, Option<Vec<&'c str>>>>,
+}
+
+/// The statement an `auto` line declares its variables in, as receiver
+/// inference reads an `auto` local's initializer
+/// (`cpp_auto_initializer_statement`): from the line on to the `;` that ends
+/// it outside brackets ([`auto_statement_last`]).
+struct AutoStatement<'c> {
+    /// Its first line (the `auto`'s) and its last, indexes into the text's,
+    /// and the byte its first line's first `auto` starts at: what comes
+    /// before it is no initializer of its.
+    first: usize,
+    last: usize,
+    from: usize,
+    /// The variables right after its `auto`s ([`auto_variables`]), or every
+    /// name of its first line when those can't be told.
+    variables: Vec<&'c str>,
+}
+
+/// The lines past an `auto` line receiver inference may read an `auto`
+/// local's initializer on (`cpp_auto_initializer_statement`: at most four).
+const STATEMENT_LINES: usize = 4;
+
+/// The last line (an index into `lines`) of the statement the `auto` line
+/// `lines[index]` declares its variables in: brackets counted from each
+/// `auto` as receiver inference counts them from the local's `=`, the
+/// statement ending at the first `;` outside the brackets open there once
+/// every `auto` of the line is past such a `;`, else [`STATEMENT_LINES`]
+/// lines on (a line spliced by a `\` is read on too). Each byte of the lines
+/// read is read once.
+fn auto_statement_last(lines: &[String], index: usize) -> usize {
+    let line = &lines[index];
+    let mut autos = identifiers(line)
+        .filter(|word| *word == "auto")
+        .map(|word| word.as_ptr() as usize - line.as_ptr() as usize)
+        .peekable();
+    let end = lines.len().min(index + 1 + STATEMENT_LINES);
+    let mut depth = 0i64;
+    // The least depth an `auto` still open was written at.
+    let mut open: Option<i64> = None;
+    for (at, text) in lines[index..end].iter().enumerate() {
+        step!(text.len());
+        for (byte_at, byte) in text.bytes().enumerate() {
+            if at == 0 {
+                while autos.next_if(|&start| start <= byte_at).is_some() {
+                    open = Some(open.map_or(depth, |least| least.min(depth)));
+                }
+            }
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b';' if open.is_some_and(|least| depth <= least) => open = None,
+                _ => {}
+            }
+        }
+        if at == 0 && autos.next().is_some() {
+            open = Some(open.map_or(depth, |least| least.min(depth)));
+        }
+        if open.is_none() {
+            return index + at;
+        }
+    }
+    end - 1
 }
 
 impl<'c> TextsRead<'c> {
@@ -8132,8 +8228,13 @@ impl<'c> TextsRead<'c> {
         let mut lines_of = Vec::with_capacity(code.len());
         let mut opens = Vec::with_capacity(code.len());
         let mut flows: Vec<Flow<'c>> = Vec::new();
+        let mut statements = Vec::with_capacity(code.len());
+        let mut statement_words: HashMap<&'c str, Vec<(usize, usize)>> = HashMap::new();
+        let mut autos = Vec::with_capacity(code.len());
         for (text, lines) in code.iter().enumerate() {
             let mut of: HashMap<&'c str, Vec<usize>> = HashMap::new();
+            let mut own: Vec<AutoStatement<'c>> = Vec::new();
+            let mut variables_of: HashMap<usize, Option<Vec<&'c str>>> = HashMap::new();
             let mut after = Vec::with_capacity(lines.len());
             let mut open = 0usize;
             for (index, line) in lines.iter().enumerate() {
@@ -8157,6 +8258,7 @@ impl<'c> TextsRead<'c> {
                     .copied()
                     .filter(|word| !NOT_RECEIVERS.contains(word))
                     .collect();
+                let mut range_for = false;
                 if is_for {
                     // The range runs on past the line only while the header's
                     // parentheses stay open.
@@ -8197,6 +8299,7 @@ impl<'c> TextsRead<'c> {
                             None => variables.extend(identifiers(part)),
                         }
                     }
+                    range_for = ranged;
                     if ranged && variables.contains(&"auto") {
                         let range_words = header
                             .iter()
@@ -8217,6 +8320,43 @@ impl<'c> TextsRead<'c> {
                         });
                     }
                 }
+                // An `auto` local's initializer, a `for` or an `if`
+                // statement's own included; a range-`for`'s variable has its
+                // range's element type ([`Flow`]).
+                if is_auto && !range_for {
+                    let last = auto_statement_last(lines, index);
+                    let read = auto_variables(line);
+                    let variables = read.clone().unwrap_or_else(|| words.clone());
+                    variables_of.insert(index, read);
+                    let from = all
+                        .iter()
+                        .find(|word| **word == "auto")
+                        .map_or(0, |word| word.as_ptr() as usize - line.as_ptr() as usize);
+                    // Its names: its first line's from the `auto` on.
+                    let start = line.as_ptr() as usize + from;
+                    let mut statement_names: Vec<&'c str> = words
+                        .iter()
+                        .copied()
+                        .filter(|word| word.as_ptr() as usize >= start)
+                        .collect();
+                    for next in &lines[index + 1..=last] {
+                        statement_names
+                            .extend(identifiers(next).filter(|word| !NOT_RECEIVERS.contains(word)));
+                    }
+                    step!(statement_names.len());
+                    for word in &statement_names {
+                        let at = statement_words.entry(*word).or_default();
+                        if at.last() != Some(&(text, own.len())) {
+                            at.push((text, own.len()));
+                        }
+                    }
+                    own.push(AutoStatement {
+                        first: index,
+                        last,
+                        from,
+                        variables,
+                    });
+                }
                 if is_auto && !is_for {
                     flows.push(Flow {
                         given: words.clone(),
@@ -8230,6 +8370,8 @@ impl<'c> TextsRead<'c> {
             }
             lines_of.push(of);
             opens.push(after);
+            statements.push(own);
+            autos.push(variables_of);
         }
         let mut by_word: HashMap<&'c str, Vec<usize>> = HashMap::new();
         for (at, flow) in flows.iter().enumerate() {
@@ -8243,7 +8385,27 @@ impl<'c> TextsRead<'c> {
             opens,
             flows,
             by_word,
+            statements,
+            statement_words,
+            autos,
         }
+    }
+
+    /// The statements of text `text` whose lines hold line `index`: those
+    /// begun on it or on one of the [`STATEMENT_LINES`] lines above it and
+    /// run on to it (at most that many and one), found by their first lines.
+    fn statements_holding(
+        &self,
+        text: usize,
+        index: usize,
+    ) -> impl Iterator<Item = &AutoStatement<'c>> {
+        let own = &self.statements[text];
+        let from = own.partition_point(|statement| statement.first + STATEMENT_LINES < index);
+        step!(1);
+        own[from..]
+            .iter()
+            .take_while(move |statement| statement.first <= index)
+            .filter(move |statement| statement.last >= index)
     }
 }
 
@@ -8270,8 +8432,9 @@ fn receivers_reading_in(read: &TextsRead<'_>, seeds: &Seeds) -> HashMap<String, 
     let code = read.code;
     let flows = &read.flows;
     // The names an `auto` gives a type to: receiver inference types them
-    // from their initializers, by no class lookup, but a range-`for` over
-    // one reads its element type from there (upstream #2492).
+    // from their initializers (by the seeds those write, given below), and
+    // a range-`for` over one reads its element type from there (upstream
+    // #2492): any.
     let mut carriers: HashSet<String> = HashSet::new();
     for (text, lines) in code.iter().enumerate() {
         let mut reach = 0usize;
@@ -8383,8 +8546,8 @@ fn receivers_reading_in(read: &TextsRead<'_>, seeds: &Seeds) -> HashMap<String, 
                 }
             }
             // The variables right after an `auto` take their types from their
-            // initializers, by no class lookup: carriers only. The line's
-            // other names are read as on a line without `auto` (a lambda's
+            // initializers, read for their statements (below): carriers. The
+            // line's other names are read as on a line without `auto` (a lambda's
             // parameter, a parameter of a function whose return type is
             // `auto` or trails, a declaration after another); all of them
             // carry, and read as any, when a name after an `auto` can't be
@@ -8392,7 +8555,15 @@ fn receivers_reading_in(read: &TextsRead<'_>, seeds: &Seeds) -> HashMap<String, 
             let mut autos: HashSet<&str> = HashSet::new();
             let mut unread_auto = false;
             if is_auto && (index < reach || seeded.is_some()) {
-                match auto_variables(line) {
+                // Read once for every set of seeds ([`TextsRead::autos`]).
+                let variables = match read.autos[text].get(&index) {
+                    Some(known) => {
+                        step!(known.as_ref().map_or(1, Vec::len));
+                        known.clone()
+                    }
+                    None => auto_variables(line),
+                };
+                match variables {
                     Some(variables) => autos = variables.into_iter().collect(),
                     None => {
                         unread_auto = true;
@@ -8442,6 +8613,40 @@ fn receivers_reading_in(read: &TextsRead<'_>, seeds: &Seeds) -> HashMap<String, 
             } else {
                 Vec::new()
             };
+            // The variables of an `auto` statement this line is of have the
+            // types its initializer writes (upstream #2532): its seeds are
+            // read as a declaration's, looked up from the `auto`'s line. On
+            // that line, those written past its first `auto`.
+            if seeded.is_some() && (written.any || !written.written.is_empty()) {
+                for statement in read.statements_holding(text, index) {
+                    let mut readings = if statement.first == index && statement.from > 0 {
+                        let part = &line[statement.from..];
+                        // The line's names in order: those from the `auto`
+                        // on.
+                        let start = all.partition_point(|word| {
+                            (word.as_ptr() as usize) < part.as_ptr() as usize
+                        });
+                        step!(1);
+                        seeds_written(part, &all[start..], seeds, &local)
+                    } else {
+                        written.clone()
+                    };
+                    if !readings.any && readings.written.is_empty() {
+                        continue;
+                    }
+                    step!(readings.written.iter().map(String::len).sum::<usize>());
+                    readings.declared_at =
+                        Some(i64::try_from(statement.first + 1).unwrap_or(i64::MAX));
+                    give(
+                        &mut receivers,
+                        &statement.variables,
+                        text,
+                        statement.first,
+                        &shared(readings),
+                    );
+                    carriers.extend(statement.variables.iter().map(|word| (*word).to_string()));
+                }
+            }
             // A name whose declaration's type a line above opens (a `>`
             // before it closing a `<` written there) is also given what the
             // text receiver inference joins for it writes, by the resolver's
@@ -8573,7 +8778,125 @@ fn receivers_reading_in(read: &TextsRead<'_>, seeds: &Seeds) -> HashMap<String, 
         };
         give(&mut receivers, given, *text, *index, &shared(readings));
     }
+    give_through_auto_locals(
+        &mut receivers,
+        &read.statements,
+        &read.statement_words,
+        seeds,
+    );
     receivers
+}
+
+/// Gives the variables of every `auto` statement of `statements` (each
+/// text's, `words` the statements writing each word) whose lines read a
+/// name `receivers` gives a reading to, other than a seed (whose writings
+/// the statement's own reading takes, [`receivers_reading_in`]) and than
+/// its own variables, given on some line outside the statement's, any
+/// reading, until none is added: receiver inference types an `auto` local
+/// read through another local by that local's declaration
+/// (`cpp_expression_type`: `auto jt = it;`, `auto q = p->m_;`). A name
+/// given on a statement's own lines only is the seeds' it writes there.
+/// Each statement is given once; a name's givens are told by where they
+/// lie (a text and a span of lines), so each test is a lookup, and a name
+/// is read again only while its givens lie within the span of lines of a
+/// statement (at most [`STATEMENT_LINES`] and one lines): linear in the
+/// statements' words.
+fn give_through_auto_locals(
+    receivers: &mut HashMap<String, Vec<Given>>,
+    statements: &[Vec<AutoStatement<'_>>],
+    words: &HashMap<&str, Vec<(usize, usize)>>,
+    seeds: &Seeds,
+) {
+    if statements.iter().all(Vec::is_empty) || receivers.is_empty() {
+        return;
+    }
+    // Where each name's givens lie: the least and the most `(text, line)`.
+    let mut extents: HashMap<String, Extent> = HashMap::new();
+    for (name, givens) in receivers.iter() {
+        step!(givens.len());
+        if let Some(extent) = extent_of(givens.iter()) {
+            extents.insert(name.clone(), extent);
+        }
+    }
+    let any = shared(Readings {
+        any: true,
+        ..Readings::default()
+    });
+    let mut fired: HashSet<(usize, usize)> = HashSet::new();
+    // A name read while its givens lie beyond any statement's span is read
+    // no more: every statement writing it was given then.
+    let mut spread: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = extents
+        .keys()
+        .filter(|name| !seeds.contains(name.as_str()))
+        .cloned()
+        .collect();
+    queue.sort_unstable();
+    while let Some(name) = queue.pop() {
+        if spread.contains(&name) {
+            continue;
+        }
+        let Some(&(least, most)) = extents.get(&name) else {
+            continue;
+        };
+        let wide = least.0 != most.0
+            || most.1 - least.1 > i64::try_from(STATEMENT_LINES).unwrap_or(i64::MAX);
+        if wide {
+            spread.insert(name.clone());
+        }
+        for &(text, at) in words.get(name.as_str()).into_iter().flatten() {
+            step!(1);
+            if fired.contains(&(text, at)) {
+                continue;
+            }
+            let statement = &statements[text][at];
+            if statement.variables.contains(&name.as_str()) {
+                continue;
+            }
+            let first = i64::try_from(statement.first + 1).unwrap_or(i64::MAX);
+            let last = i64::try_from(statement.last + 1).unwrap_or(i64::MAX);
+            let outside = wide || least.0 != text || least.1 < first || most.1 > last;
+            if !outside {
+                continue;
+            }
+            fired.insert((text, at));
+            count_kept(ENTRY);
+            for variable in &statement.variables {
+                count_kept(variable.len() + ENTRY);
+                let given = Given {
+                    text,
+                    line: first,
+                    readings: Arc::clone(&any),
+                };
+                let extent = extents
+                    .entry((*variable).to_string())
+                    .or_insert(((text, first), (text, first)));
+                extent.0 = extent.0.min((text, first));
+                extent.1 = extent.1.max((text, first));
+                receivers
+                    .entry((*variable).to_string())
+                    .or_default()
+                    .push(given);
+                if !seeds.contains(variable) && !spread.contains(*variable) {
+                    queue.push((*variable).to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Where givens lie: the least and the most `(text, line)` of them.
+type Extent = ((usize, i64), (usize, i64));
+
+/// The [`Extent`] of `givens`.
+fn extent_of<'g>(givens: impl Iterator<Item = &'g Given>) -> Option<Extent> {
+    givens.fold(None, |extent, given| {
+        let at = (given.text, given.line);
+        Some(match extent {
+            None => (at, at),
+            Some((least, most)) => (std::cmp::min(least, at), std::cmp::max(most, at)),
+        })
+    })
 }
 
 /// The variables `line` declares right after an `auto` (`auto x`, `const
@@ -8776,10 +9099,18 @@ pub(crate) mod tests {
             assert!(receivers.contains_key(name), "{name} in {receivers:?}");
         }
         // Names left of the type on its line, as `F`, declare nothing with
-        // it; an `auto` local is typed by its initializer, no class lookup.
-        for name in ["o", "y", "others_", "F", "Holder", "z"] {
+        // it.
+        for name in ["o", "y", "others_", "F", "Holder"] {
             assert!(!receivers.contains_key(name), "{name} in {receivers:?}");
         }
+        // An `auto` local whose initializer reads a name declared with the
+        // seed is typed through that name's declaration: any.
+        assert!(
+            receivers["z"]
+                .iter()
+                .all(|given| given.readings.any && given.line == 15),
+            "{receivers:?}"
+        );
         // A source reads its same-stem header's declarations.
         let header = "class Holder {\n  Iterator* member_;\n};\n";
         let source = "void Holder::Run() {\n  member_->Next();\n  for (auto* m : member_->All()) m->Next();\n}\n";
@@ -10739,12 +11070,143 @@ pub(crate) mod tests {
                 .map(|given| given.iter().any(|given| given.readings.any))
         };
         // The lambda's parameter is declared with an open seed; the
-        // variables right after `auto` carry and are read for no lookup.
+        // variables right after `auto` are read for the seeds their
+        // initializers write, looked up from their own lines.
         assert_eq!(any("it"), Some(true));
-        assert_eq!(any("f"), None);
-        assert_eq!(any("g"), None);
+        assert_eq!(any("f"), Some(true));
+        assert_eq!(any("g"), Some(true));
+        for (name, line) in [("f", 2), ("g", 3)] {
+            assert!(
+                receivers[name]
+                    .iter()
+                    .all(|given| given.line == line && given.readings.declared_at == Some(line)),
+                "{name} in {receivers:?}"
+            );
+        }
         // Past `decltype(auto)`, the declared names read as any.
         assert_eq!(any("hit"), Some(true));
+    }
+
+    #[test]
+    fn an_auto_statement_runs_on_to_the_semicolon_that_ends_it() {
+        let last = |text: &str| {
+            let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+            auto_statement_last(&lines, 0)
+        };
+        assert_eq!(last("auto it = Iterator();\nit.Next();"), 0);
+        assert_eq!(last("auto it =\n    Iterator();\nit.Next();"), 1);
+        // A `;` inside the brackets open at the `auto` ends nothing.
+        assert_eq!(last("auto f = [] {\n  g();\n};\nf();"), 2);
+        // Each `auto` of the line runs on to its own end.
+        assert_eq!(last("auto a = 1; auto b =\n    Iterator();\nb.Next();"), 1);
+        assert_eq!(last("x(); auto a = f(\n    1);\ny();"), 1);
+        // A `for` statement's own local ends at its first clause.
+        assert_eq!(last("for (auto it = Iterator(); it; it = nullptr) {\n}"), 0);
+        // On to four more lines, or the text's end.
+        assert_eq!(last("auto x = f(\n1,\n2,\n3,\n4,\n5);"), 4);
+        assert_eq!(last("auto x = f(\n1,"), 1);
+    }
+
+    #[test]
+    fn an_auto_local_reads_the_seeds_its_statement_writes_from_its_own_line() {
+        let mut seeds = Seeds::default();
+        seeds
+            .targets
+            .entry("Iterator".to_string())
+            .or_default()
+            .push(target("ns::inner::Iterator", "ns/inner/iter2.h"));
+        let text = "void Walk(Other* o) {\n  Iterator* q = nullptr; auto a = f(q);\n  auto b =\n      new Iterator();\n  auto c = std::make_unique<ns::Iterator>();\n  auto d = b;\n  auto e = d->x_;\n  auto g = o;\n  auto h = q;\n  for (auto* k : Make<Iterator>()) k->Next();\n}\n";
+        let receivers = receivers_reading(&[text], &seeds);
+        let given = |name: &str| -> Vec<(i64, bool, Option<i64>, Vec<String>)> {
+            let mut out: Vec<_> = receivers
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(|given| {
+                    (
+                        given.line,
+                        given.readings.any,
+                        given.readings.declared_at,
+                        given.readings.written.iter().cloned().collect(),
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        // What `a`'s line writes before its `auto` is no initializer of its,
+        // and `q` is given on that line alone.
+        assert!(given("a").is_empty(), "{receivers:?}");
+        // `b` over two lines, `c` through a qualifier, each looked up from
+        // its own line.
+        assert_eq!(
+            given("b"),
+            [(3, false, Some(3), vec!["Iterator".to_string()])]
+        );
+        assert_eq!(
+            given("c"),
+            [(5, false, Some(5), vec!["ns::Iterator".to_string()])]
+        );
+        // `d` reads `b`, `e` reads `d`, `h` reads `q`: any, from their lines.
+        assert_eq!(given("d"), [(6, true, None, Vec::new())]);
+        assert_eq!(given("e"), [(7, true, None, Vec::new())]);
+        assert_eq!(given("h"), [(9, true, None, Vec::new())]);
+        // `g` reads `o`, which no line gives a seed's type.
+        assert!(given("g").is_empty(), "{receivers:?}");
+        // A range-`for`'s variable keeps its range's reading.
+        assert!(
+            receivers["k"]
+                .iter()
+                .all(|given| given.readings.declared_at.is_none()),
+            "{receivers:?}"
+        );
+    }
+
+    #[test]
+    fn auto_statements_are_read_in_proportion_to_their_lines() {
+        // `n` statements over two lines each writing the seed, each local read
+        // by the next two; and `n` locals of one name each read by a local of
+        // another.
+        let chains = |n: usize| {
+            let mut text = String::from("void Walk() {\n");
+            for i in 0..n {
+                text.push_str(&format!(
+                    "  auto a{i} =\n      Iterator();\n  auto b{i} = a{i};\n  auto c{i} = b{i};\n"
+                ));
+            }
+            text.push_str("}\n");
+            text
+        };
+        let names = |n: usize| {
+            let mut text = String::from("void Walk() {\n");
+            for _ in 0..n {
+                text.push_str("  auto it = Iterator();\n  auto x = it;\n");
+            }
+            text.push_str("}\n");
+            text
+        };
+        for (label, shape, last) in [
+            ("chains", &chains as &dyn Fn(usize) -> String, "c3999"),
+            ("names", &names, "x"),
+        ] {
+            KEPT.with(|kept| kept.set(0));
+            let (half, _, _) = reading_cost(&shape(2_000));
+            let half_kept = take_kept();
+            let text = shape(4_000);
+            let (whole, _, receivers) = reading_cost(&text);
+            let whole_kept = take_kept();
+            assert!(reads_path(&receivers, last, "Iterator"), "{label}");
+            assert!(
+                whole <= half * 5 / 2 && whole <= text.len() * 8,
+                "{label}: {half} steps for 2000, {whole} for 4000 ({} bytes)",
+                text.len()
+            );
+            assert!(
+                whole_kept <= half_kept * 5 / 2 && whole_kept <= text.len() * 16,
+                "{label}: {half_kept} bytes kept for 2000, {whole_kept} for 4000 ({} bytes)",
+                text.len()
+            );
+        }
     }
 
     /// [`auto_variables`] as it read each `auto` on its own, every `[` to
@@ -14559,10 +15021,16 @@ pub(crate) mod tests {
         let code: Vec<Vec<String>> = texts.iter().map(|text| resolver_code_lines(text)).collect();
         let mut flows: Vec<Flow> = Vec::new();
         // The names an `auto` gives a type to: receiver inference types them
-        // from their initializers, by no class lookup, but a range-`for` over
-        // one reads its element type from there (upstream #2492).
+        // from their initializers (by the seeds those write, given below),
+        // and a range-`for` over one reads its element type from there
+        // (upstream #2492): any.
         let mut carriers: HashSet<String> = HashSet::new();
+        // Each text's `auto` statements: first and last line, variables,
+        // names, and where on its first line it starts.
+        #[allow(clippy::type_complexity)]
+        let mut statements: Vec<Vec<(usize, usize, Vec<&str>, Vec<&str>, usize)>> = Vec::new();
         for (text, lines) in code.iter().enumerate() {
+            statements.push(Vec::new());
             let mut reach = 0usize;
             let mut carried = Readings::default();
             // What the run of lines `carried` comes down may still copy of it
@@ -14621,7 +15089,7 @@ pub(crate) mod tests {
                     }
                 }
                 // The variables right after an `auto` take their types from their
-                // initializers, by no class lookup: carriers only. The line's
+                // initializers, read for their statements (below): carriers. The line's
                 // other names are read as on a line without `auto` (a lambda's
                 // parameter, a parameter of a function whose return type is
                 // `auto` or trails, a declaration after another); all of them
@@ -14758,6 +15226,7 @@ pub(crate) mod tests {
                         reach = reach.max(index + 1 + DECLARATION_LINES);
                     }
                 }
+                let mut range_for = false;
                 if is_for {
                     // The range runs on past the line only while the header's
                     // parentheses stay open.
@@ -14798,6 +15267,7 @@ pub(crate) mod tests {
                             None => variables.extend(identifiers(part)),
                         }
                     }
+                    range_for = ranged;
                     if ranged && variables.contains(&"auto") {
                         let range_words = header
                             .iter()
@@ -14816,6 +15286,42 @@ pub(crate) mod tests {
                             text,
                             index,
                         });
+                    }
+                }
+                if is_auto && !range_for {
+                    let last = auto_statement_last(lines, index);
+                    let variables = auto_variables(line).unwrap_or_else(|| words.clone());
+                    let from_auto = identifiers(line)
+                        .find(|word| *word == "auto")
+                        .map_or(0, |word| word.as_ptr() as usize - line.as_ptr() as usize);
+                    let names: Vec<&str> = std::iter::once(&line[from_auto..])
+                        .chain(lines[index + 1..=last].iter().map(String::as_str))
+                        .flat_map(identifiers)
+                        .filter(|word| !NOT_RECEIVERS.contains(word))
+                        .collect();
+                    let from = identifiers(line)
+                        .find(|word| *word == "auto")
+                        .map_or(0, |word| word.as_ptr() as usize - line.as_ptr() as usize);
+                    statements[text].push((index, last, variables, names, from));
+                }
+                // The statements this line is of read its seeds.
+                if seeded.is_some() && (written.any || !written.written.is_empty()) {
+                    for (first, last, variables, _, from) in &statements[text] {
+                        if *first <= index && index <= *last {
+                            let mut readings = if *first == index {
+                                let part = &line[*from..];
+                                let words: Vec<&str> = identifiers(part).collect();
+                                seeds_written(part, &words, seeds, &local)
+                            } else {
+                                written.clone()
+                            };
+                            if !readings.any && readings.written.is_empty() {
+                                continue;
+                            }
+                            readings.declared_at = Some(i64::try_from(first + 1).unwrap());
+                            give(&mut receivers, variables, text, *first, &shared(readings));
+                            carriers.extend(variables.iter().map(|word| (*word).to_string()));
+                        }
                     }
                 }
                 if is_auto && !is_for {
@@ -14887,6 +15393,41 @@ pub(crate) mod tests {
             };
             give(&mut receivers, given, *text, *index, &shared(readings));
         }
+        // A statement reading a name given outside its lines (no seed, none
+        // of its variables) gives its variables any, until none is added.
+        let any = Arc::new(Readings {
+            any: true,
+            ..Readings::default()
+        });
+        let mut fired: HashSet<(usize, usize)> = HashSet::new();
+        loop {
+            let mut added = false;
+            for (text, own) in statements.iter().enumerate() {
+                for (at, (first, last, variables, names, _)) in own.iter().enumerate() {
+                    if fired.contains(&(text, at)) {
+                        continue;
+                    }
+                    let (first, last) = (*first as i64 + 1, *last as i64 + 1);
+                    let reads = names.iter().any(|name| {
+                        !seeds.contains(name)
+                            && !variables.contains(name)
+                            && receivers.get(*name).is_some_and(|givens| {
+                                givens.iter().any(|given| {
+                                    given.text != text || given.line < first || given.line > last
+                                })
+                            })
+                    });
+                    if reads {
+                        fired.insert((text, at));
+                        added = true;
+                        give(&mut receivers, variables, text, first as usize - 1, &any);
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
         receivers
     }
 
@@ -14941,6 +15482,11 @@ pub(crate) mod tests {
             "void G(Iterator* i,",
             "       Slice* j) {",
             "  std::vector<Slice*> vs; for (auto* e : vs) e->Next();",
+            "  auto g =",
+            "      Iterator();",
+            "  auto h = g; auto* n2 = new Slice();",
+            "  if (auto* f = static_cast<Iterator*>(it); f) {}",
+            "  for (auto i2 = std::make_unique<It>(); i2; ) {}",
         ];
         let noise = ["", "  // Iterator* hidden;"];
         let seed_sets = [

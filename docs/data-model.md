@@ -389,12 +389,13 @@ function, no class member and no using has no row. A full index and a
 migration write them with the other rows; a sync writes the rows it changed
 last.
 
-`cpp_type_surface_version` (5) records that no sync left a C or C++ reference
+`cpp_type_surface_version` (6) records that no sync left a C or C++ reference
 unrefreshed whose resolution reads another file's text (a same-stem header's
 declarations, the aliases and class heads an alias lookup walks, the namespace
 aliases and macros a qualified name reads, the return types functions are
 declared with, the data members classes declare) or the classes a declared
-type or a base names, by name, in another file, and that the namespace and
+type, an `auto` local's initializer or a base names, by name, in another
+file, and that the namespace and
 member rows are current. A full index and a migration write it with the
 module-surface marker; a sync withdraws it before its first mutation and
 writes it back last, after resolution is persisted, and a sync that finds it
