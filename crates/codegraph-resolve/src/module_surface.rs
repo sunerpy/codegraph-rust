@@ -105,6 +105,41 @@ impl ModuleSurface {
             })
             .collect()
     }
+
+    /// For each of [`Self::defaults`] a binding names (not one an `export
+    /// default` statement declares), whether each node of `nodes` of the
+    /// name, of a kind resolution takes for it, is named by no container, in
+    /// source order: a module binding must be
+    /// ([`import_resolver::is_module_binding`]), and extraction decides it
+    /// where the text the digest reads can't tell (a function the module's
+    /// braces misplace for the reader). A sync compares them before and
+    /// after a change, as [`Self::default_answers`].
+    pub fn binding_qualifications(&self, nodes: &[Node]) -> Vec<Vec<bool>> {
+        self.defaults
+            .iter()
+            .filter(|default| !default.declared)
+            .map(|default| {
+                let mut named: Vec<&Node> = nodes
+                    .iter()
+                    .filter(|node| {
+                        node.name == default.name
+                            && import_resolver::may_be_named_default(node.kind)
+                    })
+                    .collect();
+                named.sort_by(|a, b| {
+                    (a.start_line, a.start_column, &a.id).cmp(&(
+                        b.start_line,
+                        b.start_column,
+                        &b.id,
+                    ))
+                });
+                named
+                    .into_iter()
+                    .map(|node| node.qualified_name == node.name)
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 /// A surface as its row stores it: with every project file its sources

@@ -3220,22 +3220,28 @@ pub(crate) fn may_be_named_default(kind: NodeKind) -> bool {
 /// Whether `node` is a declaration that binds its name for the module,
 /// `declarations` being what each declaration of the name in the module's
 /// text is ([`crate::js_call_scope::module_declarations`]): a node that
-/// starts where one that binds it starts. A declaration in a function, in a
-/// statement block, in a namespace or module block, and a function
-/// expression's own name bind none (extraction names them as a top-level
-/// declaration is named, and makes no node for a block), and an object's
-/// method starts at no declaration. With no `declarations` (a file the
-/// readers don't read) none does.
+/// extraction names by no container (`qualified_name == name`) and that
+/// starts where one that binds it starts. Each test stands where the other
+/// can't: a declaration in an anonymous function, in a statement block, in
+/// a namespace or module block, and a function expression's own name bind
+/// none though extraction names them as a top-level declaration is named
+/// (and makes no node for a block), and one in a named function
+/// (`App::useToken`) binds none where the module's braces mislead the
+/// reader (an apostrophe in JSX text or a division read as a regular
+/// expression hides a brace from it). An object's method starts at no
+/// declaration. With no `declarations` (a file the readers don't read)
+/// none does.
 pub(crate) fn is_module_binding(
     node: &Node,
     declarations: Option<&[crate::js_call_scope::ModuleDeclaration]>,
 ) -> bool {
     let start = (node.start_line, node.start_column);
-    declarations.is_some_and(|declarations| {
-        declarations
-            .iter()
-            .any(|declaration| declaration.binds && declaration.starts.contains(&start))
-    })
+    node.qualified_name == node.name
+        && declarations.is_some_and(|declarations| {
+            declarations
+                .iter()
+                .any(|declaration| declaration.binds && declaration.starts.contains(&start))
+        })
 }
 
 /// The node a module states as its default by naming the binding `name`
