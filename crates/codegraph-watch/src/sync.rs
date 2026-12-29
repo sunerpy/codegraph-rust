@@ -17094,6 +17094,44 @@ pub(crate) mod tests {
         );
     }
 
+    /// A header nobody includes adds the project's only type under `absl`,
+    /// which makes `absl::Status` no type from outside the project: the
+    /// unchanged caller declaring an `absl::Status` re-resolves its call at
+    /// its site, from the declared-type lane, and no file goes whole.
+    #[test]
+    fn a_namespace_gaining_its_only_type_re_resolves_the_receivers_writing_it_at_their_sites() {
+        let status = (
+            "upb/status.h",
+            "namespace upb {\nclass Status {\n public:\n  bool ok() const { return true; }\n};\n}  // namespace upb\n",
+        );
+        let use_cc = (
+            "app/use.cc",
+            "#include \"upb/status.h\"\nnamespace app {\nbool Passed(const absl::Status& status) {\n  return status.ok();\n}\n}  // namespace app\n",
+        );
+        let cord = (
+            "third/absl/cord.h",
+            "namespace absl {\nclass Cord {\n public:\n  void Clear() {}\n};\n}  // namespace absl\n",
+        );
+        let (dir, db) = fully_indexed("cpp-flipped-scope", &[status, use_cc]);
+        take_dependent_refreshes();
+        take_dependent_sites();
+
+        write_files(dir.path(), &[cord]);
+        sync_changed_paths(dir.path(), &db, ["third/absl/cord.h"]).unwrap();
+
+        let whole: Vec<String> = take_dependent_refreshes()
+            .into_iter()
+            .filter(|refreshed| refreshed.whole)
+            .map(|refreshed| refreshed.file)
+            .collect();
+        assert!(whole.is_empty(), "files sent whole: {whole:?}");
+        assert!(take_dependent_sites().contains_key("app/use.cc"));
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("cpp-flipped-scope-fresh", &[status, use_cc, cord])
+        );
+    }
+
     /// A class added under a type name unchanged C/C++ files write
     /// re-resolves, in each of them, the calls through a receiver declared
     /// with that name, at their sites, read from the stored references: a
