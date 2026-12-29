@@ -2110,6 +2110,8 @@ mod tests {
             "@dec\nexport class useToken {}\n",
             "export const useToken = () => 0;\n",
             "export const useToken: () => number =\n  () => 0;\n",
+            "export const useToken: Wrap<Map<string, number>, string> = (token) => String(token);\n",
+            "export const useToken: Record<\n  string,\n  number\n> =\n  () => 0;\n",
             "const useToken = memo(() => null);\n",
             "var useToken = function () { return 0; };\n",
             "let useToken;\n",

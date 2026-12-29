@@ -634,10 +634,12 @@ const NOT_AT_MODULE_SCOPE: [(&str, &str); 17] = [
 /// Modules that declare their default's name at module scope beside or
 /// among such declarations, with the name, the kind and the line of the
 /// declaration: a `var` in a block (hoisted to the module), a generator, a
-/// `const` with a type, an `async` function after an immediately invoked
+/// `const` with a type (a generic one with commas in its type arguments, as
+/// ant-design's `GenerateStyle<TokenWithCommonCls<AliasToken>, CSSObject>`,
+/// and one over lines), an `async` function after an immediately invoked
 /// one, an `abstract` class after a function expression of the name, and
 /// RTK Query's destructured hook.
-const AT_MODULE_SCOPE: [(&str, &str, &str, &str, u32); 6] = [
+const AT_MODULE_SCOPE: [(&str, &str, &str, &str, u32); 8] = [
     (
         "var_in_block",
         "if (Math.random() < 2) {\n  var useToken = () => 0;\n}\n",
@@ -658,6 +660,20 @@ const AT_MODULE_SCOPE: [(&str, &str, &str, &str, u32); 6] = [
         "useToken",
         "function",
         1,
+    ),
+    (
+        "generic_typed_const",
+        "type Wrap<A, B> = (a: A) => B;\nexport const useToken: Wrap<Map<string, number>, string> = (token) => String(token);\n",
+        "useToken",
+        "function",
+        2,
+    ),
+    (
+        "multiline_typed_const",
+        "export const useToken: Record<\n  string,\n  number\n> =\n  () => 0;\n",
+        "useToken",
+        "function",
+        5,
     ),
     (
         "after_iife",
