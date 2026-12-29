@@ -81,14 +81,13 @@ struct OpenLocal {
 }
 
 /// The `auto` locals this thread is working out the types of, how many
-/// times a lookup met one of them, how many times [`MAX_AUTO_HOPS`] cut one
-/// short, and that count when the first of those open was opened.
+/// times a lookup met one of them, and how many times [`MAX_AUTO_HOPS`] cut
+/// one short.
 #[derive(Default)]
 struct OpenLocals {
     open: Vec<OpenLocal>,
     met: usize,
     cut: usize,
-    cut_at_first: usize,
 }
 
 thread_local! {
@@ -135,11 +134,10 @@ pub(crate) fn cpp_auto_local_type(
 /// the one this thread's lookup first asked about. A local that would be the
 /// bound's next, or one known to read through more locals than the bound
 /// leaves it, is unknown there, and so is every answer that met such a cut
-/// on its way. Once one is cut, every local the lookup asks about until the
-/// first one it opened is done is unknown at once: all of them are cut.
-/// What a cut tells is kept ([`AutoLocalAnswer::Longer`]), and what a full
-/// reading tells, with how many locals it read through, so each local is
-/// worked out at most once for each of the bound's depths. An answer
+/// on its way. What a cut tells is kept ([`AutoLocalAnswer::Longer`]), and
+/// what a full reading tells, with how many locals it read through, so each
+/// local is worked out at most once for each of the bound's depths, however
+/// often an initializer is read again past one that gave nothing. An answer
 /// depends only on how many locals it reads through, so it comes out the
 /// same whichever local was asked about first.
 pub(crate) fn bounded_auto_local(
@@ -147,13 +145,6 @@ pub(crate) fn bounded_auto_local(
     memo: &crate::name_matcher::Memo<AutoLocalKey, AutoLocalAnswer>,
     compute: impl FnOnce() -> Option<CppWrittenType>,
 ) -> Option<CppWrittenType> {
-    // Under a cut, every local still open is cut.
-    if OPEN_LOCALS.with(|open| {
-        let open = open.borrow();
-        !open.open.is_empty() && open.cut > open.cut_at_first
-    }) {
-        return None;
-    }
     let hit = memo
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -189,9 +180,6 @@ pub(crate) fn bounded_auto_local(
         if left == 0 {
             open.cut += 1;
             return Err(None);
-        }
-        if open.open.is_empty() {
-            open.cut_at_first = open.cut;
         }
         open.open.push(OpenLocal {
             key: key.clone(),
@@ -837,6 +825,55 @@ mod tests {
                 "2000 locals read in {half} steps, 4000 in {whole}"
             );
         }
+    }
+
+    /// [`chain_answers`] with each local's initializer read again, as a
+    /// fallback does, up to four times past one that gives nothing.
+    fn reread_chain_steps(n: usize) -> usize {
+        fn ask(
+            at: usize,
+            memo: &crate::name_matcher::Memo<AutoLocalKey, AutoLocalAnswer>,
+            steps: &std::cell::Cell<usize>,
+        ) -> Option<CppWrittenType> {
+            let key = (
+                "f".to_string(),
+                "a.cc".to_string(),
+                at as i64 + 1,
+                format!("x{at}"),
+            );
+            bounded_auto_local(key, memo, || {
+                steps.set(steps.get() + 1);
+                if at == 0 {
+                    return Some(CppWrittenType {
+                        text: "Node".to_string(),
+                        site: CppNameSite {
+                            scope: String::new(),
+                            file: "a.cc".to_string(),
+                            line: 1,
+                            parameters: Arc::default(),
+                            self_id: None,
+                        },
+                    });
+                }
+                (1..=4.min(at)).find_map(|back| ask(at - back, memo, steps))
+            })
+        }
+        let memo = crate::name_matcher::Memo::default();
+        let steps = std::cell::Cell::new(0);
+        for at in (0..n).rev() {
+            ask(at, &memo, &steps);
+        }
+        steps.get()
+    }
+
+    #[test]
+    fn a_cut_chain_is_read_once_for_each_depth_however_its_initializers_are_read_again() {
+        let (half, whole) = (reread_chain_steps(1000), reread_chain_steps(2000));
+        // At most once for each of the bound's depths, and the one cut.
+        assert!(
+            whole <= (MAX_AUTO_HOPS + 1) * 2000 && whole * 2 <= half * 5,
+            "1000 locals read in {half} steps, 2000 in {whole}"
+        );
     }
 
     #[test]
