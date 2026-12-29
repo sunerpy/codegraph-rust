@@ -1998,8 +1998,8 @@ mod tests {
     /// a statement block, a function's body (a callback's, an immediately
     /// invoked one's), a namespace or module block of any name (`工具`,
     /// `café`, dotted, an escape, `declare module`, `declare global`), a
-    /// function or class expression's own name and a `for` head's `let`
-    /// binds none; a function signature with no body (an overload's, a
+    /// function or class expression's own name (a decorated one's too) and a
+    /// `for` head's `let` binds none; a function signature with no body (an overload's, a
     /// `declare`d one, one in a `declare module` or `declare global` block),
     /// which extraction makes no node for, a catch clause's parameter, a key
     /// of a pattern, and the words in a comment or a string declare none.
@@ -2062,6 +2062,8 @@ mod tests {
             ("describe('x', () => { var useToken = 1; });", Some(false)),
             ("export const x = function useToken() {};", Some(false)),
             ("(class useToken {});", Some(false)),
+            ("export const A = @dec class useToken {};", Some(false)),
+            ("@dec class useToken {}", Some(true)),
             ("for (let useToken of xs) {}", Some(false)),
             (
                 "namespace 工具 { export function useToken() {} }",
@@ -2146,8 +2148,11 @@ mod tests {
     /// name starts where the reader places one of the declaration's starts,
     /// by line and byte column: the keyword, an `async` or `abstract`
     /// before it, the name, an assigned value (an arrow function's node
-    /// starts there), across a non-ASCII comment and CRLF line ends. A file
-    /// past the readers' size is not read.
+    /// starts there), a class's first decorator directly before it (`@dec`,
+    /// `@dec()`, `@a.b({…})`, `@(…)`, over lines and after `export`; one
+    /// before `export` leaves the node at the keyword), across a non-ASCII
+    /// comment and CRLF line ends. A file past the readers' size is not
+    /// read.
     #[test]
     fn a_module_declaration_starts_where_its_node_starts() {
         for source in [
@@ -2156,6 +2161,16 @@ mod tests {
             "export function* useToken() { yield 0; }\n",
             "export abstract class useToken { run() {} }\n",
             "@dec\nexport class useToken {}\n",
+            "@dec class useToken { run() {} }\n",
+            "@Injectable()\nclass useToken { run() {} }\n",
+            "@a.b({ x: '{', y: [1] })\n@c\nclass useToken { run() {} }\n",
+            "export @dec class useToken { run() {} }\n",
+            "@dec abstract class useToken { run() {} }\n",
+            "export @dec abstract class useToken { run() {} }\n",
+            "@dec()\n// note\nclass useToken { run() {} }\n",
+            "@(foo.bar) class useToken { run() {} }\n",
+            "@dec\nexport abstract class useToken { run() {} }\n",
+            "@dec export class useToken { run() {} }\n",
             "export const useToken = () => 0;\n",
             "export const useToken: () => number =\n  () => 0;\n",
             "export const useToken: Wrap<Map<string, number>, string> = (token) => String(token);\n",

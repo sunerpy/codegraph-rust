@@ -2110,3 +2110,82 @@ pub fn typescript_default_moves_into_an_object_returning_callback() -> Case {
         "function useToken @src/theme/useToken.ts:2",
     )
 }
+
+// A class of the name gains a decorator on its line, or on the line above it
+// in place of a comment: extraction starts its node at the decorator, which
+// the module's reading of its declarations counts among the places the
+// class's node can start at.
+const DEFAULT_A_CLASS: &str = "class useToken { run() { return 0; } }\nexport default useToken;\n";
+const DEFAULT_A_DECORATED_CLASS: &str =
+    "@dec class useToken { run() { return 0; } }\nexport default useToken;\n";
+const DEFAULT_A_CLASS_UNDER_A_COMMENT: &str =
+    "// note\nclass useToken { run() { return 0; } }\nexport default useToken;\n";
+const DEFAULT_A_CLASS_UNDER_A_DECORATOR: &str =
+    "@dec\nclass useToken { run() { return 0; } }\nexport default useToken;\n";
+
+/// The renamed name instantiates the class before and after.
+pub fn typescript_default_class_gains_a_decorator() -> Case {
+    top_level_default(DEFAULT_A_CLASS, DEFAULT_A_DECORATED_CLASS)
+        .edge_before(
+            "function consume",
+            "instantiates",
+            "class useToken @src/theme/useToken.ts:1",
+        )
+        .edge_after(
+            "function consume",
+            "instantiates",
+            "class useToken @src/theme/useToken.ts:1",
+        )
+}
+
+/// And loses it, the class keeping its line and node.
+pub fn typescript_default_class_loses_its_decorator() -> Case {
+    top_level_default(DEFAULT_A_DECORATED_CLASS, DEFAULT_A_CLASS)
+        .edge_before(
+            "function consume",
+            "instantiates",
+            "class useToken @src/theme/useToken.ts:1",
+        )
+        .edge_after(
+            "function consume",
+            "instantiates",
+            "class useToken @src/theme/useToken.ts:1",
+        )
+}
+
+/// The comment above the class becomes a decorator: its node now starts on
+/// the decorator's line.
+pub fn typescript_default_class_gains_a_decorator_line() -> Case {
+    top_level_default(
+        DEFAULT_A_CLASS_UNDER_A_COMMENT,
+        DEFAULT_A_CLASS_UNDER_A_DECORATOR,
+    )
+    .edge_before(
+        "function consume",
+        "instantiates",
+        "class useToken @src/theme/useToken.ts:2",
+    )
+    .edge_after(
+        "function consume",
+        "instantiates",
+        "class useToken @src/theme/useToken.ts:1",
+    )
+}
+
+/// And back to a comment.
+pub fn typescript_default_class_loses_its_decorator_line() -> Case {
+    top_level_default(
+        DEFAULT_A_CLASS_UNDER_A_DECORATOR,
+        DEFAULT_A_CLASS_UNDER_A_COMMENT,
+    )
+    .edge_before(
+        "function consume",
+        "instantiates",
+        "class useToken @src/theme/useToken.ts:1",
+    )
+    .edge_after(
+        "function consume",
+        "instantiates",
+        "class useToken @src/theme/useToken.ts:2",
+    )
+}

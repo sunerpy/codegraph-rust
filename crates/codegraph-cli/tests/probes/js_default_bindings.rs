@@ -1098,3 +1098,73 @@ fn a_default_nested_where_the_braces_misread_is_no_module_binding() {
         }
     }
 }
+
+/// Modules whose default names a class with decorators, which extraction
+/// starts the class's node at: on the class's line or the lines above it
+/// (past a comment), a call's arguments with a brace in a string, after
+/// `export`, before `abstract`, and one in parentheses; with the class's
+/// line.
+const DECORATED_CLASSES: [(&str, &str, u32); 7] = [
+    (
+        "decorator_call",
+        "@Injectable()\nclass useToken { run() { return 0; } }\n",
+        1,
+    ),
+    (
+        "decorator_inline",
+        "@dec class useToken { run() { return 0; } }\n",
+        1,
+    ),
+    (
+        "decorator_after_export",
+        "export @dec class useToken { run() { return 0; } }\n",
+        1,
+    ),
+    (
+        "decorators_over_lines",
+        "@a.b({ x: '{', y: [1] })\n@c\nclass useToken { run() { return 0; } }\n",
+        1,
+    ),
+    (
+        "decorator_before_abstract",
+        "@dec abstract class useToken { run() { return 0; } }\n",
+        1,
+    ),
+    (
+        "decorator_before_a_comment",
+        "@dec()\n// note\nclass useToken { run() { return 0; } }\n",
+        1,
+    ),
+    (
+        "decorator_in_parentheses",
+        "@(foo.bar) class useToken { run() { return 0; } }\n",
+        1,
+    ),
+];
+
+/// `export default useToken` and `export { useToken as default }` where the
+/// module's class of the name has decorators ([`DECORATED_CLASSES`]): the
+/// class is the module's binding, and the name handed on instantiates it.
+#[test]
+fn a_decorated_class_is_a_module_binding() {
+    for (form, tail) in [
+        ("statement", "export default useToken;\n"),
+        ("clause", "export { useToken as default };\n"),
+    ] {
+        let mut project = Project::new();
+        for (dir, module, _) in DECORATED_CLASSES {
+            project = handed_on(project, dir, &format!("{module}{tail}"));
+        }
+        let indexed = project.index();
+        let graph = indexed.graph();
+        let wrong: Vec<String> = DECORATED_CLASSES
+            .iter()
+            .filter_map(|&(dir, _, line)| {
+                let found = called_by(graph, &format!("app_{dir}"));
+                let want = format!("class src/{dir}/useToken.ts:useToken@{line}");
+                (found != [want.clone()]).then(|| format!("{dir}: {found:?}, want [{want}]"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{form}: {wrong:#?}\n{}", graph.report());
+    }
+}
