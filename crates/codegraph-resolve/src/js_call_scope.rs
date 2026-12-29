@@ -836,7 +836,11 @@ impl JsScopeFile {
     /// intersection's member, `| { b: string } {`, or the result of a
     /// function type it writes, `(): () => { a: number } {`, curried too):
     /// the block after it is a function's body. A function type's
-    /// parameter lists are read back over within [`MAX_BACK`] bytes.
+    /// parameter lists are read back over within [`MAX_BACK`] bytes. A
+    /// parenthesized type (`(a: number): (() => void) => {`) is an arrow's
+    /// return type, and a call or a group after a conditional's `?` or `:`
+    /// (`flag ? f() : () => {`, `flag ? (a) : (b) => {`) is no function's
+    /// parameter list: the `}` after either ends an arrow's body.
     fn closes_a_return_type(&self, close: usize) -> bool {
         let block = self.blocks[self.block_index_at(close)];
         let head = self.code[..block.start].trim_end();
@@ -845,6 +849,7 @@ impl JsScopeFile {
             match list
                 .strip_suffix(')')
                 .and_then(|_| enclosing_open_paren(&self.code, list.len() - 1))
+                .filter(|&open| !self.code[open + 1..].trim_start().starts_with('('))
             {
                 Some(open) if block.start - open <= MAX_BACK => {
                     result = self.code[..open].trim_end();
@@ -852,11 +857,25 @@ impl JsScopeFile {
                 _ => return false,
             }
         }
+        let walked = result.len() < head.len();
         block.end == close
             && (head.ends_with(['|', '&'])
-                || result
-                    .strip_suffix(':')
-                    .is_some_and(|head| head.trim_end().ends_with(')')))
+                || result.strip_suffix(':').is_some_and(|list| {
+                    let list = list.trim_end();
+                    list.ends_with(')') && !(walked && self.follows_a_condition(list.len() - 1))
+                }))
+    }
+
+    /// Whether the `(` that the `)` at `close` closes follows a
+    /// conditional's `?` or `:`, or the dotted name it calls does (never
+    /// `function`): `flag ? f() :`, `a ? b : this.make() :`, `flag ? (a) :`.
+    fn follows_a_condition(&self, close: usize) -> bool {
+        enclosing_open_paren(&self.code, close).is_some_and(|open| {
+            let lead = self.code[..open].trim_end();
+            let callee =
+                lead.trim_end_matches(|c| c == '.' || u8::try_from(c).is_ok_and(is_js_word_byte));
+            !ends_with_word(lead, &["function"]) && callee.trim_end().ends_with(['?', ':'])
+        })
     }
 
     /// Whether `declaration` binds its name for the code at `at`: its block
