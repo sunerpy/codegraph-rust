@@ -1380,11 +1380,20 @@ a file whose includes changed or whose include spells a C or C++ file that came
 or went, the names whose member readings differ among the declarations of a
 class declared in two files or more that its includes may reach, by what they
 spell, with the members of their bases when the declarations write different
-bases, into the name lane, which re-resolves whole every unchanged C or C++
-file mentioning one, since an `auto` local's initializer, a chained call, an
-`auto` loop's range, a call on a member of the caller's class and a member
-chain read that text across files (the rows are kept per file in
-`project_metadata` and rebuilt with the namespace rows); a Java file whose head row moved (a class, interface or enum whose
+bases, into the member-site lane, since an `auto` local's initializer, a
+chained call, an `auto` loop's range, a call on a member of the caller's class
+and a member chain read that text across files: of the unchanged C and C++
+files writing one, it re-resolves at their sites the references whose chain,
+read from the call's column over at most four lines, outside the argument lists
+and subscripts it opens and up to the call's own name, writes one, or writes a
+local that an `auto` statement or an `auto` loop of the file's own text gives
+from one (and so on through the locals so given), from the line it is given on;
+it reads them from the store, on the lines writing one and the three above
+each, and sends a file whose references it cannot read from the store whole,
+as it does every such file once the lanes' budget is spent (the debug line
+counts the files and stored references it read and the sites it sent; the rows
+are kept per file in `project_metadata` and rebuilt with the namespace rows); a
+Java file whose head row moved (a class, interface or enum whose
 head names other types, by the two readers resolution uses and in file order,
 came, went or now names others, or the file's package or imports changed, which
 decide the types each name its heads write can mean, touching every name the
