@@ -376,20 +376,26 @@ definition.
 C/C++ member rows record what typing a receiver in one file reads of another
 C or C++ file's text: `cpp_member_surface:<path>` holds the JSON `{"r": [[name,
 qualified_name, reading]], "m": [[name, class qualified_name, reading]],
-"u"}`: one `r` entry per function and method in file order, its reading the
+"u", "d": [[class qualified_name, [method]]], "b": [[class qualified_name,
+[[base name, dependent]]]], "i": [include]}`: one `r` entry per function and method in file order, its reading the
 return type its declaration writes, its own template parameters, the template
 parameters in scope there and how many of the file's usings come before it,
 joined by `U+0001`; one `m` entry per name a class's own lines may declare as
 a data member, by class in file order, its reading the class's template
 parameters, how many usings come before the class and each own line that may
 declare the name (the parentheses open where it starts, a type written alone
-on the line above, and its code), in order; and `u` the usings, using
-directives and namespace aliases the file writes, in order. A file with no
-function, no class member and no using has no row. A full index and a
+on the line above, and its code), in order; `u` the usings, using
+directives and namespace aliases the file writes, in order; one `d` entry per
+class in file order, with the methods its own lines declare (a name an
+argument list follows, after a type, outside parentheses), in order; one `b`
+entry per class writing a base, with each base's last name and whether it
+depends on the template parameters around the class; and `i` what the file's
+`#include`s spell, in order. A file with no function, no class, no using and
+no include has no row. A full index and a
 migration write them with the other rows; a sync writes the rows it changed
 last.
 
-`cpp_type_surface_version` (6) records that no sync left a C or C++ reference
+`cpp_type_surface_version` (7) records that no sync left a C or C++ reference
 unrefreshed whose resolution reads another file's text (a same-stem header's
 declarations, the aliases and class heads an alias lookup walks, the namespace
 aliases and macros a qualified name reads, the return types functions are

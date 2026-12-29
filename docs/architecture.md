@@ -1364,12 +1364,23 @@ reads otherwise: the return type its declaration writes, its own template
 parameters, those in scope and how many of the file's usings come before it;
 or a name a class's own lines may declare as a data member whose lines, with
 the parentheses open where each starts and a type written alone above, came,
-went or changed; every such name of a file whose usings changed) seeds its
-name, with every function whose written return type, and every member whose
-lines, in an unchanged file's row or a changed file's new one, write a name
-the other C and C++ lanes saw change, and every member of a class named so (a
-class that came or went, whose bases changed or that derives from one), into
-the name lane, which re-resolves whole every unchanged C or C++
+went or changed; a method a class present before and after came to declare in
+its own lines, or no longer declares; every such name of a file whose usings
+changed) seeds its name, with every function whose written return type, and
+every member whose lines, in an unchanged file's row or a changed file's new
+one, write a name the other C and C++ lanes saw change, a name that became or
+stopped being a segment of some C/C++ type's qualified name (which decides
+whether a type written under it is from outside the project; the declared-type
+lane re-resolves the receivers whose declarations write one at their sites), or
+the name of a class that gained a method a waiting call names, and every member
+of a class named so (a class that came or went, whose bases changed or that
+derives from one, one whose base started or stopped depending on its template
+parameters, with that base and the bases it derives from, four deep); and, for
+a file whose includes changed or whose include spells a C or C++ file that came
+or went, the names whose member readings differ among the declarations of a
+class declared in two files or more that its includes may reach, by what they
+spell, with the members of their bases when the declarations write different
+bases, into the name lane, which re-resolves whole every unchanged C or C++
 file mentioning one, since an `auto` local's initializer, a chained call, an
 `auto` loop's range, a call on a member of the caller's class and a member
 chain read that text across files (the rows are kept per file in

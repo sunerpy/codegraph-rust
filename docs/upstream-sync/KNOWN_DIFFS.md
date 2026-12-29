@@ -2354,6 +2354,29 @@ to match.
   deeper path (`f.a.b()`) links nothing, and sync follows the namespaces
   through lane B's digest of the file (`import_resolver.rs`,
   `binding_facts.rs`).
+- **C++ receivers that fail closed (#2532, #2533, KEEP-RUST).** Each of these
+  gives no edge where colby takes one reading. An `auto` local read through
+  other locals (`auto x1 = x0;`, `auto x2 = x1->Next();`) is read through at
+  most eight of them, counted from the one asked about; colby has no bound,
+  and a few thousand such locals in one function overflowed this port's
+  stack (`cpp_chains.rs`). A class that declares a data member in two
+  branches of an `#if` with different types gives no type, where colby's
+  `cppDataMemberIn` takes the first, which in `#if defined(OPT) … #else …
+  #endif` is the build setting a switch, not the default one; several
+  declarations of the caller's class that inherit the member with different
+  types give none either, where colby's `cppInheritedDataMember` takes the
+  first declaration's base (`cpp_members.rs`). A data member whose written
+  type C++ lookup from its class does not place, while two or more C or C++
+  classes have its last name, gives no type and no guess
+  (`name_matcher.rs`). An `auto` local's or a chain's bare call finds, in
+  order, the caller's class's method nodes, a method the class or a base
+  only declares (no type, and for the local no guess), a using-declaration
+  of the name before the call, and only then the namespaces around; colby
+  reads the namespaces after the method nodes (`cpp_receivers.rs`). A call
+  chained on a call's result reads the operator written before its method:
+  `.` on a `std::unique_ptr` is the library's member and gives no edge, a
+  value's `->` (its class's `operator->`) is left to the name strategies;
+  colby's extractor writes `->` as `.` (`cpp_chains.rs`).
 
 ### Synthesis
 
