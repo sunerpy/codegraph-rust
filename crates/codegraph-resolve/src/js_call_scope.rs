@@ -509,6 +509,9 @@ pub(crate) struct JsScopeFile {
     rebindings: Mutex<HashMap<String, Arc<[Rebinding]>>>,
     /// [`Self::top_level_namespaces`], read once.
     namespaces: OnceLock<Vec<(String, usize)>>,
+    /// Whether the file is TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), whose
+    /// type argument lists can end a line ([`ends_line_with_type_arguments`]).
+    typescript: bool,
 }
 
 impl JsScopeFile {
@@ -555,6 +558,9 @@ impl JsScopeFile {
             sites: Mutex::new(HashMap::new()),
             rebindings: Mutex::new(HashMap::new()),
             namespaces: OnceLock::new(),
+            typescript: [".ts", ".tsx", ".mts", ".cts"]
+                .iter()
+                .any(|extension| file_path.to_ascii_lowercase().ends_with(extension)),
         })
     }
 
@@ -682,7 +688,9 @@ impl JsScopeFile {
             .chain([keyword_at, at])
             .collect();
         let scope = if matches!(keyword, "function" | "class") {
-            (!is_js_expression_at(code, starts[0])).then(|| {
+            (!is_js_expression_at(code, starts[0])
+                || self.typescript && ends_line_with_type_arguments(code, starts[0]))
+            .then(|| {
                 if keyword == "function" && annex_b {
                     self.function_scope(block)
                 } else {
@@ -1408,6 +1416,38 @@ pub(crate) fn module_declarations(
             })
             .collect(),
     )
+}
+
+/// Whether the code before `at` ends a line with the `>` of a type argument
+/// list (`type P = Array<string>`, `satisfies Record<string, number>`), whose
+/// `<` follows a name: written without a semicolon, a statement ends there
+/// (TypeScript reads `a<b>` before a line break as an instantiation), so a
+/// `function` or `class` keyword on the next line starts a declaration. A
+/// `/` in the list (a JSX tag's) or a `<` after no name is none; nothing
+/// more than [`MAX_BACK`] bytes back is read.
+fn ends_line_with_type_arguments(code: &str, at: usize) -> bool {
+    let before = code[..at].trim_end();
+    if !before.ends_with('>') || !code[before.len()..at].contains('\n') {
+        return false;
+    }
+    let bytes = before.as_bytes();
+    let mut depth = 0usize;
+    for i in (before.len().saturating_sub(MAX_BACK)..before.len()).rev() {
+        step!(1);
+        match bytes[i] {
+            b'>' if i > 0 && bytes[i - 1] == b'=' => {}
+            b'>' => depth += 1,
+            b'<' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i > 0 && is_js_word_byte(bytes[i - 1]);
+                }
+            }
+            b'/' => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Where the decorators written directly before `at` start: `@dec`,
