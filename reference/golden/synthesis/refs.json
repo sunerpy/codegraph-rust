@@ -52,6 +52,26 @@
   {
     "candidates": null,
     "col": 0,
+    "file_path": "js/src/Badge.jsx",
+    "from_node_id": "file:js/src/Badge.jsx",
+    "language": "jsx",
+    "line": 1,
+    "reference_kind": "imports",
+    "reference_name": "react"
+  },
+  {
+    "candidates": null,
+    "col": 0,
+    "file_path": "js/src/Badge.jsx",
+    "from_node_id": "file:js/src/Badge.jsx",
+    "language": "jsx",
+    "line": 2,
+    "reference_kind": "imports",
+    "reference_name": "styled-components"
+  },
+  {
+    "candidates": null,
+    "col": 0,
     "file_path": "js/src/Counter.tsx",
     "from_node_id": "file:js/src/Counter.tsx",
     "language": "tsx",
@@ -621,6 +641,16 @@
   },
   {
     "candidates": null,
+    "col": 33,
+    "file_path": "js/src/Badge.jsx",
+    "from_node_id": "component:0c2df2f7d459dcea12a463694976dcd7",
+    "language": "jsx",
+    "line": 19,
+    "reference_kind": "function_ref",
+    "reference_name": "props.kind"
+  },
+  {
+    "candidates": null,
     "col": 34,
     "file_path": "go/refresh/refresh.go",
     "from_node_id": "function:f8f21c17f8656f84fc213474805a9ec3",
@@ -791,6 +821,16 @@
   },
   {
     "candidates": null,
+    "col": 7,
+    "file_path": "js/src/Badge.jsx",
+    "from_node_id": "file:js/src/Badge.jsx",
+    "language": "jsx",
+    "line": 2,
+    "reference_kind": "imports",
+    "reference_name": "styled"
+  },
+  {
+    "candidates": null,
     "col": 73,
     "file_path": "dispatch/src/Orders.cs",
     "from_node_id": "method:9c1b4e873ff43e93f8713698beeaf7e4",
@@ -828,6 +868,16 @@
     "line": 23,
     "reference_kind": "calls",
     "reference_name": "d.refreshf"
+  },
+  {
+    "candidates": null,
+    "col": 9,
+    "file_path": "js/src/Badge.jsx",
+    "from_node_id": "file:js/src/Badge.jsx",
+    "language": "jsx",
+    "line": 1,
+    "reference_kind": "imports",
+    "reference_name": "memo"
   },
   {
     "candidates": null,
