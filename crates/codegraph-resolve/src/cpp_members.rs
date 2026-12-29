@@ -57,7 +57,7 @@ pub(crate) struct CppMemberTables {
     /// [`member_lines`] by the declaration's id.
     lines: Memo<String, Arc<Vec<MemberLine>>>,
     /// [`data_member_in`] by the declaration's id and the member.
-    members: Memo<(String, String), Option<CppWrittenType>>,
+    members: Memo<(String, String), CallersMember>,
     /// [`cpp_callers_member`] by the caller's id and the name.
     callers: Memo<(String, String), CallersMember>,
     /// The include graph, for the declarations a caller's file includes.
@@ -274,19 +274,25 @@ pub(crate) fn member_lines(
 /// member `name` with, as written, in the class's scope (upstream #2533
 /// `cppDataMemberIn`): `std::vector<SubcompactionState>` for rocksdb's
 /// `CompactionState::sub_compact_states`. Read from the declaration's own
-/// lines ([`member_lines`]), the first one declaring it: a declarator inside
-/// parentheses is a parameter of a method the class declares, which has no
-/// node of its own (rocksdb's `DB` declares `CreateColumnFamilies(const
+/// lines ([`member_lines`]): a declarator inside parentheses is a parameter
+/// of a method the class declares, which has no node of its own (rocksdb's
+/// `DB` declares `CreateColumnFamilies(const
 /// std::vector<ColumnFamilyDescriptor>& column_families, …)`), and a name an
-/// argument list follows is a method. `None` when none of them declares it
-/// (a base class may). Kept for the pass.
+/// argument list follows is a method. [`CallersMember::None`] when none of
+/// them declares it (a base class may). C++ lets a class declare a data
+/// member once, so a name its lines declare twice is declared in the
+/// branches of an `#if`, of which a build reads one, and which one the
+/// index does not tell: [`CallersMember::Ambiguous`] when their types
+/// differ, the first one when they agree. Upstream takes the first, which
+/// in `#if defined(OPT) … #else … #endif` is the build that sets a switch
+/// rather than the default one (KEEP-RUST). Kept for the pass.
 pub(crate) fn data_member_in(
     declaration: &Node,
     name: &str,
     context: &dyn ResolutionContext,
-) -> Option<CppWrittenType> {
+) -> CallersMember {
     if !is_c_family(declaration) || !is_class_kind(declaration.kind) {
-        return None;
+        return CallersMember::None;
     }
     let tables = context.name_matcher_tables();
     memo_or(
@@ -300,7 +306,7 @@ fn read_data_member(
     declaration: &Node,
     name: &str,
     context: &dyn ResolutionContext,
-) -> Option<CppWrittenType> {
+) -> CallersMember {
     use crate::name_matcher::{
         declarator_terminator_ok, may_declare_cpp_receiver, normalize_cpp_type_name, regex_escape,
         writes_word,
@@ -335,6 +341,8 @@ fn read_data_member(
                 .map(|declared| (declared, 0)),
         }
     };
+    // The first declaration, and the type every one of them is read as.
+    let mut first: Option<(CppWrittenType, String)> = None;
     for line in lines.iter() {
         if line.depth < 0 || !writes_word(&line.code, name) {
             continue;
@@ -366,20 +374,34 @@ fn read_data_member(
         if depth > 0 {
             continue;
         }
-        if normalize_cpp_type_name(&declared).is_some_and(|normalized| normalized != "auto") {
-            return Some(CppWrittenType {
-                text: declared,
-                site: CppNameSite {
-                    scope: declaration.qualified_name.clone(),
-                    file: declaration.file_path.clone(),
-                    line: line.index as i64 + 1,
-                    parameters: template_parameters_around(declaration, context),
-                    self_id: None,
-                },
-            });
+        let Some(normalized) =
+            normalize_cpp_type_name(&declared).filter(|normalized| normalized != "auto")
+        else {
+            continue;
+        };
+        match &first {
+            Some((_, read)) if *read != normalized => return CallersMember::Ambiguous,
+            Some(_) => {}
+            None => {
+                first = Some((
+                    CppWrittenType {
+                        text: declared,
+                        site: CppNameSite {
+                            scope: declaration.qualified_name.clone(),
+                            file: declaration.file_path.clone(),
+                            line: line.index as i64 + 1,
+                            parameters: template_parameters_around(declaration, context),
+                            self_id: None,
+                        },
+                    },
+                    normalized,
+                ));
+            }
         }
     }
-    None
+    first.map_or(CallersMember::None, |(found, _)| {
+        CallersMember::Found(found)
+    })
 }
 
 /// The C and C++ class, struct and union declarations of `qualified`.
@@ -582,12 +604,14 @@ pub(crate) fn inherited_data_member(
 ) -> CallersMember {
     let mut own: Option<CppWrittenType> = None;
     for declaration in declarations {
-        if let Some(member) = data_member_in(declaration, name, context) {
-            match &own {
+        match data_member_in(declaration, name, context) {
+            CallersMember::Found(member) => match &own {
                 Some(found) if found.text != member.text => return CallersMember::Ambiguous,
                 Some(_) => {}
                 None => own = Some(member),
-            }
+            },
+            CallersMember::Ambiguous => return CallersMember::Ambiguous,
+            CallersMember::None => {}
         }
     }
     if let Some(found) = own {
