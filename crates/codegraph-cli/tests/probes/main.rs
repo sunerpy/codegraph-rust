@@ -24,6 +24,7 @@ mod grammar_upgrades;
 mod java_records;
 mod jest_manual_mocks;
 mod js_call_scope;
+mod js_default_bindings;
 mod js_module_paths;
 mod js_reexports;
 mod js_workspaces;

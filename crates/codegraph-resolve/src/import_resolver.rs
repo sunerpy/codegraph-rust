@@ -9147,4 +9147,198 @@ export default defaultTarget;
             Language::Python
         )));
     }
+
+    /// A node of `src/theme/useToken.ts` spanning `start` to `end` (line,
+    /// column).
+    fn spanning(
+        id: &str,
+        name: &str,
+        qualified_name: &str,
+        kind: NodeKind,
+        start: (i64, i64),
+        end: (i64, i64),
+    ) -> Node {
+        let mut n = node(
+            id,
+            name,
+            kind,
+            "src/theme/useToken.ts",
+            Language::TypeScript,
+        );
+        n.qualified_name = qualified_name.to_string();
+        (n.start_line, n.start_column) = start;
+        (n.end_line, n.end_column) = end;
+        n
+    }
+
+    /// Every ordering of `items`, by Heap's algorithm.
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        fn heap<T: Clone>(k: usize, items: &mut Vec<T>, out: &mut Vec<Vec<T>>) {
+            if k <= 1 {
+                out.push(items.clone());
+                return;
+            }
+            heap(k - 1, items, out);
+            for i in 0..k - 1 {
+                if k % 2 == 0 {
+                    items.swap(i, k - 1);
+                } else {
+                    items.swap(0, k - 1);
+                }
+                heap(k - 1, items, out);
+            }
+        }
+        let mut items = items.to_vec();
+        let mut out = Vec::new();
+        heap(items.len(), &mut items, &mut out);
+        out
+    }
+
+    /// The binding a module names as its default (`export default useToken`,
+    /// `export { useToken as default }`) is its own top-level declaration of
+    /// the name, whatever order the file's nodes come in: never a member of
+    /// a TypeScript namespace (bare-named as a top-level declaration is, but
+    /// inside the namespace's range), an object's method or a nested
+    /// function, which come first in the file, nor an interface of the name.
+    /// The top-level function and a component of the same span are one
+    /// answer for every order.
+    #[test]
+    fn stated_default_binding_is_the_top_level_declaration_whatever_the_node_order() {
+        let nodes = [
+            spanning(
+                "namespace:api",
+                "api",
+                "api",
+                NodeKind::Namespace,
+                (1, 0),
+                (1, 60),
+            ),
+            spanning(
+                "function:ns",
+                "useToken",
+                "useToken",
+                NodeKind::Function,
+                (1, 23),
+                (1, 58),
+            ),
+            spanning(
+                "function:member",
+                "useToken",
+                "api2::useToken",
+                NodeKind::Function,
+                (2, 31),
+                (2, 55),
+            ),
+            spanning(
+                "function:outer",
+                "outer",
+                "outer",
+                NodeKind::Function,
+                (3, 0),
+                (6, 1),
+            ),
+            spanning(
+                "function:nested",
+                "useToken",
+                "outer::useToken",
+                NodeKind::Function,
+                (4, 2),
+                (4, 34),
+            ),
+            spanning(
+                "function:own",
+                "useToken",
+                "useToken",
+                NodeKind::Function,
+                (7, 0),
+                (9, 1),
+            ),
+            spanning(
+                "component:own",
+                "useToken",
+                "useToken",
+                NodeKind::Component,
+                (7, 0),
+                (9, 1),
+            ),
+            spanning(
+                "interface:useToken",
+                "useToken",
+                "useToken",
+                NodeKind::Interface,
+                (10, 0),
+                (10, 30),
+            ),
+        ]
+        .map(Arc::new);
+        let mut answers = BTreeSet::new();
+        for order in permutations(&nodes) {
+            answers.insert(stated_default_binding(&order, "useToken").map(|n| n.id.clone()));
+        }
+        assert_eq!(answers.len(), 1, "one answer for every order: {answers:?}");
+        let answer = answers.into_iter().next().flatten();
+        assert!(
+            matches!(answer.as_deref(), Some("function:own" | "component:own")),
+            "the top-level declaration: {answer:?}"
+        );
+    }
+
+    /// A default an export clause hands on (`import d from './m'; export {
+    /// d as given }`) is never read through the module's `export *`: ES
+    /// modules forward every name but `default`, so a module that states no
+    /// default of its own answers nothing, though the module it forwards
+    /// states one.
+    #[test]
+    fn a_default_handed_on_by_clause_is_never_read_through_export_star() {
+        let other = node(
+            "function:other",
+            "other",
+            NodeKind::Function,
+            "src/other.ts",
+            Language::TypeScript,
+        );
+        let ctx = TestContext {
+            project_root: "/proj".to_string(),
+            existing_files: ["src/m.ts", "src/other.ts"]
+                .map(String::from)
+                .into_iter()
+                .collect(),
+            file_contents: [
+                ("src/m.ts", "export * from './other';\n"),
+                (
+                    "src/other.ts",
+                    "function other() { return 3; }\nexport default other;\n",
+                ),
+            ]
+            .map(|(path, text)| (path.to_string(), text.to_string()))
+            .into_iter()
+            .collect(),
+            re_exports: [(
+                "src/m.ts".to_string(),
+                vec![ReExport::Wildcard {
+                    source: "./other".to_string(),
+                }],
+            )]
+            .into_iter()
+            .collect(),
+            nodes: vec![other],
+            ..Default::default()
+        };
+        let want = Want {
+            is_default: true,
+            is_namespace: false,
+            exported_name: "default".to_string(),
+            member_name: None,
+            stated_default: true,
+        };
+        let found = find_exported_symbol(
+            "src/m.ts",
+            &want,
+            Language::TypeScript,
+            &ctx,
+            &mut BTreeSet::new(),
+            0,
+        );
+        assert_eq!(found.map(|n| n.id), None);
+    }
 }

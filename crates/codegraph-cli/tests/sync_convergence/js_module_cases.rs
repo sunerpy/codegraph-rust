@@ -1428,3 +1428,178 @@ pub fn typescript_clause_default_of_a_clause_form_class_becomes_an_interface() -
         "class alpha @src/m.ts",
     )
 }
+
+// ----- a default handed on is only a top-level declaration ------------------
+
+const DEFAULT_ONLY_A_MEMBER: &str =
+    "export const api = { useToken: function () { return 0; } };\nexport default useToken;\n";
+const DEFAULT_A_MEMBER_AND_A_DECLARATION: &str = "export const api = { useToken: function () { return 0; } };\nfunction useToken() {\n  return 1;\n}\nexport default useToken;\n";
+const DEFAULT_IN_A_NAMESPACE: &str =
+    "namespace api { export function useToken() { return 0; } }\nexport default useToken;\n";
+const DEFAULT_OUT_OF_THE_NAMESPACE: &str = "namespace api { export const x = 1; }\nfunction useToken() {\n  return 0;\n}\nexport default useToken;\n";
+
+/// A module whose `export default useToken` a barrel default imports and
+/// hands on renamed changes from `before` to `after`, its statement and so
+/// its digest unchanged: what decides whether the renamed name binds is
+/// whether the module declares `useToken` at its top level.
+fn top_level_default(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/theme/useToken.ts", before)
+        .file(
+            "src/theme/internal.ts",
+            "import useToken from './useToken';\nexport { useToken as useInternalToken };\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { useInternalToken } from './theme/internal';\nexport function consume() {\n  useInternalToken();\n}\n",
+        )
+        .write("src/theme/useToken.ts", after)
+}
+
+/// A module whose default names only an object's method gains a top-level
+/// function of the name: the renamed name comes to call it, never the
+/// method.
+pub fn typescript_default_beside_a_member_gains_a_top_level_declaration() -> Case {
+    top_level_default(DEFAULT_ONLY_A_MEMBER, DEFAULT_A_MEMBER_AND_A_DECLARATION)
+        .no_edge_before(
+            "function consume",
+            "calls",
+            "function api::useToken @src/theme/useToken.ts",
+        )
+        .edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .no_edge_after(
+            "function consume",
+            "calls",
+            "function api::useToken @src/theme/useToken.ts",
+        )
+}
+
+/// And back: the renamed name binds nothing, not the method.
+pub fn typescript_default_beside_a_member_loses_its_top_level_declaration() -> Case {
+    top_level_default(DEFAULT_A_MEMBER_AND_A_DECLARATION, DEFAULT_ONLY_A_MEMBER)
+        .edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .no_edge_after(
+            "function consume",
+            "calls",
+            "function api::useToken @src/theme/useToken.ts",
+        )
+}
+
+/// A default whose only node of its name is a TypeScript namespace member
+/// (bare-named, as a top-level declaration is) moves out of the namespace:
+/// the renamed name comes to call the top-level function.
+pub fn typescript_default_moves_out_of_a_namespace() -> Case {
+    top_level_default(DEFAULT_IN_A_NAMESPACE, DEFAULT_OUT_OF_THE_NAMESPACE)
+        .no_edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:1",
+        )
+        .edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+}
+
+/// And back into it: the renamed name binds nothing, not the member.
+pub fn typescript_default_moves_into_a_namespace() -> Case {
+    top_level_default(DEFAULT_OUT_OF_THE_NAMESPACE, DEFAULT_IN_A_NAMESPACE)
+        .edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+        .no_edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:1",
+        )
+}
+
+const STAR_NO_DEFAULT: &str = "export function f() {\n  return 0;\n}\nexport * from './other';\n";
+const STAR_CLAUSE_DEFAULT: &str = "export function f() {\n  return 0;\n}\nfunction hidden() {\n  return 1;\n}\nexport { hidden as default };\nexport * from './other';\n";
+
+/// A module beside an `export *` of a module with a default of its own,
+/// default imported by a barrel and handed on renamed, changes from
+/// `before` to `after`.
+fn star_default(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/m.ts", before)
+        .file(
+            "src/other.ts",
+            "function other() {\n  return 3;\n}\nexport default other;\n",
+        )
+        .file(
+            "src/barrel.ts",
+            "import d from './m';\nexport { d as given };\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { given } from './barrel';\nexport function consume() {\n  return given();\n}\n",
+        )
+        .write("src/m.ts", after)
+}
+
+/// The module gains a clause default: the renamed name comes to call it.
+/// Before, an `export *` forwards no default, so the name binds nothing.
+pub fn typescript_module_beside_an_export_star_gains_a_clause_default() -> Case {
+    star_default(STAR_NO_DEFAULT, STAR_CLAUSE_DEFAULT)
+        .no_edge_before("function consume", "calls", "function other @src/other.ts")
+        .edge_after("function consume", "calls", "function hidden @src/m.ts")
+        .no_edge_after("function consume", "calls", "function other @src/other.ts")
+}
+
+/// And back: the name binds nothing, not the forwarded module's default.
+pub fn typescript_module_beside_an_export_star_loses_its_clause_default() -> Case {
+    star_default(STAR_CLAUSE_DEFAULT, STAR_NO_DEFAULT)
+        .edge_before("function consume", "calls", "function hidden @src/m.ts")
+        .no_edge_after("function consume", "calls", "function other @src/other.ts")
+}
+
+// ----- a component's re-exports are read by its path ------------------------
+
+const VUE_ALIAS: &str = "<script lang=\"ts\">\nfunction helper() { return 1; }\nexport { helper as util };\n</script>\n";
+const VUE_ALIAS_IMPORTER: &str = "<script lang=\"ts\">\nimport { util } from './Tok.vue';\nexport function g() { return util(); }\n</script>\n";
+const TS_ALIAS_IMPORTER: &str =
+    "import { util } from './Tok.vue';\nexport function f() {\n  return util();\n}\n";
+
+/// A Vue component's `export { helper as util }`, imported by a TypeScript
+/// file and by another component: an edit of the TypeScript importer, and
+/// both bind `util` before and after, a sync as a fresh index.
+pub fn vue_alias_read_by_a_typescript_and_a_vue_importer_meets_an_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript, Language::Vue])
+        .file("src/Tok.vue", VUE_ALIAS)
+        .file("src/a.ts", TS_ALIAS_IMPORTER)
+        .file("src/B.vue", VUE_ALIAS_IMPORTER)
+        .write(
+            "src/a.ts",
+            "import { util } from './Tok.vue';\nexport function f() {\n  return util();\n}\nexport function extra() {\n  return 0;\n}\n",
+        )
+        .edge_before("function f", "calls", "function helper @src/Tok.vue:2")
+        .edge_before("function g", "calls", "function helper @src/Tok.vue:2")
+        .edge_after("function f", "calls", "function helper @src/Tok.vue:2")
+        .edge_after("function g", "calls", "function helper @src/Tok.vue:2")
+}
+
+/// The same alias read by a component importer alone, which an edit gives a
+/// second call: the component binds `util` as a TypeScript file does.
+pub fn vue_alias_read_by_a_vue_importer_alone_meets_an_edit() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Vue])
+        .file("src/Tok.vue", VUE_ALIAS)
+        .file("src/B.vue", VUE_ALIAS_IMPORTER)
+        .write(
+            "src/B.vue",
+            "<script lang=\"ts\">\nimport { util } from './Tok.vue';\nexport function g() { return util(); }\nexport function h() { return util(); }\n</script>\n",
+        )
+        .edge_after("function g", "calls", "function helper @src/Tok.vue:2")
+        .edge_after("function h", "calls", "function helper @src/Tok.vue:2")
+}

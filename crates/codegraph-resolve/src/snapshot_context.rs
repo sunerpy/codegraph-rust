@@ -1736,6 +1736,43 @@ mod tests {
         std::fs::remove_dir_all(&outside).ok();
     }
 
+    const SFC_RE_EXPORTS: &str = "<script lang=\"ts\">\nfunction helper() { return 1; }\nexport { helper as util };\nexport * from './y';\n</script>\n";
+
+    /// A component file's re-exports are read by its path, whichever language
+    /// asks first: a Vue `<script>`'s `export { helper as util }` and `export
+    /// *` are the same list for a component importer and a TypeScript one,
+    /// read before or after the other (the first reader once fixed it for
+    /// the run). A file of no JavaScript-family or component language has
+    /// none, whoever asks.
+    #[test]
+    fn a_component_files_re_exports_read_the_same_whichever_language_asks_first() {
+        let root = temp_root("sfc-re-exports");
+        let store = Store::open(&root.join("index.db")).unwrap();
+        std::fs::write(root.join("Tok.vue"), SFC_RE_EXPORTS).unwrap();
+        std::fs::write(root.join("notes.md"), "export * from './y';\n").unwrap();
+        let expected = import_resolver::extract_re_exports(SFC_RE_EXPORTS, Language::TypeScript);
+        assert_eq!(expected.len(), 2, "{expected:?}");
+        for order in [
+            [Language::Vue, Language::TypeScript],
+            [Language::TypeScript, Language::Vue],
+        ] {
+            let ctx =
+                SnapshotResolutionContext::from_store(&store, root.to_str().unwrap()).unwrap();
+            for language in order {
+                assert_eq!(
+                    ctx.get_re_exports("Tok.vue", language),
+                    expected,
+                    "{order:?}: {language:?}"
+                );
+            }
+            assert!(
+                ctx.get_re_exports("notes.md", Language::TypeScript)
+                    .is_empty()
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn read_file_and_import_and_re_exports_are_cached() {
         let root = temp_root("read");

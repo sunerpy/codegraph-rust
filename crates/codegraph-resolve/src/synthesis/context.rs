@@ -607,6 +607,49 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    const SFC_RE_EXPORTS: &str = "<script lang=\"ts\">\nfunction helper() { return 1; }\nexport { helper as util };\nexport * from './y';\n</script>\n";
+
+    /// A component file's re-exports are read by its path, whichever language
+    /// asks first: a Vue `<script>`'s `export { helper as util }` and `export
+    /// *` are the same list for a component importer and a TypeScript one,
+    /// read before or after the other (the first reader once fixed it for
+    /// the run). A file of no JavaScript-family or component language has
+    /// none, whoever asks.
+    #[test]
+    fn a_component_files_re_exports_read_the_same_whichever_language_asks_first() {
+        let dir = temp_dir("sfc-re-exports");
+        let mut store = Store::open(&dir.join("index.db")).unwrap();
+        index_file(&store, &dir, "src/Tok.vue", SFC_RE_EXPORTS, SFC_RE_EXPORTS);
+        let notes = "export * from './y';\n";
+        index_file(&store, &dir, "src/notes.md", notes, notes);
+        let expected =
+            crate::import_resolver::extract_re_exports(SFC_RE_EXPORTS, Language::TypeScript);
+        assert_eq!(expected.len(), 2, "{expected:?}");
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        for order in [
+            [Language::Vue, Language::TypeScript],
+            [Language::TypeScript, Language::Vue],
+        ] {
+            let view = View::new(&stage);
+            let context = view.context();
+            for language in order {
+                assert_eq!(
+                    context.get_re_exports("src/Tok.vue", language),
+                    expected,
+                    "{order:?}: {language:?}"
+                );
+            }
+            assert!(
+                context
+                    .get_re_exports("src/notes.md", Language::TypeScript)
+                    .is_empty()
+            );
+        }
+        drop(stage);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The context reads no edge: a class's supertypes are none, though the
     /// base graph holds its `extends` edge, and no class-head row is read.
     #[test]
