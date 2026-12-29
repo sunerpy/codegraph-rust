@@ -2252,7 +2252,8 @@ mod tests {
     /// A line ends a statement with a type argument list's `>` only in a
     /// TypeScript file (`.ts`, `.mts`, `.tsx`) and only at the line's end: in
     /// JavaScript `a<b>` compares, a JSX closing tag (`</b>`) or a
-    /// self-closing one (`<br/>`) is no type argument list, and with no line
+    /// self-closing one (`<br/>`) is no type argument list, nor is a line's
+    /// `=>` or `>=` (with a `<` before it in the file), and with no line
     /// break no statement ends. A `function` after such a line binds its
     /// name for the module only in the first case.
     #[test]
@@ -2292,6 +2293,16 @@ mod tests {
             (
                 "src/m.ts",
                 "x = a<b> function useToken() { return 0 }\n",
+                false,
+            ),
+            (
+                "src/m.ts",
+                "if (a < b) {}\nexport const f = () =>\n  function useToken() { return 0 }\n",
+                false,
+            ),
+            (
+                "src/m.ts",
+                "if (a < b) {}\nexport const ok = a >=\n  function useToken() { return 0 }\n",
                 false,
             ),
         ] {
