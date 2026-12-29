@@ -316,36 +316,51 @@ impl CppMemberRefresh {
         Ok(())
     }
 
-    /// The names whose entries write one of `changed`, in every unchanged
-    /// file's stored row and each changed file's new one: a return type
-    /// written through an alias that changed, or naming a type that came or
-    /// went, whose lookup from the declaration may now come out otherwise.
+    /// The names whose entries write one of `changed` or of `written`, in
+    /// every unchanged file's stored row and each changed file's new one: a
+    /// return type written through an alias that changed, or naming a type
+    /// that came or went, whose lookup from the declaration may now come out
+    /// otherwise, and each member of a class named as one of `changed`
+    /// (`written` names are matched as written only: a class that gained a
+    /// method). A row writing none of the names, read as text, is not
+    /// decoded.
     pub(crate) fn mentioning(
         &self,
         store: &Store,
         changes: &CppMemberChanges,
         changed: &HashSet<String>,
+        written: &HashSet<String>,
     ) -> Result<HashSet<String>> {
         let mut out = HashSet::new();
-        if changed.is_empty() || self.rebuilt {
+        if (changed.is_empty() && written.is_empty()) || self.rebuilt {
             return Ok(out);
         }
+        // A row's text holds every name its entries write.
+        let few = changed.len() + written.len() <= ROW_NAMES_LOOKED_FOR;
+        let may_write = |value: &str| {
+            !few || changed
+                .iter()
+                .chain(written)
+                .any(|name| value.contains(name.as_str()))
+        };
         let stored = store.project_metadata_with_prefix(ROW_KEY_PREFIX)?;
         let unchanged = stored
             .into_iter()
-            .filter(|(key, _)| {
+            .filter(|(key, value)| {
                 key.strip_prefix(ROW_KEY_PREFIX)
                     .is_some_and(|path| !changes.changes.contains_key(path))
+                    && may_write(value)
             })
             .filter_map(|(_, value)| CppMemberRow::decode(&value));
         let changed_rows = changes
             .changes
             .values()
             .filter_map(|change| change.new_row.clone());
+        let writes = |word: &str| changed.contains(word) || written.contains(word);
         for row in unchanged.chain(changed_rows) {
             for (name, _, reading) in &row.returns {
-                let written = CppMemberRow::written_return(reading);
-                if identifiers(written).any(|word| changed.contains(word))
+                let returned = CppMemberRow::written_return(reading);
+                if identifiers(returned).any(writes)
                     && let Some(key) = scan_key(name)
                 {
                     out.insert(key);
@@ -358,8 +373,7 @@ impl CppMemberRefresh {
             for (name, class, reading) in &row.members {
                 let class_name = class.rsplit("::").next().unwrap_or(class);
                 if (changed.contains(class_name)
-                    || identifiers(CppMemberRow::member_lines(reading))
-                        .any(|word| changed.contains(word)))
+                    || identifiers(CppMemberRow::member_lines(reading)).any(writes))
                     && let Some(key) = scan_key(name)
                 {
                     out.insert(key);
@@ -369,6 +383,10 @@ impl CppMemberRefresh {
         Ok(out)
     }
 }
+
+/// How many names [`CppMemberRefresh::mentioning`] looks for in each row's
+/// text before decoding it; past that every row is decoded.
+const ROW_NAMES_LOOKED_FOR: usize = 64;
 
 fn read_text(project_root: &Path, path: &str, max_file_size: u64) -> Option<String> {
     match read_stored_source(project_root, path, max_file_size) {

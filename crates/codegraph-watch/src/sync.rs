@@ -1924,10 +1924,14 @@ fn sync_paths_with_store(
             // writing it (the declarations writing it are the declared-type
             // lane's, at their sites).
             changed.extend(changed_names.cpp.flipped_scope_names());
+            // And a class that gained a method a waiting call names: the
+            // readings writing it, whose calls the tail retry may not reach.
+            let gained = changed_names.cpp.gained_classes_waited_on(store)?;
             cpp_names.extend(cpp_members.mentioning(
                 store,
                 &changed_names.cpp_members,
                 &changed,
+                &gained,
             )?);
         }
         let cpp = changed_names.cpp.dependent_files(

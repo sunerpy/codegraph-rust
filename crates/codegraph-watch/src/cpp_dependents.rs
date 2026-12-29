@@ -1110,6 +1110,56 @@ impl CppChanges {
             .collect()
     }
 
+    /// The names of the classes that gained a method a waiting C/C++ call
+    /// names, with the aliases whose declarations write one: a call on a
+    /// data member, a member chain or a return type of such a class waits
+    /// unresolved while the class surely lacks the method (upstream #2530),
+    /// and the sync's retry by a name's tail takes at most a ceiling of such
+    /// calls, so the readings writing the class are followed instead
+    /// ([`crate::cpp_member_rows`]). Empty when no class gained a method, or
+    /// none is waited on.
+    pub(crate) fn gained_classes_waited_on(&self, store: &Store) -> Result<HashSet<String>> {
+        let mut names = HashSet::new();
+        let Some(snapshot) = &self.snapshot else {
+            return Ok(names);
+        };
+        let gained = self.gained_methods();
+        if gained.is_empty() {
+            return Ok(names);
+        }
+        let methods: Vec<String> = gained.keys().cloned().collect();
+        let waiting = store.unresolved_refs_by_name_tails(&methods, usize::MAX)?;
+        budget::read(waiting.len());
+        for reference in waiting {
+            if !is_c_family(reference.language) || reference.reference_kind != EdgeKind::Calls {
+                continue;
+            }
+            let tail = codegraph_store::reference_name_tail(
+                &reference.reference_name,
+                reference.reference_kind,
+            );
+            for owner in gained.get(&tail).into_iter().flatten() {
+                let name = owner.rsplit("::").next().unwrap_or(owner);
+                if !names.contains(name) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        if !names.is_empty() {
+            let mut aliases: Vec<(String, String, String)> = snapshot
+                .files
+                .values()
+                .chain(self.after.values())
+                .flat_map(|surface| surface.aliases.iter())
+                .cloned()
+                .collect();
+            aliases.sort();
+            aliases.dedup();
+            close_over_aliases(&mut names, &aliases);
+        }
+        Ok(names)
+    }
+
     /// The names the name lane seeds from the changed surfaces (an alias
     /// that changed, a class whose bases changed and every class deriving
     /// from it), with every type that came or went, by its name: what a
