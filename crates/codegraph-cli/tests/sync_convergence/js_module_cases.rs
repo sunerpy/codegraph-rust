@@ -1956,34 +1956,28 @@ pub fn typescript_default_trades_places_with_a_signature() -> Case {
     )
 }
 
-// RTK Query's destructured hook is a node only once the module imports
-// `createApi` from RTK Query; the text's declarations read the same before
-// and after, and a nested function of the name is there both times.
-const HOOK_WITHOUT_RTK: &str = "export const api = createApi({ endpoints: () => ({}) });\nexport const { useGetTokenQuery } = api;\n(function () {\n  function useGetTokenQuery() { return 0; }\n})();\nexport default useGetTokenQuery;\n// rtk\n";
-const HOOK_WITH_RTK: &str = "export const api = createApi({ endpoints: () => ({}) });\nexport const { useGetTokenQuery } = api;\n(function () {\n  function useGetTokenQuery() { return 0; }\n})();\nexport default useGetTokenQuery;\nimport { createApi } from '@reduxjs/toolkit/query/react';\n";
+// A destructured binding of the name, which extraction makes no node for,
+// becomes a constant of it: the text's declarations read the same before
+// and after (one that binds, then a nested function's), and a nested
+// function of the name is there both times; only the constant's node is
+// new.
+const DEFAULT_DESTRUCTURED_BESIDE_AN_IIFE: &str = "const api = makeHooks();\nexport const { useToken } = api;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
+const DEFAULT_A_CONSTANT_BESIDE_AN_IIFE: &str = "const api = makeHooks();\nexport const useToken = api.useToken;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
 
-/// The module comes to import RTK Query: the renamed name comes to call the
-/// hook, never the nested function.
-pub fn typescript_default_hook_gains_its_node() -> Case {
-    Case::new(Change::ReexportEdit, &[Language::TypeScript])
-        .file("src/theme/useToken.ts", HOOK_WITHOUT_RTK)
-        .file(
-            "src/theme/internal.ts",
-            "import useToken from './useToken';\nexport { useToken as useInternalToken };\n",
-        )
-        .file(
-            "src/use.ts",
-            "import { useInternalToken } from './theme/internal';\nexport function consume() {\n  useInternalToken();\n}\n",
-        )
-        .write("src/theme/useToken.ts", HOOK_WITH_RTK)
-        .no_edge_before(
-            "function consume",
-            "calls",
-            "function useGetTokenQuery @src/theme/useToken.ts:4",
-        )
-        .edge_after(
-            "function consume",
-            "calls",
-            "function useGetTokenQuery @src/theme/useToken.ts:2",
-        )
+/// The renamed name comes to bind the constant, never the nested function.
+pub fn typescript_default_destructured_binding_becomes_a_constant() -> Case {
+    top_level_default(
+        DEFAULT_DESTRUCTURED_BESIDE_AN_IIFE,
+        DEFAULT_A_CONSTANT_BESIDE_AN_IIFE,
+    )
+    .no_edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:4",
+    )
+    .edge_after(
+        "function consume",
+        "calls",
+        "constant useToken @src/theme/useToken.ts:2",
+    )
 }

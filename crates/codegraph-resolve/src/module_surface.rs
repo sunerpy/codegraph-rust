@@ -779,18 +779,15 @@ mod tests {
             digest("src/m.ts", declared_only),
             digest("src/m.ts", defined)
         );
-        let hooks = |import: &str| {
-            format!(
-                "export const api = createApi({{ endpoints: () => ({{}}) }});\nexport const {{ useGetTokenQuery }} = api;\n(function () {{\n  function useGetTokenQuery() {{ return 0; }}\n}})();\nexport default useGetTokenQuery;\n{import}\n"
-            )
-        };
-        let (plain, rtk) = (
-            hooks("// rtk"),
-            hooks("import { createApi } from '@reduxjs/toolkit/query/react';"),
+        let destructured = "const api = makeHooks();\nexport const { useToken } = api;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
+        let constant = "const api = makeHooks();\nexport const useToken = api.useToken;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
+        assert_eq!(
+            digest("src/m.ts", destructured),
+            digest("src/m.ts", constant)
         );
         let inside = "namespace api { export function useToken() { return 0; } }\nexport default useToken;\n";
         let outside = "namespace api { export const x = 1; }\nfunction useToken() {\n  return 0;\n}\nexport default useToken;\n";
-        for (before, after) in [(plain.as_str(), rtk.as_str()), (inside, outside)] {
+        for (before, after) in [(destructured, constant), (inside, outside)] {
             let surface =
                 module_surface("src/m.ts", Language::TypeScript, Some(after)).expect("a surface");
             let (old, new) = (nodes(before), nodes(after));
