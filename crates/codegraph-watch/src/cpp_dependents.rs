@@ -1120,13 +1120,15 @@ impl CppChanges {
     }
 
     /// The names of the classes that gained a method a waiting C/C++ call
-    /// names, with the aliases whose declarations write one: a call on a
-    /// data member, a member chain or a return type of such a class waits
-    /// unresolved while the class surely lacks the method (upstream #2530),
-    /// and the sync's retry by a name's tail takes at most a ceiling of such
-    /// calls, so the readings writing the class are followed instead
-    /// ([`crate::cpp_member_rows`]). Empty when no class gained a method, or
-    /// none is waited on.
+    /// names, closed over every class deriving from one by its base's name
+    /// and every alias whose declaration writes one, as
+    /// [`Self::reached_files`] closes them ([`close_over_joins`]): a call on
+    /// a data member, a member chain or a return type of such a class, or of
+    /// a class inheriting the method, waits unresolved while the class
+    /// surely lacks the method (upstream #2530), and the sync's retry by a
+    /// name's tail takes at most a ceiling of such calls, so the readings
+    /// writing the class are followed instead ([`crate::cpp_member_rows`]).
+    /// Empty when no class gained a method, or none is waited on.
     pub(crate) fn gained_classes_waited_on(&self, store: &Store) -> Result<HashSet<String>> {
         let mut names = HashSet::new();
         let Some(snapshot) = &self.snapshot else {
@@ -1164,7 +1166,15 @@ impl CppChanges {
                 .collect();
             aliases.sort();
             aliases.dedup();
-            close_over_aliases(&mut names, &aliases);
+            let bases: Vec<&Derivation> = snapshot
+                .derivations
+                .iter()
+                .chain(self.derivations_after.values().flatten())
+                .collect();
+            let joins = Joins::of(&bases, &aliases);
+            let mut reached: HashSet<&str> = names.iter().map(String::as_str).collect();
+            close_over_joins(&mut reached, &joins);
+            names = reached.into_iter().map(str::to_string).collect();
         }
         Ok(names)
     }
@@ -1889,26 +1899,7 @@ impl CppChanges {
             .chain(self.derivations_after.values().flatten())
             .collect();
         let joins = Joins::of(&bases, &aliases);
-        let mut queue: Vec<&str> = reached.iter().copied().collect();
-        while let Some(name) = queue.pop() {
-            let deriving = joins
-                .bases_of
-                .get(name)
-                .into_iter()
-                .flatten()
-                .map(|base| base.class_name.as_str());
-            let writing = joins
-                .aliases_of
-                .get(name)
-                .into_iter()
-                .flatten()
-                .map(|&at| aliases[at].1.as_str());
-            for joined in deriving.chain(writing) {
-                if reached.insert(joined) {
-                    queue.push(joined);
-                }
-            }
-        }
+        close_over_joins(&mut reached, &joins);
         // A name is written where one of the text's words is it
         // ([`writes_name`]); one that is no identifier where each name run
         // it starts with a letter or `_` is one, so its first such run is
@@ -7527,6 +7518,33 @@ fn loose_usings(texts: &[&str]) -> Usings {
 /// none does. Each declaration is read once, into the aliases each of its
 /// words brings in, and each name added tells only the aliases mentioning it,
 /// so a chain of aliases listed in any order is closed in one pass over it.
+/// `reached` with every name joining one of its names through `joins`, and
+/// so on: each class deriving from a class of the name, by its base's name,
+/// and each alias whose declaration writes it. Each name once.
+fn close_over_joins<'a>(reached: &mut HashSet<&'a str>, joins: &Joins<'a>) {
+    let mut queue: Vec<&str> = reached.iter().copied().collect();
+    while let Some(name) = queue.pop() {
+        let deriving = joins
+            .bases_of
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|base| base.class_name.as_str());
+        let writing = joins
+            .aliases_of
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|&at| joins.aliases[at].1.as_str());
+        for joined in deriving.chain(writing) {
+            step!(1);
+            if reached.insert(joined) {
+                queue.push(joined);
+            }
+        }
+    }
+}
+
 fn close_over_aliases(names: &mut HashSet<String>, aliases: &[(String, String, String)]) {
     let mut by_word: HashMap<&str, Vec<&str>> = HashMap::new();
     for (_, name, declaration) in aliases {
