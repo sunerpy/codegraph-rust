@@ -3068,6 +3068,17 @@ pub(crate) fn is_js_family_file(file_path: &str) -> bool {
     matches!(extension, "js" | "jsx" | "ts" | "tsx")
 }
 
+/// Whether `file_path` is a single-file component, a Vue, Svelte or Astro
+/// file, whatever the case of its extension (as
+/// [`crate::context::re_export_language`] reads them): what it exports as
+/// its default is its component.
+fn is_component_file(file_path: &str) -> bool {
+    let lower = file_path.to_ascii_lowercase();
+    [".vue", ".svelte", ".astro"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
+}
+
 /// Languages with ES import semantics (upstream `ESM_IMPORT_LANGUAGES`).
 pub(crate) fn is_esm_import_language(language: Language) -> bool {
     matches!(
@@ -3637,10 +3648,10 @@ fn find_exported_symbol_with(
 
     // Direct hit (import-resolver.ts:1829-1853).
     if want.is_default {
-        // A file of no JavaScript-family language (a Vue, Svelte or Astro
-        // component) IS its default export, whatever binding its script names
-        // as the default (upstream `esmDefaultExport`: its stated default is
-        // "unstated"). In a JavaScript-family file, the binding an `export
+        // A single-file component (a Vue, Svelte or Astro file, whatever the
+        // case of its extension) IS its default export, whatever binding its
+        // script names as the default (upstream `esmDefaultExport`: its stated
+        // default is "unstated"). In any other file, the binding an `export
         // default NAME` statement names — a function, class, component, or a
         // namespace object such as `const Api = { upload }` that is not
         // exported at its declaration — is the default export (upstream F13 /
@@ -3649,7 +3660,7 @@ fn find_exported_symbol_with(
         // there too, but the React resolver mints component nodes inside
         // ordinary modules, and one of those is not the module's default
         // export when a statement says which binding is.
-        if !is_js_family_file(file_path)
+        if is_component_file(file_path)
             && let Some(component) = nodes_in_file
                 .iter()
                 .find(|n| n.is_exported && n.kind == NodeKind::Component)
