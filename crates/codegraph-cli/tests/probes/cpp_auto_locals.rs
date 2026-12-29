@@ -1170,8 +1170,14 @@ Node* Make() { return nullptr; }
         );
         let project = index(&[&[("node.h", NODE_H), ("use.cc", &source)]]);
         let mut expect = Expect::new(&project);
-        // The first calls, near the chain's start, are typed by it.
-        typed_holding(&mut expect, "ns::Run", "::Next", &["ns::Node::Next @0.9"]);
+        // The calls on the first eight locals, read through at most eight,
+        // are typed by the chain.
+        typed_holding(
+            &mut expect,
+            "ns::Run",
+            "::Next",
+            &["ns::Node::Next @0.9"; 8],
+        );
         expect.done();
     }
 

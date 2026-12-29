@@ -86,8 +86,11 @@ pub(crate) struct CppReceiverTables {
     base_specifiers: Memo<String, Arc<Vec<String>>>,
     /// [`crate::cpp_chains::cpp_auto_local_type`] by the calling node, its
     /// file, the declaration's line and the local's name: the answers worked
-    /// out without meeting a local still being worked out on the way.
-    pub(crate) auto_locals: Memo<(String, String, i64, String), Option<CppWrittenType>>,
+    /// out without meeting a local still being worked out on the way, or
+    /// the bound of how many locals one reads through, each with how many it
+    /// read through.
+    pub(crate) auto_locals:
+        Memo<crate::cpp_chains::AutoLocalKey, crate::cpp_chains::AutoLocalAnswer>,
     /// [`crate::cpp_chains::cpp_project_scope_names`], read once a pass.
     pub(crate) scope_names: OnceLock<Arc<HashSet<String>>>,
     /// The declarator patterns last compiled for a receiver name, ASCII or

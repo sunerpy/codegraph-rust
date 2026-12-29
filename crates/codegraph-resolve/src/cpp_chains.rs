@@ -18,13 +18,16 @@
 //! Cost: an `auto` local's type is worked out once a pass for its
 //! declaration, each level of its initializer one scan back from where it is
 //! written, at most [`crate::cpp_receivers`]' four levels deep; a local whose
-//! initializer reads another local works that one out first, so a chain of
-//! `n` locals reads `n` initializers. A local met again while it is being
-//! worked out (`auto x = x->next();`) is unknown there, and an answer that
-//! met one is not kept, so a kept answer is the same whichever call asked
-//! for it first. A chained call's receiver is read from at most four lines
-//! of its text, each byte once. The project's scope names are read once a
-//! pass from the type nodes.
+//! initializer reads another local works that one out first, through at most
+//! [`MAX_AUTO_HOPS`] locals in all, so an answer costs a bounded stack and a
+//! bounded number of initializers read, and a chain of `n` locals reads at
+//! most that many initializers for each. A local met again while it is being
+//! worked out (`auto x = x->next();`) is unknown there, an answer that met
+//! one is not kept, and neither is one the bound cut: a kept answer records
+//! how many locals it read through, and is the same whichever call asked for
+//! it first. A chained call's receiver is read from at most four lines of
+//! its text, each byte once. The project's scope names are read once a pass
+//! from the type nodes.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -45,12 +48,51 @@ use crate::types::{RefView, ResolutionContext, ResolvedBy, ResolvedRef};
 
 /// A key of [`cpp_auto_local_type`]: the calling node, its file, the
 /// declaration's 1-based line and the local's name.
-type AutoLocalKey = (String, String, i64, String);
+pub(crate) type AutoLocalKey = (String, String, i64, String);
+
+/// A kept answer of [`cpp_auto_local_type`].
+#[derive(Debug, Clone)]
+pub(crate) enum AutoLocalAnswer {
+    /// The type, and how many `auto` locals working it out read through,
+    /// its own included (`auto x1 = x0;` over `auto x0 = Node();` reads
+    /// two).
+    Read {
+        value: Option<CppWrittenType>,
+        hops: usize,
+    },
+    /// Working it out reads through more locals than this: what a cut by
+    /// [`MAX_AUTO_HOPS`] told.
+    Longer(usize),
+}
+
+/// How many `auto` locals one answer reads through at most, the one asked
+/// about included. Past that the answer is unknown: a chain of locals each
+/// read through the one before (`auto x1 = x0;`, `auto x2 = x1->Next();`, …)
+/// otherwise reads one more initializer, a deeper stack and more of each for
+/// every local, which a few thousand of them in one function overflow. No
+/// chain in the corpora runs past three. Upstream has no bound (KEEP-RUST).
+pub(crate) const MAX_AUTO_HOPS: usize = 8;
+
+/// One `auto` local this thread is working out the type of, and the most
+/// locals one of those its initializer read reads through.
+struct OpenLocal {
+    key: AutoLocalKey,
+    below: usize,
+}
+
+/// The `auto` locals this thread is working out the types of, how many
+/// times a lookup met one of them, how many times [`MAX_AUTO_HOPS`] cut one
+/// short, and that count when the first of those open was opened.
+#[derive(Default)]
+struct OpenLocals {
+    open: Vec<OpenLocal>,
+    met: usize,
+    cut: usize,
+    cut_at_first: usize,
+}
 
 thread_local! {
-    /// The `auto` locals this thread is working out the types of, and how
-    /// many times a lookup met one of them.
-    static OPEN_LOCALS: RefCell<(Vec<AutoLocalKey>, usize)> = const { RefCell::new((Vec::new(), 0)) };
+    static OPEN_LOCALS: RefCell<OpenLocals> = RefCell::new(OpenLocals::default());
 }
 
 /// The type of the initializer `init` of the `auto` local `name` declared on
@@ -78,46 +120,125 @@ pub(crate) fn cpp_auto_local_type(
         name.to_string(),
     );
     let tables = context.name_matcher_tables();
-    let memo = &tables.cpp_receivers().auto_locals;
-    if let Some(hit) = memo
+    bounded_auto_local(key, &tables.cpp_receivers().auto_locals, || {
+        let mut at = reference.clone();
+        at.line = line;
+        at.column = 0;
+        cpp_expression_type(init, &at, context, 0)
+            .and_then(|written| cpp_follow_written_aliases(&written, &at, context))
+            .filter(|followed| !is_cpp_template_dependent_type(followed, context))
+    })
+}
+
+/// [`cpp_auto_local_type`]'s answer for `key`, worked out by `compute` or
+/// kept in `memo`, through at most [`MAX_AUTO_HOPS`] locals counted from
+/// the one this thread's lookup first asked about. A local that would be the
+/// bound's next, or one known to read through more locals than the bound
+/// leaves it, is unknown there, and so is every answer that met such a cut
+/// on its way. Once one is cut, every local the lookup asks about until the
+/// first one it opened is done is unknown at once: all of them are cut.
+/// What a cut tells is kept ([`AutoLocalAnswer::Longer`]), and what a full
+/// reading tells, with how many locals it read through, so each local is
+/// worked out at most once for each of the bound's depths. An answer
+/// depends only on how many locals it reads through, so it comes out the
+/// same whichever local was asked about first.
+pub(crate) fn bounded_auto_local(
+    key: AutoLocalKey,
+    memo: &crate::name_matcher::Memo<AutoLocalKey, AutoLocalAnswer>,
+    compute: impl FnOnce() -> Option<CppWrittenType>,
+) -> Option<CppWrittenType> {
+    // Under a cut, every local still open is cut.
+    if OPEN_LOCALS.with(|open| {
+        let open = open.borrow();
+        !open.open.is_empty() && open.cut > open.cut_at_first
+    }) {
+        return None;
+    }
+    let hit = memo
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&key)
-    {
-        return hit.clone();
-    }
+        .cloned();
     // (Unknown while it is worked out, so an initializer naming its own
     // local ends.)
-    let met_before = OPEN_LOCALS.with(|open| {
+    let before = OPEN_LOCALS.with(|open| {
         let mut open = open.borrow_mut();
-        if open.0.contains(&key) {
-            open.1 += 1;
-            None
-        } else {
-            open.0.push(key.clone());
-            Some(open.1)
+        // The locals this one's answer may still read through.
+        let left = MAX_AUTO_HOPS.saturating_sub(open.open.len());
+        match hit {
+            Some(AutoLocalAnswer::Read { value, hops }) => {
+                if hops > left {
+                    open.cut += 1;
+                    return Err(None);
+                }
+                if let Some(parent) = open.open.last_mut() {
+                    parent.below = parent.below.max(hops);
+                }
+                return Err(value);
+            }
+            Some(AutoLocalAnswer::Longer(than)) if than >= left => {
+                open.cut += 1;
+                return Err(None);
+            }
+            _ => {}
         }
-    })?;
-    let mut at = reference.clone();
-    at.line = line;
-    at.column = 0;
-    let value = cpp_expression_type(init, &at, context, 0)
-        .and_then(|written| cpp_follow_written_aliases(&written, &at, context))
-        .filter(|followed| !is_cpp_template_dependent_type(followed, context));
-    let met = OPEN_LOCALS.with(|open| {
-        let mut open = open.borrow_mut();
-        open.0.pop();
-        open.1 > met_before
+        if open.open.iter().any(|local| local.key == key) {
+            open.met += 1;
+            return Err(None);
+        }
+        if left == 0 {
+            open.cut += 1;
+            return Err(None);
+        }
+        if open.open.is_empty() {
+            open.cut_at_first = open.cut;
+        }
+        open.open.push(OpenLocal {
+            key: key.clone(),
+            below: 0,
+        });
+        Ok((open.met, open.cut, left))
     });
-    if !met {
-        let mut memo = memo
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if memo.len() >= INHERITED_MEMO_LIMIT {
-            memo.clear();
+    let (met_before, cut_before, left) = match before {
+        Ok(counts) => counts,
+        Err(answer) => return answer,
+    };
+    let value = compute();
+    let (met, cut, hops) = OPEN_LOCALS.with(|open| {
+        let mut open = open.borrow_mut();
+        let own = open.open.pop().map_or(0, |local| local.below);
+        let hops = own + 1;
+        let cut = open.cut > cut_before;
+        if !cut && let Some(parent) = open.open.last_mut() {
+            parent.below = parent.below.max(hops);
         }
-        memo.insert(key, value.clone());
+        (open.met > met_before, cut, hops)
+    });
+    if met {
+        return if cut { None } else { value };
     }
+    let mut kept = memo
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if kept.len() >= INHERITED_MEMO_LIMIT {
+        kept.clear();
+    }
+    if cut {
+        // It reads through more locals than it had left.
+        let than = match kept.get(&key) {
+            Some(AutoLocalAnswer::Longer(than)) => (*than).max(left),
+            _ => left,
+        };
+        kept.insert(key, AutoLocalAnswer::Longer(than));
+        return None;
+    }
+    kept.insert(
+        key,
+        AutoLocalAnswer::Read {
+            value: value.clone(),
+            hops,
+        },
+    );
     value
 }
 
@@ -625,6 +746,78 @@ mod tests {
             Some("std::shared_ptr<Foo>")
         );
         assert_eq!(cpp_made_holder("make_unique<Widget>"), None);
+    }
+
+    /// The locals `0..n` of a chain, each read through the one before it,
+    /// the first typed: what asking about each of them gives, in `order`,
+    /// with how many initializers that read.
+    fn chain_answers(n: usize, order: &[usize]) -> (Vec<bool>, usize) {
+        fn ask(
+            at: usize,
+            memo: &crate::name_matcher::Memo<AutoLocalKey, AutoLocalAnswer>,
+            steps: &std::cell::Cell<usize>,
+        ) -> Option<CppWrittenType> {
+            let key = (
+                "f".to_string(),
+                "a.cc".to_string(),
+                at as i64 + 1,
+                format!("x{at}"),
+            );
+            bounded_auto_local(key, memo, || {
+                steps.set(steps.get() + 1);
+                if at == 0 {
+                    Some(CppWrittenType {
+                        text: "Node".to_string(),
+                        site: CppNameSite {
+                            scope: String::new(),
+                            file: "a.cc".to_string(),
+                            line: 1,
+                            parameters: Arc::default(),
+                            self_id: None,
+                        },
+                    })
+                } else {
+                    ask(at - 1, memo, steps)
+                }
+            })
+        }
+        let memo = crate::name_matcher::Memo::default();
+        let steps = std::cell::Cell::new(0);
+        let mut typed = vec![false; n];
+        for &at in order {
+            typed[at] = ask(at, &memo, &steps).is_some();
+        }
+        (typed, steps.get())
+    }
+
+    #[test]
+    fn a_chain_of_auto_locals_is_read_through_eight_of_them_whatever_is_asked_first() {
+        let forward: Vec<usize> = (0..40).collect();
+        let backward: Vec<usize> = (0..40).rev().collect();
+        let (ahead, _) = chain_answers(40, &forward);
+        let (behind, _) = chain_answers(40, &backward);
+        assert_eq!(ahead, behind);
+        let expected: Vec<bool> = (0..40).map(|at| at < MAX_AUTO_HOPS).collect();
+        assert_eq!(ahead, expected);
+    }
+
+    #[test]
+    fn a_chain_of_auto_locals_is_read_in_proportion_to_its_length() {
+        for backward in [false, true] {
+            let steps = |n: usize| {
+                let order: Vec<usize> = if backward {
+                    (0..n).rev().collect()
+                } else {
+                    (0..n).collect()
+                };
+                chain_answers(n, &order).1
+            };
+            let (half, whole) = (steps(2000), steps(4000));
+            assert!(
+                whole * 2 <= half * 5,
+                "2000 locals read in {half} steps, 4000 in {whole}"
+            );
+        }
     }
 
     #[test]
