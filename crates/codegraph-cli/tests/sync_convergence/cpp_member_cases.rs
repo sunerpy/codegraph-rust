@@ -1650,3 +1650,40 @@ pub fn cpp_middle_include_goes_from_a_namesake_class_a_member_call_reads() -> Ca
         None,
     )
 }
+
+// ----- a class template's base starts or stops depending on its parameters (#2533, #2628) -----
+
+const DEPENDENT_ITEMS_H: &str =
+    "namespace ns {\nclass Alpha {\n public:\n  void Touch() {}\n};\n}  // namespace ns\n";
+/// A class template deriving from `B<T>`, a base that depends on its
+/// parameter, and from `B<int>`, one that does not.
+const DEPENDENT_BASE_H: &str = "#include \"ab.h\"\nnamespace ns {\ntemplate <typename T>\nclass B {\n public:\n  Alpha* item_;\n};\ntemplate <typename T>\nclass D : public B<T> {\n public:\n  void Run();\n};\n}  // namespace ns\n";
+const PLAIN_BASE_H: &str = "#include \"ab.h\"\nnamespace ns {\ntemplate <typename T>\nclass B {\n public:\n  Alpha* item_;\n};\ntemplate <typename T>\nclass D : public B<int> {\n public:\n  void Run();\n};\n}  // namespace ns\n";
+const DEPENDENT_RUN_CC: &str = "#include \"d.h\"\nnamespace ns {\ntemplate <typename T>\nvoid D<T>::Run() {\n  item_->Touch();\n}\n}  // namespace ns\n";
+
+/// Upstream #2533 `isCppDependentBase`: a bare name is not looked up in a
+/// base that depends on the template's parameters; the class's head
+/// changes `B<T>` to `B<int>`, the base edge stays, and the unchanged
+/// out-of-line method's call on the base's member links, as on a fresh
+/// index.
+pub fn cpp_dependent_base_becomes_plain_under_an_unchanged_method() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Cpp])
+        .file("ab.h", DEPENDENT_ITEMS_H)
+        .file("d.h", DEPENDENT_BASE_H)
+        .file("run.cc", DEPENDENT_RUN_CC)
+        .write("d.h", PLAIN_BASE_H)
+        .no_edge_before("method ns::D::Run", "calls", "method ns::Alpha::Touch")
+        .edge_after("method ns::D::Run", "calls", "method ns::Alpha::Touch")
+}
+
+/// [`cpp_dependent_base_becomes_plain_under_an_unchanged_method`] the other
+/// way.
+pub fn cpp_plain_base_becomes_dependent_under_an_unchanged_method() -> Case {
+    Case::new(Change::EditHeritage, &[Language::Cpp])
+        .file("ab.h", DEPENDENT_ITEMS_H)
+        .file("d.h", PLAIN_BASE_H)
+        .file("run.cc", DEPENDENT_RUN_CC)
+        .write("d.h", DEPENDENT_BASE_H)
+        .edge_before("method ns::D::Run", "calls", "method ns::Alpha::Touch")
+        .no_edge_after("method ns::D::Run", "calls", "method ns::Alpha::Touch")
+}
