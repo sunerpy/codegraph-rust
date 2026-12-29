@@ -2288,3 +2288,108 @@ pub fn cpp_function_of_a_block_using_comes_to_return_another_type() -> Case {
 pub fn cpp_function_of_a_block_using_returns_its_type_again() -> Case {
     cpp_function_of_a_block_using_changes_its_return_type(false)
 }
+
+// ----- a data member inherited from several bases (#2533, #2628) -----
+
+const BASES_AB_H: &str = "namespace ns {\nclass Alpha {\n public:\n  void Touch() {}\n};\nclass Beta {\n public:\n  void Touch() {}\n};\n}  // namespace ns\n";
+const BASES_A_H: &str = "#include \"ab.h\"\nnamespace ns {\nclass BaseA {\n protected:\n  Alpha* item_;\n};\n}  // namespace ns\n";
+const BASES_B_H: &str = "#include \"ab.h\"\nnamespace ns {\nclass BaseB {\n protected:\n  Beta* item_;\n};\n}  // namespace ns\n";
+const BASES_B_LACKING_H: &str = "#include \"ab.h\"\nnamespace ns {\nclass BaseB {\n protected:\n  int other_;\n};\n}  // namespace ns\n";
+const BASES_HOLDER_H: &str = "#include \"a.h\"\n#include \"b.h\"\nnamespace ns {\nclass Holder : public BaseA, public BaseB {\n public:\n  void Run();\n};\n}  // namespace ns\n";
+const BASES_HOLDER_USING_H: &str = "#include \"a.h\"\n#include \"b.h\"\nnamespace ns {\nclass Holder : public BaseA, public BaseB {\n public:\n  using BaseB::item_;\n  void Run();\n};\n}  // namespace ns\n";
+const BASES_HOLDER_ONE_H: &str = "#include \"a.h\"\n#include \"b.h\"\nnamespace ns {\nclass Holder : public BaseA {\n public:\n  void Run();\n};\n}  // namespace ns\n";
+const BASES_RUN_CC: &str = "#include \"h.h\"\nnamespace ns {\nvoid Holder::Run() {\n  item_->Touch();\n}\n}  // namespace ns\n";
+
+/// `Holder::Run`'s `item_->Touch()` on a member `Holder` inherits from its
+/// bases `BaseA` (`Alpha* item_`) and `BaseB`: `changed` is rewritten from
+/// `before` to `after`; `typed_before` and `typed_after` are the class it
+/// reaches, `None` when two bases give it the member (no edge).
+fn cpp_member_of_several_bases(
+    changed: &'static str,
+    before: &'static str,
+    after: &'static str,
+    typed: (Option<&'static str>, Option<&'static str>),
+) -> Case {
+    let (holder, b) = match changed {
+        "h.h" => (before, BASES_B_H),
+        _ => (BASES_HOLDER_H, before),
+    };
+    let mut case = Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("ab.h", BASES_AB_H)
+        .file("a.h", BASES_A_H)
+        .file("b.h", b)
+        .file("h.h", holder)
+        .file("run.cc", BASES_RUN_CC)
+        .file("noise.py", UNTYPED_PYTHON_TOUCH_CALLS.as_str())
+        .write(changed, after);
+    let caller = "method ns::Holder::Run";
+    for (class, before) in [(typed.0, true), (typed.1, false)] {
+        for target in ["method ns::Alpha::Touch", "method ns::Beta::Touch"] {
+            let reached = class.is_some_and(|class| target.ends_with(&format!("{class}::Touch")));
+            case = match (before, reached) {
+                (true, true) => case.edge_before(caller, "calls", target),
+                (true, false) => case.no_edge_before(caller, "calls", target),
+                (false, true) => case.edge_after(caller, "calls", target),
+                (false, false) => case.no_edge_after(caller, "calls", target),
+            };
+        }
+    }
+    case
+}
+
+/// `Holder` comes to write `using BaseB::item_;`: the member is `BaseB`'s.
+pub fn cpp_class_using_comes_to_name_the_base_of_an_inherited_member() -> Case {
+    cpp_member_of_several_bases(
+        "h.h",
+        BASES_HOLDER_H,
+        BASES_HOLDER_USING_H,
+        (None, Some("ns::Beta")),
+    )
+}
+
+pub fn cpp_class_using_of_the_base_of_an_inherited_member_goes() -> Case {
+    cpp_member_of_several_bases(
+        "h.h",
+        BASES_HOLDER_USING_H,
+        BASES_HOLDER_H,
+        (Some("ns::Beta"), None),
+    )
+}
+
+/// `BaseB` comes to declare `Beta* item_`, which `BaseA` declares too.
+pub fn cpp_second_base_comes_to_declare_an_inherited_member() -> Case {
+    cpp_member_of_several_bases(
+        "b.h",
+        BASES_B_LACKING_H,
+        BASES_B_H,
+        (Some("ns::Alpha"), None),
+    )
+}
+
+pub fn cpp_second_base_no_longer_declares_an_inherited_member() -> Case {
+    cpp_member_of_several_bases(
+        "b.h",
+        BASES_B_H,
+        BASES_B_LACKING_H,
+        (None, Some("ns::Alpha")),
+    )
+}
+
+/// `Holder` comes to derive from `BaseB` too.
+pub fn cpp_class_comes_to_derive_from_a_second_base_declaring_its_member() -> Case {
+    cpp_member_of_several_bases(
+        "h.h",
+        BASES_HOLDER_ONE_H,
+        BASES_HOLDER_H,
+        (Some("ns::Alpha"), None),
+    )
+}
+
+pub fn cpp_class_no_longer_derives_from_a_second_base_declaring_its_member() -> Case {
+    cpp_member_of_several_bases(
+        "h.h",
+        BASES_HOLDER_H,
+        BASES_HOLDER_ONE_H,
+        (None, Some("ns::Alpha")),
+    )
+}

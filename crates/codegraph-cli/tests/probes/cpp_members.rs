@@ -1845,3 +1845,121 @@ struct Holder {
         expect.done();
     }
 }
+
+/// A data member the caller's class inherits from several bases: C++ finds
+/// it in one base subobject alone, or in the base a using-declaration of the
+/// class names; found in two, the name is ambiguous, whatever its types,
+/// and the call has no edge (fail closed, a diamond's shared base
+/// included).
+mod members_of_several_bases {
+    use super::*;
+
+    const AB_H: &str = "namespace ns {\nclass Alpha {\n public:\n  void Touch() {}\n};\nclass Beta {\n public:\n  void Touch() {}\n};\n}  // namespace ns\n";
+    const RUN_CC: &str = "#include \"h.h\"\nnamespace ns {\nvoid Holder::Run() {\n  item_->Touch();\n}\n}  // namespace ns\n";
+
+    /// `Holder::Run`'s typed `Touch` callees, its class's header
+    /// `classes`.
+    fn run_types(classes: &str, expected: &[&str]) {
+        let header = format!("#include \"ab.h\"\nnamespace ns {{\n{classes}}}  // namespace ns\n");
+        let project = index(&[&[("ab.h", AB_H), ("h.h", header.as_str()), ("run.cc", RUN_CC)]]);
+        let mut expect = Expect::new(&project);
+        expect.typed("ns::Holder::Run", expected);
+        expect.done();
+    }
+
+    const BASES: &str = "class BaseA {\n protected:\n  Alpha* item_;\n};\nclass BaseB {\n protected:\n  Beta* item_;\n};\n";
+
+    #[test]
+    fn a_using_declaration_names_the_base_the_member_is_read_from() {
+        run_types(
+            &format!(
+                "{BASES}class Holder : public BaseA, public BaseB {{\n public:\n  using BaseB::item_;\n  void Run();\n}};\n"
+            ),
+            &["ns::Beta::Touch @0.9"],
+        );
+        run_types(
+            &format!(
+                "{BASES}class Holder : public BaseB, public BaseA {{\n public:\n  using BaseA::item_;\n  void Run();\n}};\n"
+            ),
+            &["ns::Alpha::Touch @0.9"],
+        );
+    }
+
+    #[test]
+    fn a_member_two_bases_declare_gives_no_edge_in_either_order() {
+        run_types(
+            &format!(
+                "{BASES}class Holder : public BaseA, public BaseB {{\n public:\n  void Run();\n}};\n"
+            ),
+            &[],
+        );
+        run_types(
+            &format!(
+                "{BASES}class Holder : public BaseB, public BaseA {{\n public:\n  void Run();\n}};\n"
+            ),
+            &[],
+        );
+    }
+
+    #[test]
+    fn a_member_two_bases_declare_of_one_type_gives_no_edge() {
+        run_types(
+            "class BaseA {\n protected:\n  Alpha* item_;\n};\nclass BaseB {\n protected:\n  Alpha* item_;\n};\nclass Holder : public BaseA, public BaseB {\n public:\n  void Run();\n};\n",
+            &[],
+        );
+    }
+
+    #[test]
+    fn a_member_found_at_two_depths_gives_no_edge() {
+        run_types(
+            "class Deep {\n protected:\n  Alpha* item_;\n};\nclass Mid : public Deep {};\nclass BaseB {\n protected:\n  Beta* item_;\n};\nclass Holder : public Mid, public BaseB {\n public:\n  void Run();\n};\n",
+            &[],
+        );
+    }
+
+    #[test]
+    fn a_using_declaration_of_a_base_the_index_does_not_hold_gives_no_edge() {
+        run_types(
+            "class BaseA {\n protected:\n  Alpha* item_;\n};\nclass Holder : public BaseA, public lib::External {\n public:\n  using lib::External::item_;\n  void Run();\n};\n",
+            &[],
+        );
+    }
+
+    #[test]
+    fn a_member_one_base_alone_declares_or_the_class_hides_is_read_as_before() {
+        // One base of two declares it.
+        run_types(
+            "class BaseA {\n protected:\n  Alpha* item_;\n};\nclass BaseB {\n};\nclass Holder : public BaseB, public BaseA {\n public:\n  void Run();\n};\n",
+            &["ns::Alpha::Touch @0.9"],
+        );
+        // The class's own member hides a base's.
+        run_types(
+            "class Base {\n protected:\n  Alpha* item_;\n};\nclass Holder : public Base {\n public:\n  void Run();\n  Beta* item_;\n};\n",
+            &["ns::Beta::Touch @0.9"],
+        );
+        // A base's method of the member's name is no member.
+        run_types(
+            "class Base {\n public:\n  Beta* item_() { return nullptr; }\n};\nclass Holder : public Base {\n public:\n  void Run();\n  Alpha* item_;\n};\n",
+            &["ns::Alpha::Touch @0.9"],
+        );
+    }
+
+    #[test]
+    fn a_dependent_base_s_member_is_read_through_its_using_declaration_alone() {
+        let project = index(&[&[
+            ("ab.h", AB_H),
+            (
+                "base.h",
+                "#include \"ab.h\"\nnamespace ns {\ntemplate <typename T>\nclass Base {\n protected:\n  Alpha* item_;\n};\n}  // namespace ns\n",
+            ),
+            (
+                "h.h",
+                "#include \"base.h\"\nnamespace ns {\ntemplate <typename T>\nclass With : public Base<T> {\n public:\n  using Base<T>::item_;\n  void Run() { item_->Touch(); }\n};\ntemplate <typename T>\nclass Without : public Base<T> {\n public:\n  void Run() { item_->Touch(); }\n};\n}  // namespace ns\n",
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        expect.typed("ns::With::Run", &["ns::Alpha::Touch @0.9"]);
+        expect.typed("ns::Without::Run", &[]);
+        expect.done();
+    }
+}
