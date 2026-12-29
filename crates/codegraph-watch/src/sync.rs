@@ -1919,6 +1919,11 @@ fn sync_paths_with_store(
         if !cpp_bootstrap {
             let mut changed = changed_names.cpp.changed_names(store)?;
             changed.extend(namespaces.names.iter().cloned());
+            // A name that became, or stopped being, one of the project's
+            // scopes moves what a type written under it is: the readings
+            // writing it (the declarations writing it are the declared-type
+            // lane's, at their sites).
+            changed.extend(changed_names.cpp.flipped_scope_names());
             cpp_names.extend(cpp_members.mentioning(
                 store,
                 &changed_names.cpp_members,

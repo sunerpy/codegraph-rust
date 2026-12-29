@@ -1058,6 +1058,58 @@ impl CppChanges {
         })
     }
 
+    /// The names that became, or stopped being, a segment of some C/C++
+    /// type's qualified name (`absl` once `absl::Cord` comes, the project's
+    /// only type under it): a type written under a namespace the project
+    /// declares no type in is from outside it, and a call on one reaches no
+    /// project method (`cpp_project_scope_names`, upstream #2532
+    /// `isCppOutsideQualifiedType`), so every reading that writes such a name
+    /// may now come out otherwise. Read from the snapshot's surfaces and the
+    /// changed files' new ones: each name of the changed files' types and
+    /// aliases before or after, not in both, that no unchanged file's type or
+    /// alias has. The unchanged files are read only when the changed files'
+    /// names differ.
+    pub(crate) fn flipped_scope_names(&self) -> HashSet<String> {
+        let Some(snapshot) = &self.snapshot else {
+            return HashSet::new();
+        };
+        let segments = |surface: &TypeSurface, out: &mut HashSet<String>| {
+            for qualified in surface
+                .aliases
+                .iter()
+                .map(|(qualified, _, _)| qualified)
+                .chain(surface.types.iter().map(|(_, qualified, _)| qualified))
+            {
+                for segment in qualified.split("::") {
+                    if !segment.is_empty() && !out.contains(segment) {
+                        out.insert(segment.to_string());
+                    }
+                }
+            }
+        };
+        let (mut before, mut after) = (HashSet::new(), HashSet::new());
+        for (path, surface) in &self.after {
+            if let Some(old) = snapshot.files.get(path) {
+                segments(old, &mut before);
+            }
+            segments(surface, &mut after);
+        }
+        if before == after {
+            return HashSet::new();
+        }
+        let mut unchanged = HashSet::new();
+        for (path, surface) in &snapshot.files {
+            if !self.after.contains_key(path) {
+                segments(surface, &mut unchanged);
+            }
+        }
+        before
+            .symmetric_difference(&after)
+            .filter(|name| !unchanged.contains(*name))
+            .cloned()
+            .collect()
+    }
+
     /// The names the name lane seeds from the changed surfaces (an alias
     /// that changed, a class whose bases changed and every class deriving
     /// from it), with every type that came or went, by its name: what a
@@ -1454,7 +1506,16 @@ impl CppChanges {
                 let touched = self.touched_names(store, read)?;
                 let mut names = touched.names;
                 names.extend(namespace_names.iter().cloned());
-                let declared = touched.declared;
+                let mut declared = touched.declared;
+                // A name that became, or stopped being, one of the project's
+                // scopes: every mention counts, a receiver whose declaration
+                // writes it re-resolves at its sites.
+                let scopes = self.flipped_scope_names();
+                if !scopes.is_empty() {
+                    step!(scopes.len());
+                    count_kept(scopes.iter().map(|name| name.len() + ENTRY).sum::<usize>());
+                    declared.open.parts.push(Arc::new(scopes));
+                }
                 let lookups = touched.lookups;
                 let declared_names = declared.names();
                 #[cfg(test)]
@@ -1635,10 +1696,12 @@ impl CppChanges {
             *last.borrow_mut() = Some(sorted);
         });
         let gained = self.gained_methods();
+        let scopes = self.flipped_scope_names();
         // The names the closures start from, and every name joining them.
         let mut reached: HashSet<&str> = changed_types
             .iter()
             .map(|(_, name, _, _)| name.as_str())
+            .chain(scopes.iter().map(String::as_str))
             .chain(
                 gained
                     .values()
