@@ -3539,7 +3539,8 @@ struct Want {
     /// [`through_imported_binding`]): a default it reaches is only what the
     /// module states ([`stated_default_export`], or the local its export
     /// clause exports as `default`), never the first-exported guess a
-    /// default import of the module itself takes.
+    /// default import of the module itself takes, nor a default an `export
+    /// *` of the module reaches.
     stated_default: bool,
 }
 
@@ -3885,6 +3886,14 @@ fn find_exported_symbol_with(
             depth + 1,
             members,
         );
+    }
+
+    // An `export *` forwards every name but `default` (ES modules): a default
+    // an export clause hands on is never read through one, so a module that
+    // states no default of its own hands on none. A default import of the
+    // module itself still reads through it (KNOWN_DIFFS).
+    if want.is_default && want.stated_default {
+        return None;
     }
 
     // `export * from './other'`: every forwarding source, the barrel-of-
