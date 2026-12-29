@@ -67,6 +67,7 @@ mod js_specifier_tests;
 mod js_specifiers;
 mod js_store;
 mod js_super_calls;
+mod jsx_scopes;
 mod jsx_tags;
 mod jvm_supertypes;
 pub mod kotlin_scope;

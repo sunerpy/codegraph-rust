@@ -11644,7 +11644,12 @@ pub(crate) fn js_function_local_scope(
 /// Whether `function`'s code from its first line through `line` declares
 /// `name` with `var` / `let` / `const` or names it in a parameter list
 /// (upstream `jsCodeBindsName`), comments and strings blanked.
-fn js_code_binds_name(name: &str, function: &Node, line: i64, facts: &SourceFacts) -> bool {
+pub(crate) fn js_code_binds_name(
+    name: &str,
+    function: &Node,
+    line: i64,
+    facts: &SourceFacts,
+) -> bool {
     let Some(start) = usize::try_from(function.start_line)
         .ok()
         .and_then(|line| line.checked_sub(1))

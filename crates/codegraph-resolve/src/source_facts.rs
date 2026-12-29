@@ -225,6 +225,7 @@ pub struct SourceFacts {
     erlang_imports: OnceLock<Arc<Vec<crate::erlang_imports::ErlangImport>>>,
     ts_global_scope: OnceLock<Arc<crate::ts_global_scope::GlobalScopeScan>>,
     js_scope_file: OnceLock<Option<Arc<crate::js_call_scope::JsScopeFile>>>,
+    jsx_tag_scopes: OnceLock<Arc<crate::jsx_scopes::TagScopes>>,
 }
 
 impl SourceFacts {
@@ -296,6 +297,7 @@ impl SourceFacts {
             erlang_imports: OnceLock::new(),
             ts_global_scope: OnceLock::new(),
             js_scope_file: OnceLock::new(),
+            jsx_tag_scopes: OnceLock::new(),
         }
     }
 
@@ -351,6 +353,12 @@ impl SourceFacts {
         self.js_scope_file
             .get_or_init(|| read(&self.source).map(Arc::new))
             .clone()
+    }
+
+    /// What the JSX tag readers read of this file
+    /// ([`crate::jsx_scopes::binder`]), kept for the resolution run.
+    pub(crate) fn jsx_tag_scopes(&self) -> Arc<crate::jsx_scopes::TagScopes> {
+        Arc::clone(self.jsx_tag_scopes.get_or_init(Default::default))
     }
 
     /// Whether a Rust `use` item visible at byte `offset` names `name` or is a

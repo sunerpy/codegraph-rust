@@ -1,15 +1,16 @@
 //! A JSX tag naming a local of the component it is written in (upstream
-//! #2442).
+//! #2442, #2676).
 //!
 //! `(Widget, index) => <Widget />` and outline's `const Content = variant ===
 //! "dropdown" ? DropdownMenu.SubContent : ContextMenu.SubContent; … <Content
 //! />` render the value the component binds, never a same-named component of
-//! another file. A tag whose name its component binds itself, a parameter or
-//! a plain `const` / `let` / `var` by the tag's line, renders only a
-//! component, function or class the parent declares inside itself (`const
-//! Row = ({ row }) => <tr />; … <Row />`), else nothing. A destructured name
-//! still links by name, as a destructured call does, and a tag above the
-//! local keeps the outer one.
+//! another file. A tag whose name its component binds itself (a parameter, a
+//! plain `const` / `let` / `var` by the tag's line, or a name it destructures
+//! from a value or its props), or a function around the component binds,
+//! renders only a component, function or class that function declares
+//! inside itself (`const Row = ({ row }) => <tr />; … <Row />`), else
+//! nothing ([`crate::jsx_scopes::binder`]). A tag above the local keeps the
+//! outer one.
 //!
 //! Upstream reads tags off the parent's text with a pattern, so it also had
 //! to skip a name written in a type argument or parameter list
@@ -24,36 +25,50 @@
 
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 
-use crate::name_matcher::js_function_local_scope;
 use crate::types::{RefView, ResolutionContext, ResolvedRef};
 
-/// `result` for a JSX tag's reference, unless its component binds the name
-/// itself: then a component the parent declares inside itself, or nothing.
+/// `result` for a JSX tag's reference, unless a binding around the tag holds
+/// its name ([`crate::jsx_scopes::binder`]): then a component that binding's
+/// function declares inside itself, or nothing.
 pub(crate) fn gate_jsx_local_tag(
     result: Option<ResolvedRef>,
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<ResolvedRef> {
     let result = result?;
-    let name = reference.reference_name.as_str();
     if reference.reference_kind != EdgeKind::References
         || !matches!(
             reference.language,
             Language::Tsx | Language::Jsx | Language::JavaScript
         )
         || !is_tag_at(reference, context)
-        || js_function_local_scope(name, reference, context).is_none()
     {
         return Some(result);
     }
-    let Some(parent) = context.get_node_by_id_shared(&reference.from_node_id) else {
+    let name = reference.reference_name.as_str();
+    let Some(binder) = crate::jsx_scopes::binder(name, reference, context) else {
         return Some(result);
     };
+    declared_inside(result, name, &binder, context)
+}
+
+/// What a tag renders when `binder` binds its name: `result` when its
+/// target lies in the binder's lines, else the first (by line, column and
+/// id) component, function or class of the name the binder declares in
+/// its lines, else nothing (upstream `declaredInside`, which takes the
+/// first in its lookup's order). Any other local is no node, and a
+/// same-named component elsewhere is only a guess at what it holds.
+fn declared_inside(
+    result: ResolvedRef,
+    name: &str,
+    binder: &Node,
+    context: &dyn ResolutionContext,
+) -> Option<ResolvedRef> {
     let inside = |node: &Node| {
-        node.id != parent.id
-            && node.file_path == parent.file_path
-            && node.start_line >= parent.start_line
-            && node.start_line <= parent.end_line
+        node.id != binder.id
+            && node.file_path == binder.file_path
+            && node.start_line >= binder.start_line
+            && node.start_line <= binder.end_line
     };
     if context
         .get_node_by_id_shared(&result.target_node_id)
@@ -62,13 +77,18 @@ pub(crate) fn gate_jsx_local_tag(
         return Some(result);
     }
     let inner = context
-        .get_nodes_by_name_shared(name)
+        .get_nodes_in_file_shared(&binder.file_path)
         .into_iter()
-        .find(|node| {
-            matches!(
-                node.kind,
-                NodeKind::Component | NodeKind::Function | NodeKind::Class
-            ) && inside(node)
+        .filter(|node| {
+            node.name == name
+                && matches!(
+                    node.kind,
+                    NodeKind::Component | NodeKind::Function | NodeKind::Class
+                )
+                && inside(node)
+        })
+        .min_by(|a, b| {
+            (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
         })?;
     Some(ResolvedRef {
         target_node_id: inner.id.clone(),
@@ -130,4 +150,192 @@ fn is_tag_at(reference: &RefView, context: &dyn ResolutionContext) -> bool {
                     c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.')
                 })
             })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::source_facts::SourceFacts;
+    use crate::types::{ImportMapping, ResolvedBy};
+
+    /// One file's text and the nodes of a project, listed in a given order;
+    /// its source facts are kept, as a resolution run keeps them.
+    #[derive(Default)]
+    struct Ctx {
+        files: HashMap<String, String>,
+        facts: std::cell::RefCell<HashMap<String, Arc<SourceFacts>>>,
+        nodes: Vec<Node>,
+    }
+
+    impl ResolutionContext for Ctx {
+        fn get_nodes_in_file(&self, file_path: &str) -> Vec<Node> {
+            self.nodes
+                .iter()
+                .filter(|n| n.file_path == file_path)
+                .cloned()
+                .collect()
+        }
+        fn get_nodes_by_name(&self, name: &str) -> Vec<Node> {
+            self.nodes
+                .iter()
+                .filter(|n| n.name == name)
+                .cloned()
+                .collect()
+        }
+        fn get_nodes_by_qualified_name(&self, q: &str) -> Vec<Node> {
+            self.nodes
+                .iter()
+                .filter(|n| n.qualified_name == q)
+                .cloned()
+                .collect()
+        }
+        fn get_nodes_by_kind(&self, kind: NodeKind) -> Vec<Node> {
+            self.nodes
+                .iter()
+                .filter(|n| n.kind == kind)
+                .cloned()
+                .collect()
+        }
+        fn file_exists(&self, file_path: &str) -> bool {
+            self.files.contains_key(file_path)
+        }
+        fn read_file(&self, file_path: &str) -> Option<String> {
+            self.files.get(file_path).cloned()
+        }
+        fn source_facts(&self, file_path: &str) -> Option<Arc<SourceFacts>> {
+            let text = self.files.get(file_path)?;
+            Some(Arc::clone(
+                self.facts
+                    .borrow_mut()
+                    .entry(file_path.to_string())
+                    .or_insert_with(|| Arc::new(SourceFacts::new(Arc::from(text.as_str())))),
+            ))
+        }
+        fn get_project_root(&self) -> &str {
+            "/project"
+        }
+        fn get_all_files(&self) -> Vec<String> {
+            self.files.keys().cloned().collect()
+        }
+        fn get_nodes_by_lower_name(&self, lower: &str) -> Vec<Node> {
+            self.nodes
+                .iter()
+                .filter(|n| n.name.to_lowercase() == lower)
+                .cloned()
+                .collect()
+        }
+        fn get_node_by_id(&self, id: &str) -> Option<Node> {
+            self.nodes.iter().find(|n| n.id == id).cloned()
+        }
+        fn get_import_mappings(&self, _file: &str, _l: Language) -> Vec<ImportMapping> {
+            Vec::new()
+        }
+    }
+
+    fn node(
+        kind: NodeKind,
+        name: &str,
+        file: &str,
+        lines: (i64, i64),
+        columns: (i64, i64),
+    ) -> Node {
+        Node {
+            id: format!("{}:{file}:{name}:{}", kind.as_str(), lines.0),
+            kind,
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            file_path: file.to_string(),
+            language: Language::Tsx,
+            start_line: lines.0,
+            end_line: lines.1,
+            start_column: columns.0,
+            end_column: columns.1,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        }
+    }
+
+    /// The gate's answer for `name`'s tag at `line` and `column` of
+    /// `file`, from `from`, whose name resolution reached `target`.
+    fn gated(
+        ctx: &Ctx,
+        name: &str,
+        file: &str,
+        from: &Node,
+        at: (i64, i64),
+        target: &Node,
+    ) -> Option<String> {
+        let reference = RefView {
+            row_id: None,
+            from_node_id: from.id.clone(),
+            reference_name: name.to_string(),
+            reference_kind: EdgeKind::References,
+            line: at.0,
+            column: at.1,
+            file_path: file.to_string(),
+            language: Language::Tsx,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        let result = ResolvedRef::new(
+            reference.clone(),
+            target.id.clone(),
+            0.9,
+            ResolvedBy::ExactMatch,
+        );
+        gate_jsx_local_tag(Some(result), &reference, ctx).map(|result| result.target_node_id)
+    }
+
+    /// A component that destructures a tag's name renders the first of the
+    /// components of that name it declares (by line), whichever order the
+    /// file's nodes come in, and nothing when it declares none.
+    #[test]
+    fn a_destructured_tag_renders_the_first_component_its_binder_declares_in_any_order() {
+        let file = "src/Grid.tsx";
+        let text = "export function Grid({ Cell }) {\n  if (a) { function Cell() { return 1; } }\n  function Cell() { return 2; }\n  return <Cell />;\n}\nexport function List({ Row }) {\n  return <Row />;\n}\n";
+        let grid = node(NodeKind::Function, "Grid", file, (1, 5), (0, 1));
+        let first = node(NodeKind::Function, "Cell", file, (2, 2), (11, 40));
+        let second = node(NodeKind::Function, "Cell", file, (3, 3), (2, 31));
+        let list = node(NodeKind::Function, "List", file, (6, 8), (0, 1));
+        let decoy_cell = node(NodeKind::Function, "Cell", "lib/Cell.tsx", (1, 1), (0, 10));
+        let decoy_row = node(NodeKind::Function, "Row", "lib/Row.tsx", (1, 1), (0, 10));
+        let nodes = vec![
+            grid.clone(),
+            first.clone(),
+            second.clone(),
+            list.clone(),
+            decoy_cell.clone(),
+            decoy_row.clone(),
+        ];
+        let mut reversed = nodes.clone();
+        reversed.reverse();
+        for order in [nodes, reversed] {
+            let ctx = Ctx {
+                files: HashMap::from([(file.to_string(), text.to_string())]),
+                nodes: order,
+                ..Ctx::default()
+            };
+            assert_eq!(
+                gated(&ctx, "Cell", file, &grid, (4, 10), &decoy_cell),
+                Some(first.id.clone())
+            );
+            assert_eq!(
+                gated(&ctx, "Cell", file, &grid, (4, 10), &second),
+                Some(second.id.clone())
+            );
+            assert_eq!(gated(&ctx, "Row", file, &list, (7, 10), &decoy_row), None);
+        }
+    }
 }
