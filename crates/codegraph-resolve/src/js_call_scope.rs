@@ -21,10 +21,10 @@
 //!   the list, which it reads no further than [`MAX_LIST`] bytes.
 //! - [`namespace_members`] lists what each `namespace` block at a file's
 //!   top level declares directly in it (upstream #3345's `typeMemberIn`).
-//! - [`module_block_spans`] places every namespace and module block at a
-//!   file's top level (`namespace a.b`, `module a`, `declare module 'a'`,
-//!   `declare global`), so a declaration in one is no top-level declaration
-//!   of the module (a default an export clause hands on binds only one).
+//! - [`module_declarations`] reads each declaration of a name and whether
+//!   it binds the name for the module: at its top level, or where a
+//!   CommonJS `module.exports =` statement is written (a default an export
+//!   clause hands on binds only such a declaration).
 //!
 //! The block, binding and statement-head readers answer from the calling
 //! file alone: an edit of it re-extracts and re-resolves it. The namespace
@@ -32,9 +32,9 @@
 //! written in another: sync's lane B digests each file's top-level
 //! namespaces and their members (`codegraph-watch` `binding_facts.rs`), so
 //! an edit that moves them re-resolves the calls through the imports of
-//! the file. The module-block reader answers for an imported module's
-//! default: sync's module surface digests where the blocks are, beside the
-//! names the default is bound to (`module_surface.rs`).
+//! the file. The declaration reader answers for an imported module's
+//! default: sync's module surface digests its answers for the names the
+//! default is bound to (`module_surface.rs`).
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -509,8 +509,6 @@ pub(crate) struct JsScopeFile {
     rebindings: Mutex<HashMap<String, Arc<[Rebinding]>>>,
     /// [`Self::top_level_namespaces`], read once.
     namespaces: OnceLock<Vec<(String, usize)>>,
-    /// [`Self::top_level_module_blocks`], read once.
-    module_blocks: OnceLock<Vec<(usize, usize)>>,
 }
 
 impl JsScopeFile {
@@ -557,7 +555,6 @@ impl JsScopeFile {
             sites: Mutex::new(HashMap::new()),
             rebindings: Mutex::new(HashMap::new()),
             namespaces: OnceLock::new(),
-            module_blocks: OnceLock::new(),
         })
     }
 
@@ -615,37 +612,164 @@ impl JsScopeFile {
         })
     }
 
-    /// The `{…}` blocks of the namespace and module declarations written at
-    /// the file's top level, each as the offsets of its `{` and its `}` (the
-    /// file's end for one left open), in order: `namespace a`, `namespace
-    /// a.b`, `module a`, `module 'a'`, `declare global`, with an `export` or
-    /// a `declare` before one or not, the name on the keyword's line. A
-    /// declaration nested in one, in a namespace inside it say, is in its
-    /// block. Read once per file, by one regex over the blanked code: in time
-    /// linear in the file's length.
-    pub(crate) fn top_level_module_blocks(&self) -> &[(usize, usize)] {
-        static HEAD: OnceLock<regex::Regex> = OnceLock::new();
-        self.module_blocks.get_or_init(|| {
-            let head = HEAD.get_or_init(|| {
-                regex::Regex::new(
-                    r#"(?-u:\b)(?:(?:namespace|module)[ \t]+(?:[A-Za-z_$][0-9A-Za-z_$]*(?:[ \t]*\.[ \t]*[A-Za-z_$][0-9A-Za-z_$]*)*|'[^'\n]*'|"[^"\n]*")|declare\s+global)\s*\{"#,
-                )
-                .expect("module block head")
-            });
-            step!(self.code.len());
-            let mut found = Vec::new();
-            for head in head.find_iter(&self.code) {
-                step!(1);
-                let open = head.end() - 1;
-                let index = self.blocks.partition_point(|block| block.start < open);
-                if self.block_index_at(head.start()) == 0
-                    && let Some(block) = self.blocks.get(index).filter(|block| block.start == open)
-                {
-                    found.push((open, block.end));
-                }
+    /// Every declaration of `name` in the file, in order: a `function` (a
+    /// generator's too) or `class` of the name, a `const`, `let` or `var`
+    /// of it, or its binding in an object pattern a `const`, `let` or `var`
+    /// destructures (`const { useGetTokenQuery } = api`). A `var` binds the
+    /// name in the function around it, through the statement blocks in
+    /// between, and so does a function declared in a block when `annex_b`
+    /// (sloppy code); any other declaration binds it in its own block, a
+    /// function or class expression only inside itself, and a `let` or
+    /// `const` of a `for` head only in the loop. In time linear in the
+    /// file, plus the blocks a `var` is read out through.
+    pub(crate) fn declarations_of(&self, name: &str, annex_b: bool) -> Vec<NameDeclaration> {
+        let code = self.code.as_str();
+        let mut found = Vec::new();
+        for (at, _) in code.match_indices(name) {
+            step!(1);
+            if !is_whole_name_at(code, at, name) {
+                continue;
             }
-            found
+            let before = code[..at].trim_end();
+            let head = before.strip_suffix('*').map_or(before, str::trim_end);
+            let declaration = match ["function", "class", "const", "let", "var"]
+                .into_iter()
+                .find(|keyword| ends_with_word(head, &[*keyword]))
+            {
+                Some(keyword) => {
+                    self.declaration(keyword, head.len() - keyword.len(), at, name, annex_b)
+                }
+                None => match self.pattern_declaration(before, at, name) {
+                    Some(declaration) => declaration,
+                    None => continue,
+                },
+            };
+            found.push(declaration);
+        }
+        found
+    }
+
+    /// The declaration of `name` at `at` that `keyword` at `keyword_at`
+    /// writes ([`Self::declarations_of`]).
+    fn declaration(
+        &self,
+        keyword: &str,
+        keyword_at: usize,
+        at: usize,
+        name: &str,
+        annex_b: bool,
+    ) -> NameDeclaration {
+        let code = self.code.as_str();
+        let block = self.block_index_at(keyword_at);
+        let lead = code[..keyword_at].trim_end();
+        let mut starts: Vec<usize> = ["async", "abstract"]
+            .into_iter()
+            .find(|word| ends_with_word(lead, &[*word]))
+            .map(|word| lead.len() - word.len())
+            .into_iter()
+            .chain([keyword_at, at])
+            .collect();
+        let scope = if matches!(keyword, "function" | "class") {
+            (!is_js_expression_at(code, keyword_at)).then(|| {
+                if keyword == "function" && annex_b {
+                    self.function_scope(block)
+                } else {
+                    block
+                }
+            })
+        } else {
+            let name_end = at + name.len();
+            let end = self.body_end(name_end);
+            if let Some(assign) = first_top_level_assignment(code.as_bytes(), name_end, end) {
+                let value = &code[assign + 1..];
+                starts.push(code.len() - value.trim_start().len());
+            }
+            match (keyword, is_for_head(code, keyword_at)) {
+                ("var", _) => Some(self.function_scope(block)),
+                (_, true) => None,
+                _ => Some(block),
+            }
+        };
+        NameDeclaration { starts, scope }
+    }
+
+    /// The binding of `name` at `at` (after the code `before`) in an object
+    /// pattern a `const`, `let` or `var` destructures, one pattern deep: a
+    /// shorthand or renamed property's (`{ a, name }`, `{ a: name }`, `{
+    /// name = 1 }`), never a key (`{ name: a }`). `None` for anything else.
+    fn pattern_declaration(&self, before: &str, at: usize, name: &str) -> Option<NameDeclaration> {
+        let code = self.code.as_str();
+        let after = code[at + name.len()..].trim_start();
+        if !(before.ends_with(['{', ',', ':']) || before.ends_with("..."))
+            || !after.starts_with([',', '}', '='])
+            || after.starts_with("=>")
+        {
+            return None;
+        }
+        let pattern = self.block_index_at(at);
+        let lead = code[..self.blocks[pattern].start].trim_end();
+        let keyword = ["const", "let", "var"]
+            .into_iter()
+            .find(|keyword| pattern != 0 && ends_with_word(lead, &[*keyword]))?;
+        let keyword_at = lead.len() - keyword.len();
+        let block = self.block_index_at(keyword_at);
+        let scope = match (keyword, is_for_head(code, keyword_at)) {
+            ("var", _) => Some(self.function_scope(block)),
+            (_, true) => None,
+            _ => Some(block),
+        };
+        Some(NameDeclaration {
+            starts: vec![at],
+            scope,
         })
+    }
+
+    /// The function's block (0 for the file) a `var` in block `index`
+    /// binds its name in: the nearest of it and the blocks around it that
+    /// is no statement's block ([`Self::is_statement_block`]).
+    fn function_scope(&self, mut index: usize) -> usize {
+        while index != 0 && self.is_statement_block(index) {
+            step!(1);
+            index = self.blocks[index].parent;
+        }
+        index
+    }
+
+    /// Whether block `index` is a statement's: a bare or a labelled block, a
+    /// `case`'s, or the block of an `if`, `else`, `for`, `while`, `do`,
+    /// `switch`, `with`, `try`, `catch` or `finally` (a `for` head with a
+    /// `;` reads as none: [`enclosing_open_paren`]). A function's body, a
+    /// class's, a namespace's or an object is none.
+    fn is_statement_block(&self, index: usize) -> bool {
+        let code = self.code.as_str();
+        let before = code[..self.blocks[index].start].trim_end();
+        if before.is_empty()
+            || before.ends_with([';', '{', '}', ':'])
+            || ends_with_word(before, &["else", "try", "finally", "do", "catch"])
+        {
+            return true;
+        }
+        before.ends_with(')')
+            && enclosing_open_paren(code, before.len() - 1).is_some_and(|open| {
+                is_control_head(code, open) || ends_with_word(&code[..open], &["catch"])
+            })
+    }
+
+    /// Whether `declaration` binds its name for the code at `at`: its block
+    /// is `at`'s or one around it. In steps linear in how deep `at` is.
+    pub(crate) fn binds_at(&self, declaration: &NameDeclaration, at: usize) -> bool {
+        let Some(scope) = declaration.scope else {
+            return false;
+        };
+        let mut index = self.block_index_at(at);
+        while index != scope {
+            if index == 0 {
+                return false;
+            }
+            step!(1);
+            index = self.blocks[index].parent;
+        }
+        true
     }
 
     /// Where the body that starts at `at` ends (upstream `jsBodyEnd`): a
@@ -941,13 +1065,7 @@ impl JsScopeFile {
             return None;
         }
         let head = code[..keyword_at].trim_end();
-        if let Some(open) = head.strip_suffix('(')
-            && (ends_with_word(open, &["for"])
-                || open
-                    .trim_end()
-                    .strip_suffix("await")
-                    .is_some_and(|rest| ends_with_word(rest, &["for"])))
-        {
+        if is_for_head(code, keyword_at) {
             return Some(Site {
                 at: keyword_at,
                 from: head.len() - 1,
@@ -1161,45 +1279,42 @@ pub(crate) fn closes_statement_head(file: &JsScopeFile, close: usize) -> bool {
     false
 }
 
-/// A namespace or module block's `{` and `}`, each placed as a node's start
-/// is: its 1-based line and its byte column.
-pub(crate) type BlockSpan = ((i64, i64), (i64, i64));
-
-/// Whether `text` may write a namespace or module block: a whole word
-/// `namespace`, `module` or `global` that a name, a quote, a `{` or a
-/// comment follows past white space. Read over the raw text, comments and strings too, in
-/// one pass: a necessary condition for [`JsScopeFile::top_level_module_blocks`]
-/// to find one.
-fn may_open_module_block(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    ["namespace", "module", "global"].iter().any(|keyword| {
-        text.match_indices(keyword).any(|(at, _)| {
-            step!(1);
-            if !is_whole_name_at(text, at, keyword) {
-                return false;
-            }
-            let mut i = at + keyword.len();
-            while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-                step!(1);
-                i += 1;
-            }
-            bytes
-                .get(i)
-                .is_some_and(|&b| is_js_word_byte(b) || matches!(b, b'\'' | b'"' | b'{' | b'/'))
-        })
-    })
+/// A declaration of a name in a [`JsScopeFile`] ([`JsScopeFile::declarations_of`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NameDeclaration {
+    /// The offsets a node of it starts at: the `async` or `abstract` before
+    /// its keyword, its keyword, its name and the value a `const`, `let` or
+    /// `var` assigns (a destructured binding's name alone).
+    starts: Vec<usize>,
+    /// The block whose code it binds the name for (0 for the file); `None`
+    /// for one that binds it outside no block.
+    scope: Option<usize>,
 }
 
-/// [`JsScopeFile::top_level_module_blocks`] of `file_path`'s source, placed
-/// as [`BlockSpan`]s, in order: empty for a file whose text writes none
-/// ([`may_open_module_block`]), and `None` for one that may write one but
-/// that the readers don't read (past [`MAX_SCOPE_FILE`] bytes), so none of
-/// its declarations can be told to be outside every block. Linear in the
-/// file's length, the blocks read once per file.
-pub(crate) fn module_block_spans(file_path: &str, facts: &SourceFacts) -> Option<Vec<BlockSpan>> {
-    if !may_open_module_block(facts.source()) {
-        return Some(Vec::new());
-    }
+/// A declaration of a name as [`module_declarations`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModuleDeclaration {
+    /// Whether it binds the name where the module's default reads it.
+    pub(crate) binds: bool,
+    /// Where a node of it can start, placed as a node's start is: its
+    /// 1-based line and its byte column.
+    pub(crate) starts: Vec<(i64, i64)>,
+}
+
+/// Every declaration of `name` in `file_path`'s source, in order
+/// ([`JsScopeFile::declarations_of`]), with whether it binds the name for
+/// the module: at its top level, or, given `commonjs_at` (the offset of a
+/// CommonJS `module.exports =` statement), where that statement is written,
+/// read as sloppy code. A declaration in a function, in a statement block,
+/// in a `namespace` or `module` block (any name) or a function expression's
+/// own name binds none at the top level. `None` for a file the readers
+/// don't read (past [`MAX_SCOPE_FILE`] bytes): none can be told to bind.
+pub(crate) fn module_declarations(
+    file_path: &str,
+    facts: &SourceFacts,
+    name: &str,
+    commonjs_at: Option<usize>,
+) -> Option<Vec<ModuleDeclaration>> {
     let file = facts.js_scope_file(|source| JsScopeFile::read(file_path, source))?;
     let lines = facts.lines();
     let place = |offset: usize| {
@@ -1211,18 +1326,29 @@ pub(crate) fn module_block_spans(file_path: &str, facts: &SourceFacts) -> Option
         )
     };
     Some(
-        file.top_level_module_blocks()
+        file.declarations_of(name, commonjs_at.is_some())
             .iter()
-            .map(|&(open, close)| (place(open), place(close)))
+            .map(|declaration| ModuleDeclaration {
+                binds: file.binds_at(declaration, commonjs_at.unwrap_or(0)),
+                starts: declaration.starts.iter().map(|&at| place(at)).collect(),
+            })
             .collect(),
     )
 }
 
-/// Whether `start`, a node's start, is inside one of `blocks` (in order, none
-/// inside another), in steps logarithmic in their number.
-pub(crate) fn is_inside_a_block(blocks: &[BlockSpan], start: (i64, i64)) -> bool {
-    let index = blocks.partition_point(|(open, _)| *open < start);
-    index > 0 && start < blocks[index - 1].1
+/// Whether the `const`, `let` or `var` at `keyword_at` starts a `for` (or
+/// `for await`) head.
+fn is_for_head(code: &str, keyword_at: usize) -> bool {
+    code[..keyword_at]
+        .trim_end()
+        .strip_suffix('(')
+        .is_some_and(|open| {
+            ends_with_word(open, &["for"])
+                || open
+                    .trim_end()
+                    .strip_suffix("await")
+                    .is_some_and(|rest| ends_with_word(rest, &["for"]))
+        })
 }
 
 /// The declarations among `nodes` written directly in each `namespace`
@@ -1789,85 +1915,219 @@ mod tests {
         );
     }
 
-    /// The blocks of `source` (`src/m.ts`), as the text between each `{`
-    /// and its `}`, trimmed.
-    fn module_blocks(path: &str, source: &str) -> Vec<String> {
-        let file = JsScopeFile::read(path, source).unwrap();
-        file.top_level_module_blocks()
-            .iter()
-            .map(|&(open, close)| source[open + 1..close].trim().to_string())
+    /// The binding answer of the declaration of `useToken` that starts on
+    /// each line of `lines` joined (`src/m.ts`), read for the module's top
+    /// level (`None` for a line that declares none).
+    fn top_level_answers(lines: &[&str]) -> Vec<Option<bool>> {
+        let source: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        let facts = SourceFacts::new(Arc::from(source.as_str()));
+        let read = module_declarations("src/m.ts", &facts, "useToken", None).unwrap();
+        (1..=lines.len())
+            .map(|line| {
+                let on: Vec<bool> = read
+                    .iter()
+                    .filter(|declaration| declaration.starts[0].0 == line as i64)
+                    .map(|declaration| declaration.binds)
+                    .collect();
+                assert!(on.len() <= 1, "line {line}: {on:?}");
+                on.first().copied()
+            })
             .collect()
     }
 
-    /// Every namespace and module declaration at a file's top level has its
-    /// block read: dotted, `module`, a string-named `declare module`,
-    /// `declare global`, exported or declared, the brace on a later line;
-    /// a nested one is inside its outer block. A keyword in a comment or a
-    /// string, a `module.exports`, a name on the next line, an object's
-    /// `module:` key, `global` without `declare` and a namespace inside a
-    /// function's block are none.
+    /// A declaration binds its name for the module at the module's top
+    /// level: a function (async, a generator), a class (abstract), a
+    /// `const`, `let` or `var`, a destructured binding, and a `var` in a
+    /// statement block or a `for` head, which it is hoisted out of. One in
+    /// a statement block, a function's body (a callback's, an immediately
+    /// invoked one's), a namespace or module block of any name (`工具`,
+    /// `café`, dotted, an escape, `declare module`, `declare global`), a
+    /// function or class expression's own name and a `for` head's `let`
+    /// binds none; a catch clause's parameter, a key of a pattern, and the
+    /// words in a comment or a string declare none.
     #[test]
-    fn every_top_level_namespace_and_module_block_is_read() {
-        let source = "namespace a { f1 }\nexport namespace a.b . c { f2 }\nmodule m { f3 }\ndeclare module 'x' { f4 }\ndeclare module \"y/z\" { f5 }\ndeclare global { f6 }\nexport declare namespace d\n{ f7 }\nnamespace outer { namespace inner { f8 } }\n// namespace c { no }\nconst s = 'module q { no }';\nmodule.exports = { no };\nnamespace\nn { no }\nconst o = { module: { no } };\nglobal { no }\nfunction g() { namespace h { no } }\n";
-        assert_eq!(
-            module_blocks("src/m.ts", source),
-            [
-                "f1",
-                "f2",
-                "f3",
-                "f4",
-                "f5",
-                "f6",
-                "f7",
-                "namespace inner { f8 }"
-            ]
-        );
-        let vue = "<template>namespace t { no }</template>\n<script lang=\"ts\">\nnamespace v { f9 }\n</script>\n";
-        assert_eq!(module_blocks("src/C.vue", vue), ["f9"]);
+    fn a_declaration_binds_its_name_for_the_module_only_at_module_scope() {
+        let lines = [
+            ("function useToken() {}", Some(true)),
+            ("export async function useToken() {}", Some(true)),
+            ("export function* useToken() {}", Some(true)),
+            ("export abstract class useToken {}", Some(true)),
+            ("export const useToken = () => 0;", Some(true)),
+            ("let useToken;", Some(true)),
+            ("if (ready) { var useToken = 1; }", Some(true)),
+            ("for (var useToken of xs) {}", Some(true)),
+            ("export const { useToken } = api;", Some(true)),
+            ("const { a: useToken } = api;", Some(true)),
+            ("if (ready) { function useToken() {} }", Some(false)),
+            ("{ const useToken = 1; }", Some(false)),
+            (
+                "try { function useToken() {} } catch (useToken) {}",
+                Some(false),
+            ),
+            ("lbl: { function useToken() {} }", Some(false)),
+            (
+                "switch (1) { case 1: { function useToken() {} } }",
+                Some(false),
+            ),
+            ("(function () { function useToken() {} })();", Some(false)),
+            ("describe('x', () => { var useToken = 1; });", Some(false)),
+            ("export const x = function useToken() {};", Some(false)),
+            ("(class useToken {});", Some(false)),
+            ("for (let useToken of xs) {}", Some(false)),
+            (
+                "namespace 工具 { export function useToken() {} }",
+                Some(false),
+            ),
+            ("namespace café { export const useToken = 1; }", Some(false)),
+            ("namespace a.工具 { var useToken = 1; }", Some(false)),
+            (
+                "namespace \\u0061pi { function useToken() {} }",
+                Some(false),
+            ),
+            (
+                "declare module 'x' { export function useToken(): void; }",
+                Some(false),
+            ),
+            ("declare global { function useToken(): void; }", Some(false)),
+            ("const { useToken: other } = api;", None),
+            ("// function useToken() {}", None),
+            ("const s = 'function useToken() {}';", None),
+        ];
+        let answers = top_level_answers(&lines.map(|(line, _)| line));
+        let wrong: Vec<String> = lines
+            .iter()
+            .zip(&answers)
+            .filter(|((_, want), got)| want != *got)
+            .map(|((line, want), got)| format!("{line}: {got:?}, want {want:?}"))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// The spans place each block's braces as node starts are placed, and a
-    /// file that writes no block, or one past the readers' size that may,
-    /// answers as [`module_block_spans`] says.
+    /// Read where a CommonJS `module.exports =` statement is written, as
+    /// sloppy code: a function beside it in an immediately invoked
+    /// function (UMD), a top-level function for a statement in an `if`, and
+    /// a function in an `if` block (Annex B hoists it) bind; a function in
+    /// another function, a block's `const` and a function expression's own
+    /// name don't. Read for the module's top level, the `if` block's
+    /// function binds nothing either.
     #[test]
-    fn module_block_spans_place_the_braces_by_line_and_column() {
-        let facts = |text: &str| SourceFacts::new(Arc::from(text));
-        let source = "export const x = 1;\nnamespace api {\n  export function f() {}\n}\n";
-        let spans = module_block_spans("src/m.ts", &facts(source)).unwrap();
-        assert_eq!(spans, [((2, 14), (4, 0))]);
-        assert!(is_inside_a_block(&spans, (3, 2)));
-        assert!(!is_inside_a_block(&spans, (1, 0)));
-        assert!(!is_inside_a_block(&spans, (2, 0)));
-        assert!(!is_inside_a_block(&spans, (4, 1)));
+    fn a_commonjs_statement_binds_what_its_scope_sees() {
+        for (source, binds) in [
+            (
+                "(function () {\n  function useToken() {}\n  module.exports = useToken;\n})();\n",
+                true,
+            ),
+            (
+                "function useToken() {}\nif (x) {\n  module.exports = useToken;\n}\n",
+                true,
+            ),
+            (
+                "if (true) {\n  function useToken() {}\n}\nmodule.exports = useToken;\n",
+                true,
+            ),
+            (
+                "(function () {\n  function useToken() {}\n})();\nmodule.exports = useToken;\n",
+                false,
+            ),
+            (
+                "if (true) {\n  const useToken = 1;\n}\nmodule.exports = useToken;\n",
+                false,
+            ),
+            (
+                "var x = function useToken() {};\nmodule.exports = useToken;\n",
+                false,
+            ),
+        ] {
+            let facts = SourceFacts::new(Arc::from(source));
+            let at = source.find("module.exports").unwrap();
+            let read = module_declarations("src/m.js", &facts, "useToken", Some(at)).unwrap();
+            assert_eq!(read.len(), 1, "{source}");
+            assert_eq!(read[0].binds, binds, "{source}");
+        }
+        let annex_b = "if (true) {\n  function useToken() {}\n}\nexport default useToken;\n";
+        let facts = SourceFacts::new(Arc::from(annex_b));
+        let read = module_declarations("src/m.js", &facts, "useToken", None).unwrap();
+        assert_eq!(read.iter().map(|d| d.binds).collect::<Vec<_>>(), [false]);
+    }
+
+    /// Every node extraction makes for a module-scope declaration of the
+    /// name starts where the reader places one of the declaration's starts,
+    /// by line and byte column: the keyword, an `async` or `abstract`
+    /// before it, the name, an assigned value (an arrow function's node
+    /// starts there), across a non-ASCII comment and CRLF line ends. A file
+    /// past the readers' size is not read.
+    #[test]
+    fn a_module_declaration_starts_where_its_node_starts() {
+        for source in [
+            "export function useToken() { return 0; }\n",
+            "/* 日本 */ export async function useToken() { return 0; }\n",
+            "export function* useToken() { yield 0; }\n",
+            "export abstract class useToken { run() {} }\n",
+            "@dec\nexport class useToken {}\n",
+            "export const useToken = () => 0;\n",
+            "export const useToken: () => number =\n  () => 0;\n",
+            "const useToken = memo(() => null);\n",
+            "var useToken = function () { return 0; };\n",
+            "let useToken;\n",
+            "declare const useToken: () => number;\n",
+            "const a = 1;\r\nexport function useToken() { return 0; }\r\n",
+            "export default function useToken() { return 0; }\n",
+            "import { createApi } from '@reduxjs/toolkit/query/react';\nexport const api = createApi({ endpoints: () => ({}) });\nexport const { useGetTokenQuery } = api;\n",
+        ] {
+            let name = if source.contains("useGetTokenQuery") {
+                "useGetTokenQuery"
+            } else {
+                "useToken"
+            };
+            let nodes = codegraph_extract::extract_source(
+                "src/m.tsx",
+                source,
+                Some(codegraph_core::types::Language::Tsx),
+            )
+            .nodes;
+            let named: Vec<&Node> = nodes.iter().filter(|n| n.name == name).collect();
+            assert!(!named.is_empty(), "{source}: {nodes:#?}");
+            let facts = SourceFacts::new(Arc::from(source));
+            let read = module_declarations("src/m.tsx", &facts, name, None).unwrap();
+            for node in named {
+                assert!(
+                    read.iter().any(|declaration| declaration.binds
+                        && declaration
+                            .starts
+                            .contains(&(node.start_line, node.start_column))),
+                    "{source}: {node:#?} {read:#?}"
+                );
+            }
+        }
+        let big = format!("function useToken() {{}}\n{}", " ".repeat(MAX_SCOPE_FILE));
+        let facts = SourceFacts::new(Arc::from(big.as_str()));
         assert_eq!(
-            module_block_spans("src/m.js", &facts("module.exports = f;\n// global\n")),
-            Some(Vec::new())
-        );
-        let big = format!("namespace api {{}}\n{}", " ".repeat(MAX_SCOPE_FILE));
-        assert_eq!(module_block_spans("src/m.ts", &facts(&big)), None);
-        let big_plain = format!("export const x = 1;\n{}", " ".repeat(MAX_SCOPE_FILE));
-        assert_eq!(
-            module_block_spans("src/m.ts", &facts(&big_plain)),
-            Some(Vec::new())
+            module_declarations("src/m.ts", &facts, "useToken", None),
+            None
         );
     }
 
-    /// The block reader scans the file once and looks at each head it finds
-    /// once, after the file's one read, and so does the prefilter at each
-    /// keyword: linear in the file however many keywords it writes.
+    /// The reader looks at each occurrence of the name once, reads a
+    /// declaration's value once and a `var`'s blocks out to its function:
+    /// linear in the file however many declarations it writes.
     #[test]
-    fn the_module_block_reader_is_linear_in_the_file() {
+    fn the_declaration_reader_is_linear_in_the_file() {
+        let mut taken_per_byte = Vec::new();
         for count in [100usize, 1000] {
-            let source = "namespace a.b.c { x }\nmodule.exports = 1;\nglobal;\n".repeat(count);
+            let source = "if (a) {\n  var useToken = function () { return 0; };\n}\nconst { useToken: b, c } = d;\n(function () { function useToken() {} })();\n"
+                .repeat(count);
             let file = JsScopeFile::read("src/m.ts", &source).unwrap();
             reset();
-            assert_eq!(file.top_level_module_blocks().len(), count);
+            let read = file.declarations_of("useToken", false);
+            let binds = read.iter().filter(|d| file.binds_at(d, 0)).count();
+            assert_eq!((read.len(), binds), (2 * count, count));
             let taken = steps();
-            assert!(taken <= source.len() + 4 * count, "{count}: {taken} steps");
-            let plain = "module.exports = global;\n// namespace;\n".repeat(count);
-            reset();
-            assert!(!may_open_module_block(&plain));
-            assert!(steps() <= 4 * count, "{count}: {} steps", steps());
+            assert!(taken <= 2 * source.len(), "{count}: {taken} steps");
+            taken_per_byte.push(taken * 1000 / source.len());
         }
+        assert!(
+            taken_per_byte[1] <= taken_per_byte[0] + 50,
+            "steps grew faster than the file: {taken_per_byte:?}"
+        );
     }
 }

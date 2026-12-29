@@ -41,9 +41,10 @@ pub const VERSION_KEY: &str = "js_module_surface_version";
 /// whose specifier is among the sources (upstream #2951), and what each of
 /// the module's `export default` statements declares or names. 5: the
 /// digest covers where the namespace and module blocks of a module with a
-/// default name are, which decide whether a declaration of the name is the
-/// module's own top-level one.
-pub const VERSION: &str = "5";
+/// default name are. 6: in their place, whether each declaration of a name
+/// the default is bound to binds it for the module (a function, a block or
+/// a function expression around it decides), in order.
+pub const VERSION: &str = "6";
 
 /// The canonical encoding of the default surface: an ES module none of whose
 /// text another file's resolution reads. No row records it.
@@ -66,10 +67,20 @@ pub struct ModuleSurface {
     /// The names its default export can be bound to, each once, in order of
     /// first appearance ([`DefaultName`]).
     pub defaults: Vec<DefaultName>,
-    /// Where its namespace and module blocks are, read when it has a default
-    /// name ([`crate::js_call_scope::module_block_spans`]; `None` for a file
-    /// the readers don't read that may write one): the digest covers them.
-    blocks: Option<Vec<crate::js_call_scope::BlockSpan>>,
+    /// What each declaration of a name it binds its default to by a binding
+    /// is ([`BindingReading`]): the digest covers whether each binds.
+    bindings: Vec<BindingReading>,
+}
+
+/// A name a module's default export is bound to by a binding, with what
+/// each declaration of it is ([`crate::js_call_scope::module_declarations`],
+/// `None` for a file the readers don't read): read at the module's top
+/// level for `export default X` and `export { X as default }`, and where
+/// the statement is written for `module.exports = X`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BindingReading {
+    name: String,
+    declarations: Option<Vec<crate::js_call_scope::ModuleDeclaration>>,
 }
 
 /// A name a module's default export is bound to by its own text: what an
@@ -109,27 +120,20 @@ impl ModuleSurface {
             .collect()
     }
 
-    /// For each of [`Self::defaults`], whether a node of `nodes`, the file's,
-    /// that the module names as its default by a binding can be it where an
-    /// export clause hands the default on: the module's own top-level
-    /// declaration of the name, outside every namespace and module block
-    /// (`import_resolver::is_top_level_declaration`, read against the blocks
-    /// of the file's text after the change: a digest that held says they
-    /// are where they were). `false` for a declared default.
-    pub fn top_level_default_answers(&self, nodes: &[Node]) -> Vec<bool> {
-        self.defaults
+    /// For each name the module binds its default to by a binding, whether a
+    /// node of `nodes`, the file's, can be it where an export clause hands
+    /// the default on: a node of the name that starts where a declaration
+    /// that binds it for the module starts (`import_resolver::
+    /// is_module_binding`, read against the file's text after the change).
+    pub fn module_binding_answers(&self, nodes: &[Node]) -> Vec<bool> {
+        self.bindings
             .iter()
-            .map(|default| {
-                !default.declared
-                    && nodes.iter().any(|node| {
-                        node.name == default.name
-                            && import_resolver::may_be_named_default(node.kind)
-                            && import_resolver::is_top_level_declaration(
-                                node,
-                                nodes,
-                                self.blocks.as_deref(),
-                            )
-                    })
+            .map(|binding| {
+                nodes.iter().any(|node| {
+                    node.name == binding.name
+                        && import_resolver::may_be_named_default(node.kind)
+                        && import_resolver::is_module_binding(node, binding.declarations.as_deref())
+                })
             })
             .collect()
     }
@@ -204,15 +208,15 @@ pub fn module_surface(
             digest: hash_content("surface/1\nunread\n"),
             sources: Vec::new(),
             defaults: Vec::new(),
-            blocks: None,
+            bindings: Vec::new(),
         });
     };
-    let (canonical, sources, defaults, blocks) = canonical_surface(file_path, text);
+    let (canonical, sources, defaults, bindings) = canonical_surface(file_path, text);
     (canonical != DEFAULT_CANONICAL).then(|| ModuleSurface {
         digest: hash_content(&canonical),
         sources,
         defaults,
-        blocks,
+        bindings,
     })
 }
 
@@ -251,13 +255,8 @@ pub fn resolve_targets(
 }
 
 /// A [`canonical_surface`]: the encoding, the forwarded specifiers, the
-/// default names and, for a module with one, where its blocks are.
-type Canonical = (
-    String,
-    Vec<String>,
-    Vec<DefaultName>,
-    Option<Vec<crate::js_call_scope::BlockSpan>>,
-);
+/// default names and what the declarations of each bound one are.
+type Canonical = (String, Vec<String>, Vec<DefaultName>, Vec<BindingReading>);
 
 /// The canonical encoding of every fact, the forwarded specifiers and the
 /// names the default export is bound to. Each fact is computed by the
@@ -283,6 +282,14 @@ fn canonical_surface(file_path: &str, text: &str) -> Canonical {
     let mut out = String::from(DEFAULT_CANONICAL);
     let mut sources: Vec<String> = Vec::new();
     let mut defaults: Vec<DefaultName> = Vec::new();
+    // The names bound by `export default X` or `export { X as default }`,
+    // read at the top level, and by `module.exports = X`, read where it is.
+    let mut bound: Vec<(String, Option<usize>)> = Vec::new();
+    let mut bound_at = |name: &str, at: Option<usize>| {
+        if !bound.iter().any(|known| known.0 == name && known.1 == at) {
+            bound.push((name.to_string(), at));
+        }
+    };
     // `get_re_exports` reads a JS-family barrel with the TypeScript rules,
     // and any other file with the importer's: TypeScript is the superset.
     let re_exports = import_resolver::extract_re_exports(text, Language::TypeScript);
@@ -313,6 +320,7 @@ fn canonical_surface(file_path: &str, text: &str) -> Canonical {
             } => {
                 if exported_name == "default" {
                     bind(original_name, false, &mut defaults);
+                    bound_at(original_name, None);
                 }
                 writeln!(out, "local\t{exported_name}\t{original_name}")
             }
@@ -347,12 +355,13 @@ fn canonical_surface(file_path: &str, text: &str) -> Canonical {
     let facts = SourceFacts::new(Arc::from(text));
     if import_resolver::is_js_family_file(file_path) {
         let _ = match import_resolver::commonjs_default_of(text) {
-            Some(CommonJsDefault::Forward(source)) => {
+            Some((CommonJsDefault::Forward(source), _)) => {
                 forward(&source, &mut sources);
                 writeln!(out, "commonjs-forward\t{source}")
             }
-            Some(CommonJsDefault::Binding(name)) => {
+            Some((CommonJsDefault::Binding(name), at)) => {
                 bind(&name, false, &mut defaults);
+                bound_at(&name, Some(at));
                 writeln!(out, "commonjs-default\t{name}")
             }
             None => Ok(()),
@@ -372,6 +381,9 @@ fn canonical_surface(file_path: &str, text: &str) -> Canonical {
                     "names"
                 };
                 bind(&statement.name, statement.declared, &mut defaults);
+                if !statement.declared {
+                    bound_at(&statement.name, None);
+                }
                 let _ = writeln!(out, "default-statement\t{form}\t{}", statement.name);
             }
         }
@@ -398,27 +410,28 @@ fn canonical_surface(file_path: &str, text: &str) -> Canonical {
     if crate::name_matcher::is_sealed_by_text(&facts) {
         out.push_str("sealed\n");
     }
-    // Where the namespace and module blocks are decides whether a
-    // declaration of a default name is the module's top-level one, which
-    // extraction's nodes don't tell (no node for a block): a block that comes,
-    // goes or moves around a declaration moves the digest.
-    let blocks = if defaults.is_empty() {
-        None
-    } else {
-        let blocks = crate::js_call_scope::module_block_spans(file_path, &facts);
-        match &blocks {
-            None => out.push_str("module-blocks\tunread\n"),
-            Some(blocks) => {
-                for ((open_line, open_column), (close_line, close_column)) in blocks {
-                    let _ = writeln!(
-                        out,
-                        "module-block\t{open_line}:{open_column}\t{close_line}:{close_column}"
-                    );
-                }
-            }
-        }
-        blocks
-    };
+    // Whether each declaration of a bound name binds it for the module,
+    // which extraction's nodes don't tell (a function, a block or a function
+    // expression around a declaration decides; a block makes no node): a
+    // declaration that comes or goes, or comes to bind or stops, moves the
+    // digest; where it is does not.
+    let bindings: Vec<BindingReading> = bound
+        .into_iter()
+        .map(|(name, at)| {
+            let declarations =
+                crate::js_call_scope::module_declarations(file_path, &facts, &name, at);
+            let read: String = match &declarations {
+                None => "unread".to_string(),
+                Some(declarations) => declarations
+                    .iter()
+                    .map(|declaration| if declaration.binds { 'b' } else { '-' })
+                    .collect(),
+            };
+            let scope = if at.is_some() { "commonjs" } else { "module" };
+            let _ = writeln!(out, "binding\t{scope}\t{name}\t{read}");
+            BindingReading { name, declarations }
+        })
+        .collect();
     let svelte = file_path.ends_with(".svelte");
     if svelte || file_path.ends_with(".vue") {
         for block in crate::sfc_scripts::read_script_blocks(&facts, svelte) {
@@ -429,7 +442,7 @@ fn canonical_surface(file_path: &str, text: &str) -> Canonical {
             );
         }
     }
-    (out, sources, defaults, blocks)
+    (out, sources, defaults, bindings)
 }
 
 #[cfg(test)]
@@ -706,7 +719,9 @@ mod tests {
     /// namespace or module block, or outside one: its nodes can be the same
     /// either way (extraction makes no node for the block, and the
     /// declaration keeps its line and column), so the digest is what tells
-    /// a block that comes or goes around it, or moves.
+    /// a block that comes or goes around it, whatever the block's name.
+    /// Where the block's braces are does not move it, nor do the words in
+    /// a comment or a string.
     #[test]
     fn a_block_around_a_default_moves_the_digest() {
         let outside =
@@ -715,6 +730,7 @@ mod tests {
             "namespace api {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
             "module api {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
             "namespace a.b {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
+            "namespace 工具 {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
             "declare module 'x' {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
             "declare global {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
         ];
@@ -723,16 +739,13 @@ mod tests {
         for variant in variants {
             assert_ne!(digest("src/m.ts", variant), base, "{variant}");
         }
-        // A block whose `{` moves to another line around the same
-        // declaration moves it too.
-        assert_ne!(
+        assert_eq!(
             digest("src/m.ts", variants[0]),
             digest(
                 "src/m.ts",
                 "namespace api\n{\nexport function useToken() { return 0; }\n}\nexport default useToken;\n"
             )
         );
-        // The words in a comment or a string are no block.
         assert_eq!(
             digest(
                 "src/m.ts",
@@ -746,33 +759,42 @@ mod tests {
     }
 
     /// A sync reads the answers of a file's nodes before and after its
-    /// change against the surface after it: a default whose declaration
-    /// moves into a namespace, or out of one, flips the top-level answer
-    /// though a node of the name and kind is there both times, and a
-    /// declared default, which no block decides, answers `false`. The nodes
-    /// are what extraction makes of each text.
+    /// change against the surface after it. A bodiless declaration of the
+    /// default's name that gains a body beside a nested function of the
+    /// name leaves the digest as it was (the declarations read the same)
+    /// and a node of the name is there both times, but only the node after
+    /// starts where a declaration that binds the name starts. A default that
+    /// moves out of a namespace flips the answer too; a declared default is
+    /// read by no binding. The nodes are what extraction makes of each
+    /// text.
     #[test]
-    fn a_default_moving_into_a_namespace_flips_its_top_level_answer() {
+    fn a_default_gaining_a_module_binding_flips_its_answer() {
         let nodes = |text: &str| {
             codegraph_extract::extract_source("src/m.ts", text, Some(Language::TypeScript)).nodes
         };
+        let declared_only = "declare function useToken(): number;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
+        let defined = "function useToken(): number { return 1; }\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
+        assert_eq!(
+            digest("src/m.ts", declared_only),
+            digest("src/m.ts", defined)
+        );
         let inside = "namespace api { export function useToken() { return 0; } }\nexport default useToken;\n";
         let outside = "namespace api { export const x = 1; }\nfunction useToken() {\n  return 0;\n}\nexport default useToken;\n";
-        for (before, after) in [(outside, inside), (inside, outside)] {
+        for (before, after) in [(declared_only, defined), (inside, outside)] {
             let surface =
                 module_surface("src/m.ts", Language::TypeScript, Some(after)).expect("a surface");
             let (old, new) = (nodes(before), nodes(after));
             assert_eq!(surface.default_answers(&old), surface.default_answers(&new));
-            assert_ne!(
-                surface.top_level_default_answers(&old),
-                surface.top_level_default_answers(&new),
-                "{after}"
-            );
+            assert_eq!(surface.module_binding_answers(&old), [false], "{after}");
+            assert_eq!(surface.module_binding_answers(&new), [true], "{after}");
         }
         let declared = "namespace api {}\nexport default function useToken() {}\n";
         let surface =
             module_surface("src/m.ts", Language::TypeScript, Some(declared)).expect("a surface");
-        assert_eq!(surface.top_level_default_answers(&nodes(declared)), [false]);
+        assert_eq!(
+            surface.module_binding_answers(&nodes(declared)),
+            Vec::<bool>::new()
+        );
     }
 
     /// A function, a block or a function expression around a default's

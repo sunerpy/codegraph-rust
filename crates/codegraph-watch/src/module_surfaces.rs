@@ -135,9 +135,10 @@ pub(crate) struct SurfaceChange {
     pub(crate) names: BTreeSet<String>,
     /// Whether a name its new surface binds its default export to
     /// ([`ModuleSurface::defaults`]) gained or lost a node that can be it, or
-    /// a top-level declaration that can be it where an export clause hands
-    /// the default on: the digest records the names and where the blocks
-    /// are, not the kinds, the qualified names or the spans of what they
+    /// a node that can be it where an export clause hands the default on
+    /// (one that starts where a declaration that binds the name for the
+    /// module starts): the digest records the names and whether each of
+    /// their declarations binds, not the kinds or the places of what they
     /// name.
     pub(crate) defaults_moved: bool,
 }
@@ -157,8 +158,7 @@ impl SurfaceChange {
         if let Some(surface) = &self.new {
             self.defaults_moved |= surface.default_answers(before)
                 != surface.default_answers(after)
-                || surface.top_level_default_answers(before)
-                    != surface.top_level_default_answers(after);
+                || surface.module_binding_answers(before) != surface.module_binding_answers(after);
         }
     }
 
