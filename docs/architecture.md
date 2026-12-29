@@ -1353,7 +1353,10 @@ bare names (an operator's or destructor's first identifier) of the
 declarations whose effective name, macro prefix plus qualified name, moved in
 the changed files that use an opener or closer and in the unchanged files that
 use a seed macro, since a qualified name and a call from the global scope read
-those namespaces from text; the `cpp_type_surface_version` marker is withdrawn
+those namespaces from text (a sync whose rows were current when it began
+resolves with the namespace aliases and macros its rows record, the changed
+files' new ones, in path order, rather than reading them again from every
+file's text); the `cpp_type_surface_version` marker is withdrawn
 and restored with the surface marker, and an index without it, or with an
 older version, re-resolves every C and C++ file once and rebuilds the namespace
 rows (a base that becomes a namesake in another namespace, and a class gaining
@@ -1372,7 +1375,9 @@ one, write a name the other C and C++ lanes saw change, a name that became or
 stopped being a segment of some C/C++ type's qualified name (which decides
 whether a type written under it is from outside the project; the declared-type
 lane re-resolves the receivers whose declarations write one at their sites), or
-the name of a class that gained a method a waiting call names, and every member
+the name of a class that gained a method a waiting call names, or of a class
+deriving from one (by its base's name, through an alias of it too, as the
+budget's fallback closes them), and every member
 of a class named so (a class that came or went, whose bases changed or that
 derives from one, one whose base started or stopped depending on its template
 parameters, with that base and the bases it derives from, four deep); and, for
@@ -1388,6 +1393,13 @@ read from the call's column over at most four lines, outside the argument lists
 and subscripts it opens and up to the call's own name, writes one, or writes a
 local that an `auto` statement or an `auto` loop of the file's own text gives
 from one (and so on through the locals so given), from the line it is given on;
+a name only a data member's entries seeded counts where the chain reads it as
+an object, not as the call's own name nor where an argument list follows it,
+since resolution reads a data member only so, and its member entries read
+through a using-declaration seed it as any name (the texts writing a seed are
+told on the pool as they are read, and each file's statements, loops and seed
+lines are read on the pool, a batch at a time, the work charged to the lanes'
+budget in file order);
 it reads them from the store, on the lines writing one and the three above
 each, and sends a file whose references it cannot read from the store whole,
 as it does every such file once the lanes' budget is spent (the debug line

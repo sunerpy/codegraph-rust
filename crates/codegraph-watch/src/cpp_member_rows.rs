@@ -9,9 +9,11 @@
 //! text is gone
 //! once a file changes on disk, so every full index and migration writes a
 //! row per C/C++ file ([`CppMemberRow`]), and a sync compares each changed
-//! file's row with its new text. Seeds for the C/C++ name lane
-//! ([`crate::cpp_dependents`]), which re-resolves whole every unchanged
-//! C/C++ file whose text mentions one:
+//! file's row with its new text. Seeds for the C/C++ member-site lane
+//! ([`crate::cpp_dependents`]), which in each unchanged C/C++ file whose
+//! text writes one re-resolves the references whose chain, read from the
+//! call's column, or whose `auto` locals read it, at their sites (a file
+//! whose references the store does not hold goes whole):
 //!
 //! - **Changed readings:** each name whose entries with a readable return
 //!   type came, went, moved to another qualified name or read otherwise,
@@ -256,8 +258,8 @@ impl CppMemberChanges {
     }
 }
 
-/// The name the name lane scans for a function named `name`: the name, or
-/// for one that is no identifier its first identifier.
+/// The name the member-site lane scans for a function named `name`: the
+/// name, or for one that is no identifier its first identifier.
 fn scan_key(name: &str) -> Option<String> {
     identifiers(name).next().map(str::to_string)
 }
@@ -336,7 +338,8 @@ impl SeedReadings {
 /// What a sync's C/C++ member rows call for.
 #[derive(Debug, Default)]
 pub(crate) struct CppMemberRefresh {
-    /// Seeds for the C/C++ name lane: the changed readings' names.
+    /// Seeds for the C/C++ member-site lane: the changed readings' names,
+    /// re-resolved at the sites whose chains or `auto` locals read them.
     pub(crate) names: HashSet<String>,
     /// What gave each of them.
     pub(crate) readings: SeedReadings,

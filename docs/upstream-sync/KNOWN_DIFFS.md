@@ -2365,14 +2365,28 @@ to match.
   #endif` is the build setting a switch, not the default one; several
   declarations of the caller's class that inherit the member with different
   types give none either, where colby's `cppInheritedDataMember` takes the
-  first declaration's base (`cpp_members.rs`). A data member whose written
+  first declaration's base, and so does a class that inherits it through two
+  of its bases, whatever the types, at any depth, a shared base too, where
+  colby takes the first base the base clause writes. A class's
+  using-declaration of the member reads it from the base it names, one that
+  does not depend on the template parameters too, and gives none when it
+  names no base the index holds; colby reads one for a dependent base only
+  (`cpp_members.rs`). A data member whose written
   type C++ lookup from its class does not place, while two or more C or C++
   classes have its last name, gives no type and no guess
   (`name_matcher.rs`). An `auto` local's or a chain's bare call finds, in
-  order, the caller's class's method nodes, a method the class or a base
-  only declares (no type, and for the local no guess), a using-declaration
-  of the name before the call, and only then the namespaces around; colby
-  reads the namespaces after the method nodes (`cpp_receivers.rs`). A call
+  order, a using-declaration of the name in the innermost block around the
+  call that has one, the caller's class's method nodes, a method the class
+  or a base only declares (no type, and for the local no guess), and then
+  each namespace around the caller, innermost first, its own functions of
+  the name and those its using-declarations before the call name (written
+  in any block of that namespace) as one overload set whose return types
+  must agree; a using-declaration written in a block, a namespace or a
+  class body the call is not in is not read, as C++'s unqualified lookup
+  reads it. One in the caller's class body, in a file whose braces do not
+  pair, in an unnamed or inline namespace or under other namespace macros
+  than the call gives no type. colby reads the namespaces after the method
+  nodes (`cpp_scopes.rs`, `cpp_receivers.rs`). A call
   chained on a call's result reads the operator written before its method:
   `.` on a `std::unique_ptr` is the library's member and gives no edge, a
   value's `->` (its class's `operator->`) is left to the name strategies;

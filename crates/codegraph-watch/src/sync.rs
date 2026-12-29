@@ -1901,9 +1901,10 @@ fn sync_paths_with_store(
             cpp_bootstrap,
         )?;
         // What typing a receiver in an unchanged C/C++ file read of a changed
-        // file's text: the return types its functions are declared with. The
-        // names whose readings changed, and those whose readings write a name
-        // the other lanes saw change, join the name lane.
+        // file's text: the return types its functions are declared with, its
+        // classes' data members, methods and bases. The names whose readings
+        // changed, and those whose readings write a name the other lanes saw
+        // change, seed the member-site lane.
         let cpp_members = crate::cpp_member_rows::member_refresh(
             store,
             project_root,
