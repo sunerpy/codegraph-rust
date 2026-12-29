@@ -335,7 +335,8 @@ namespace import an export clause hands on (`import * as z from './x'; export
 names its export lists give, whether it is a sealed module, a Vue or Svelte
 component's `<script>` blocks, and, for each name its default is bound to by
 a binding, whether each declaration of the name binds it for the module and
-how many places its node can start at (one for a destructured binding), in
+how many places its node can start at (one for a destructured binding, a
+decorated class's first decorator among them), in
 order and without positions (a function, a statement block, a `namespace` or
 `module` block or a function expression around a declaration decides, which no
 node records; a bodiless signature is no declaration). `js_module_surface:<path>`

@@ -1211,7 +1211,9 @@ default is bound to binds it for the module, kept as a digest per file in
 (what an `export default` statement, an `export { X as default }` clause or
 `module.exports = X` names) gained or lost a declaration that can be the
 default (an interface `X` that becomes a class `X` leaves the digest as it
-was), and every file that came or went,
+was), or one of whose nodes of such a name came to be named by a container
+or stopped (`App::useToken`, which the text the digest reads doesn't tell),
+and every file that came or went,
 sends the direct dependents of it and of the barrels that forward it (by the
 targets their rows recorded or what their sources resolve to now) down the
 whole-file lane and touches the names it declares, since no node records any

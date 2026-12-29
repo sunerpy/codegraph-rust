@@ -1050,18 +1050,27 @@ to match.
   `module.exports`, read as sloppy code, it is hoisted to its function, as
   Annex B reads it), and a function or class expression binds only inside
   itself. A node is the binding when it starts where such a declaration
-  starts; between two of one start the node id decides, and a function with
-  overload signatures is one binding. colby's `statedDefaultExport` takes
-  the module's own binding first and then a member of another declaration
-  of the name (`moduleBindingsFirst`, #2945), an object's method, a nested
-  function or a namespace member; here the name stays unresolved
-  (`import_resolver.rs`, `js_call_scope.rs`). colby's walk passes a
-  default request on through `export *` (`findExportedSymbolWalk`), which
-  in an ES module forwards every name but `default`; here a module that
-  states no default of its own hands on none, though the module its
-  `export *` forwards states one. A default import of the module itself
-  still reads through `export *`, as in colby. Sync follows which
-  declarations bind through the module surface lane (`module_surface.rs`).
+  starts (a decorated class's at its first decorator) and extraction names
+  it by no container: a function in a named function (`App::useToken`)
+  never binds, also where an apostrophe in JSX text, a division read as a
+  regular expression or a nested template hides a brace from the reader,
+  though one in an anonymous function after such text still can. Written
+  without semicolons, a function or class on the line after a type
+  argument list's `>` is a declaration, and after another operator an
+  expression. Between two nodes of one start the node id decides, and a
+  function with overload signatures is one binding. colby's
+  `statedDefaultExport` takes the module's own binding first and then a
+  member of another declaration of the name (`moduleBindingsFirst`, #2945),
+  an object's method, a nested function or a namespace member; here the
+  name stays unresolved (`import_resolver.rs`, `js_call_scope.rs`). colby's
+  walk passes a default request on through `export *`
+  (`findExportedSymbolWalk`), which in an ES module forwards every name but
+  `default`; here a module that states no default of its own hands on none,
+  though the module its `export *` forwards states one. A default import of
+  the module itself still reads through `export *`, as in colby. Sync
+  follows which declarations bind through the module surface lane
+  (`module_surface.rs`), and which nodes of their names a container names
+  through the nodes it compares before and after a change.
 - **A component file's re-exports (OD-C172).** A Vue, Svelte or Astro file's
   `export { a as b }`, `export … from` and `export *` are read as
   TypeScript's, from its whole text, for every importer, and a default
