@@ -760,7 +760,8 @@ fn a_default_bound_only_inside_a_function_or_a_block_is_no_module_binding() {
 /// a top-level function for a statement inside an `if`. A module whose
 /// immediately invoked function never closes for the reader (a division
 /// read as a regular expression hides its `}`) binds nothing, and neither
-/// does one that declares the name twice at the top.
+/// does one that declares the name twice at the top (two functions, or a
+/// `var` in a statement block after a conditional's arrow and a function).
 #[test]
 fn a_commonjs_default_handed_on_binds_where_module_exports_is_written() {
     let modules = [
@@ -807,6 +808,16 @@ fn a_commonjs_default_handed_on_binds_where_module_exports_is_written() {
         (
             "two_functions",
             "function useToken() { return 0; }\nfunction useToken() { return 1; }\nmodule.exports = useToken;\n",
+            None,
+        ),
+        (
+            "conditional_arrow_after_a_call",
+            "const pick = flag ? f() : () => {\n  return 1;\n}\n{\n  var useToken = () => 0;\n}\nfunction useToken() { return 1; }\nmodule.exports = useToken;\n",
+            None,
+        ),
+        (
+            "conditional_arrow_after_a_group",
+            "const pick = flag ? (a) : (b) => {\n  return b;\n}\n{\n  var useToken = () => 0;\n}\nfunction useToken() { return 1; }\nmodule.exports = useToken;\n",
             None,
         ),
     ];
@@ -1399,9 +1410,12 @@ fn a_function_an_arrow_returns_after_type_arguments_is_no_module_binding() {
 }
 
 /// Modules that declare the default's name twice at module scope (two
-/// functions in JavaScript, two `var`s), whose default no place in the file
+/// functions in JavaScript, two `var`s, and a `var` in a statement block
+/// after an arrow's body and a declaration after it: the arrow a
+/// conditional's branch after a call or a parenthesized group, or one with
+/// a parenthesized return type), whose default no place in the file
 /// decides (the later one runs), with each module's extension.
-const TWO_BINDINGS: [(&str, &str, &str); 2] = [
+const TWO_BINDINGS: [(&str, &str, &str); 5] = [
     (
         "two_functions",
         "js",
@@ -1411,6 +1425,21 @@ const TWO_BINDINGS: [(&str, &str, &str); 2] = [
         "two_vars",
         "ts",
         "var useToken = () => 0;\nvar useToken = () => 1;\n",
+    ),
+    (
+        "conditional_arrow_after_a_call",
+        "js",
+        "const pick = flag ? f() : () => {\n  return 1;\n}\n{\n  var useToken = () => 0;\n}\nfunction useToken() { return 1; }\n",
+    ),
+    (
+        "conditional_arrow_after_a_group",
+        "js",
+        "const pick = flag ? (a) : (b) => {\n  return b;\n}\n{\n  var useToken = () => 0;\n}\nfunction useToken() { return 1; }\n",
+    ),
+    (
+        "arrow_with_a_parenthesized_return_type",
+        "ts",
+        "const g = (a: number): (() => void) => {\n  return () => {};\n}\n{\n  var useToken = () => 0;\n}\nvar useToken = () => 1;\n",
     ),
 ];
 
