@@ -757,7 +757,10 @@ fn a_default_bound_only_inside_a_function_or_a_block_is_no_module_binding() {
 /// name and a block's `const` bind nothing for a statement outside them; a
 /// function in an `if` block does (Annex B hoists it), as does a function
 /// beside the statement inside an immediately invoked function (UMD), and
-/// a top-level function for a statement inside an `if`.
+/// a top-level function for a statement inside an `if`. A module whose
+/// immediately invoked function never closes for the reader (a division
+/// read as a regular expression hides its `}`) binds nothing, and neither
+/// does one that declares the name twice at the top.
 #[test]
 fn a_commonjs_default_handed_on_binds_where_module_exports_is_written() {
     let modules = [
@@ -795,6 +798,16 @@ fn a_commonjs_default_handed_on_binds_where_module_exports_is_written() {
             "exports_in_if",
             "function useToken() { return 0; }\nif (typeof module === 'object') {\n  module.exports = useToken;\n}\n",
             Some(1),
+        ),
+        (
+            "iife_unclosed",
+            "(function () {\n  function useToken() { return 0; }\n  return (a + b) / 2 })(); const y = (c + d) / 4\nmodule.exports = useToken;\n",
+            None,
+        ),
+        (
+            "two_functions",
+            "function useToken() { return 0; }\nfunction useToken() { return 1; }\nmodule.exports = useToken;\n",
+            None,
         ),
     ];
     let mut project = Project::new();
@@ -952,7 +965,8 @@ fn handed_on_ext(project: Project, dir: &str, extension: &str, module: &str) -> 
 /// function where the module's braces, as the declaration reader reads them,
 /// do not show it: an apostrophe in a component's JSX text (`Don't`) or a
 /// closing tag's `/` hides the braces after it on its line (in a named
-/// component, and in a callback whose result a constant holds), a division
+/// component, in a callback whose result a constant holds, in an anonymous
+/// function and in an object's method passed to a call), a division
 /// followed by another `/` on its line reads as a regular expression, a
 /// template nested in another hides a brace, and a function's object return
 /// type made its body read as a statement block (a named function's, one
@@ -960,7 +974,7 @@ fn handed_on_ext(project: Project, dir: &str, extension: &str, module: &str) -> 
 /// type's object result); and the same
 /// beside an import of the name, where the program runs and its default is
 /// the import's binding. With each module's extension.
-const MISREAD_NESTED: [(&str, &str, &str); 17] = [
+const MISREAD_NESTED: [(&str, &str, &str); 20] = [
     (
         "jsx_apostrophe",
         "tsx",
@@ -980,6 +994,21 @@ const MISREAD_NESTED: [(&str, &str, &str); 17] = [
         "division",
         "ts",
         "export function outer(lo: number, hi: number, x: number) {\n  const mid = (lo + hi) / 2; if (mid > 0) { return x / 2 }\n  function useToken() { return 0 }\n  return useToken()\n}\n",
+    ),
+    (
+        "anonymous_division",
+        "ts",
+        "run(function (lo: number, hi: number, x: number) {\n  const mid = (lo + hi) / 2; if (mid > 0) { return x / 2 }\n  function useToken() { return 0 }\n});\n",
+    ),
+    (
+        "anonymous_jsx_apostrophe",
+        "tsx",
+        "wrap(function () {\n  const el = <p>Don't go <a onClick={() => {\n  }}>x</a></p>;\n  function useToken() { return 0; }\n  return el;\n});\n",
+    ),
+    (
+        "object_method_jsx_apostrophe",
+        "tsx",
+        "register({\n  render() {\n    const el = <p>Don't go <a onClick={() => {\n    }}>x</a></p>;\n    function useToken() { return 0; }\n    return el;\n  }\n});\n",
     ),
     (
         "nested_template",
@@ -1049,28 +1078,39 @@ const MISREAD_NESTED: [(&str, &str, &str); 17] = [
 ];
 
 /// Modules that declare the name at module scope after such a nested
-/// declaration of it, with the module-scope declaration's line.
-const MISREAD_NESTED_BEFORE_THE_TOP: [(&str, &str, &str, u32); 2] = [
+/// declaration of it, with the module-scope declaration's line where that
+/// declaration is the default: where the braces the reader reads balance.
+/// Where they don't (a `}` closes no block), no reading is trusted and the
+/// default is nothing, the nested function anonymous or not.
+const MISREAD_NESTED_BEFORE_THE_TOP: [(&str, &str, &str, Option<u32>); 3] = [
     (
         "object_return_before_the_top",
         "ts",
         "function f(): { a: number } {\n  var useToken = () => 1;\n  return { a: useToken() };\n}\nfunction useToken() { return 0; }\n",
-        5,
+        Some(5),
     ),
     (
         "jsx_before_the_top",
         "tsx",
         "export function App(props: any) {\n  const el = <p>Don't go <a onClick={() => {\n    props.go();\n  }}>here</a></p>;\n  function useToken() { return 1; }\n  return el;\n}\nexport function useToken() { return 0; }\n",
-        8,
+        None,
+    ),
+    (
+        "anonymous_division_before_the_top",
+        "ts",
+        "run(function (lo: number, hi: number, x: number) {\n  const mid = (lo + hi) / 2; if (mid > 0) { return x / 2 }\n  function useToken() { return 0 }\n});\nfunction useToken() { return 1 }\n",
+        None,
     ),
 ];
 
 /// `export default useToken` and `export { useToken as default }` where the
 /// module declares the name only inside a function whose braces the
 /// declaration reader misreads ([`MISREAD_NESTED`]): extraction names such a
-/// declaration by its function, so none is a binding of the module and the
-/// name handed on binds nothing; where a module-scope declaration follows
-/// one ([`MISREAD_NESTED_BEFORE_THE_TOP`]), that declaration is the default.
+/// declaration by its function, or the braces the reader reads do not
+/// balance, so none is a binding of the module and the name handed on binds
+/// nothing; where a module-scope declaration follows one
+/// ([`MISREAD_NESTED_BEFORE_THE_TOP`]), that declaration is the default
+/// where the braces balance, and nothing is where they don't.
 #[test]
 fn a_default_nested_where_the_braces_misread_is_no_module_binding() {
     for (form, tail) in [
@@ -1096,10 +1136,13 @@ fn a_default_nested_where_the_braces_misread_is_no_module_binding() {
                 .chain(MISREAD_NESTED_BEFORE_THE_TOP.iter().filter_map(
                     |&(dir, extension, _, line)| {
                         let found = called_by(graph, &format!("app_{dir}"));
-                        let want =
-                            format!("function src/{dir}/useToken.{extension}:useToken@{line}");
-                        (found != [want.clone()])
-                            .then(|| format!("{dir}: {found:?}, want [{want}]"))
+                        let want: Vec<String> = line
+                            .map(|line| {
+                                format!("function src/{dir}/useToken.{extension}:useToken@{line}")
+                            })
+                            .into_iter()
+                            .collect();
+                        (found != want).then(|| format!("{dir}: {found:?}, want {want:?}"))
                     },
                 ))
                 .collect();
@@ -1350,6 +1393,97 @@ fn a_function_an_arrow_returns_after_type_arguments_is_no_module_binding() {
             .collect();
         assert!(wrong.is_empty(), "{form}: {wrong:#?}\n{}", graph.report());
         for (dir, _, _) in AN_ARROWS_BODY {
+            graph.assert_unresolved(&format!("function app_{dir}"), "calls", "useInternalToken");
+        }
+    }
+}
+
+/// Modules that declare the default's name twice at module scope (two
+/// functions in JavaScript, two `var`s), whose default no place in the file
+/// decides (the later one runs), with each module's extension.
+const TWO_BINDINGS: [(&str, &str, &str); 2] = [
+    (
+        "two_functions",
+        "js",
+        "function useToken() { return 0; }\nfunction useToken() { return 1; }\n",
+    ),
+    (
+        "two_vars",
+        "ts",
+        "var useToken = () => 0;\nvar useToken = () => 1;\n",
+    ),
+];
+
+/// Modules whose one binding of the default's name extraction makes more
+/// than a declaration of: a function or a class merged with a namespace or
+/// an interface of its name, and a function declared with overload
+/// signatures; with the binding's kind and line.
+const ONE_BINDING_MERGED: [(&str, &str, &str, u32); 4] = [
+    (
+        "function_and_namespace",
+        "function useToken() { return 0; }\nnamespace useToken { export const x = 1; }\n",
+        "function",
+        1,
+    ),
+    (
+        "class_and_interface",
+        "class useToken { run() { return 0; } }\ninterface useToken { x: number }\n",
+        "class",
+        1,
+    ),
+    (
+        "class_and_namespace",
+        "class useToken { run() { return 0; } }\nnamespace useToken { export const y = 1; }\n",
+        "class",
+        1,
+    ),
+    (
+        "overloads",
+        "export function useToken(a: string): string;\nexport function useToken(a: number): number;\nexport function useToken(a: any) { return a; }\n",
+        "function",
+        3,
+    ),
+];
+
+/// `export default useToken` and `export { useToken as default }`: where
+/// two declarations at module scope bind the name ([`TWO_BINDINGS`]), the
+/// name handed on binds nothing, never the first by position; a binding
+/// that merges declarations of the name or has overload signatures
+/// ([`ONE_BINDING_MERGED`]) is one, and the default.
+#[test]
+fn a_default_two_declarations_bind_is_no_module_binding() {
+    for (form, tail) in [
+        ("statement", "export default useToken;\n"),
+        ("clause", "export { useToken as default };\n"),
+    ] {
+        let mut project = Project::new();
+        for (dir, extension, module) in TWO_BINDINGS {
+            project = handed_on_ext(project, dir, extension, &format!("{module}{tail}"));
+        }
+        for (dir, module, _, _) in ONE_BINDING_MERGED {
+            project = handed_on(project, dir, &format!("{module}{tail}"));
+        }
+        let indexed = project.index();
+        let graph = indexed.graph();
+        let wrong: Vec<String> = TWO_BINDINGS
+            .iter()
+            .filter_map(|&(dir, _, _)| {
+                let found = called_by(graph, &format!("app_{dir}"));
+                (!found.is_empty()).then(|| format!("{dir}: {found:?}"))
+            })
+            .chain(
+                ONE_BINDING_MERGED
+                    .iter()
+                    .filter_map(|&(dir, _, kind, line)| {
+                        let found = called_by(graph, &format!("app_{dir}"));
+                        let want = format!("{kind} src/{dir}/useToken.ts:useToken@{line}");
+                        (found != [want.clone()])
+                            .then(|| format!("{dir}: {found:?}, want [{want}]"))
+                    }),
+            )
+            .collect();
+        assert!(wrong.is_empty(), "{form}: {wrong:#?}\n{}", graph.report());
+        for (dir, _, _) in TWO_BINDINGS {
             graph.assert_unresolved(&format!("function app_{dir}"), "calls", "useInternalToken");
         }
     }

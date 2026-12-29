@@ -2383,6 +2383,46 @@ mod tests {
         }
     }
 
+    /// A file whose braces, as the readers read them, do not balance tells no
+    /// declaration of a name that binds it for the module: its reading is
+    /// `None`, as a file the readers don't read is. A `}` closes no block
+    /// after an apostrophe in JSX text or a division read as a regular
+    /// expression hid the `{` before it, and a block never closes after one
+    /// hid its `}`. Braces in a string, a template, a regular expression or
+    /// a comment count none.
+    #[test]
+    fn a_file_whose_braces_do_not_balance_is_not_read() {
+        for (file, source, read) in [
+            (
+                "src/m.tsx",
+                "export function App() {\n  const el = <p>Don't go <a onClick={() => {\n  }}>x</a></p>;\n  return el;\n}\nfunction useToken() {}\n",
+                false,
+            ),
+            (
+                "src/m.ts",
+                "run(function (lo: number, hi: number, x: number) {\n  const mid = (lo + hi) / 2; if (mid > 0) { return x / 2 }\n});\nfunction useToken() {}\n",
+                false,
+            ),
+            (
+                "src/m.js",
+                "(function () {\n  return (a + b) / 2 })(); const y = (c + d) / 4\nfunction useToken() {}\n",
+                false,
+            ),
+            (
+                "src/m.ts",
+                "const s = '}' + `${'{'}` + \"{\";\nconst re = /[{]/;\n// }\nfunction useToken() {}\n",
+                true,
+            ),
+        ] {
+            let facts = SourceFacts::new(Arc::from(source));
+            assert_eq!(
+                module_declarations(file, &facts, "useToken", None).is_some(),
+                read,
+                "{file}: {source}"
+            );
+        }
+    }
+
     /// Every node extraction makes for a module-scope declaration of the
     /// name starts where the reader places one of the declaration's starts,
     /// by line and byte column: the keyword, an `async` or `abstract`

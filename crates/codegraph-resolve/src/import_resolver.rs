@@ -9430,9 +9430,11 @@ export default defaultTarget;
     }
 
     /// [`is_module_binding`] reads a node by where it starts alone: of 400
-    /// nodes, 40 of the name, the binding is the one that starts where a
-    /// declaration that binds the name starts, whichever comes first in the
-    /// file, and none when no declaration binds or the file is not read.
+    /// nodes, 40 of the name, the binding is the one that starts where the
+    /// declaration that binds the name starts, and none when two bind it
+    /// (no place in the file decides between them), when none binds or when
+    /// the file is not read. Two nodes at two starts of one declaration (a
+    /// constant's keyword and its value) are one binding, the first.
     #[test]
     fn a_module_binding_is_the_node_that_starts_where_a_binding_declaration_starts() {
         let nodes: Vec<Arc<Node>> = (0..400)
@@ -9460,7 +9462,8 @@ export default defaultTarget;
                 .collect::<Vec<_>>()
         };
         for (binds, answer) in [
-            ([true, true], Some("function:0")),
+            ([true, true], None),
+            ([true, false], Some("function:0")),
             ([false, true], Some("function:10")),
             ([false, false], None),
         ] {
@@ -9473,6 +9476,20 @@ export default defaultTarget;
         }
         // A file the readers don't read tells no declaration that binds.
         assert_eq!(stated_default_binding(&nodes, "useToken", None), None);
+        let mut value = node(
+            "function:value",
+            "useToken",
+            NodeKind::Function,
+            "src/m.ts",
+            Language::TypeScript,
+        );
+        (value.start_line, value.start_column) = (1, 9);
+        let both: Vec<Arc<Node>> = vec![Arc::new(value), Arc::clone(&nodes[0])];
+        assert_eq!(
+            stated_default_binding(&both, "useToken", Some(&declared([true, false])))
+                .map(|n| n.id.as_str()),
+            Some("function:0")
+        );
     }
 
     /// Two module bindings of a default's name that start at one place, a
@@ -9586,8 +9603,9 @@ export default defaultTarget;
     /// declaration reader (an apostrophe in a component's JSX text or a
     /// division read as a regular expression hides a brace from it): a
     /// default handed on, named by statement or by clause, states nothing,
-    /// or the module-scope declaration that follows. The nodes are what
-    /// extraction makes of each module.
+    /// or the module-scope declaration that follows where the braces the
+    /// reader reads balance; where they don't, nothing either. The nodes are
+    /// what extraction makes of each module.
     #[test]
     fn a_default_nested_in_a_named_function_states_nothing() {
         let jsx = "export function App(props: any) {\n  const el = <p>Don't go <a onClick={() => {\n    props.go();\n  }}>here</a></p>;\n  function useToken() { return 1; }\n  return el;\n}\n";
@@ -9597,7 +9615,7 @@ export default defaultTarget;
                 "src/theme/useToken.tsx",
                 Language::Tsx,
                 format!("{jsx}export function useToken() {{ return 0; }}\n"),
-                Some(8),
+                None,
             ),
             (
                 "src/theme/useToken.ts",

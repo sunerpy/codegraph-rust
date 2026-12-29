@@ -2011,9 +2011,10 @@ pub fn typescript_default_trades_places_with_a_destructured_binding() -> Case {
 // A function of the name in a component whose JSX text has an apostrophe
 // before a brace on its line (which hides the braces after it from the
 // declaration reader) comes out of the component at the same line and
-// column: the reader reads it at module scope both times, the text the
-// digest reads is the same, and only extraction's name for it
-// (`App::useToken`, then `useToken`) tells them apart. Its node id holds.
+// column: extraction's name for it changes (`App::useToken`, then
+// `useToken`) and its node id holds. Both times a `}` the reader reads
+// closes no block, so it trusts no reading of the file and the default is
+// nothing.
 const DEFAULT_IN_A_MISREAD_COMPONENT: &str = "export function App(props: any) {\n  const el = <p>Don't go <a onClick={() => {\n    props.go();\n  }}>here</a></p>;\n  function useToken() { return 0; }\n}\nexport default useToken;\n";
 const DEFAULT_AFTER_A_MISREAD_COMPONENT: &str = "export function App(props: any) {\n  const el = <p>Don't go <a onClick={() => {\n    props.go();\n  }}>here</a></p>; }\n  function useToken() { return 0; }\n\nexport default useToken;\n";
 
@@ -2032,8 +2033,8 @@ fn top_level_default_tsx(before: &'static str, after: &'static str) -> Case {
         .write("src/theme/useToken.tsx", after)
 }
 
-/// The function comes out of the component: the renamed name comes to call
-/// it.
+/// The function comes out of the component: the renamed name calls nothing
+/// before and after.
 pub fn typescript_default_comes_out_of_a_misread_component() -> Case {
     top_level_default_tsx(
         DEFAULT_IN_A_MISREAD_COMPONENT,
@@ -2044,20 +2045,20 @@ pub fn typescript_default_comes_out_of_a_misread_component() -> Case {
         "calls",
         "function App::useToken @src/theme/useToken.tsx",
     )
-    .edge_after(
+    .no_edge_after(
         "function consume",
         "calls",
         "function useToken @src/theme/useToken.tsx:5",
     )
 }
 
-/// And goes back into it: the renamed name calls nothing.
+/// And goes back into it.
 pub fn typescript_default_goes_into_a_misread_component() -> Case {
     top_level_default_tsx(
         DEFAULT_AFTER_A_MISREAD_COMPONENT,
         DEFAULT_IN_A_MISREAD_COMPONENT,
     )
-    .edge_before(
+    .no_edge_before(
         "function consume",
         "calls",
         "function useToken @src/theme/useToken.tsx:5",
@@ -2313,4 +2314,123 @@ pub fn typescript_default_moves_into_a_function_type_returning_callback() -> Cas
         "calls",
         "function useToken @src/theme/useToken.ts:2",
     )
+}
+
+// A function of the name in a function whose JSX text hides one `{` (an
+// apostrophe before an arrow's `{` on its line) and the function's own `}`
+// (an apostrophe before it on its line): the braces the reader reads
+// balance, and it reads the function at module scope. The function around
+// it is named (`App::useToken`) or anonymous (`useToken`, the reading
+// KNOWN_DIFFS records), at the same line and column, its node id held and
+// the text the digest reads the same: only extraction's name for it tells
+// them apart.
+const DEFAULT_IN_A_NAMED_BALANCED_MISREAD: &str = "function App(props: any) {\n  const el = <p>Don't go <b onClick={() =>\n    props.go()}>here</b></p>;\n  function useToken() { return 0; }\n  return <i>won't</i>; }\nexport default useToken;\n";
+const DEFAULT_IN_AN_ANONYMOUS_BALANCED_MISREAD: &str = "wrap(function (props: any) {\n  const el = <p>Don't go <b onClick={() =>\n    props.go()}>here</b></p>;\n  function useToken() { return 0; }\n  return <i>won't</i>; });\nexport default useToken;\n";
+
+/// The function around it loses its name: the synced index reads it as a
+/// fresh one does.
+pub fn typescript_default_leaves_a_named_balanced_misread() -> Case {
+    top_level_default_tsx(
+        DEFAULT_IN_A_NAMED_BALANCED_MISREAD,
+        DEFAULT_IN_AN_ANONYMOUS_BALANCED_MISREAD,
+    )
+    .no_edge_before(
+        "function consume",
+        "calls",
+        "function App::useToken @src/theme/useToken.tsx",
+    )
+}
+
+/// And gains it back: the renamed name calls nothing.
+pub fn typescript_default_enters_a_named_balanced_misread() -> Case {
+    top_level_default_tsx(
+        DEFAULT_IN_AN_ANONYMOUS_BALANCED_MISREAD,
+        DEFAULT_IN_A_NAMED_BALANCED_MISREAD,
+    )
+    .no_edge_after(
+        "function consume",
+        "calls",
+        "function App::useToken @src/theme/useToken.tsx",
+    )
+}
+
+// A top-level function of the name before a component whose JSX text has
+// an apostrophe before a brace on its line, or the same words without one:
+// with the apostrophe a `}` the reader reads closes no block, and the
+// default is nothing.
+const DEFAULT_BEFORE_A_COMPONENT: &str = "function useToken() { return 0; }\nexport const A = () => <p>Do not go <a onClick={() => {\n}}>x</a></p>;\nexport default useToken;\n";
+const DEFAULT_BEFORE_A_MISREAD_COMPONENT: &str = "function useToken() { return 0; }\nexport const A = () => <p>Don't go <a onClick={() => {\n}}>x</a></p>;\nexport default useToken;\n";
+
+/// The component's text gains the apostrophe: the renamed name stops
+/// calling the function.
+pub fn typescript_default_beside_a_component_gains_an_apostrophe() -> Case {
+    top_level_default_tsx(
+        DEFAULT_BEFORE_A_COMPONENT,
+        DEFAULT_BEFORE_A_MISREAD_COMPONENT,
+    )
+    .edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.tsx:1",
+    )
+    .no_edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.tsx:1",
+    )
+}
+
+/// And loses it: the renamed name calls the function again.
+pub fn typescript_default_beside_a_component_loses_its_apostrophe() -> Case {
+    top_level_default_tsx(
+        DEFAULT_BEFORE_A_MISREAD_COMPONENT,
+        DEFAULT_BEFORE_A_COMPONENT,
+    )
+    .no_edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.tsx:1",
+    )
+    .edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.tsx:1",
+    )
+}
+
+// A `var` of the name at the top is declared again on the next line, in
+// place of a comment: two declarations bind the name, and no place in the
+// file decides the default between them.
+const DEFAULT_ONE_VAR: &str = "var useToken = () => 0;\n// x\nexport default useToken;\n";
+const DEFAULT_TWO_VARS: &str =
+    "var useToken = () => 0;\nvar useToken = () => 1;\nexport default useToken;\n";
+
+/// The renamed name stops calling the first.
+pub fn typescript_default_gains_a_second_declaration() -> Case {
+    top_level_default(DEFAULT_ONE_VAR, DEFAULT_TWO_VARS)
+        .edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:1",
+        )
+        .no_edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:1",
+        )
+}
+
+/// And calls it again once the second goes.
+pub fn typescript_default_loses_its_second_declaration() -> Case {
+    top_level_default(DEFAULT_TWO_VARS, DEFAULT_ONE_VAR)
+        .no_edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:1",
+        )
+        .edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:1",
+        )
 }
