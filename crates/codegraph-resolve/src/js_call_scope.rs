@@ -578,6 +578,16 @@ impl JsScopeFile {
         &self.code
     }
 
+    /// Whether `offset` is outside every `{…}` block of the file.
+    pub(crate) fn is_outside_every_block(&self, offset: usize) -> bool {
+        self.block_index_at(offset) == 0
+    }
+
+    /// Whether the file's braces balance as the readers read them.
+    pub(crate) fn braces_balance(&self) -> bool {
+        self.balanced
+    }
+
     /// The innermost block holding `offset` (upstream `jsScopeAt`).
     fn block_at(&self, offset: usize) -> Block {
         self.blocks[self.block_index_at(offset)]

@@ -6,7 +6,11 @@
 //!   it that does (upstream #2676 `scopeBinds`, `functionsAround`). A
 //!   function binds a name by the tag's line with a `const` / `let` / `var`
 //!   or in a parameter list (`jsCodeBindsName`, read as before), or by
-//!   destructuring it (`destructures`).
+//!   destructuring it (`destructures`). With none, a name the file
+//!   destructures at its top (a `const` / `let` / `var` pattern outside
+//!   every brace, in a file whose braces balance; upstream #2677
+//!   `topLevelPatterns`) is the local of the outermost function around the
+//!   parent, or of the parent.
 //! - [`PatternIndex`] lists, once per file, every binding element of a
 //!   destructuring pattern that names a capitalized identifier (a tag's name
 //!   is one): an element of a declaration's pattern, unless the declaration
@@ -23,7 +27,7 @@
 //! alone: an edit of the file re-extracts and re-resolves its references,
 //! and the jsx-render pass redraws the renders from them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use codegraph_core::types::{Node, NodeKind};
@@ -121,13 +125,25 @@ pub(crate) fn binder(
     if destructures(&parent) {
         return Some(parent);
     }
-    scopes
+    let around = scopes
         .functions(&reference.file_path, context)
-        .around(&parent)
-        .into_iter()
-        .find(|function| {
-            code_binds(name, function, reference.line, &facts) || destructures(function)
-        })
+        .around(&parent);
+    if let Some(binder) = around.iter().find(|function| {
+        code_binds(name, function, reference.line, &facts) || destructures(function)
+    }) {
+        return Some(Arc::clone(binder));
+    }
+    // A name the file destructures at its top is every function's local
+    // (upstream #2677): refine's `const { Title, Text } = Typography`. A
+    // function that declares it inside itself renders its own: the
+    // outermost one around the parent decides.
+    if file
+        .as_deref()
+        .is_some_and(|file| scopes.patterns(file).destructures_at_top(name))
+    {
+        return Some(around.last().cloned().unwrap_or(parent));
+    }
+    None
 }
 
 /// Whether `function`'s code from its first line through `line` declares
@@ -326,6 +342,10 @@ impl Brackets {
 #[derive(Debug, Default)]
 pub(crate) struct PatternIndex {
     elements: HashMap<String, Vec<usize>>,
+    /// The names an element of a pattern the file declares at its top
+    /// binds: a `const`, `let` or `var` outside every brace, in a file
+    /// whose braces balance (upstream `topLevelPatterns`).
+    top: HashSet<String>,
 }
 
 impl PatternIndex {
@@ -338,6 +358,11 @@ impl PatternIndex {
         };
         let bytes = code.as_bytes();
         let mut elements: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut top = HashSet::new();
+        // The top-level declarations' patterns read so far, in order: they
+        // never nest, since a declaration inside one is inside a brace.
+        let mut top_patterns: Vec<(usize, usize)> = Vec::new();
+        let balanced = file.braces_balance();
         let mut at = 0;
         while at < bytes.len() {
             step!(1);
@@ -351,17 +376,36 @@ impl PatternIndex {
                 step!(1);
                 at += 1;
             }
-            if bytes[start].is_ascii_uppercase()
-                && (start == 0 || !is_identifier_byte(bytes[start - 1]))
-                && reader.binds_element(start, at - start)
+            let word = &bytes[start..at];
+            if balanced
+                && matches!(word, b"const" | b"let" | b"var")
+                && file.is_outside_every_block(start)
             {
-                elements
-                    .entry(code[start..at].to_string())
-                    .or_default()
-                    .push(start);
+                let open = reader.skip_space_forward(at);
+                if matches!(reader.byte(open), Some(b'{' | b'['))
+                    && let Some(close) = reader.brackets.closer(open)
+                {
+                    top_patterns.push((open, close));
+                }
+                continue;
+            }
+            if word[0].is_ascii_uppercase() && reader.binds_element(start, word.len()) {
+                let name = &code[start..at];
+                if top_patterns
+                    .last()
+                    .is_some_and(|&(open, close)| open < start && start < close)
+                {
+                    top.insert(name.to_string());
+                }
+                elements.entry(name.to_string()).or_default().push(start);
             }
         }
-        Self { elements }
+        Self { elements, top }
+    }
+
+    /// Whether the file destructures `name` at its top.
+    fn destructures_at_top(&self, name: &str) -> bool {
+        self.top.contains(name)
     }
 
     /// The offsets of `name`'s binding elements, in order.
@@ -708,6 +752,29 @@ mod tests {
             names("// const { A } = lib;\nconst s = '{ B }';"),
             Vec::<String>::new()
         );
+    }
+
+    fn top(source: &str) -> Vec<String> {
+        let file = JsScopeFile::read("src/a.tsx", source).expect("a scope file");
+        let mut out: Vec<String> = PatternIndex::read(&file).top.into_iter().collect();
+        out.sort();
+        out
+    }
+
+    /// Upstream `topLevelPatterns`: a declaration's pattern outside every
+    /// brace binds for the file; one in a function, a top-level callback's
+    /// parameter and a `require()` do not, nor does anything in a file
+    /// whose braces do not balance.
+    #[test]
+    fn a_pattern_outside_every_brace_binds_at_the_top() {
+        assert_eq!(
+            top(
+                "import { Typography } from 'antd';\nconst { Title, Text } = Typography;\nlet [Head] = parts;\nfunction f() {\n  const { Inner } = x;\n}\n[1].forEach(({ Badge }) => Badge);\nconst { Legacy } = require('./legacy');\n"
+            ),
+            ["Head", "Text", "Title"]
+        );
+        assert_eq!(top("const { A } = x;\n}\n"), Vec::<String>::new());
+        assert_eq!(top("const{A}=x;"), ["A"]);
     }
 
     /// The readers take steps linear in the file: every byte once for the
