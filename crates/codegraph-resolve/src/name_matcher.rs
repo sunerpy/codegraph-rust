@@ -6025,7 +6025,9 @@ pub(crate) struct CppReceiverDeclaration {
     pub(crate) declared: Option<crate::cpp_receivers::CppWrittenType>,
     /// The receiver is a data member of the caller's class that the
     /// declarations the caller may be in declare with different types
-    /// (upstream #2533's lookup, failing closed): no type, and no guess.
+    /// (upstream #2533's lookup, failing closed), or whose type the lookup
+    /// does not place among several classes of its name: no type, and no
+    /// guess.
     pub(crate) ambiguous: bool,
     /// The first declaration the scan met is an `auto` local's, on this
     /// 1-based line, with this initializer: `vstorage->GetBlobFiles()` in
@@ -6912,7 +6914,12 @@ pub(crate) fn infer_cpp_receiver_type(
 /// scan passed a declaration of the name it couldn't read (`auto mutex_ =
 /// Make();`), which is what the name means there; and when the member is of
 /// a template parameter's type, or of an alias of one, which names no
-/// particular class.
+/// particular class. A member type that C++ lookup from the member's class
+/// does not place, while two or more C or C++ classes have its last name, is
+/// one of them the lookup does not tell (a using in a header the class's
+/// file includes, which the lookup does not read, may name either): no type,
+/// and no guess by the name (`Some(None)`, with `found` ambiguous). With one
+/// class of that name the call reaches it as before.
 fn cpp_member_receiver_type(
     receiver_name: &str,
     caller: &Node,
@@ -6943,6 +6950,24 @@ fn cpp_member_receiver_type(
         crate::cpp_type_aliases::CppAliased::Unreadable
     ) {
         return None;
+    }
+    let written = followed.as_ref().unwrap_or(&member);
+    if !is_cpp_library_type(&written.text, context)
+        && matches!(
+            crate::cpp_receivers::class_written(&written.text, &written.site, reference, context),
+            crate::cpp_supertypes::CppWrittenClass::NotFound
+                | crate::cpp_supertypes::CppWrittenClass::Found { exact: false, .. }
+        )
+        && normalize_cpp_type_name(&written.text).is_some_and(|name| {
+            cpp_types_named(&name, context)
+                .iter()
+                .filter(|node| crate::cpp_type_aliases::is_class_kind(node.kind))
+                .count()
+                >= 2
+        })
+    {
+        found.ambiguous = true;
+        return Some(None);
     }
     let text = member.text.clone();
     note_cpp_declaration(Some(&mut *found), &text, true);
