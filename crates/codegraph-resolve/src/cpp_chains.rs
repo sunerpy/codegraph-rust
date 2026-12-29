@@ -421,12 +421,13 @@ const CHAIN_LINES: usize = 4;
 /// starts, over at most [`CHAIN_LINES`] lines of code: a name (`this`, a
 /// qualified name, template arguments) and then calls, subscripts and member
 /// accesses, until `.` or `->` and the method's name with an argument list
-/// after it, past a call. `None` for any other receiver, and when the chain
-/// calls the method's name so more than once.
+/// after it, past a call; with whether that operator is `->`. `None` for any
+/// other receiver, and when the chain calls the method's name so more than
+/// once.
 pub(crate) fn cpp_call_chain_receiver(
     reference: &RefView,
     context: &dyn ResolutionContext,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let method = reference.reference_name.as_str();
     if !is_plain_name(method) {
         return None;
@@ -454,7 +455,7 @@ pub(crate) fn cpp_call_chain_receiver(
 }
 
 /// [`cpp_call_chain_receiver`] of the code `text`, which the chain starts.
-fn chain_receiver_in(text: &str, method: &str) -> Option<String> {
+fn chain_receiver_in(text: &str, method: &str) -> Option<(String, bool)> {
     let bytes = text.as_bytes();
     let mut at = skip_space(bytes, 0);
     // The chain's start: a name, perhaps qualified, with template arguments.
@@ -515,7 +516,7 @@ fn chain_receiver_in(text: &str, method: &str) -> Option<String> {
     }
     let end = found?;
     let inner = text[..end].trim();
-    (!inner.is_empty()).then(|| inner.to_string())
+    (!inner.is_empty()).then(|| (inner.to_string(), bytes[end] == b'-'))
 }
 
 fn is_plain_name(text: &str) -> bool {
@@ -614,18 +615,25 @@ pub(crate) fn argument_list_follows(bytes: &[u8], at: usize) -> bool {
 /// (upstream #2532 `matchCppChainOnWrittenType`). By the type's last name,
 /// protobuf's `generator_factory_->NewEnumGenerator(…)->Generate(…)` in the
 /// Java generator reached `csharp::EnumGenerator`, and a call on an
-/// `absl::Status` reached `upb::Status`.
+/// `absl::Status` reached `upb::Status`. The operator before the method is
+/// read where it is written, as a member chain's is
+/// ([`crate::cpp_receivers::cpp_member_object`]): `.` calls a member of the
+/// type itself (`MakeEngine().reset()` on a `std::unique_ptr<Engine>` is
+/// the library's `reset`), `->` one of what a pointer or a smart pointer
+/// points at. Upstream's extractor writes `->` as `.`, so it reads both as
+/// one (KEEP-RUST).
 ///  - [`CppTypedCall::Call`]: the method of that class or of a class it
 ///    derives from, at 0.85.
 ///  - [`CppTypedCall::NoEdge`]: the type is from outside the project, or a
 ///    class that surely lacks the method.
 ///  - [`CppTypedCall::AsBefore`]: the receiver is no call, or its type can't
-///    be read or placed.
+///    be read or placed: a raw pointer's `.`, or a value's `->`, which calls
+///    its class's `operator->`, not read here.
 pub(crate) fn match_cpp_chain_call(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> CppTypedCall {
-    let Some(inner) = cpp_call_chain_receiver(reference, context) else {
+    let Some((inner, arrow)) = cpp_call_chain_receiver(reference, context) else {
         return CppTypedCall::AsBefore;
     };
     let Some(followed) = cpp_expression_type(&inner, reference, context, 1)
@@ -634,8 +642,17 @@ pub(crate) fn match_cpp_chain_call(
     else {
         return CppTypedCall::AsBefore;
     };
-    // `->` on a pointer or a smart pointer reaches what it points at.
-    let object = cpp_pointee(&followed).unwrap_or(followed);
+    let object = if arrow {
+        // `->` on a pointer or a smart pointer reaches what it points at.
+        match cpp_pointee(&followed) {
+            Some(pointee) => pointee,
+            None => return CppTypedCall::AsBefore,
+        }
+    } else if crate::cpp_type_aliases::is_cpp_pointer_type(&followed.text) {
+        return CppTypedCall::AsBefore;
+    } else {
+        followed
+    };
     typed_call_on(&object, 0.85, reference, context)
 }
 
@@ -684,29 +701,31 @@ mod tests {
 
     #[test]
     fn a_chain_receiver_is_the_call_before_the_method() {
+        let read = |text: &str, method: &str| chain_receiver_in(text, method);
+        let inner = |text: &str, arrow: bool| Some((text.to_string(), arrow));
         assert_eq!(
-            chain_receiver_in("f->item()->Touch(1);", "Touch").as_deref(),
-            Some("f->item()")
+            read("f->item()->Touch(1);", "Touch"),
+            inner("f->item()", true)
         );
         assert_eq!(
-            chain_receiver_in(
+            read(
                 "factory->last_reader()\n  ->SetPinnedData(1);",
                 "SetPinnedData"
-            )
-            .as_deref(),
-            Some("factory->last_reader()")
+            ),
+            inner("factory->last_reader()", true)
         );
         assert_eq!(
-            chain_receiver_in("Arena::Create<Foo>(a)->Add();", "Add").as_deref(),
-            Some("Arena::Create<Foo>(a)")
+            read("Arena::Create<Foo>(a)->Add();", "Add"),
+            inner("Arena::Create<Foo>(a)", true)
+        );
+        assert_eq!(read("a.b(1).c(2).d();", "d"), inner("a.b(1).c(2)", false));
+        assert_eq!(
+            read("r->template Get<T>()->Run();", "Run"),
+            inner("r->template Get<T>()", true)
         );
         assert_eq!(
-            chain_receiver_in("a.b(1).c(2).d();", "d").as_deref(),
-            Some("a.b(1).c(2)")
-        );
-        assert_eq!(
-            chain_receiver_in("r->template Get<T>()->Run();", "Run").as_deref(),
-            Some("r->template Get<T>()")
+            read("MakeEngine().reset();", "reset"),
+            inner("MakeEngine()", false)
         );
     }
 
