@@ -927,3 +927,174 @@ fn an_upper_case_script_extension_is_no_component_file() {
         graph.report()
     );
 }
+
+/// [`handed_on`] with the module written at `src/{dir}/useToken.{extension}`.
+fn handed_on_ext(project: Project, dir: &str, extension: &str, module: &str) -> Project {
+    project
+        .file(&format!("src/{dir}/useToken.{extension}"), module)
+        .file(
+            &format!("src/{dir}/internal.ts"),
+            "import useToken from './useToken';\nexport { useToken as useInternalToken };\n",
+        )
+        .file(
+            &format!("src/{dir}/app.ts"),
+            &format!(
+                "import {{ useInternalToken }} from './internal';\nexport function app_{dir}() {{\n  return useInternalToken();\n}}\n"
+            ),
+        )
+        .file(
+            &format!("src/{dir}/real.ts"),
+            "export function real() {\n  return 2;\n}\n",
+        )
+}
+
+/// Modules whose default names a function or `var` declared inside another
+/// function where the module's braces, as the declaration reader reads them,
+/// do not show it: an apostrophe in a component's JSX text (`Don't`) or a
+/// closing tag's `/` hides the braces after it on its line (in a named
+/// component, and in a callback whose result a constant holds), a division
+/// followed by another `/` on its line reads as a regular expression, a
+/// template nested in another hides a brace, and a function's object return
+/// type made its body read as a statement block (a named function's, one
+/// in an `if` block, a method's, an anonymous one's, a union's); and the same
+/// beside an import of the name, where the program runs and its default is
+/// the import's binding. With each module's extension.
+const MISREAD_NESTED: [(&str, &str, &str); 15] = [
+    (
+        "jsx_apostrophe",
+        "tsx",
+        "export function App(props: any) {\n  const el = <p>Don't go <a onClick={() => {\n    props.go();\n  }}>here</a></p>;\n  function useToken() { return 0; }\n  return el;\n}\n",
+    ),
+    (
+        "jsx_closing_tag",
+        "tsx",
+        "export function App(props: any) {\n  const el = <div><b>x</b> {props.c && (<i>y</i>\n  )}</div>;\n  function useToken() { return 0; }\n  return el;\n}\n",
+    ),
+    (
+        "jsx_in_a_callback",
+        "tsx",
+        "export const items = list.map((s: string) => {\n  const el = <p>Don't go <a onClick={() => {\n  }}>{s}</a></p>;\n  function useToken() { return 0; }\n  return el;\n});\n",
+    ),
+    (
+        "division",
+        "ts",
+        "export function outer(lo: number, hi: number, x: number) {\n  const mid = (lo + hi) / 2; if (mid > 0) { return x / 2 }\n  function useToken() { return 0 }\n  return useToken()\n}\n",
+    ),
+    (
+        "nested_template",
+        "ts",
+        "export function f(a: boolean) {\n  const s = `${a ? `}` : ''}`\n  function useToken() { return 0 }\n  return s\n}\n",
+    ),
+    (
+        "object_return",
+        "ts",
+        "function f(): { a: number } {\n  var useToken = () => 0;\n  return { a: 1 };\n}\n",
+    ),
+    (
+        "object_return_in_if",
+        "ts",
+        "if (Math.random() > 1) {\n  function f(): { a: number } {\n    var useToken = () => 0;\n    return { a: 1 };\n  }\n}\n",
+    ),
+    (
+        "object_return_method",
+        "ts",
+        "class A {\n  m(): { a: number } {\n    var useToken = () => 0;\n    return { a: 1 };\n  }\n}\n",
+    ),
+    (
+        "object_return_callback",
+        "ts",
+        "wrap(function (): { a: number } {\n  var useToken = () => 0;\n  return { a: 1 };\n});\n",
+    ),
+    (
+        "object_return_union_iife",
+        "ts",
+        "(function (): { a: number } | { b: string } {\n  var useToken = () => 0;\n  return { a: 1 };\n})();\n",
+    ),
+    (
+        "imp_jsx_apostrophe",
+        "tsx",
+        "import useToken from './real';\nexport function App(props: any) {\n  const el = <p>Don't go <a onClick={() => {\n    props.go();\n  }}>here</a></p>;\n  function useToken() { return 0; }\n  return el;\n}\n",
+    ),
+    (
+        "imp_jsx_closing_tag",
+        "tsx",
+        "import useToken from './real';\nexport function App(props: any) {\n  const el = <div><b>x</b> {props.c && (<i>y</i>\n  )}</div>;\n  function useToken() { return 0; }\n  return el;\n}\n",
+    ),
+    (
+        "imp_division",
+        "ts",
+        "import useToken from './real';\nexport function outer(lo: number, hi: number, x: number) {\n  const mid = (lo + hi) / 2; if (mid > 0) { return x / 2 }\n  function useToken() { return 0 }\n  return useToken()\n}\n",
+    ),
+    (
+        "imp_object_return",
+        "ts",
+        "import useToken from './real';\nfunction f(): { a: number } {\n  var useToken = () => 0;\n  return { a: 1 };\n}\n",
+    ),
+    (
+        "imp_object_return_callback",
+        "ts",
+        "import useToken from './real';\nwrap(function (): { a: number } {\n  var useToken = () => 0;\n  return { a: 1 };\n});\n",
+    ),
+];
+
+/// Modules that declare the name at module scope after such a nested
+/// declaration of it, with the module-scope declaration's line.
+const MISREAD_NESTED_BEFORE_THE_TOP: [(&str, &str, &str, u32); 2] = [
+    (
+        "object_return_before_the_top",
+        "ts",
+        "function f(): { a: number } {\n  var useToken = () => 1;\n  return { a: useToken() };\n}\nfunction useToken() { return 0; }\n",
+        5,
+    ),
+    (
+        "jsx_before_the_top",
+        "tsx",
+        "export function App(props: any) {\n  const el = <p>Don't go <a onClick={() => {\n    props.go();\n  }}>here</a></p>;\n  function useToken() { return 1; }\n  return el;\n}\nexport function useToken() { return 0; }\n",
+        8,
+    ),
+];
+
+/// `export default useToken` and `export { useToken as default }` where the
+/// module declares the name only inside a function whose braces the
+/// declaration reader misreads ([`MISREAD_NESTED`]): extraction names such a
+/// declaration by its function, so none is a binding of the module and the
+/// name handed on binds nothing; where a module-scope declaration follows
+/// one ([`MISREAD_NESTED_BEFORE_THE_TOP`]), that declaration is the default.
+#[test]
+fn a_default_nested_where_the_braces_misread_is_no_module_binding() {
+    for (form, tail) in [
+        ("statement", "export default useToken;\n"),
+        ("clause", "export { useToken as default };\n"),
+    ] {
+        let mut project = Project::new();
+        for (dir, extension, module) in MISREAD_NESTED {
+            project = handed_on_ext(project, dir, extension, &format!("{module}{tail}"));
+        }
+        for (dir, extension, module, _) in MISREAD_NESTED_BEFORE_THE_TOP {
+            project = handed_on_ext(project, dir, extension, &format!("{module}{tail}"));
+        }
+        let indexed = project.index();
+        let graph = indexed.graph();
+        let wrong: Vec<String> =
+            MISREAD_NESTED
+                .iter()
+                .filter_map(|&(dir, _, _)| {
+                    let found = called_by(graph, &format!("app_{dir}"));
+                    (!found.is_empty()).then(|| format!("{dir}: {found:?}"))
+                })
+                .chain(MISREAD_NESTED_BEFORE_THE_TOP.iter().filter_map(
+                    |&(dir, extension, _, line)| {
+                        let found = called_by(graph, &format!("app_{dir}"));
+                        let want =
+                            format!("function src/{dir}/useToken.{extension}:useToken@{line}");
+                        (found != [want.clone()])
+                            .then(|| format!("{dir}: {found:?}, want [{want}]"))
+                    },
+                ))
+                .collect();
+        assert!(wrong.is_empty(), "{form}: {wrong:#?}\n{}", graph.report());
+        for (dir, _, _) in MISREAD_NESTED {
+            graph.assert_unresolved(&format!("function app_{dir}"), "calls", "useInternalToken");
+        }
+    }
+}

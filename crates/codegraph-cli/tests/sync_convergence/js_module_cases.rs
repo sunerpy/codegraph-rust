@@ -2005,3 +2005,108 @@ pub fn typescript_default_trades_places_with_a_destructured_binding() -> Case {
         "function useToken @src/theme/useToken.ts:3",
     )
 }
+
+// ----- a declaration whose braces the reader misreads --------------------
+
+// A function of the name in a component whose JSX text has an apostrophe
+// before a brace on its line (which hides the braces after it from the
+// declaration reader) comes out of the component at the same line and
+// column: the reader reads it at module scope both times, the text the
+// digest reads is the same, and only extraction's name for it
+// (`App::useToken`, then `useToken`) tells them apart. Its node id holds.
+const DEFAULT_IN_A_MISREAD_COMPONENT: &str = "export function App(props: any) {\n  const el = <p>Don't go <a onClick={() => {\n    props.go();\n  }}>here</a></p>;\n  function useToken() { return 0; }\n}\nexport default useToken;\n";
+const DEFAULT_AFTER_A_MISREAD_COMPONENT: &str = "export function App(props: any) {\n  const el = <p>Don't go <a onClick={() => {\n    props.go();\n  }}>here</a></p>; }\n  function useToken() { return 0; }\n\nexport default useToken;\n";
+
+/// [`top_level_default`] with the module at `src/theme/useToken.tsx`.
+fn top_level_default_tsx(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript, Language::Tsx])
+        .file("src/theme/useToken.tsx", before)
+        .file(
+            "src/theme/internal.ts",
+            "import useToken from './useToken';\nexport { useToken as useInternalToken };\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { useInternalToken } from './theme/internal';\nexport function consume() {\n  useInternalToken();\n}\n",
+        )
+        .write("src/theme/useToken.tsx", after)
+}
+
+/// The function comes out of the component: the renamed name comes to call
+/// it.
+pub fn typescript_default_comes_out_of_a_misread_component() -> Case {
+    top_level_default_tsx(
+        DEFAULT_IN_A_MISREAD_COMPONENT,
+        DEFAULT_AFTER_A_MISREAD_COMPONENT,
+    )
+    .no_edge_before(
+        "function consume",
+        "calls",
+        "function App::useToken @src/theme/useToken.tsx",
+    )
+    .edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.tsx:5",
+    )
+}
+
+/// And goes back into it: the renamed name calls nothing.
+pub fn typescript_default_goes_into_a_misread_component() -> Case {
+    top_level_default_tsx(
+        DEFAULT_AFTER_A_MISREAD_COMPONENT,
+        DEFAULT_IN_A_MISREAD_COMPONENT,
+    )
+    .edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.tsx:5",
+    )
+    .no_edge_after(
+        "function consume",
+        "calls",
+        "function App::useToken @src/theme/useToken.tsx",
+    )
+}
+
+// A `var` of the name in an anonymous function whose return type is an
+// object type, which extraction names as a top-level declaration, moves out
+// of the function to the module's top level.
+const DEFAULT_IN_AN_OBJECT_RETURNING_CALLBACK: &str = "wrap(function (): { a: number } {\nvar useToken = () => 0;\nreturn { a: 1 };\n});\nexport default useToken;\n";
+const DEFAULT_AFTER_AN_OBJECT_RETURNING_CALLBACK: &str = "wrap(function (): { a: number } {\nreturn { a: 1 };\n});\nvar useToken = () => 0;\nexport default useToken;\n";
+
+/// The renamed name comes to call it.
+pub fn typescript_default_moves_out_of_an_object_returning_callback() -> Case {
+    top_level_default(
+        DEFAULT_IN_AN_OBJECT_RETURNING_CALLBACK,
+        DEFAULT_AFTER_AN_OBJECT_RETURNING_CALLBACK,
+    )
+    .no_edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:2",
+    )
+    .edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:4",
+    )
+}
+
+/// And back into it: the renamed name calls nothing.
+pub fn typescript_default_moves_into_an_object_returning_callback() -> Case {
+    top_level_default(
+        DEFAULT_AFTER_AN_OBJECT_RETURNING_CALLBACK,
+        DEFAULT_IN_AN_OBJECT_RETURNING_CALLBACK,
+    )
+    .edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:4",
+    )
+    .no_edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:2",
+    )
+}

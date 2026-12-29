@@ -9574,6 +9574,73 @@ export default defaultTarget;
         }
     }
 
+    /// A function or `var` declared in another function that extraction
+    /// names by it (`App::useToken`, `outer::useToken`, `f::useToken`) is no
+    /// binding of the module, wherever the module's braces place it for the
+    /// declaration reader (an apostrophe in a component's JSX text or a
+    /// division read as a regular expression hides a brace from it): a
+    /// default handed on, named by statement or by clause, states nothing,
+    /// or the module-scope declaration that follows. The nodes are what
+    /// extraction makes of each module.
+    #[test]
+    fn a_default_nested_in_a_named_function_states_nothing() {
+        let jsx = "export function App(props: any) {\n  const el = <p>Don't go <a onClick={() => {\n    props.go();\n  }}>here</a></p>;\n  function useToken() { return 1; }\n  return el;\n}\n";
+        let modules = [
+            ("src/theme/useToken.tsx", Language::Tsx, jsx.to_string(), None),
+            (
+                "src/theme/useToken.tsx",
+                Language::Tsx,
+                format!("{jsx}export function useToken() {{ return 0; }}\n"),
+                Some(8),
+            ),
+            (
+                "src/theme/useToken.ts",
+                Language::TypeScript,
+                "export function outer(lo: number, hi: number, x: number) {\n  const mid = (lo + hi) / 2; if (mid > 0) { return x / 2 }\n  function useToken() { return 0 }\n  return useToken()\n}\n".to_string(),
+                None,
+            ),
+            (
+                "src/theme/useToken.ts",
+                Language::TypeScript,
+                "function f(): { a: number } {\n  var useToken = () => 1;\n  return { a: useToken() };\n}\nfunction useToken() { return 0; }\n".to_string(),
+                Some(5),
+            ),
+        ];
+        for (file, language, module, line) in modules {
+            for (tail, re_exports) in [
+                ("export default useToken;\n", Vec::new()),
+                (
+                    "export { useToken as default };\n",
+                    vec![ReExport::LocalAlias {
+                        exported_name: "default".to_string(),
+                        original_name: "useToken".to_string(),
+                    }],
+                ),
+            ] {
+                let source = format!("{module}{tail}");
+                let nodes = codegraph_extract::extract_source(file, &source, Some(language)).nodes;
+                let ctx = TestContext {
+                    project_root: "/proj".to_string(),
+                    existing_files: std::iter::once(file.to_string()).collect(),
+                    file_contents: std::iter::once((file.to_string(), source.clone())).collect(),
+                    re_exports: std::iter::once((file.to_string(), re_exports)).collect(),
+                    nodes,
+                    ..Default::default()
+                };
+                let want = Want {
+                    is_default: true,
+                    is_namespace: false,
+                    exported_name: "default".to_string(),
+                    member_name: None,
+                    stated_default: true,
+                };
+                let found =
+                    find_exported_symbol(file, &want, language, &ctx, &mut BTreeSet::new(), 0);
+                assert_eq!(found.map(|n| n.start_line), line, "{source}");
+            }
+        }
+    }
+
     /// A member of a namespace named by any identifier (`工具`, `café`, a
     /// dotted `a.工具`, an escape) is no binding of the module: a default an
     /// export clause hands on, named by statement, states nothing.
