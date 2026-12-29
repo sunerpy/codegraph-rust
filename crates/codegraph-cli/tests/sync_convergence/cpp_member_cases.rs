@@ -990,6 +990,60 @@ pub fn cpp_auto_if_statement_local_loses_a_nearer_class() -> Case {
     cpp_auto_initializer_loses_a_nearer_class(AUTO_WALK_IF_INIT)
 }
 
+const AUTO_GLOBAL_ITERATOR_H: &str = "class Iterator {\n public:\n  void Prev() {}\n};\n";
+const AUTO_APP_WALK_ABOVE_A_BLOCK_USING: &str = "#include \"ns/iter.h\"\nnamespace app {\nvoid Walk() {\n  auto it = Iterator();\n  using ns::Iterator;\n  it.Next();\n}\n}  // namespace app\n";
+const AUTO_APP_CAST_ABOVE_A_BLOCK_USING: &str = "#include \"ns/iter.h\"\nnamespace app {\nvoid Walk(void* base) {\n  auto* it = static_cast<Iterator*>(base);\n  using ns::Iterator;\n  it->Next();\n}\n}  // namespace app\n";
+
+/// The initializer's type is looked up from the `auto`'s line, where only
+/// one class of its name is seen; a header no file includes gains a global
+/// one, which lacks `Next`, so the local has it, though the call comes
+/// after a block-scope using-declaration of the outer class, as on a fresh
+/// index.
+fn cpp_auto_initializer_above_a_block_using_gains_a_global_namesake(walk: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", AUTO_OUTER_H)
+        .file("app/walk.cc", walk)
+        .write("iter2.h", AUTO_GLOBAL_ITERATOR_H)
+        .edge_before("function app::Walk", "calls", "method ns::Iterator::Next")
+        .no_edge_after("function app::Walk", "calls", "method ns::Iterator::Next")
+}
+
+/// [`cpp_auto_initializer_above_a_block_using_gains_a_global_namesake`]
+/// the other way: the global class goes.
+fn cpp_auto_initializer_above_a_block_using_loses_a_global_namesake(walk: &'static str) -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Cpp])
+        .file("ns/iter.h", AUTO_OUTER_H)
+        .file("app/walk.cc", walk)
+        .file("iter2.h", AUTO_GLOBAL_ITERATOR_H)
+        .remove("iter2.h")
+        .no_edge_before("function app::Walk", "calls", "method ns::Iterator::Next")
+        .edge_after("function app::Walk", "calls", "method ns::Iterator::Next")
+}
+
+pub fn cpp_auto_construction_above_a_block_using_gains_a_global_namesake() -> Case {
+    cpp_auto_initializer_above_a_block_using_gains_a_global_namesake(
+        AUTO_APP_WALK_ABOVE_A_BLOCK_USING,
+    )
+}
+
+pub fn cpp_auto_construction_above_a_block_using_loses_a_global_namesake() -> Case {
+    cpp_auto_initializer_above_a_block_using_loses_a_global_namesake(
+        AUTO_APP_WALK_ABOVE_A_BLOCK_USING,
+    )
+}
+
+pub fn cpp_auto_cast_above_a_block_using_gains_a_global_namesake() -> Case {
+    cpp_auto_initializer_above_a_block_using_gains_a_global_namesake(
+        AUTO_APP_CAST_ABOVE_A_BLOCK_USING,
+    )
+}
+
+pub fn cpp_auto_cast_above_a_block_using_loses_a_global_namesake() -> Case {
+    cpp_auto_initializer_above_a_block_using_loses_a_global_namesake(
+        AUTO_APP_CAST_ABOVE_A_BLOCK_USING,
+    )
+}
+
 /// A braced construction, `auto it = Iterator{};`, gives the local no
 /// type either way: the nearer class coming moves nothing.
 pub fn cpp_auto_braced_construction_keeps_no_edge_as_a_nearer_class_comes() -> Case {
