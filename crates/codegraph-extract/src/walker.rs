@@ -779,6 +779,11 @@ fn plain_ts_js_chain(text: &str) -> Option<String> {
 /// source nesting while remaining safe on a 1 MiB worker stack.
 const MAX_WALK_DEPTH: usize = 256;
 
+/// The React calls whose result is a component (upstream
+/// `REACT_COMPONENT_HOCS`): a declaration through one is a component node
+/// ([`TreeSitterWalker::react_component_hoc`]).
+const REACT_COMPONENT_HOCS: [&str; 4] = ["forwardRef", "memo", "React.forwardRef", "React.memo"];
+
 fn is_transparent_walk_wrapper(language: Language, node: SyntaxNode<'_>) -> bool {
     language == Language::Rust
         && node.kind() == "expression_statement"
@@ -5437,6 +5442,13 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                         ..NodeExtra::default()
                     },
                 );
+                // A wrapper with no render function had its initializer
+                // walked under the component, which took its function
+                // values; the declaration's scan skips it, so the component
+                // it wraps is no function value of the file's (#2738).
+                if render.is_none() {
+                    walked.push(value.id());
+                }
                 continue;
             }
             let declared_id = self
@@ -5511,10 +5523,7 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         if starts_with_word(&callee, "styled") {
             return Some(None);
         }
-        if !matches!(
-            callee.as_str(),
-            "forwardRef" | "memo" | "React.forwardRef" | "React.memo"
-        ) {
+        if !REACT_COMPONENT_HOCS.contains(&callee.as_str()) {
             return None;
         }
         let render = child_by_field(value, "arguments").and_then(|arguments| {
@@ -5565,7 +5574,8 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
     /// [`Self::react_component_hoc`]), named by the declarator and spanning
     /// it. An inline render function's body is walked with the component on
     /// the stack, so its calls (hooks, helpers) are the component's, as a
-    /// plain `const Foo = () => …` component's are.
+    /// plain `const Foo = () => …` component's are. Without one, the
+    /// initializer is walked instead ([`Self::walk_component_wrapper`]).
     fn extract_react_component(
         &mut self,
         name: &str,
@@ -5576,16 +5586,172 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
         let Some(component) = self.create_node(NodeKind::Component, name, declarator, extra) else {
             return;
         };
-        let Some(render) = render else {
-            return;
-        };
         self.node_stack.push(component.id);
-        let body = self.resolve_body(render);
-        self.visit_parameter_defaults(render, body);
-        if let Some(body) = body {
-            self.visit_function_body(body);
+        if let Some(render) = render {
+            let body = self.resolve_body(render);
+            self.visit_parameter_defaults(render, body);
+            if let Some(body) = body {
+                self.visit_function_body(body);
+            }
+        } else if let Some(value) = child_by_field(declarator, "value") {
+            self.walk_component_wrapper(value, 0);
         }
         self.node_stack.pop();
+    }
+
+    /// Walks a wrapper with no render function of its own (upstream
+    /// `walkComponentWrapper`, #2738): `styled.div\`…\``,
+    /// `styled(Base).attrs(…)<P>\`…\``, emotion's and MUI's
+    /// `styled(Base)(styles)`, `memo(Base)`, with its component on the
+    /// stack, the way a constant's initializer is walked under the constant
+    /// (#693). The template's interpolations, the `.attrs()` /
+    /// `.withConfig()` / options arguments, a style function (its parameter
+    /// defaults too) and a `memo` comparator are the component's own code.
+    ///
+    /// The wrapper's own chain (`styled`, `styled.div`, `.attrs`, `memo`)
+    /// names the library and is not recorded, nor is the component it wraps
+    /// (`styled(ActionButton)`, `memo(Button)`) a function passed as a
+    /// value: React renders it whenever it renders this one, and the
+    /// jsx-render pass links it as a render. A type argument read as
+    /// comparisons (`styled.div<Props>`, [`Self::is_typed_styled_template`])
+    /// is a type and is not walked. Bounded by the tree's depth, which the
+    /// walk checks.
+    fn walk_component_wrapper(&mut self, link: SyntaxNode<'tree>, depth: usize) {
+        if depth >= MAX_WALK_DEPTH {
+            return;
+        }
+        match link.kind() {
+            "binary_expression" => {
+                // `(styled(Base) < Props) > \`…\``: the tag is the leftmost
+                // operand and the template the rightmost; the operands
+                // between are the type.
+                let mut tag = Some(link);
+                while let Some(inner) = tag.filter(|node| node.kind() == "binary_expression") {
+                    tag = child_by_field(inner, "left");
+                }
+                let mut template = Some(link);
+                while let Some(inner) = template.filter(|node| node.kind() == "binary_expression") {
+                    template = child_by_field(inner, "right");
+                }
+                if let Some(tag) = tag {
+                    self.walk_component_wrapper(tag, depth + 1);
+                }
+                if let Some(template) = template {
+                    self.visit_function_body(template);
+                }
+            }
+            "call_expression" => {
+                let callee = child_by_field(link, "function");
+                if let Some(callee) = callee {
+                    self.walk_component_wrapper(callee, depth + 1);
+                }
+                let Some(arguments) = child_by_field(link, "arguments") else {
+                    return;
+                };
+                // A tagged template's argument is its template: the styles.
+                if arguments.kind() != "arguments" {
+                    self.visit_function_body(arguments);
+                    return;
+                }
+                // `styled(Base)`, `memo(Base)`: the first argument is the
+                // component wrapped, or a wrapper around it
+                // (`memo(forwardRef(Inner))`).
+                let callee_text = callee.map(|callee| node_text(callee, self.source));
+                let root = callee_text
+                    .as_deref()
+                    .is_some_and(|text| text == "styled" || REACT_COMPONENT_HOCS.contains(&text));
+                let first = arguments.named_child(0);
+                let base = first.filter(|first| {
+                    root && matches!(first.kind(), "identifier" | "member_expression")
+                });
+                for (index, argument) in arguments.named_children(&mut arguments.walk()).enumerate()
+                {
+                    if base.is_some_and(|base| base.id() == argument.id()) {
+                        continue;
+                    }
+                    if root
+                        && index == 0
+                        && argument.kind() == "call_expression"
+                        && self.is_component_wrapper_call(argument)
+                    {
+                        self.walk_component_wrapper(argument, depth + 1);
+                    } else if matches!(argument.kind(), "arrow_function" | "function_expression") {
+                        // A style or `.attrs()` function runs as the
+                        // component's code: its body is walked as a render
+                        // function's is, never named for the declarator.
+                        let body = self.resolve_body(argument);
+                        self.visit_parameter_defaults(argument, body);
+                        if let Some(body) = body {
+                            self.visit_function_body(body);
+                        }
+                    } else {
+                        self.visit_function_body(argument);
+                    }
+                }
+                self.capture_wrapper_argument_refs(arguments, base);
+            }
+            "member_expression" | "subscript_expression" => {
+                if let Some(object) = child_by_field(link, "object") {
+                    self.walk_component_wrapper(object, depth + 1);
+                }
+            }
+            "non_null_expression" | "parenthesized_expression" | "instantiation_expression" => {
+                // `styled.div<{ open: boolean }>` error-recovers into a call
+                // on `non_null_expression(instantiation_expression(styled.div,
+                // …))`.
+                if let Some(inner) =
+                    child_by_field(link, "function").or_else(|| link.named_child(0))
+                {
+                    self.walk_component_wrapper(inner, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `call` is a call [`Self::react_component_hoc`] reads as a
+    /// component wrapper: `styled…(…)`, `memo(…)`, `forwardRef(…)`.
+    fn is_component_wrapper_call(&self, call: SyntaxNode<'tree>) -> bool {
+        child_by_field(call, "function").is_some_and(|callee| {
+            let text = node_text(callee, self.source);
+            starts_with_word(&text, "styled") || REACT_COMPONENT_HOCS.contains(&text.as_str())
+        })
+    }
+
+    /// The function-value candidates among a wrapper call's arguments (a
+    /// `memo` comparator, a style function passed by name), from the
+    /// component; the component the call wraps is none of them: it is what
+    /// the component renders.
+    fn capture_wrapper_argument_refs(
+        &mut self,
+        arguments: SyntaxNode<'tree>,
+        base: Option<SyntaxNode<'tree>>,
+    ) {
+        let Some(spec) = crate::function_ref::fn_ref_spec(self.spec.language()) else {
+            return;
+        };
+        let Some((mode, field)) = crate::function_ref::dispatch_rule(spec, arguments.kind()) else {
+            return;
+        };
+        let Some(from_node_id) = self.node_stack.last().cloned() else {
+            return;
+        };
+        let base_at = base.map(|base| {
+            let start = crate::engine::clamped_start_position(base, self.source);
+            (start.row as i64 + 1, start.column as i64)
+        });
+        for cand in crate::function_ref::capture_fn_ref_candidates(
+            arguments,
+            mode,
+            field,
+            spec,
+            self.source,
+        ) {
+            if base_at == Some((cand.line, cand.column)) {
+                continue;
+            }
+            self.fn_ref_candidates.push((cand, from_node_id.clone()));
+        }
     }
 
     /// A top-level binding exported by a LATER statement rather than at its
@@ -18692,8 +18858,10 @@ setTimeout((n = fallback()) => n, 0);
     }
 
     /// The TSX group of [`a_call_in_a_parameter_default_is_the_functions_call`]
-    /// whose render functions this walker reaches: a wrapper's inline render
-    /// function, a function component, an anonymous arrow at the top level.
+    /// that render functions hold: a wrapper's inline render function, a
+    /// function component, an anonymous arrow at the top level each keep
+    /// their call (the whole group, wrappers with no render function
+    /// included, is the next test's).
     #[test]
     fn a_call_in_a_render_functions_parameter_default_is_the_components_call() {
         let reached: Vec<&str> = PARAM_DEFAULT_TSX_EXPECTED
@@ -18708,11 +18876,13 @@ setTimeout((n = fallback()) => n, 0);
                 PARAM_DEFAULT_TSX.to_string()
             };
             let (nodes, refs) = run("src/ui.tsx", &source, Language::Tsx);
-            assert_eq!(
-                calls_and_news(&nodes, &refs),
-                sorted_owned(&reached),
-                "TSX, crlf {crlf}"
-            );
+            let found = calls_and_news(&nodes, &refs);
+            for line in &reached {
+                assert!(
+                    found.iter().any(|call| call == line),
+                    "TSX, crlf {crlf}: {line} in {found:?}"
+                );
+            }
         }
     }
 

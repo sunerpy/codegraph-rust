@@ -68,7 +68,8 @@ pub(crate) struct ValueRefs<'tree> {
 impl<'tree> ValueRefs<'tree> {
     /// Record a node as it is created: a constant or variable declared at file
     /// scope, or in a class, module, struct or enum, with a distinctive name
-    /// is a target; a function, method, constant or variable is a reader.
+    /// is a target; a function, method, constant, variable or component is
+    /// a reader.
     /// `parent_id` is the scope the node is declared in, `None` for a value no
     /// other scope names by this name. `qualified_name` is the node's.
     #[allow(clippy::too_many_arguments)]
@@ -98,9 +99,16 @@ impl<'tree> ValueRefs<'tree> {
                 self.java_owners.insert(id.to_string(), owner.to_string());
             }
         }
+        // A component reads values as a function does, a wrapper's
+        // initializer as a constant's (`${BASE_CSS}` in a styled template,
+        // upstream #2738).
         if matches!(
             kind,
-            NodeKind::Function | NodeKind::Method | NodeKind::Constant | NodeKind::Variable
+            NodeKind::Function
+                | NodeKind::Method
+                | NodeKind::Constant
+                | NodeKind::Variable
+                | NodeKind::Component
         ) {
             self.readers.push(Reader {
                 id: id.to_string(),

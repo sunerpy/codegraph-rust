@@ -529,6 +529,65 @@ fn handed_component(
         .cloned()
 }
 
+/// The name of the component a wrapper component's declaration hands its
+/// rendering to (upstream `wrappedComponentName`, #2738): what `styled(…)`
+/// is given (outline's `styled(ActionButton)`, whatever `.attrs(…)`,
+/// `.withConfig(…)`, type arguments or template follow), or what a `memo` or
+/// `forwardRef` call wraps (`memo(Button)`, `React.memo(Row, areEqual)`,
+/// `memo(forwardRef(Input))`; [`js_scan::wrapped_name`]). React renders it
+/// whenever it renders the wrapper. `None` for a wrapper of an element
+/// (`styled.div`, `styled('a')`), for one around an inline render function,
+/// which has a body of its own, and for a name that is no PascalCase
+/// component's or is the wrapper's own.
+pub(crate) fn wrapped_component_name(
+    component: &Node,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    let code = strip_comments_for_regex(
+        &declaration_text(component, context),
+        CommentLang::TypeScript,
+    );
+    let init = js_scan::initializer_at(&code, component.name.len())?;
+    let expression = code[init..js_scan::statement_end(&code, init, false)].trim();
+    let name = match styled_base(expression) {
+        Some(base) => base,
+        None if wraps_through_memo_or_forward_ref(expression) => js_scan::wrapped_name(expression)?,
+        None => return None,
+    };
+    (is_pascal_case(name) && name != component.name).then(|| name.to_string())
+}
+
+/// The identifier `styled(…)` is given first, `^styled\s*\(\s*([A-Za-z_$][\w$]*)\s*[,)]`.
+fn styled_base(expression: &str) -> Option<&str> {
+    let rest = expression.strip_prefix("styled")?.trim_start();
+    let rest = rest.strip_prefix('(')?.trim_start();
+    let length = rest
+        .bytes()
+        .take_while(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+        .count();
+    let name = &rest[..length];
+    (name.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '$'))
+        && rest[length..].trim_start().starts_with([',', ')']))
+    .then_some(name)
+}
+
+/// Whether `expression` starts with a `memo` or `forwardRef` call,
+/// `React.` before it or not (`^(?:React\s*\.\s*)?(?:memo|forwardRef)\b`).
+fn wraps_through_memo_or_forward_ref(expression: &str) -> bool {
+    let rest = expression
+        .strip_prefix("React")
+        .and_then(|rest| rest.trim_start().strip_prefix('.'))
+        .map_or(expression, str::trim_start);
+    ["memo", "forwardRef"].iter().any(|callee| {
+        rest.strip_prefix(callee).is_some_and(|after| {
+            !after
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+    })
+}
+
 /// The binding a value holds and nothing more (upstream `heldBinding`):
 /// `AvatarWithHoverCard` of outline's `const Avatar = AvatarWithHoverCard`,
 /// past a type assertion (`= Page as FC`); `None` for any other initializer.
@@ -2416,6 +2475,37 @@ mod tests {
                 tag_target(name, "src/ui/Card.tsx", &reversed),
                 None,
                 "{name}, reversed"
+            );
+        }
+    }
+
+    /// Upstream `wrappedComponentName`'s two readings: the base `styled(…)`
+    /// is given, and a `memo` / `forwardRef` call, `React.` or not.
+    #[test]
+    fn a_wrapper_names_its_styled_base_or_what_memo_wraps() {
+        for (expression, base) in [
+            (
+                "styled(ActionButton).attrs(() => ({}))`x`",
+                Some("ActionButton"),
+            ),
+            ("styled ( Box , { shouldForwardProp })", Some("Box")),
+            ("styled.div`x`", None),
+            ("styled('a')`x`", None),
+            ("styledFoo(Box)", None),
+        ] {
+            assert_eq!(styled_base(expression), base, "{expression}");
+        }
+        for (expression, wraps) in [
+            ("memo(Button, areEqual)", true),
+            ("React . memo(Row)", true),
+            ("forwardRef(Inner)", true),
+            ("memoize(Row)", false),
+            ("observer(Row)", false),
+        ] {
+            assert_eq!(
+                wraps_through_memo_or_forward_ref(expression),
+                wraps,
+                "{expression}"
             );
         }
     }

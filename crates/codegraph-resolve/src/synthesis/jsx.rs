@@ -4,6 +4,15 @@
 //! reaches (`jsx-render`). The tags and their targets are the base graph's;
 //! only a tag's position is checked against the file text. The pass reads
 //! tsx, jsx and JavaScript files, upstream's `JSX_FAMILY` (W7-28).
+//!
+//! A wrapper component with no render function of its own (`styled(Base)`,
+//! `memo(Base)`) renders the component it wraps, with no tag to read
+//! (upstream #2738's `wrapped` edges): in any TS/JS file a wrapper call is
+//! written in ([`JSX_WRAPPER_GATE`]), the name its declaration hands over
+//! ([`wrapped_component_name`]) binds only to what the file declares under
+//! it or to the project module the file imports it from
+//! ([`resolve_via_import`], the import resolver's own reading of a default
+//! or a named export), read through the view.
 
 use std::collections::{HashMap, HashSet};
 
@@ -15,7 +24,10 @@ use super::dispatch::synthesized;
 use super::footprint::TextGate;
 use super::stage::View;
 use crate::frameworks::js_scan::is_js_space;
+use crate::frameworks::react::wrapped_component_name;
+use crate::import_resolver::resolve_via_import;
 use crate::name_matcher::crosses_code_boundary;
+use crate::types::RefView;
 
 /// The children one parent links at most (upstream `MAX_JSX_CHILDREN`).
 const MAX_CHILDREN: usize = 30;
@@ -62,6 +74,44 @@ pub(super) static JSX_GATE: TextGate = TextGate {
     check: |input| input.text.contains("</") || input.text.contains("/>"),
 };
 
+/// The wrapper pass's per-file check (upstream `WRAPPER_CALL_RE`,
+/// `\b(?:styled|memo|forwardRef)\s*\(\s*[A-Z]`): a TypeScript, TSX,
+/// JavaScript or JSX file that calls a wrapper on a capitalized name. A
+/// styles `.ts` file declares wrappers with no markup of its own, so the
+/// gate is not [`JSX_GATE`]'s.
+pub(super) static JSX_WRAPPER_GATE: TextGate = TextGate {
+    name: "jsx-wrapper",
+    scope: |_, language| {
+        matches!(
+            language,
+            Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+        )
+    },
+    check: |input| has_wrapper_call(input.text),
+};
+
+/// Whether `text` holds `styled`, `memo` or `forwardRef` as a word, then
+/// `(` and a capital, whitespace allowed between them.
+fn has_wrapper_call(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    ["styled", "memo", "forwardRef"].iter().any(|word| {
+        text.match_indices(word).any(|(at, _)| {
+            let before_is_word = at > 0
+                && bytes
+                    .get(at - 1)
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+            if before_is_word {
+                return false;
+            }
+            let rest = text[at + word.len()..].trim_start_matches(is_js_space);
+            rest.strip_prefix('(').is_some_and(|rest| {
+                rest.trim_start_matches(is_js_space)
+                    .starts_with(|c: char| c.is_ascii_uppercase())
+            })
+        })
+    })
+}
+
 /// One JSX tag: where it is, its name, the node its static reference comes
 /// from and the node that reference reaches.
 struct Tag {
@@ -79,6 +129,7 @@ struct Tag {
 pub(super) fn jsx_render_edges(view: &View<'_>) -> Result<Vec<Edge>> {
     let mut edges = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
+    wrapped_edges(view, &mut edges, &mut seen)?;
     let mut targets: HashMap<String, Option<Node>> = HashMap::new();
     // The files that can write JSX (upstream `JSX_FAMILY`): tsx, jsx and
     // JavaScript, whose tags the walker records (`extract_jsx_component_ref`,
@@ -175,6 +226,93 @@ pub(super) fn jsx_render_edges(view: &View<'_>) -> Result<Vec<Edge>> {
     Ok(edges)
 }
 
+/// A wrapper component renders the component it wraps (upstream #2738):
+/// outline's `const NudeButton = styled(ActionButton)…`, a `memo(Button)`.
+/// Without the link a render flow through it ends at the wrapper. The name
+/// its declaration hands over binds to the file's own declaration of it (a
+/// component, function, class or value; the first by position), else to
+/// what the file's import of it resolves to in the project, so a package's
+/// `styled(Link)`, a path no resolver follows and a name the file
+/// destructures render nothing. Each wrapper's declaration is read once:
+/// the work grows with the wrappers' text.
+fn wrapped_edges(
+    view: &View<'_>,
+    edges: &mut Vec<Edge>,
+    seen: &mut HashSet<(String, String)>,
+) -> Result<()> {
+    let files = view.gated_texts(&JSX_WRAPPER_GATE, 0, |_| true)?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let context = view.context();
+    for (file, _) in files {
+        let nodes = view.nodes_in_file(&file)?;
+        for wrapper in nodes.iter().filter(|node| {
+            node.kind == NodeKind::Component
+                && matches!(
+                    node.language,
+                    Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx
+                )
+        }) {
+            let Some(name) = wrapped_component_name(wrapper, &context) else {
+                continue;
+            };
+            let declared = nodes
+                .iter()
+                .filter(|node| {
+                    node.name == name && node.id != wrapper.id && CHILD_KINDS.contains(&node.kind)
+                })
+                .min_by(|a, b| {
+                    (a.start_line, a.start_column, &a.id).cmp(&(
+                        b.start_line,
+                        b.start_column,
+                        &b.id,
+                    ))
+                })
+                .cloned();
+            let child = match declared {
+                Some(node) => Some(node),
+                None => {
+                    let reference = RefView {
+                        row_id: None,
+                        from_node_id: wrapper.id.clone(),
+                        reference_name: name.clone(),
+                        reference_kind: EdgeKind::References,
+                        line: wrapper.start_line,
+                        column: wrapper.start_column,
+                        file_path: file.clone(),
+                        language: wrapper.language,
+                        is_function_ref: false,
+                        reference_subkind: None,
+                    };
+                    match resolve_via_import(&reference, &context) {
+                        Some(resolved) => view.node(&resolved.target_node_id)?,
+                        None => None,
+                    }
+                }
+            };
+            let Some(child) = child.filter(|child| {
+                CHILD_KINDS.contains(&child.kind)
+                    && child.id != wrapper.id
+                    && !crosses_code_boundary(wrapper.language, child.language)
+            }) else {
+                continue;
+            };
+            if !seen.insert((wrapper.id.clone(), child.id.clone())) {
+                continue;
+            }
+            edges.push(synthesized(
+                wrapper,
+                &child,
+                EdgeKind::Calls,
+                wrapper.start_line,
+                json!({"synthesizedBy": "jsx-render", "via": name, "wrapped": true}),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The tags `owner` (a top-level value or the file) holds: those on lines no
 /// function, method, component or class spans whose reference it makes.
 fn owned<'t>(tags: &'t [Tag], owner: &Node, held: &impl Fn(i64) -> bool) -> Vec<&'t Tag> {
@@ -260,6 +398,29 @@ mod tests {
         assert_eq!(at("x.y<Box>", 1, 4), None);
         assert_eq!(at(" Card />", 1, 1), None);
         assert_eq!(at("<Card", 1, 1), None);
+    }
+
+    /// Upstream `WRAPPER_CALL_RE`: the wrapper's name as a word, then `(`
+    /// and a capital, whitespace between them.
+    #[test]
+    fn a_wrapper_call_is_its_word_then_a_paren_and_a_capital() {
+        for text in [
+            "export const A = styled(Base)``;",
+            "const M = memo( Button, areEqual);",
+            "const F = React.forwardRef(\n  Inner);",
+            "x = $memo(Y)",
+        ] {
+            assert!(has_wrapper_call(text), "{text}");
+        }
+        for text in [
+            "const A = styled.div``;",
+            "const c = memo(compute);",
+            "const s = mystyled(Base)``;",
+            "memoize(Base)",
+            "const s = styled('a')``;",
+        ] {
+            assert!(!has_wrapper_call(text), "{text}");
+        }
     }
 
     #[test]

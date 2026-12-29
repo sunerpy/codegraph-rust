@@ -945,11 +945,12 @@ fn can_restore(changes: &ChangeSet) -> bool {
 
 /// Every per-file text check a pass scans with ([`View::gated_texts`]), by
 /// name: what a sync asks again of a changed file (W9-00 row 27).
-static GATES: [&TextGate; 12] = [
+static GATES: [&TextGate; 13] = [
     &callback::EMITTER_GATE,
     &registry::REGISTRY_GATE,
     &tier::TIER_GATE,
     &jsx::JSX_GATE,
+    &jsx::JSX_WRAPPER_GATE,
     &framework::PINIA_FACTORY_GATE,
     &framework::PINIA_USE_GATE,
     &framework::VUEX_GATE,
