@@ -1957,10 +1957,9 @@ pub fn typescript_default_trades_places_with_a_signature() -> Case {
 }
 
 // A destructured binding of the name, which extraction makes no node for,
-// becomes a constant of it: the text's declarations read the same before
-// and after (one that binds, then a nested function's), and a nested
-// function of the name is there both times; only the constant's node is
-// new.
+// becomes a constant of it, a nested function of the name there both times:
+// only the constant's node is new, and the module's reading of its
+// declarations tells a destructured binding from a constant.
 const DEFAULT_DESTRUCTURED_BESIDE_AN_IIFE: &str = "const api = makeHooks();\nexport const { useToken } = api;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
 const DEFAULT_A_CONSTANT_BESIDE_AN_IIFE: &str = "const api = makeHooks();\nexport const useToken = api.useToken;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
 

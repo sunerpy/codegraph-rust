@@ -67,20 +67,6 @@ pub struct ModuleSurface {
     /// The names its default export can be bound to, each once, in order of
     /// first appearance ([`DefaultName`]).
     pub defaults: Vec<DefaultName>,
-    /// What each declaration of a name it binds its default to by a binding
-    /// is ([`BindingReading`]): the digest covers whether each binds.
-    bindings: Vec<BindingReading>,
-}
-
-/// A name a module's default export is bound to by a binding, with what
-/// each declaration of it is ([`crate::js_call_scope::module_declarations`],
-/// `None` for a file the readers don't read): read at the module's top
-/// level for `export default X` and `export { X as default }`, and where
-/// the statement is written for `module.exports = X`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BindingReading {
-    name: String,
-    declarations: Option<Vec<crate::js_call_scope::ModuleDeclaration>>,
 }
 
 /// A name a module's default export is bound to by its own text: what an
@@ -115,24 +101,6 @@ impl ModuleSurface {
                         } else {
                             import_resolver::may_be_named_default(node.kind)
                         }
-                })
-            })
-            .collect()
-    }
-
-    /// For each name the module binds its default to by a binding, whether a
-    /// node of `nodes`, the file's, can be it where an export clause hands
-    /// the default on: a node of the name that starts where a declaration
-    /// that binds it for the module starts (`import_resolver::
-    /// is_module_binding`, read against the file's text after the change).
-    pub fn module_binding_answers(&self, nodes: &[Node]) -> Vec<bool> {
-        self.bindings
-            .iter()
-            .map(|binding| {
-                nodes.iter().any(|node| {
-                    node.name == binding.name
-                        && import_resolver::may_be_named_default(node.kind)
-                        && import_resolver::is_module_binding(node, binding.declarations.as_deref())
                 })
             })
             .collect()
@@ -208,15 +176,13 @@ pub fn module_surface(
             digest: hash_content("surface/1\nunread\n"),
             sources: Vec::new(),
             defaults: Vec::new(),
-            bindings: Vec::new(),
         });
     };
-    let (canonical, sources, defaults, bindings) = canonical_surface(file_path, text);
+    let (canonical, sources, defaults) = canonical_surface(file_path, text);
     (canonical != DEFAULT_CANONICAL).then(|| ModuleSurface {
         digest: hash_content(&canonical),
         sources,
         defaults,
-        bindings,
     })
 }
 
@@ -254,15 +220,11 @@ pub fn resolve_targets(
     targets.into_iter().collect()
 }
 
-/// A [`canonical_surface`]: the encoding, the forwarded specifiers, the
-/// default names and what the declarations of each bound one are.
-type Canonical = (String, Vec<String>, Vec<DefaultName>, Vec<BindingReading>);
-
 /// The canonical encoding of every fact, the forwarded specifiers and the
 /// names the default export is bound to. Each fact is computed by the
 /// function resolution itself calls, so whatever it reads differently moves
 /// the encoding.
-fn canonical_surface(file_path: &str, text: &str) -> Canonical {
+fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>, Vec<DefaultName>) {
     fn forward(source: &str, sources: &mut Vec<String>) {
         if !sources.iter().any(|known| known == source) {
             sources.push(source.to_string());
@@ -412,26 +374,26 @@ fn canonical_surface(file_path: &str, text: &str) -> Canonical {
     }
     // Whether each declaration of a bound name binds it for the module,
     // which extraction's nodes don't tell (a function, a block or a function
-    // expression around a declaration decides; a block makes no node): a
-    // declaration that comes or goes, or comes to bind or stops, moves the
-    // digest; where it is does not.
-    let bindings: Vec<BindingReading> = bound
-        .into_iter()
-        .map(|(name, at)| {
-            let declarations =
-                crate::js_call_scope::module_declarations(file_path, &facts, &name, at);
-            let read: String = match &declarations {
+    // expression around a declaration decides; a block makes no node), and
+    // how many places a node of it can start at, which tells a destructured
+    // binding (one, and for most names no node) from the rest: a declaration
+    // that comes or goes, comes to bind or stops, or trades places with
+    // another, moves the digest; where it is does not.
+    for (name, at) in bound {
+        let read: String =
+            match crate::js_call_scope::module_declarations(file_path, &facts, &name, at) {
                 None => "unread".to_string(),
                 Some(declarations) => declarations
                     .iter()
-                    .map(|declaration| if declaration.binds { 'b' } else { '-' })
+                    .map(|declaration| {
+                        let binds = if declaration.binds { 'b' } else { '-' };
+                        format!("{binds}{},", declaration.starts.len())
+                    })
                     .collect(),
             };
-            let scope = if at.is_some() { "commonjs" } else { "module" };
-            let _ = writeln!(out, "binding\t{scope}\t{name}\t{read}");
-            BindingReading { name, declarations }
-        })
-        .collect();
+        let scope = if at.is_some() { "commonjs" } else { "module" };
+        let _ = writeln!(out, "binding\t{scope}\t{name}\t{read}");
+    }
     let svelte = file_path.ends_with(".svelte");
     if svelte || file_path.ends_with(".vue") {
         for block in crate::sfc_scripts::read_script_blocks(&facts, svelte) {
@@ -442,7 +404,7 @@ fn canonical_surface(file_path: &str, text: &str) -> Canonical {
             );
         }
     }
-    (out, sources, defaults, bindings)
+    (out, sources, defaults)
 }
 
 #[cfg(test)]
@@ -758,63 +720,49 @@ mod tests {
         );
     }
 
-    /// A bodiless declaration of the default's name, which extraction makes
-    /// no node for, that gains a body beside a nested function of the name
-    /// moves the digest: only declarations with a body are read, so the
-    /// module comes to declare one that binds; so do a destructured binding
-    /// and a block's function of the name that trade places. A sync also reads the answers
-    /// of a file's nodes before and after its change against the surface
-    /// after it: a destructured hook whose node extraction makes only once
-    /// the module imports RTK Query flips the answer though the text's
-    /// declarations read the same, as does a default that moves out of a
-    /// namespace. A declared default is read by no binding. The nodes are
-    /// what extraction makes of each text.
+    /// The digest reads each declaration of a bound name, whether it binds
+    /// and how many places its node can start at, so a declaration that
+    /// comes to bind moves it though a node of the name is there before and
+    /// after: a bodiless signature (no declaration) that gains a body beside
+    /// a nested function of the name, a destructured binding (one place, no
+    /// node for this name) that becomes a constant (three) or trades places
+    /// with a block's function, a default that moves out of a namespace. The
+    /// same reading holds it, and so does an edit above the declaration.
     #[test]
-    fn a_default_gaining_a_module_binding_flips_its_answer() {
-        let nodes = |text: &str| {
-            codegraph_extract::extract_source("src/m.ts", text, Some(Language::TypeScript)).nodes
-        };
-        let declared_only = "declare function useToken(): number;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
-        let defined = "function useToken(): number { return 1; }\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
-        assert_ne!(
-            digest("src/m.ts", declared_only),
-            digest("src/m.ts", defined)
-        );
-        // A destructured binding (no node) and a block's function of the name
-        // that trade places move it too: the reading tells the one from the
-        // other.
-        assert_ne!(
+    fn a_declaration_coming_to_bind_moves_the_digest() {
+        for (before, after) in [
+            (
+                "declare function useToken(): number;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n",
+                "function useToken(): number { return 1; }\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n",
+            ),
+            (
+                "const api = makeHooks();\nexport const { useToken } = api;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n",
+                "const api = makeHooks();\nexport const useToken = api.useToken;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n",
+            ),
+            (
+                "const { useToken } = api;\n{\nfunction useToken() { return 0; }\n}\nexport default useToken;\n",
+                "// x\n\nfunction useToken() { return 0; }\n{ const { useToken } = api; }\nexport default useToken;\n",
+            ),
+            (
+                "namespace api { export function useToken() { return 0; } }\nexport default useToken;\n",
+                "namespace api { export const x = 1; }\nfunction useToken() {\n  return 0;\n}\nexport default useToken;\n",
+            ),
+        ] {
+            assert_ne!(
+                digest("src/m.ts", before),
+                digest("src/m.ts", after),
+                "{after}"
+            );
+        }
+        assert_eq!(
             digest(
                 "src/m.ts",
-                "const { useToken } = api;\n{\nfunction useToken() { return 0; }\n}\nexport default useToken;\n"
+                "function useToken() { return 0; }\nexport default useToken;\n"
             ),
             digest(
                 "src/m.ts",
-                "// x\n\nfunction useToken() { return 0; }\n{ const { useToken } = api; }\nexport default useToken;\n"
+                "import { a } from './a';\n\nfunction useToken() { return a; }\nexport default useToken;\n"
             )
-        );
-        let destructured = "const api = makeHooks();\nexport const { useToken } = api;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
-        let constant = "const api = makeHooks();\nexport const useToken = api.useToken;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
-        assert_eq!(
-            digest("src/m.ts", destructured),
-            digest("src/m.ts", constant)
-        );
-        let inside = "namespace api { export function useToken() { return 0; } }\nexport default useToken;\n";
-        let outside = "namespace api { export const x = 1; }\nfunction useToken() {\n  return 0;\n}\nexport default useToken;\n";
-        for (before, after) in [(destructured, constant), (inside, outside)] {
-            let surface =
-                module_surface("src/m.ts", Language::TypeScript, Some(after)).expect("a surface");
-            let (old, new) = (nodes(before), nodes(after));
-            assert_eq!(surface.default_answers(&old), surface.default_answers(&new));
-            assert_eq!(surface.module_binding_answers(&old), [false], "{after}");
-            assert_eq!(surface.module_binding_answers(&new), [true], "{after}");
-        }
-        let declared = "namespace api {}\nexport default function useToken() {}\n";
-        let surface =
-            module_surface("src/m.ts", Language::TypeScript, Some(declared)).expect("a surface");
-        assert_eq!(
-            surface.module_binding_answers(&nodes(declared)),
-            Vec::<bool>::new()
         );
     }
 
