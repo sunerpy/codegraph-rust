@@ -1259,6 +1259,35 @@ mod negatives {
     use super::*;
 
     #[test]
+    fn namesake_classes_inheriting_a_member_of_different_types_give_no_edge() {
+        // Two `Holder`s, each in a header the caller's file does not
+        // include, derive from bases declaring an `item_` of different
+        // types: which one the method belongs to is not told, as when the
+        // two declare it themselves.
+        let project = index(&[&[
+            (
+                "ab.h",
+                "namespace ns {\nclass Alpha {\n public:\n  void Touch() {}\n};\nclass Beta {\n public:\n  void Touch() {}\n};\n}  // namespace ns\n",
+            ),
+            (
+                "a/holder.h",
+                "#include \"ab.h\"\nnamespace ns {\nclass BaseA {\n protected:\n  Alpha* item_;\n};\nclass Holder : public BaseA {\n public:\n  void Run();\n};\n}  // namespace ns\n",
+            ),
+            (
+                "b/holder.h",
+                "#include \"ab.h\"\nnamespace ns {\nclass BaseB {\n protected:\n  Beta* item_;\n};\nclass Holder : public BaseB {\n public:\n  void Run();\n};\n}  // namespace ns\n",
+            ),
+            (
+                "impl.cc",
+                "namespace ns {\nvoid Holder::Run() {\n  item_->Touch();\n}\n}  // namespace ns\n",
+            ),
+        ]]);
+        let mut expect = Expect::new(&project);
+        expect.typed("ns::Holder::Run", &[]);
+        expect.done();
+    }
+
+    #[test]
     fn two_namesake_classes_with_a_namesake_member_of_different_types_give_no_edge() {
         // The caller's file includes both headers, which each declare a
         // `State` with an `engine_` of its own type: which one the method
