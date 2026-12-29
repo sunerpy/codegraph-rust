@@ -267,6 +267,33 @@ fn spend(by_memory: bool) -> ! {
     std::panic::resume_unwind(Box::new(Spent))
 }
 
+/// Runs `f` with this thread's work counted apart from what it counted
+/// before, and no limit nor reading of the memory: a lane's task on the
+/// pool, whose work its caller charges on the lanes' own thread ([`charge`])
+/// where the task's work falls in the order it would run there. With the
+/// work `f` counted.
+pub(crate) fn apart<T>(f: impl FnOnce() -> T) -> (T, u64) {
+    /// What the thread counted before, set back however `f` ends.
+    struct Restore {
+        work: u64,
+        trip: u64,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORK.set(self.work);
+            TRIP.set(self.trip);
+        }
+    }
+    let restore = Restore {
+        work: WORK.replace(0),
+        trip: TRIP.replace(u64::MAX),
+    };
+    let out = f();
+    let work = WORK.get();
+    drop(restore);
+    (out, work)
+}
+
 /// Counts `n` nodes, edges or references the lanes read.
 pub(crate) fn read(n: usize) {
     if STATE.get() == State::Idle {

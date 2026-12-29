@@ -8275,6 +8275,7 @@ fn member_row_sites(
     counted: &mut (usize, usize),
 ) -> Result<BTreeMap<String, BTreeSet<ReferenceSite>>> {
     let mut out: BTreeMap<String, BTreeSet<ReferenceSite>> = BTreeMap::new();
+    let mut files: Vec<(&String, &String)> = Vec::new();
     for (file, own) in texts {
         if whole.contains(file) {
             continue;
@@ -8283,68 +8284,176 @@ fn member_row_sites(
             whole.insert(file.clone());
             continue;
         }
-        let code = texts_code(&[own.as_str()]);
-        let read_texts = TextsRead::of(&code);
-        let locals = seeded_locals(&read_texts, seeds);
-        // The lines writing a seed or such a local, and the three above
-        // each: a chain read from there may reach it.
-        let mut ranges: Vec<(i64, i64)> = Vec::new();
-        let lines_of = &read_texts.lines_of[0];
-        let mut add = |lines: &[usize]| {
-            for &index in lines {
-                step!(1);
-                let line = i64::try_from(index + 1).unwrap_or(i64::MAX);
-                ranges.push(((line - (CHAIN_LINES as i64 - 1)).max(1), line));
-            }
-        };
-        for name in seeds {
-            step!(1);
-            if let Some(lines) = lines_of.get(name.as_str()) {
-                add(lines);
-            }
-        }
-        for name in locals.keys() {
-            step!(1);
-            if let Some(lines) = lines_of.get(name) {
-                add(lines);
-            }
-        }
-        if ranges.is_empty() {
-            continue;
-        }
-        let references = store.stored_ref_names_of_file_in_lines(file, &ranges)?;
-        budget::read(references.len());
-        counted.0 += 1;
-        counted.1 += references.len();
-        for reference in references {
-            if reference.reference_kind == EdgeKind::Imports {
-                continue;
-            }
-            let (Ok(line), Ok(col)) = (
-                usize::try_from(reference.site.line - 1),
-                usize::try_from(reference.site.col),
-            ) else {
-                continue;
-            };
-            let method = reference
-                .reference_name
-                .rsplit(['.', ':', '>'])
-                .next()
-                .unwrap_or(&reference.reference_name);
-            let window = chain_window(&code[0], line, col, method);
-            let reads = identifiers(&window).any(|word| {
-                seeds.contains(word)
-                    || locals
-                        .get(word)
-                        .is_some_and(|&from| from <= reference.site.line)
-            });
-            if reads {
-                count_kept(reference.site.from_node_id.len() + ENTRY);
-                out.entry(file.clone()).or_default().insert(reference.site);
-            }
+        files.push((file, own));
+    }
+    // A batch of files read on the pool at a time ([`MemberSiteText`]), each
+    // one's work charged here before its references are read, as when it
+    // was read here.
+    for batch in files.chunks(TEXTS_READ_AT_ONCE) {
+        let read: Vec<(MemberSiteText, PoolWork)> = batch
+            .par_iter()
+            .map(|(_, own)| PoolWork::of(|| MemberSiteText::of(own, seeds)))
+            .collect();
+        for (&(file, _), (text, work)) in batch.iter().zip(read) {
+            work.charge();
+            member_sites_of_file(store, file, &text, seeds, &mut out, counted)?;
         }
     }
     Ok(out)
+}
+
+/// What a lane's task on the pool counted ([`budget::apart`]): its work, and
+/// in a test build the steps and kept bytes the lanes' tests count, charged
+/// on the lanes' own thread.
+struct PoolWork {
+    work: u64,
+    #[cfg(test)]
+    steps: usize,
+    #[cfg(test)]
+    kept: usize,
+}
+
+impl PoolWork {
+    /// Runs `f`, its counts apart from the thread's own.
+    fn of<T>(f: impl FnOnce() -> T) -> (T, Self) {
+        #[cfg(test)]
+        let before = (
+            STEPS.with(|steps| steps.replace(0)),
+            KEPT.with(|kept| kept.replace(0)),
+        );
+        let (out, work) = budget::apart(f);
+        #[cfg(test)]
+        let (steps, kept) = (
+            STEPS.with(|steps| steps.replace(before.0)),
+            KEPT.with(|kept| kept.replace(before.1)),
+        );
+        (
+            out,
+            Self {
+                work,
+                #[cfg(test)]
+                steps,
+                #[cfg(test)]
+                kept,
+            },
+        )
+    }
+
+    /// Counts it on this thread.
+    fn charge(self) {
+        #[cfg(test)]
+        {
+            STEPS.with(|counted| counted.set(counted.get().saturating_add(self.steps)));
+            KEPT.with(|counted| counted.set(counted.get().saturating_add(self.kept)));
+        }
+        budget::charge(usize::try_from(self.work).unwrap_or(usize::MAX));
+    }
+}
+
+/// What the member-site lane reads of one file's own text, whatever its
+/// stored references: its lines as receiver inference reads them, the
+/// locals a seed types ([`seeded_locals`]), each with the first line it is
+/// given on, and the line ranges its references are read on.
+struct MemberSiteText {
+    code: Vec<String>,
+    locals: HashMap<String, i64>,
+    ranges: Vec<(i64, i64)>,
+}
+
+impl MemberSiteText {
+    fn of(own: &str, seeds: &HashSet<String>) -> Self {
+        let mut code = texts_code(&[own]);
+        let (locals, ranges) = {
+            let read_texts = TextsRead::of(&code);
+            let locals = seeded_locals(&read_texts, seeds);
+            // The lines writing a seed or such a local, and the three above
+            // each: a chain read from there may reach it.
+            let mut ranges: Vec<(i64, i64)> = Vec::new();
+            let lines_of = &read_texts.lines_of[0];
+            let mut add = |lines: &[usize]| {
+                for &index in lines {
+                    step!(1);
+                    let line = i64::try_from(index + 1).unwrap_or(i64::MAX);
+                    ranges.push(((line - (CHAIN_LINES as i64 - 1)).max(1), line));
+                }
+            };
+            for name in seeds {
+                step!(1);
+                if let Some(lines) = lines_of.get(name.as_str()) {
+                    add(lines);
+                }
+            }
+            for name in locals.keys() {
+                step!(1);
+                if let Some(lines) = lines_of.get(name) {
+                    add(lines);
+                }
+            }
+            let locals: HashMap<String, i64> = locals
+                .into_iter()
+                .map(|(name, line)| (name.to_string(), line))
+                .collect();
+            (locals, ranges)
+        };
+        Self {
+            code: code.pop().unwrap_or_default(),
+            locals,
+            ranges,
+        }
+    }
+}
+
+/// [`member_row_sites`] of one file, `text` what it read of its own text.
+fn member_sites_of_file(
+    store: &Store,
+    file: &str,
+    text: &MemberSiteText,
+    seeds: &HashSet<String>,
+    out: &mut BTreeMap<String, BTreeSet<ReferenceSite>>,
+    counted: &mut (usize, usize),
+) -> Result<()> {
+    let MemberSiteText {
+        code,
+        locals,
+        ranges,
+    } = text;
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    let references = store.stored_ref_names_of_file_in_lines(file, ranges)?;
+    budget::read(references.len());
+    counted.0 += 1;
+    counted.1 += references.len();
+    for reference in references {
+        if reference.reference_kind == EdgeKind::Imports {
+            continue;
+        }
+        let (Ok(line), Ok(col)) = (
+            usize::try_from(reference.site.line - 1),
+            usize::try_from(reference.site.col),
+        ) else {
+            continue;
+        };
+        let method = reference
+            .reference_name
+            .rsplit(['.', ':', '>'])
+            .next()
+            .unwrap_or(&reference.reference_name);
+        let window = chain_window(code, line, col, method);
+        let reads = identifiers(&window).any(|word| {
+            seeds.contains(word)
+                || locals
+                    .get(word)
+                    .is_some_and(|&from| from <= reference.site.line)
+        });
+        if reads {
+            count_kept(reference.site.from_node_id.len() + ENTRY);
+            out.entry(file.to_string())
+                .or_default()
+                .insert(reference.site);
+        }
+    }
+    Ok(())
 }
 
 /// The path receiver inference's declarator pattern reads a type written
