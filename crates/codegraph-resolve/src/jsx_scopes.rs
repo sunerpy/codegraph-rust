@@ -789,6 +789,8 @@ mod tests {
             "const { Legacy } = require('./legacy');",
             "const { Chart } = await import('./chart');",
             "const { Chart }: Mod = await import('./chart');",
+            // A member is no element, wherever a pattern's bracket sits.
+            "const [ab.Item] = x;",
         ] {
             assert_eq!(names(source), Vec::<String>::new(), "{source}");
         }
