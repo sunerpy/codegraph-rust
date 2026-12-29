@@ -2346,6 +2346,20 @@ to match.
   edges, the first of a name standing for every tag of it, so a nested
   function's local `Button` would become what the outer function renders.
   colby's pass reads each parent's tags off its own text (`name_matcher.rs`).
+- **A JSX tag's local bindings (#2676, #2677, #2611).** A tag whose name
+  the parent, a function around it or the file at its top binds, by
+  destructuring too, renders only what that function declares inside
+  itself, as in colby, judged once for the tag's reference
+  (`jsx_scopes.rs`): the functions around a parent are found by their span's
+  lines and columns, where colby compares lines alone, and of several
+  components of the name the binder declares the first by line and column
+  is taken, where colby takes the first its lookup lists. A tag outside
+  every function, which the file or a top-level value renders, is a local
+  where a binding of the name written before it holds at it below the
+  file's top: a test callback's `const`, `let` or `var`, its parameter or a
+  function it declares. colby reads every line its owner owns for a
+  `const`, `let` or `var` of the name, wherever it holds, so a second
+  test's tag of an imported name renders nothing there and the import here.
 - **A namespace merged with an imported function (#3345).** A member call on
   a function imported by name links a declaration written directly in a
   `namespace` of the function's name at the top level of the function's
@@ -2571,13 +2585,10 @@ to match.
   (`Array<Box>`, `useState<Box>()`) is no tag, where colby's pattern reads
   one. A tag outside every function renders from the value or the file
   the syntax tree gives it to; colby decides by line, and a line a value
-  shares with another statement renders from no one (#2587). A wrapper
-  (`styled(Button)`, `memo(Button)`) does not render what it wraps, colby's
-  `wrapped` edges: the base graph has no edge from the wrapper to it
-  (`synthesis/jsx.rs`). colby's default-import fallback (#2137) takes the
-  imported file's component only when that file declares exactly one; a
-  default import here binds the first component the file exports
-  (`import_resolver.rs`).
+  shares with another statement renders from no one (#2587). colby's
+  default-import fallback (#2137) takes the imported file's component only
+  when that file declares exactly one; a default import here binds the
+  first component the file exports (`import_resolver.rs`).
 - **A file that drifted since it was indexed (W7-14).** The stage reads a
   file only while its size and modification time, or its content hash, are
   the ones its file row records, the MCP engine's freshness probe; a drifted
@@ -2660,10 +2671,7 @@ to match.
 
 - **Value references (#897, OD-8).** Always on: colby's
   `CODEGRAPH_VALUE_REFS=0` switch is not ported (`value_refs.rs`). The
-  languages are colby's but for jsx: a `.jsx` file records no value
-  reference where the same code in a `.js` or `.tsx` file does
-  (`has_value_refs`). Adding jsx changes every `.jsx` file's graph and is
-  left for the next round (OD-B68).
+  languages are colby's, jsx included (#2561).
 - **Property types (W2-03d, owner 2026-10-11, OD-8).** A Kotlin or PHP
   property's declared type is a `references` edge from its field; colby reads
   none. A Swift property's type annotation is a reference too (W2-03c), which in
