@@ -508,6 +508,15 @@ fn mentions(text: &str, names: &HashSet<String>) -> bool {
     identifiers(text).any(|word| names.contains(word))
 }
 
+/// [`mentions`], a text holding none of a few names as bytes told at once:
+/// a name the resolver reads is a run of the text's bytes, so a text writes
+/// it only where it holds them.
+fn may_mention(text: &str, names: &HashSet<String>) -> bool {
+    !names.is_empty()
+        && (names.len() > SCOPES_COMPARED || names.iter().any(|name| text.contains(name.as_str())))
+        && mentions(text, names)
+}
+
 /// What an alias lookup reads of one file's declarations. Each list is a
 /// sorted multiset.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1669,20 +1678,28 @@ impl CppChanges {
                         })
                         .map(|file| file.path.as_str())
                         .collect();
-                    // Read a batch at a time on the pool, then told in order
-                    // here, each counted as read as it is told.
+                    // Read a batch at a time on the pool, with whether each
+                    // text writes a member-row seed, then told in order here,
+                    // each counted as read as it is told.
                     let batches = candidates.chunks(TEXTS_READ_AT_ONCE).flat_map(|batch| {
-                        let texts: Vec<Option<String>> =
-                            batch.par_iter().map(|path| read_text(path)).collect();
+                        let texts: Vec<Option<(String, bool)>> = batch
+                            .par_iter()
+                            .map(|path| {
+                                read_text(path).map(|text| {
+                                    let writes = may_mention(&text, member_names);
+                                    (text, writes)
+                                })
+                            })
+                            .collect();
                         batch.iter().copied().zip(texts)
                     });
                     for (path, text) in batches {
-                        let Some(text) = text else {
+                        let Some((text, writes_member)) = text else {
                             continue;
                         };
                         budget::read_file(path, text.len());
                         budget::charge(text.len());
-                        if !member_names.is_empty() && mentions(&text, member_names) {
+                        if writes_member {
                             count_kept(text.len());
                             member_texts.insert(path.to_string(), text.clone());
                         }
