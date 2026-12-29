@@ -1705,3 +1705,194 @@ pub fn vue_alias_read_by_a_vue_importer_alone_meets_an_edit() -> Case {
         .edge_after("function g", "calls", "function helper @src/Tok.vue:2")
         .edge_after("function h", "calls", "function helper @src/Tok.vue:2")
 }
+
+// ----- a default handed on is only a binding at module scope ---------------
+
+// `useToken` declared at the module's top level, in an immediately invoked
+// function, in a function's body, in an `if` block, and as a function
+// expression's own name. The block's brace stands where the top-level
+// text has a comment, so the declaration keeps its node either way.
+const DEFAULT_AT_THE_TOP: &str =
+    "// ready\nfunction useToken() { return 0; }\n//\nexport default useToken;\n";
+const DEFAULT_IN_AN_IIFE: &str =
+    "(function () {\nfunction useToken() { return 0; }\n})();\nexport default useToken;\n";
+const DEFAULT_IN_A_FUNCTION_BODY: &str = "export function outer() {\nfunction useToken() { return 0; }\nreturn useToken();\n}\nexport default useToken;\n";
+const DEFAULT_IN_AN_IF_BLOCK: &str =
+    "if (ready) {\nfunction useToken() { return 0; }\n}\nexport default useToken;\n";
+const DEFAULT_A_FUNCTION_EXPRESSION_NAME: &str =
+    "export const x =\nfunction useToken() { return 0; };\nexport default useToken;\n";
+
+/// The node of `text`'s declaration of `useToken`: a function's body
+/// qualifies it by the function.
+fn declaration_of(text: &str) -> &'static str {
+    if text == DEFAULT_IN_A_FUNCTION_BODY {
+        "function outer::useToken @src/theme/useToken.ts"
+    } else {
+        "function useToken @src/theme/useToken.ts"
+    }
+}
+
+/// The renamed name a barrel hands on calls `useToken` at line 2 when the
+/// module declares it at its top level, and nothing otherwise, before and
+/// after the module changes from `before` to `after`.
+fn moved_default(before: &'static str, after: &'static str) -> Case {
+    let case = top_level_default(before, after);
+    let case = if before == DEFAULT_AT_THE_TOP {
+        case.edge_before(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+    } else {
+        case.no_edge_before("function consume", "calls", declaration_of(before))
+    };
+    if after == DEFAULT_AT_THE_TOP {
+        case.edge_after(
+            "function consume",
+            "calls",
+            "function useToken @src/theme/useToken.ts:2",
+        )
+    } else {
+        case.no_edge_after("function consume", "calls", declaration_of(after))
+    }
+}
+
+/// The function moves out of an immediately invoked function to the top.
+pub fn typescript_default_moves_out_of_an_iife() -> Case {
+    moved_default(DEFAULT_IN_AN_IIFE, DEFAULT_AT_THE_TOP)
+}
+
+/// And back into it.
+pub fn typescript_default_moves_into_an_iife() -> Case {
+    moved_default(DEFAULT_AT_THE_TOP, DEFAULT_IN_AN_IIFE)
+}
+
+/// The `if` block around it goes; its node is the same.
+pub fn typescript_default_loses_the_if_block_around_it() -> Case {
+    moved_default(DEFAULT_IN_AN_IF_BLOCK, DEFAULT_AT_THE_TOP)
+}
+
+/// And comes back.
+pub fn typescript_default_gains_an_if_block_around_it() -> Case {
+    moved_default(DEFAULT_AT_THE_TOP, DEFAULT_IN_AN_IF_BLOCK)
+}
+
+/// A function expression's name becomes a declaration of the module.
+pub fn typescript_default_function_expression_becomes_a_declaration() -> Case {
+    moved_default(DEFAULT_A_FUNCTION_EXPRESSION_NAME, DEFAULT_AT_THE_TOP)
+}
+
+/// And back.
+pub fn typescript_default_declaration_becomes_a_function_expression() -> Case {
+    moved_default(DEFAULT_AT_THE_TOP, DEFAULT_A_FUNCTION_EXPRESSION_NAME)
+}
+
+/// From a function's body into an `if` block, and on into an immediately
+/// invoked function, and back: never a binding of the module.
+pub fn typescript_default_moves_from_a_function_body_into_a_block() -> Case {
+    moved_default(DEFAULT_IN_A_FUNCTION_BODY, DEFAULT_IN_AN_IF_BLOCK)
+}
+
+/// And back.
+pub fn typescript_default_moves_from_a_block_into_a_function_body() -> Case {
+    moved_default(DEFAULT_IN_AN_IF_BLOCK, DEFAULT_IN_A_FUNCTION_BODY)
+}
+
+/// From an `if` block into an immediately invoked function.
+pub fn typescript_default_moves_from_a_block_into_an_iife() -> Case {
+    moved_default(DEFAULT_IN_AN_IF_BLOCK, DEFAULT_IN_AN_IIFE)
+}
+
+/// And back.
+pub fn typescript_default_moves_from_an_iife_into_a_block() -> Case {
+    moved_default(DEFAULT_IN_AN_IIFE, DEFAULT_IN_AN_IF_BLOCK)
+}
+
+/// From an immediately invoked function into a function's body.
+pub fn typescript_default_moves_from_an_iife_into_a_function_body() -> Case {
+    moved_default(DEFAULT_IN_AN_IIFE, DEFAULT_IN_A_FUNCTION_BODY)
+}
+
+/// And back.
+pub fn typescript_default_moves_from_a_function_body_into_an_iife() -> Case {
+    moved_default(DEFAULT_IN_A_FUNCTION_BODY, DEFAULT_IN_AN_IIFE)
+}
+
+// A bodiless declaration of the name, which extraction makes no node for,
+// becomes the module's top-level function, a nested function of the name in
+// place: the text's declarations read the same, top-level then nested, and
+// a nested node is there before and after; only the top-level node is new.
+const DEFAULT_DECLARED_BESIDE_AN_IIFE: &str = "declare function useToken(): number;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
+const DEFAULT_DEFINED_BESIDE_AN_IIFE: &str = "function useToken(): number { return 1; }\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n";
+
+/// The declaration gains a body: the renamed name comes to call it.
+pub fn typescript_default_declaration_beside_an_iife_gains_a_body() -> Case {
+    top_level_default(
+        DEFAULT_DECLARED_BESIDE_AN_IIFE,
+        DEFAULT_DEFINED_BESIDE_AN_IIFE,
+    )
+    .no_edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:3",
+    )
+    .edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:1",
+    )
+}
+
+/// And loses it: the renamed name binds nothing, not the nested function.
+pub fn typescript_default_declaration_beside_an_iife_loses_its_body() -> Case {
+    top_level_default(
+        DEFAULT_DEFINED_BESIDE_AN_IIFE,
+        DEFAULT_DECLARED_BESIDE_AN_IIFE,
+    )
+    .edge_before(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:1",
+    )
+    .no_edge_after(
+        "function consume",
+        "calls",
+        "function useToken @src/theme/useToken.ts:3",
+    )
+}
+
+const CJS_EXPORTS_IN_THE_IIFE: &str =
+    "(function () {\n  function useToken() { return 0; }\n  module.exports = useToken;\n})();\n";
+const CJS_EXPORTS_OUT_OF_THE_IIFE: &str =
+    "(function () {\n  function useToken() { return 0; }\n})();\nmodule.exports = useToken;\n";
+
+/// A CommonJS module whose `module.exports = useToken` a barrel default
+/// imports and hands on renamed changes from `before` to `after`.
+fn commonjs_default(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::JavaScript])
+        .file("src/m.js", before)
+        .file(
+            "src/barrel.js",
+            "import useToken from './m';\nexport { useToken as useCjsToken };\n",
+        )
+        .file(
+            "src/use.js",
+            "import { useCjsToken } from './barrel';\nexport function consume() {\n  return useCjsToken();\n}\n",
+        )
+        .write("src/m.js", after)
+}
+
+/// `module.exports` moves out of the immediately invoked function that
+/// declares the function: the renamed name comes to bind nothing.
+pub fn javascript_module_exports_moves_out_of_the_iife() -> Case {
+    commonjs_default(CJS_EXPORTS_IN_THE_IIFE, CJS_EXPORTS_OUT_OF_THE_IIFE)
+        .edge_before("function consume", "calls", "function useToken @src/m.js:2")
+        .no_edge_after("function consume", "calls", "function useToken @src/m.js:2")
+}
+
+/// And back in (UMD): it calls the function again.
+pub fn javascript_module_exports_moves_into_the_iife() -> Case {
+    commonjs_default(CJS_EXPORTS_OUT_OF_THE_IIFE, CJS_EXPORTS_IN_THE_IIFE)
+        .no_edge_before("function consume", "calls", "function useToken @src/m.js:2")
+        .edge_after("function consume", "calls", "function useToken @src/m.js:2")
+}

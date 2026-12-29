@@ -9496,4 +9496,80 @@ export default defaultTarget;
         .collect();
         assert_eq!(answers, BTreeSet::from([Some("component:own".to_string())]));
     }
+
+    /// A default an export clause hands on, named by statement or by
+    /// clause, is no declaration that binds the name only inside a function
+    /// or a block, nor a function expression's own name: the walk answers
+    /// nothing for those, and the module-scope declaration where one
+    /// follows them (a `var` in a block binds the name for the module). The
+    /// nodes are what extraction makes of each module.
+    #[test]
+    fn a_default_bound_only_inside_a_function_or_a_block_states_nothing() {
+        const FILE: &str = "src/theme/useToken.ts";
+        let modules = [
+            (
+                "(function () {\n  function useToken() { return 0; }\n})();\n",
+                None,
+            ),
+            (
+                "describe('x', () => {\n  function useToken() { return 0; }\n});\n",
+                None,
+            ),
+            (
+                "if (ready) {\n  function useToken() { return 0; }\n}\n",
+                None,
+            ),
+            (
+                "export const x = function useToken() { return 0; };\n",
+                None,
+            ),
+            ("{\n  const useToken = () => 0;\n}\n", None),
+            (
+                "(function () {\n  function useToken() { return 0; }\n})();\nfunction useToken() { return 1; }\n",
+                Some(4),
+            ),
+            ("if (ready) {\n  var useToken = () => 0;\n}\n", Some(2)),
+        ];
+        for (module, line) in modules {
+            for (tail, re_exports) in [
+                ("export default useToken;\n", Vec::new()),
+                (
+                    "export { useToken as default };\n",
+                    vec![ReExport::LocalAlias {
+                        exported_name: "default".to_string(),
+                        original_name: "useToken".to_string(),
+                    }],
+                ),
+            ] {
+                let source = format!("{module}{tail}");
+                let nodes =
+                    codegraph_extract::extract_source(FILE, &source, Some(Language::TypeScript))
+                        .nodes;
+                let ctx = TestContext {
+                    project_root: "/proj".to_string(),
+                    existing_files: std::iter::once(FILE.to_string()).collect(),
+                    file_contents: std::iter::once((FILE.to_string(), source.clone())).collect(),
+                    re_exports: std::iter::once((FILE.to_string(), re_exports)).collect(),
+                    nodes,
+                    ..Default::default()
+                };
+                let want = Want {
+                    is_default: true,
+                    is_namespace: false,
+                    exported_name: "default".to_string(),
+                    member_name: None,
+                    stated_default: true,
+                };
+                let found = find_exported_symbol(
+                    FILE,
+                    &want,
+                    Language::TypeScript,
+                    &ctx,
+                    &mut BTreeSet::new(),
+                    0,
+                );
+                assert_eq!(found.map(|n| n.start_line), line, "{source}");
+            }
+        }
+    }
 }

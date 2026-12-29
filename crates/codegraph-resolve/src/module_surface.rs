@@ -775,6 +775,31 @@ mod tests {
         assert_eq!(surface.top_level_default_answers(&nodes(declared)), [false]);
     }
 
+    /// A function, a block or a function expression around a default's
+    /// declaration decides whether it binds the name for the module, which
+    /// its node does not tell (an `if` block keeps the node's line and
+    /// column): each moves the digest, and the same declaration read the
+    /// same way holds it.
+    #[test]
+    fn a_function_or_a_block_around_a_default_moves_the_digest() {
+        let top = "// ready\nfunction useToken() { return 0; }\n//\nexport default useToken;\n";
+        let base = digest("src/m.ts", top);
+        for variant in [
+            "if (ready) {\nfunction useToken() { return 0; }\n}\nexport default useToken;\n",
+            "(function () {\nfunction useToken() { return 0; }\n})();\nexport default useToken;\n",
+            "export const x =\nfunction useToken() { return 0; };\nexport default useToken;\n",
+        ] {
+            assert_ne!(digest("src/m.ts", variant), base, "{variant}");
+        }
+        assert_eq!(
+            digest(
+                "src/m.ts",
+                "// set\nfunction useToken() { return 1; }\n// go\nexport default useToken;\n"
+            ),
+            base
+        );
+    }
+
     #[test]
     fn a_row_round_trips_and_rejects_another_format() {
         let row = SurfaceRow {

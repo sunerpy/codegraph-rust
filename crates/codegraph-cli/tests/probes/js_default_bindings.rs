@@ -557,3 +557,257 @@ fn a_component_default_handed_on_by_clause_is_the_component() {
         }
     }
 }
+
+/// Modules whose default names a declaration that binds the name only
+/// inside a function or a statement block, or only a function expression's
+/// own name: a function declared in an immediately invoked function, in a
+/// test's callback or a wrapper's function, in an `if`, a bare, a `try`, a
+/// labelled or a `case` block, a block's `const`, a function expression's
+/// name (`export const x = function useToken() {}`, on one line or two, or
+/// in parentheses); and the same beside an import of the name, where the
+/// program runs and its default is the import's binding.
+const NOT_AT_MODULE_SCOPE: [(&str, &str); 17] = [
+    (
+        "iife",
+        "(function () {\n  function useToken() { return 0; }\n  useToken();\n})();\n",
+    ),
+    (
+        "arrow_iife",
+        "(() => {\n  function useToken() { return 0; }\n  useToken();\n})();\n",
+    ),
+    (
+        "callback",
+        "describe('x', () => {\n  function useToken() { return 0; }\n  useToken();\n});\n",
+    ),
+    (
+        "fn_callback",
+        "wrap(function () {\n  function useToken() { return 0; }\n  useToken();\n});\nfunction wrap(f: () => void) { f(); }\n",
+    ),
+    (
+        "if_block",
+        "if (Math.random() > 1) {\n  function useToken() { return 0; }\n}\n",
+    ),
+    ("bare_block", "{\n  function useToken() { return 0; }\n}\n"),
+    (
+        "try_block",
+        "try {\n  function useToken() { return 0; }\n} catch (e) {}\n",
+    ),
+    (
+        "label_block",
+        "lbl: {\n  function useToken() { return 0; }\n}\n",
+    ),
+    (
+        "switch_case",
+        "switch (1) {\n  case 1: {\n    function useToken() { return 0; }\n  }\n}\n",
+    ),
+    (
+        "block_const",
+        "if (Math.random() > 1) {\n  const useToken = () => 0;\n}\n",
+    ),
+    (
+        "fnexpr_name",
+        "export const x = function useToken() { return 0; };\n",
+    ),
+    (
+        "fnexpr_next_line",
+        "export const x =\n  function useToken() { return 0; };\n",
+    ),
+    ("paren_fnexpr", "(function useToken() { return 0; });\n"),
+    (
+        "imp_iife",
+        "import useToken from './real';\n(function () {\n  function useToken() { return 0; }\n  useToken();\n})();\n",
+    ),
+    (
+        "imp_callback",
+        "import { real as useToken } from './real';\ndescribe('x', () => {\n  function useToken() { return 0; }\n  useToken();\n});\n",
+    ),
+    (
+        "imp_fnexpr",
+        "import useToken from './real';\nexport const x = function useToken() { return 0; };\n",
+    ),
+    (
+        "imp_block",
+        "import useToken from './real';\nif (Math.random() > 1) {\n  function useToken() { return 0; }\n}\n",
+    ),
+];
+
+/// Modules that declare their default's name at module scope beside or
+/// among such declarations, with the name, the kind and the line of the
+/// declaration: a `var` in a block (hoisted to the module), a generator, a
+/// `const` with a type, an `async` function after an immediately invoked
+/// one, an `abstract` class after a function expression of the name, and
+/// RTK Query's destructured hook.
+const AT_MODULE_SCOPE: [(&str, &str, &str, &str, u32); 6] = [
+    (
+        "var_in_block",
+        "if (Math.random() < 2) {\n  var useToken = () => 0;\n}\n",
+        "useToken",
+        "function",
+        2,
+    ),
+    (
+        "generator",
+        "export function* useToken() { yield 0; }\n",
+        "useToken",
+        "function",
+        1,
+    ),
+    (
+        "typed_const",
+        "export const useToken: () => number = () => 0;\n",
+        "useToken",
+        "function",
+        1,
+    ),
+    (
+        "after_iife",
+        "(function () {\n  function useToken() { return 0; }\n})();\nexport async function useToken() { return 1; }\n",
+        "useToken",
+        "function",
+        4,
+    ),
+    (
+        "after_fnexpr",
+        "export const x = function useToken() { return 0; };\nexport abstract class useToken { run() { return 1; } }\n",
+        "useToken",
+        "class",
+        2,
+    ),
+    (
+        "rtk",
+        "import { createApi } from '@reduxjs/toolkit/query/react';\nexport const api = createApi({ endpoints: () => ({}) });\nexport const { useGetTokenQuery } = api;\n",
+        "useGetTokenQuery",
+        "function",
+        3,
+    ),
+];
+
+/// `export default useToken` and `export { useToken as default }` where the
+/// module's only declarations of the name bind it inside a function or a
+/// block, or name a function expression ([`NOT_AT_MODULE_SCOPE`]): none is
+/// a binding of the module, so the name handed on binds nothing. Where the
+/// module declares the name at module scope ([`AT_MODULE_SCOPE`]), that
+/// declaration is the default.
+#[test]
+fn a_default_bound_only_inside_a_function_or_a_block_is_no_module_binding() {
+    for (form, tail) in [
+        ("statement", "export default NAME;\n"),
+        ("clause", "export { NAME as default };\n"),
+    ] {
+        let mut project = Project::new();
+        for (dir, module) in NOT_AT_MODULE_SCOPE {
+            project = handed_on(
+                project,
+                dir,
+                &format!("{module}{}", tail.replace("NAME", "useToken")),
+            );
+        }
+        for (dir, module, name, _, _) in AT_MODULE_SCOPE {
+            project = handed_on(
+                project,
+                dir,
+                &format!("{module}{}", tail.replace("NAME", name)),
+            );
+        }
+        let indexed = project.index();
+        let graph = indexed.graph();
+        let wrong: Vec<String> = NOT_AT_MODULE_SCOPE
+            .iter()
+            .filter_map(|&(dir, _)| {
+                let found = called_by(graph, &format!("app_{dir}"));
+                (!found.is_empty()).then(|| format!("{dir}: {found:?}"))
+            })
+            .chain(
+                AT_MODULE_SCOPE
+                    .iter()
+                    .filter_map(|&(dir, _, name, kind, line)| {
+                        let found = called_by(graph, &format!("app_{dir}"));
+                        let want = format!("{kind} src/{dir}/useToken.ts:{name}@{line}");
+                        (found != [want.clone()])
+                            .then(|| format!("{dir}: {found:?}, want [{want}]"))
+                    }),
+            )
+            .collect();
+        assert!(wrong.is_empty(), "{form}: {wrong:#?}\n{}", graph.report());
+        for (dir, _) in NOT_AT_MODULE_SCOPE {
+            graph.assert_unresolved(&format!("function app_{dir}"), "calls", "useInternalToken");
+        }
+    }
+}
+
+/// `module.exports = useToken` in JavaScript binds the name where the
+/// statement is written, read as sloppy code: a function declared in an
+/// immediately invoked function or a callback, a function expression's own
+/// name and a block's `const` bind nothing for a statement outside them; a
+/// function in an `if` block does (Annex B hoists it), as does a function
+/// beside the statement inside an immediately invoked function (UMD), and
+/// a top-level function for a statement inside an `if`.
+#[test]
+fn a_commonjs_default_handed_on_binds_where_module_exports_is_written() {
+    let modules = [
+        (
+            "iife_out",
+            "(function () {\n  function useToken() { return 0; }\n  useToken();\n})();\nmodule.exports = useToken;\n",
+            None,
+        ),
+        (
+            "callback_out",
+            "describe('x', function () {\n  function useToken() { return 0; }\n});\nmodule.exports = useToken;\n",
+            None,
+        ),
+        (
+            "fnexpr",
+            "var x = function useToken() { return 0; };\nmodule.exports = useToken;\n",
+            None,
+        ),
+        (
+            "block_const",
+            "if (true) {\n  const useToken = () => 0;\n}\nmodule.exports = useToken;\n",
+            None,
+        ),
+        (
+            "if_sloppy",
+            "if (true) {\n  function useToken() { return 0; }\n}\nmodule.exports = useToken;\n",
+            Some(2),
+        ),
+        (
+            "umd_in",
+            "(function () {\n  function useToken() { return 0; }\n  module.exports = useToken;\n})();\n",
+            Some(2),
+        ),
+        (
+            "exports_in_if",
+            "function useToken() { return 0; }\nif (typeof module === 'object') {\n  module.exports = useToken;\n}\n",
+            Some(1),
+        ),
+    ];
+    let mut project = Project::new();
+    for (dir, module, _) in modules {
+        project = project
+            .file(&format!("src/{dir}/m.js"), module)
+            .file(
+                &format!("src/{dir}/barrel.js"),
+                "import useToken from './m';\nexport { useToken as useCjsToken };\n",
+            )
+            .file(
+                &format!("src/{dir}/app.js"),
+                &format!(
+                    "import {{ useCjsToken }} from './barrel';\nexport function app_{dir}() {{\n  return useCjsToken();\n}}\n"
+                ),
+            );
+    }
+    let indexed = project.index();
+    let graph = indexed.graph();
+    let wrong: Vec<String> = modules
+        .iter()
+        .filter_map(|&(dir, _, line)| {
+            let found = called_by(graph, &format!("app_{dir}"));
+            let want: Vec<String> = line
+                .map(|line| format!("function src/{dir}/m.js:useToken@{line}"))
+                .into_iter()
+                .collect();
+            (found != want).then(|| format!("{dir}: {found:?}, want {want:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}\n{}", graph.report());
+}
