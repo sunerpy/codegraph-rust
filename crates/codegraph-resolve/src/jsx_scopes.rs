@@ -26,7 +26,8 @@
 //!   value makes, is that owner's local when a binding of the name written
 //!   before it holds at it below the file's top (a test callback's `const
 //!   Card = vi.fn()`; upstream #2611 `ownLinesBind`), or when the file
-//!   destructures the name at its top.
+//!   destructures the name at its top; never in a file whose braces do not
+//!   balance, whose blocks the readers misread.
 //!
 //! The readers read the referencing file's [`JsScopeFile`] (B-TS7's
 //! blanked code: comments and literal contents are spaces) and its nodes
@@ -164,9 +165,12 @@ pub(crate) fn binder(
 /// before the tag and holds at it, in a block below the file's top (a test
 /// callback's `const Card = vi.fn()`, a callback's parameter), or when the
 /// file destructures the name at its top. A binding at the file's top is
-/// the file's own value, which the tag's resolution already reads.
-/// KEEP-RUST: colby reads every line the owner owns for a `const`, `let`
-/// or `var` of the name, wherever it holds.
+/// the file's own value, which the tag's resolution already reads. A file
+/// whose braces do not balance hid one from the readers (`{on &&
+/// <b>x</b>}</div>`: the closing tag's `/` reads as a regular expression's
+/// start), so its blocks are misread from there on and no site is trusted:
+/// the tag keeps what it resolves to. KEEP-RUST: colby reads every line the
+/// owner owns for a `const`, `let` or `var` of the name, wherever it holds.
 fn owner_binder(
     name: &str,
     reference: &RefView,
@@ -178,6 +182,9 @@ fn owner_binder(
         return None;
     }
     let file = scope_file(&reference.file_path, context)?;
+    if !file.braces_balance() {
+        return None;
+    }
     let at = reference_offset(reference, facts)?;
     let whole = file.code().len();
     let local = file.sites(name).iter().any(|site| {
