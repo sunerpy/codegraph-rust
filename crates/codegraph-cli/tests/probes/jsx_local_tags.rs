@@ -532,6 +532,42 @@ fn a_file_whose_braces_the_readers_lose_keeps_its_owned_tags() {
     }
 }
 
+/// Two tests that each declare a stub of the name: each tag renders the
+/// stub of its own test, whichever way the stub is declared, never the
+/// first test's stub.
+#[test]
+fn each_tests_stub_holds_in_its_own_block() {
+    let tests = "import { it } from \"vitest\";\nimport { render } from \"@testing-library/react\";\nimport { Card } from \"./Card\";\nit(\"first\", () => {\n  %FIRST%\n  render(<Card />);\n});\nit(\"second\", () => {\n  %SECOND%\n  render(<Card />);\n});\n";
+    let project = project(&[
+        (
+            "src/Card.tsx",
+            "export function Card() { return <div>card</div>; }\n",
+        ),
+        (
+            "src/two.test.tsx",
+            &tests
+                .replace("%FIRST%", "const Card = () => <i />;")
+                .replace("%SECOND%", "const Card = () => <b />;"),
+        ),
+        (
+            "src/fn.test.tsx",
+            &tests
+                .replace("%FIRST%", "function Card() { return <i />; }")
+                .replace("%SECOND%", "function Card() { return <b />; }"),
+        ),
+    ])
+    .index();
+    let graph = project.graph();
+    for file in ["src/two.test.tsx", "src/fn.test.tsx"] {
+        assert_eq!(
+            file_tag_links(graph, file, "Card"),
+            [format!("6 -> {file}:5"), format!("10 -> {file}:9")],
+            "{file}\n{}",
+            graph.report()
+        );
+    }
+}
+
 /// The other cases of `jsx-render-outside-function.test.ts`, each in its
 /// own directory, as guards: a tag outside every function renders from the
 /// value or the file the syntax tree gives it to.

@@ -338,4 +338,44 @@ mod tests {
             assert_eq!(gated(&ctx, "Row", file, &list, (7, 10), &decoy_row), None);
         }
     }
+
+    /// A tag the file owns, whose name a test callback's stub binds,
+    /// renders the stub the binding in force declares (the innermost block
+    /// holding the tag), not the file's first of the name, whichever order
+    /// the file's nodes come in.
+    #[test]
+    fn a_tag_a_callback_binds_renders_the_stub_of_its_own_block_in_any_order() {
+        let file = "src/two.test.tsx";
+        let text = "import { it } from \"vitest\";\nimport { Card } from \"./Card\";\nit(\"first\", () => {\n  const Card = () => <i />;\n  render(<Card />);\n});\nit(\"second\", () => {\n  function Card() { return <b />; }\n  render(<Card />);\n});\ndescribe(\"d\", () => {\n  const Card = () => <i />;\n  it(\"x\", () => {\n    const Card = () => <b />;\n    render(<Card />);\n  });\n});\n";
+        let owner = node(NodeKind::File, "two.test.tsx", file, (1, 17), (0, 0));
+        let first = node(NodeKind::Function, "Card", file, (4, 4), (8, 26));
+        let second = node(NodeKind::Function, "Card", file, (8, 8), (2, 35));
+        let outer = node(NodeKind::Function, "Card", file, (12, 12), (8, 26));
+        let inner = node(NodeKind::Function, "Card", file, (14, 14), (10, 28));
+        let decoy = node(NodeKind::Function, "Card", "src/Card.tsx", (1, 1), (0, 10));
+        let nodes = vec![
+            owner.clone(),
+            first.clone(),
+            second.clone(),
+            outer.clone(),
+            inner.clone(),
+            decoy.clone(),
+        ];
+        let mut reversed = nodes.clone();
+        reversed.reverse();
+        for order in [nodes, reversed] {
+            let ctx = Ctx {
+                files: HashMap::from([(file.to_string(), text.to_string())]),
+                nodes: order,
+                ..Ctx::default()
+            };
+            for (line, column, want) in [(5, 10, &first), (9, 10, &second), (15, 12, &inner)] {
+                assert_eq!(
+                    gated(&ctx, "Card", file, &owner, (line, column), &decoy),
+                    Some(want.id.clone()),
+                    "line {line}"
+                );
+            }
+        }
+    }
 }
