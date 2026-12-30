@@ -1590,14 +1590,24 @@ fn sync_paths_with_store(
     // A TS/JS local annotated as one of a changed file's types' properties
     // (`ed: Widget['inputEditor']`) reads the property's declaration from that
     // file's text, and its call leads elsewhere: a dependent whose refreshed
-    // site is on such an annotation's line goes whole (B-TS3).
-    for file in crate::ts_indexed_types::indexed_type_readers(
+    // site is on such an annotation's line goes whole. One typed through a
+    // namespace import of a changed module (`cache: lib.LRUCache`) may be
+    // parked under a name many calls share: a dependent whose refreshed site
+    // is on a namespace import's line retries its parked member calls at
+    // their sites (B-TS3).
+    let typed = crate::ts_typed_dependents::typed_dependents(
         project_root,
         scope.options.max_file_size,
         &dependent_sites,
-    ) {
+    );
+    for file in typed.whole {
         dependent_sites.remove(&file);
         dependent_fallbacks.insert(file);
+    }
+    for (file, sites) in
+        crate::ts_typed_dependents::parked_member_call_sites(store, &typed.namespace_importers)?
+    {
+        dependent_sites.entry(file).or_default().extend(sites);
     }
 
     // What resolution reads of the control files and the Dart pubspec

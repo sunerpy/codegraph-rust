@@ -49,7 +49,7 @@ pub mod terraform_wiring;
 #[cfg(all(test, unix, feature = "test-hooks"))]
 #[path = "../../codegraph-core/src/test_fifo.rs"]
 mod test_fifo;
-mod ts_indexed_types;
+mod ts_typed_dependents;
 pub mod vapor_routes;
 mod watcher;
 mod worktree;
