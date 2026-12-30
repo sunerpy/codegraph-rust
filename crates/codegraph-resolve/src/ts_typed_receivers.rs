@@ -41,6 +41,10 @@
 //! resolver's answer for one name, which depend on the file and the name
 //! alone; the file's facts remember it per (name, language), so a typed
 //! call costs at most one more import resolution per written type and file.
+//! The other readers read the reference's name or one declaration's line,
+//! once each; the type-parameter reader reads a declaration's head of
+//! [`TYPE_HEAD_LINES`] lines once per declaration, in steps linear in the
+//! head ([`step!`]).
 
 use std::sync::Arc;
 
@@ -48,6 +52,23 @@ use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 
 use crate::source_facts::SourceFacts;
 use crate::types::{RefView, ResolutionContext, ResolvedBy, ResolvedRef};
+
+#[cfg(test)]
+thread_local! {
+    /// The steps the head reader has taken on this thread ([`step!`]).
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `$n` steps, in a test build only: each byte the type-parameter
+/// reader copies or looks at. The tests bound the steps by the head, so a
+/// reading that grows faster than its input fails them however loaded the
+/// machine is.
+macro_rules! step {
+    ($n:expr) => {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get().saturating_add($n)));
+    };
+}
 
 /// What a file's import binds under the head of a written type
 /// ([`ts_import_binding`]).
@@ -668,10 +689,12 @@ pub(crate) fn ts_type_parameters(facts: &SourceFacts, decl: &Node) -> Option<Arc
         return Some(Arc::new(Vec::new()));
     }
     let head = facts.join_lines(start, end, "\n");
+    step!(head.len());
     let Some(open) = type_parameter_list_start(&head, &decl.name) else {
         return Some(Arc::new(Vec::new()));
     };
     let named = |parameter: &str| -> String {
+        step!(parameter.len());
         let parameter = parameter.trim();
         let parameter = ["in ", "out ", "const "]
             .iter()
@@ -689,6 +712,7 @@ pub(crate) fn ts_type_parameters(facts: &SourceFacts, decl: &Node) -> Option<Arc
     let mut depth = 0i64;
     let mut from = open;
     for at in open..bytes.len() {
+        step!(1);
         match bytes[at] {
             b'<' | b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth -= 1,
@@ -717,12 +741,14 @@ fn type_parameter_list_start(head: &str, name: &str) -> Option<usize> {
     let bytes = head.as_bytes();
     let mut from = 0;
     while let Some(found) = head[from..].find(name) {
+        step!(found + name.len());
         let at = from + found;
         from = at + name.len();
         if bytes.get(from).copied().is_some_and(is_word) {
             continue;
         }
         let before = head[..at].trim_end_matches(|c: char| c.is_whitespace());
+        step!(at - before.len() + 1);
         if before.len() == at {
             continue;
         }
@@ -757,6 +783,70 @@ pub(crate) fn is_esm_family(language: Language) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reset() {
+        STEPS.with(|steps| steps.set(0));
+    }
+
+    fn steps() -> usize {
+        STEPS.with(std::cell::Cell::get)
+    }
+
+    /// The class `name` declared at `line` of `src/w.ts`.
+    fn class_node(name: &str, line: i64) -> Node {
+        Node {
+            id: format!("class:{name}"),
+            kind: NodeKind::Class,
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            file_path: "src/w.ts".to_string(),
+            language: Language::TypeScript,
+            start_line: line,
+            end_line: line + 2,
+            start_column: 0,
+            end_column: 0,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: true,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        }
+    }
+
+    /// The head reader's steps are linear in the head: a decorator naming
+    /// the class `n` times, which declares nothing, then `n` type parameters
+    /// whose constraints and defaults hold braces, brackets and `=>`.
+    #[test]
+    fn the_type_parameter_reader_takes_steps_linear_in_the_head() {
+        let measure = |n: usize| {
+            let mentions = "Widget,  ".repeat(n);
+            let parameters: Vec<String> = (0..n)
+                .map(|index| format!("T{index} extends {{ a: [number] }} = () => {{}}"))
+                .collect();
+            let source = format!(
+                "@register({mentions})\nexport class Widget<{}> {{\n}}\n",
+                parameters.join(", ")
+            );
+            let facts = SourceFacts::new(Arc::from(source.as_str()));
+            reset();
+            let read = ts_type_parameters(&facts, &class_node("Widget", 1)).expect("closed");
+            assert_eq!(read.len(), n);
+            assert_eq!(read[n - 1], format!("T{}", n - 1));
+            steps()
+        };
+        let small = measure(200);
+        let large = measure(2000);
+        assert!(
+            large <= small * 11,
+            "steps grew faster than the head: {small} for 200, {large} for 2000"
+        );
+    }
 
     #[test]
     fn array_methods_are_sorted_and_read_by_name() {
