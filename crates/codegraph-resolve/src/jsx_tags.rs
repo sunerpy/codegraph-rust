@@ -389,4 +389,63 @@ mod tests {
             }
         }
     }
+
+    /// A tag the file owns renders only a node the binding in force itself
+    /// declares (one starting at its keyword, its name or the value it
+    /// assigns, as the extractor places a node): not an earlier test's stub
+    /// in the block it holds through, not a nested function's or an
+    /// object's property function of the name; a binding with no node of
+    /// its own renders nothing, whichever order the file's nodes come in.
+    #[test]
+    fn a_tag_renders_only_a_stub_its_binding_in_force_declares_in_any_order() {
+        let file = "src/n.test.tsx";
+        let text = "import { describe, it, vi } from \"vitest\";\ndescribe(\"q\", () => {\n  it(\"a\", () => {\n    const Card = () => <b />;\n    render(<Card />);\n  });\n  const Card = () => <i />;\n  it(\"b\", () => {\n    render(<Card />);\n  });\n});\ndescribe(\"l\", () => {\n  let Tile: any;\n  it(\"a\", () => {\n    function Tile() { return <b />; }\n    render(<Tile />);\n  });\n  it(\"b\", () => {\n    render(<Tile />);\n  });\n});\nit(\"o\", () => {\n  const Chip = vi.fn();\n  const fixtures = { Chip: () => <b /> };\n  render(<Chip />);\n});\nit(\"n\", () => {\n  const Pane = vi.fn();\n  const helper = () => {\n    function Pane() { return <b />; }\n    return <Pane />;\n  };\n  render(<Pane />);\n});\n";
+        let owner = node(NodeKind::File, "n.test.tsx", file, (1, 34), (0, 0));
+        // Placed as the extractor places them: an arrow's node at the
+        // value, a declaration's at its keyword.
+        let nested = node(NodeKind::Function, "Card", file, (4, 4), (17, 28));
+        let card = node(NodeKind::Function, "Card", file, (7, 7), (15, 26));
+        let tile = node(NodeKind::Function, "Tile", file, (15, 15), (4, 37));
+        let chip = node(NodeKind::Function, "Chip", file, (24, 24), (27, 38));
+        let helper = node(NodeKind::Function, "helper", file, (29, 32), (17, 3));
+        let pane = node(NodeKind::Function, "Pane", file, (30, 30), (4, 37));
+        let decoys: Vec<Node> = ["Card", "Tile", "Chip", "Pane"]
+            .into_iter()
+            .map(|name| node(NodeKind::Function, name, "src/lib.tsx", (1, 1), (0, 10)))
+            .collect();
+        let mut nodes = vec![
+            owner.clone(),
+            nested.clone(),
+            card.clone(),
+            tile.clone(),
+            chip.clone(),
+            helper,
+            pane,
+        ];
+        nodes.extend(decoys.iter().cloned());
+        let mut reversed = nodes.clone();
+        reversed.reverse();
+        let decoy = |name: &str| decoys.iter().find(|node| node.name == name).unwrap();
+        for order in [nodes, reversed] {
+            let ctx = Ctx {
+                files: HashMap::from([(file.to_string(), text.to_string())]),
+                nodes: order,
+                ..Ctx::default()
+            };
+            for (name, line, column, want) in [
+                ("Card", 5, 12, Some(&nested)),
+                ("Card", 9, 12, Some(&card)),
+                ("Tile", 16, 12, Some(&tile)),
+                ("Tile", 19, 12, None),
+                ("Chip", 25, 10, None),
+                ("Pane", 33, 10, None),
+            ] {
+                assert_eq!(
+                    gated(&ctx, name, file, &owner, (line, column), decoy(name)),
+                    want.map(|node| node.id.clone()),
+                    "{name} line {line}"
+                );
+            }
+        }
+    }
 }

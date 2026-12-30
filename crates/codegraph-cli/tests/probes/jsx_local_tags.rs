@@ -647,6 +647,55 @@ fn each_tests_stub_holds_in_its_own_block() {
     }
 }
 
+/// A tag renders only a stub the binding in force declares itself: not an
+/// earlier test's stub inside the block that binding holds through, not a
+/// nested function's own component of the name, not an object's property
+/// function; a binding that declares no node of its own (a `let` assigned
+/// later, a `vi.fn()`) renders nothing.
+#[test]
+fn a_tags_stub_is_one_its_binding_in_force_declares() {
+    let project = project(&[
+        (
+            "src/Card.tsx",
+            "export function Card() { return <div>card</div>; }\n",
+        ),
+        (
+            "src/q.test.tsx",
+            "import { describe, it } from 'vitest';\nimport { render } from '@testing-library/react';\nimport { Card } from './Card';\ndescribe('d', () => {\n  it('a', () => {\n    const Card = () => <b />;\n    render(<Card />);\n  });\n  const Card = () => <i />;\n  it('b', () => {\n    render(<Card />);\n  });\n});\n",
+        ),
+        (
+            "src/l.test.tsx",
+            "import { beforeEach, describe, it } from 'vitest';\nimport { render } from '@testing-library/react';\nimport { Card } from './Card';\ndescribe('d', () => {\n  let Card: any;\n  it('a', () => {\n    function Card() { return <b />; }\n    render(<Card />);\n  });\n  beforeEach(async () => {\n    Card = (await import('./Card')).Card;\n  });\n  it('b', () => {\n    render(<Card />);\n  });\n});\n",
+        ),
+        (
+            "src/o.test.tsx",
+            "import { it, vi } from 'vitest';\nimport { render } from '@testing-library/react';\nimport { Card } from './Card';\nit('mocked', () => {\n  const Card = vi.fn();\n  const fixtures = { Card: () => <b /> };\n  render(<Card />);\n});\n",
+        ),
+        (
+            "src/n.test.tsx",
+            "import { it, vi } from 'vitest';\nimport { render } from '@testing-library/react';\nimport { Card } from './Card';\nit('mocked', () => {\n  const Card = vi.fn();\n  const helper = () => {\n    function Card() { return <b />; }\n    return <Card />;\n  };\n  render(<Card />);\n});\n",
+        ),
+    ])
+    .index();
+    let graph = project.graph();
+    for (file, want) in [
+        (
+            "src/q.test.tsx",
+            vec!["7 -> src/q.test.tsx:6", "11 -> src/q.test.tsx:9"],
+        ),
+        ("src/l.test.tsx", vec!["8 -> src/l.test.tsx:7"]),
+        ("src/o.test.tsx", vec![]),
+        ("src/n.test.tsx", vec![]),
+    ] {
+        assert_eq!(
+            file_tag_links(graph, file, "Card"),
+            want,
+            "{file}\n{}",
+            graph.report()
+        );
+    }
+}
+
 /// The other cases of `jsx-render-outside-function.test.ts`, each in its
 /// own directory, as guards: a tag outside every function renders from the
 /// value or the file the syntax tree gives it to.
