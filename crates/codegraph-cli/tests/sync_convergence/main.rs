@@ -2046,6 +2046,8 @@ matrix! {
     cpp_class_no_longer_derives_from_a_second_base_declaring_its_member,
     cpp_auto_local_after_a_closed_branch_follows_its_function_s_new_return_type,
     cpp_auto_local_after_a_closed_branch_follows_its_function_s_old_return_type,
+    cpp_second_base_comes_to_derive_from_the_first_base_of_a_member,
+    cpp_second_base_no_longer_derives_from_the_first_base_of_a_member,
     cpp_member_and_namesake_method_read_an_alias_moved_to_another_type,
     cpp_member_and_namesake_method_read_an_alias_moved_back,
     cpp_data_member_becomes_a_declared_method_of_a_bare_call,

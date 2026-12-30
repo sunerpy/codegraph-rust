@@ -1962,4 +1962,24 @@ mod members_of_several_bases {
         expect.typed("ns::Without::Run", &[]);
         expect.done();
     }
+
+    #[test]
+    fn a_base_reached_directly_and_through_another_base_gives_no_edge_in_either_order() {
+        // `B2` derives from `B1`, and `Holder` from both: two `B1`
+        // subobjects, so `item_` is ambiguous in C++, whichever base is
+        // written first.
+        let shared = "class B1 {\n protected:\n  Alpha* item_;\n};\nclass B2 : public B1 {\n public:\n  int b2_;\n};\n";
+        run_types(
+            &format!(
+                "{shared}class Holder : public B1, public B2 {{\n public:\n  void Run();\n}};\n"
+            ),
+            &[],
+        );
+        run_types(
+            &format!(
+                "{shared}class Holder : public B2, public B1 {{\n public:\n  void Run();\n}};\n"
+            ),
+            &[],
+        );
+    }
 }

@@ -2436,3 +2436,49 @@ pub fn cpp_auto_local_after_a_closed_branch_follows_its_function_s_new_return_ty
 pub fn cpp_auto_local_after_a_closed_branch_follows_its_function_s_old_return_type() -> Case {
     cpp_auto_local_after_a_closed_branch_follows_its_function(false)
 }
+
+// ----- a base reached directly and through another base (#2533, #2628) -----
+
+const SHARED_B1_H: &str = "#include \"ab.h\"\nnamespace ns {\nclass B1 {\n protected:\n  Alpha* item_;\n};\n}  // namespace ns\n";
+const SHARED_B2_ALONE_H: &str =
+    "#include \"b1.h\"\nnamespace ns {\nclass B2 {\n public:\n  int b2_;\n};\n}  // namespace ns\n";
+const SHARED_B2_DERIVED_H: &str = "#include \"b1.h\"\nnamespace ns {\nclass B2 : public B1 {\n public:\n  int b2_;\n};\n}  // namespace ns\n";
+const SHARED_HOLDER_H: &str = "#include \"b1.h\"\n#include \"b2.h\"\nnamespace ns {\nclass Holder : public B1, public B2 {\n public:\n  void Run();\n};\n}  // namespace ns\n";
+
+/// `Holder` derives from `B1` and `B2`, written in that order; `B2` comes
+/// to derive from `B1` too (or no longer does), which makes `item_`
+/// ambiguous in C++ (two `B1` subobjects), among more parked `Touch` calls
+/// than one tail retries: the unchanged caller follows, as on a fresh
+/// index.
+fn cpp_second_base_derives_from_the_first(derives: bool) -> Case {
+    let (before, after) = if derives {
+        (SHARED_B2_ALONE_H, SHARED_B2_DERIVED_H)
+    } else {
+        (SHARED_B2_DERIVED_H, SHARED_B2_ALONE_H)
+    };
+    let caller = "method ns::Holder::Run";
+    let touch = "method ns::Alpha::Touch";
+    let case = Case::new(Change::EditHeritage, &[Language::Cpp, Language::Python])
+        .file("ab.h", BASES_AB_H)
+        .file("b1.h", SHARED_B1_H)
+        .file("b2.h", before)
+        .file("h.h", SHARED_HOLDER_H)
+        .file("run.cc", BASES_RUN_CC)
+        .file("noise.py", UNTYPED_PYTHON_TOUCH_CALLS.as_str())
+        .write("b2.h", after);
+    if derives {
+        case.edge_before(caller, "calls", touch)
+            .no_edge_after(caller, "calls", touch)
+    } else {
+        case.no_edge_before(caller, "calls", touch)
+            .edge_after(caller, "calls", touch)
+    }
+}
+
+pub fn cpp_second_base_comes_to_derive_from_the_first_base_of_a_member() -> Case {
+    cpp_second_base_derives_from_the_first(true)
+}
+
+pub fn cpp_second_base_no_longer_derives_from_the_first_base_of_a_member() -> Case {
+    cpp_second_base_derives_from_the_first(false)
+}
