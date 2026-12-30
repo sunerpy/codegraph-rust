@@ -47,7 +47,8 @@ use crate::name_matcher::{INHERITED_MEMO_LIMIT, is_cpp_library_type};
 use crate::types::{RefView, ResolutionContext, ResolvedBy, ResolvedRef};
 
 /// A key of [`cpp_auto_local_type`]: the calling node, its file, the
-/// declaration's 1-based line and the local's name.
+/// declaration's 1-based line and the local's name (which tell where on the
+/// line its initializer is written).
 pub(crate) type AutoLocalKey = (String, String, i64, String);
 
 /// A kept answer of [`cpp_auto_local_type`].
@@ -95,7 +96,8 @@ thread_local! {
 }
 
 /// The type of the initializer `init` of the `auto` local `name` declared on
-/// 1-based line `line`, as written where it is declared: what the local is
+/// the 1-based line `at.0`, its initializer written from the byte `at.1`,
+/// as written where it is declared: what the local is
 /// (upstream #2532 `cppAutoLocalType`). `auto iter =
 /// std::unique_ptr<Iterator>(…)` is a `std::unique_ptr<Iterator>`, and `auto
 /// it = txn->GetIterator(…)` the `Iterator*` that `Transaction::GetIterator`
@@ -107,7 +109,7 @@ thread_local! {
 /// its own depth budget, whatever lookup first asks for it.
 pub(crate) fn cpp_auto_local_type(
     init: &str,
-    line: i64,
+    (line, column): (i64, i64),
     name: &str,
     reference: &RefView,
     context: &dyn ResolutionContext,
@@ -122,7 +124,7 @@ pub(crate) fn cpp_auto_local_type(
     bounded_auto_local(key, &tables.cpp_receivers().auto_locals, || {
         let mut at = reference.clone();
         at.line = line;
-        at.column = 0;
+        at.column = column;
         cpp_expression_type(init, &at, context, 0)
             .and_then(|written| cpp_follow_written_aliases(&written, &at, context))
             .filter(|followed| !is_cpp_template_dependent_type(followed, context))

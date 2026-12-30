@@ -5861,12 +5861,7 @@ fn cpp_auto_initializer_statement(
     receiver_name: &str,
     non_code: &crate::cpp_receivers::CppNonCode,
 ) -> Option<String> {
-    let start = word_occurrences(line, receiver_name).find_map(|at| {
-        let rest = &line[at + receiver_name.len()..];
-        let after = rest.trim_start();
-        let assign = after.strip_prefix('=')?;
-        (!assign.starts_with('=')).then(|| line.len() - assign.len())
-    })?;
+    let start = cpp_auto_initializer_column(line, receiver_name)?;
     let spliced = |code: &str| -> String {
         let trimmed = code.trim_end();
         trimmed
@@ -5893,6 +5888,17 @@ fn cpp_auto_initializer_statement(
         text.push_str(&spliced(&code));
         next += 1;
     }
+}
+
+/// The byte of the code `line` the initializer of `auto receiver_name = …`
+/// starts at, whose scopes a lookup from it reads (`} else { auto* e = …`).
+fn cpp_auto_initializer_column(line: &str, receiver_name: &str) -> Option<usize> {
+    word_occurrences(line, receiver_name).find_map(|at| {
+        let rest = &line[at + receiver_name.len()..];
+        let after = rest.trim_start();
+        let assign = after.strip_prefix('=')?;
+        (!assign.starts_with('=')).then(|| line.len() - assign.len())
+    })
 }
 
 /// Where the statement `text` begins ends: its first `;` outside brackets.
@@ -6031,9 +6037,10 @@ pub(crate) struct CppReceiverDeclaration {
     /// (`crate::cpp_receivers::cpp_bare_call_hidden`): no type, and no guess.
     pub(crate) ambiguous: bool,
     /// The first declaration the scan met is an `auto` local's, on this
-    /// 1-based line, with this initializer: `vstorage->GetBlobFiles()` in
-    /// `const auto& blob_files = vstorage->GetBlobFiles();`.
-    pub(crate) initializer: Option<(i64, String)>,
+    /// 1-based line, with this initializer written from this byte:
+    /// `vstorage->GetBlobFiles()` in `const auto& blob_files =
+    /// vstorage->GetBlobFiles();`.
+    pub(crate) initializer: Option<(i64, i64, String)>,
 }
 
 /// A declared C++ type as receiver inference reads it: as the declaration
@@ -6619,6 +6626,8 @@ pub(crate) fn infer_cpp_receiver_type(
                     // `auto x = Foo::instance();` — recover the type from the
                     // initializer (call return type / construction).
                     let init = cpp_auto_initializer(&line, receiver_name);
+                    let column = cpp_auto_initializer_column(&line, receiver_name)
+                        .map_or(0, |at| i64::try_from(at).unwrap_or(0));
                     // The whole initializer, read on to its `;`.
                     let statement =
                         cpp_auto_initializer_statement(&line, &lines, i, receiver_name, &non_code);
@@ -6629,6 +6638,7 @@ pub(crate) fn infer_cpp_receiver_type(
                     {
                         found.initializer = Some((
                             i as i64 + 1,
+                            column,
                             statement.clone().unwrap_or_else(|| init.clone()),
                         ));
                     }
@@ -6651,7 +6661,7 @@ pub(crate) fn infer_cpp_receiver_type(
                         .and_then(|statement| {
                             crate::cpp_chains::cpp_auto_local_type(
                                 statement,
-                                i as i64 + 1,
+                                (i as i64 + 1, column),
                                 receiver_name,
                                 reference,
                                 context,
@@ -6685,7 +6695,7 @@ pub(crate) fn infer_cpp_receiver_type(
                     {
                         let mut at = reference.clone();
                         at.line = i as i64 + 1;
-                        at.column = 0;
+                        at.column = column;
                         if crate::cpp_receivers::cpp_bare_call_hidden(init, &at, context) {
                             if let Some(found) = found.as_deref_mut() {
                                 found.ambiguous = true;

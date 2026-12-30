@@ -2640,7 +2640,7 @@ pub(crate) fn cpp_expression_type(
         }
         // `const auto& blob_files = vstorage->GetBlobFiles();`: what its
         // initializer is.
-        if let Some((line, initializer)) = &declaration.initializer
+        if let Some((line, column, initializer)) = &declaration.initializer
             && crate::name_matcher::is_cpp_callers_declaration(
                 &reference.file_path,
                 *line,
@@ -2650,7 +2650,7 @@ pub(crate) fn cpp_expression_type(
         {
             let mut at = reference.clone();
             at.line = *line;
-            at.column = 0;
+            at.column = *column;
             return cpp_expression_type(initializer, &at, context, depth + 1);
         }
         // (A data member of the caller's class has its type as `declared`,
