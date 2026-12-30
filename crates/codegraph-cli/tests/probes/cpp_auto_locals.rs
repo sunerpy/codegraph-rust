@@ -1632,6 +1632,25 @@ Other* Make() { return nullptr; }
     }
 
     #[test]
+    fn a_using_a_namespace_macro_opens_inside_the_caller_s_namespace_types_no_call() {
+        // The braces put the using in `ns`, the caller's namespace, but it
+        // sits in the `ns::mac` that `MAC_BEGIN` opens: C++ finds the
+        // global `Make` from `ns::Run`, which the macro's namespace can't be
+        // told apart from here.
+        let file = "#include \"engines.h\"\n#include \"mac.h\"\nns::Engine* Make() { return nullptr; }\nnamespace ns {\nMAC_BEGIN\nusing other::Make;\nMAC_END\nvoid Run() {\n  auto* e = Make();\n  e->Start();\n}\nvoid Chain() {\n  Make()->Start();\n}\n}  // namespace ns\n";
+        calls_reach_beside(
+            &[(
+                "mac.h",
+                "#define MAC_BEGIN namespace mac {\n#define MAC_END }\n",
+            )],
+            file,
+            "ns::Run",
+            "ns::Chain",
+            None,
+        );
+    }
+
+    #[test]
     fn a_namespace_using_of_a_call_whose_caller_s_name_lacks_its_namespace_types_no_call() {
         // The extractor names `Run` of an `export namespace ns` without
         // `ns`, which the braces open: where the using sits for the caller

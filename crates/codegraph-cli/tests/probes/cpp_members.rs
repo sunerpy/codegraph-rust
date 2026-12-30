@@ -1982,4 +1982,15 @@ mod members_of_several_bases {
             &[],
         );
     }
+
+    #[test]
+    fn a_using_of_one_of_two_instances_of_a_base_template_reads_the_member_once() {
+        // `Base<int>` and `Base<char>` are one class template, which the
+        // index holds once and `Holder`'s bases name twice; `using
+        // Base<int>::item_;` names the one the member is read from.
+        run_types(
+            "template <typename T>\nclass Base {\n protected:\n  Alpha* item_;\n};\nclass Holder : public Base<int>, public Base<char> {\n public:\n  using Base<int>::item_;\n  void Run();\n};\n",
+            &["ns::Alpha::Touch @0.9"],
+        );
+    }
 }
