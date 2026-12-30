@@ -2357,9 +2357,29 @@ to match.
   every function, which the file or a top-level value renders, is a local
   where a binding of the name written before it holds at it below the
   file's top: a test callback's `const`, `let` or `var`, its parameter or a
-  function it declares. colby reads every line its owner owns for a
-  `const`, `let` or `var` of the name, wherever it holds, so a second
-  test's tag of an imported name renders nothing there and the import here.
+  function it declares. It renders only a component declared in the block
+  the innermost such binding holds through, so each of two tests that
+  declare a stub of the name renders its own. colby reads every line its
+  owner owns for a `const`, `let` or `var` of the name, wherever it holds,
+  so a second test's tag of an imported name renders nothing there and the
+  import here, and takes the first stub its lookup lists. The port reads
+  blocks and top-level patterns from the file's blanked code, which does
+  not read JSX: a closing tag's `/` followed by `}` on its line (`{on &&
+  <b>x</b>}</div>`) or an apostrophe in JSX text hides a brace, and a file
+  whose braces then do not balance gets neither reading, its tags outside
+  every function keeping what they resolve to and its top-level
+  destructuring binding nothing. colby reads those through a JSX-aware
+  view of the code (`jsxCode`).
+- **A wrapper's own declaration (#2738).** A wrapper component
+  (`styled(Inner)`, `memo(Inner)`) renders the component of the name it
+  wraps that its file declares at its top, a node no function, method,
+  component or class holds, else what the file's import of the name
+  resolves to in the project (`synthesis/jsx.rs`). colby's `wrappedChild`
+  hands the name to `jsxChild`, which takes a node of the name anywhere in
+  the file before the import, so a module-level `styled(Inner)` beside a
+  function's own `const Inner` reads that local there and the imported
+  `Inner` here (`src/resolution/callback-synthesizer.ts:2113-2182` at
+  `461a5d87`).
 - **A namespace merged with an imported function (#3345).** A member call on
   a function imported by name links a declaration written directly in a
   `namespace` of the function's name at the top level of the function's

@@ -670,8 +670,8 @@ workspace module, a key with more than eight emit or handler sites none
 reaching the `@Entry` struct of its page under `src/main/ets/`, the caller's
 module's when several modules have the page (`arkui-route`), the components a function's JSX tags render
 and the component a wrapper component (`styled(Base)`, `memo(Base)`) wraps,
-which its file declares or imports from a project module (`jsx-render`, with
-`wrapped` on a wrapper's), a C++ virtual override (`cpp-override`), a call through
+which its file declares at its top or imports from a project module
+(`jsx-render`, with `wrapped` on a wrapper's), a C++ virtual override (`cpp-override`), a call through
 an interface or a base type reaching the same-named methods of the types that
 implement or extend it (TypeScript, TSX, JavaScript and JSX classes alike,
 across their files, a static method only a static one and an instance
