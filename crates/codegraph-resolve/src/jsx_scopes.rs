@@ -8,9 +8,10 @@
 //!   or in a parameter list (`jsCodeBindsName`, read as before), or by
 //!   destructuring it (`destructures`). With none, a name the file
 //!   destructures at its top (a `const` / `let` / `var` pattern outside
-//!   every brace, in a file whose braces balance; upstream #2677
-//!   `topLevelPatterns`) is the local of the outermost function around the
-//!   parent, or of the parent.
+//!   every brace, in a file whose blocks are sound,
+//!   [`JsScopeFile::blocks_are_sound`]; upstream #2677 `topLevelPatterns`)
+//!   is the local of the outermost function around the parent, or of the
+//!   parent.
 //! - [`PatternIndex`] lists, once per file, every binding element of a
 //!   destructuring pattern that names a capitalized identifier (a tag's name
 //!   is one): an element of a declaration's pattern, unless the declaration
@@ -30,8 +31,8 @@
 //!   Card = vi.fn()`; upstream #2611 `ownLinesBind`), and renders only a
 //!   stub declared in the block the innermost such binding holds through;
 //!   or it is the owner's local when the file destructures the name at its
-//!   top. Never in a file whose braces do not balance, whose blocks the
-//!   readers misread.
+//!   top. Never in a file whose blocks are not sound, which the readers
+//!   misread.
 //!
 //! The readers read the referencing file's [`JsScopeFile`] (B-TS7's
 //! blanked code: comments and literal contents are spaces) and its nodes
@@ -191,12 +192,14 @@ fn function_binder(
 /// before the tag and holds at it, in a block below the file's top (a test
 /// callback's `const Card = vi.fn()`, a callback's parameter), or when the
 /// file destructures the name at its top. A binding at the file's top is
-/// the file's own value, which the tag's resolution already reads. A file
-/// whose braces do not balance hid one from the readers (`{on &&
-/// <b>x</b>}</div>`: the closing tag's `/` reads as a regular expression's
-/// start), so its blocks are misread from there on and no site is trusted:
-/// the tag keeps what it resolves to. KEEP-RUST: colby reads every line the
-/// owner owns for a `const`, `let` or `var` of the name, wherever it holds.
+/// the file's own value, which the tag's resolution already reads. In a
+/// file whose blocks are not sound ([`JsScopeFile::blocks_are_sound`]: a
+/// brace hidden where JSX text reads as a literal, as in `{on &&
+/// <b>x</b>}</div>`, whose closing tag's `/` reads as a regular
+/// expression's start, or braces that do not balance) the blocks are
+/// misread from there on, and no site is trusted: the tag keeps what it
+/// resolves to. KEEP-RUST: colby reads every line the owner owns for a
+/// `const`, `let` or `var` of the name, wherever it holds.
 fn owner_binder(
     name: &str,
     reference: &RefView,
@@ -208,7 +211,7 @@ fn owner_binder(
         return None;
     }
     let file = scope_file(&reference.file_path, context)?;
-    if !file.braces_balance() {
+    if !file.blocks_are_sound() {
         return None;
     }
     let at = reference_offset(reference, facts)?;
@@ -450,7 +453,7 @@ pub(crate) struct PatternIndex {
     elements: HashMap<String, Vec<usize>>,
     /// The names an element of a pattern the file declares at its top
     /// binds: a `const`, `let` or `var` outside every brace, in a file
-    /// whose braces balance (upstream `topLevelPatterns`).
+    /// whose blocks are sound (upstream `topLevelPatterns`).
     top: HashSet<String>,
 }
 
@@ -468,7 +471,7 @@ impl PatternIndex {
         // The top-level declarations' patterns read so far, in order: they
         // never nest, since a declaration inside one is inside a brace.
         let mut top_patterns: Vec<(usize, usize)> = Vec::new();
-        let balanced = file.braces_balance();
+        let balanced = file.blocks_are_sound();
         let mut at = 0;
         while at < bytes.len() {
             step!(1);

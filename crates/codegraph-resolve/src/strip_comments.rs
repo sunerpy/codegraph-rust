@@ -1066,10 +1066,18 @@ pub fn blank_string_contents(text: &str) -> String {
 /// `text` is an offset of the result, and a bracket in `")"`, `` `${s})` ``
 /// or `/\)/` pairs with nothing. Run it after
 /// [`strip_js_comments_keeping_offsets`].
-pub(crate) fn blank_js_literals_keeping_offsets(text: &str) -> String {
+///
+/// With the result comes whether it blanked a `{` or `}` where JSX text
+/// reads as a literal: a regular expression opened right after a `<` (a
+/// closing tag's `/`; no regular expression is written there) or a quoted
+/// string that runs to its line's end (an apostrophe in JSX text).
+pub(crate) fn blank_js_literals_keeping_offsets(text: &str) -> (String, bool) {
     let bytes = text.as_bytes();
     let n = bytes.len();
     let char_len = |at: usize| text[at..].chars().next().map_or(1, char::len_utf8);
+    let hides_brace =
+        |from: usize, to: usize| bytes[from..to].iter().any(|b| matches!(b, b'{' | b'}'));
+    let mut hides_jsx_braces = false;
     let mut out = String::with_capacity(n);
     // Bytes of `text` before this one are in `out`.
     let mut copied = 0;
@@ -1093,6 +1101,7 @@ pub(crate) fn blank_js_literals_keeping_offsets(text: &str) -> String {
                 end += 1;
             }
             if end < n && bytes[end] == b'/' {
+                hides_jsx_braces |= i > 0 && bytes[i - 1] == b'<' && hides_brace(i + 1, end);
                 blank_into(&mut out, text, &mut copied, i + 1, end, Blanking::Bytes);
                 i = end + 1;
                 continue;
@@ -1114,6 +1123,8 @@ pub(crate) fn blank_js_literals_keeping_offsets(text: &str) -> String {
                 }
                 i += char_len(i);
             }
+            hides_jsx_braces |=
+                quote != b'`' && bytes.get(i) != Some(&quote) && hides_brace(start, i);
             blank_into(&mut out, text, &mut copied, start, i, Blanking::Bytes);
             if i < n && bytes[i] == quote {
                 i += 1;
@@ -1123,7 +1134,7 @@ pub(crate) fn blank_js_literals_keeping_offsets(text: &str) -> String {
         i += 1;
     }
     out.push_str(&text[copied..]);
-    out
+    (out, hides_jsx_braces)
 }
 
 /// Whether a `/` whose preceding text is `before` opens a regex literal:

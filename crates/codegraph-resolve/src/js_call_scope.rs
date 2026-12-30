@@ -518,6 +518,9 @@ pub(crate) struct JsScopeFile {
     /// (an apostrophe in JSX text, a division read as a regular expression)
     /// and [`module_declarations`] trusts no reading of the file.
     balanced: bool,
+    /// Whether the literal blanker hid a brace where JSX text reads as a
+    /// literal ([`crate::strip_comments::blank_js_literals_keeping_offsets`]).
+    hides_jsx_braces: bool,
 }
 
 impl JsScopeFile {
@@ -532,7 +535,8 @@ impl JsScopeFile {
         let stripped = crate::strip_comments::strip_js_comments_keeping_offsets(
             script.as_deref().unwrap_or(source),
         );
-        let code = crate::strip_comments::blank_js_literals_keeping_offsets(&stripped);
+        let (code, hides_jsx_braces) =
+            crate::strip_comments::blank_js_literals_keeping_offsets(&stripped);
         drop(stripped);
         let mut blocks = vec![Block {
             start: 0,
@@ -570,6 +574,7 @@ impl JsScopeFile {
                 .iter()
                 .any(|extension| file_path.to_ascii_lowercase().ends_with(extension)),
             balanced: balanced && open.len() == 1,
+            hides_jsx_braces,
         })
     }
 
@@ -583,9 +588,12 @@ impl JsScopeFile {
         self.block_index_at(offset) == 0
     }
 
-    /// Whether the file's braces balance as the readers read them.
-    pub(crate) fn braces_balance(&self) -> bool {
-        self.balanced
+    /// Whether the readers' blocks of the file are its own: its braces
+    /// balance as they read them, and none was hidden where JSX text reads
+    /// as a literal, since one such line can hide a `}` and a later one a
+    /// `{`, and the file balances with every block between them shifted.
+    pub(crate) fn blocks_are_sound(&self) -> bool {
+        self.balanced && !self.hides_jsx_braces
     }
 
     /// The innermost block holding `offset` (upstream `jsScopeAt`).
@@ -1931,6 +1939,29 @@ mod tests {
         let text = "f(a); compare";
         assert_eq!(enclosing_open_paren(text, text.len() - 7), None);
         assert_eq!(enclosing_open_paren("{ compare }", 2), None);
+    }
+
+    /// A brace the literal blanker hides where JSX text reads as a literal
+    /// (a closing tag's `/` read as a regular expression's start, an
+    /// apostrophe read as a string to the line's end) leaves the blocks
+    /// unsound even where the braces balance; a regular expression, a
+    /// string or a template holding braces does not.
+    #[test]
+    fn a_brace_jsx_text_hides_leaves_the_blocks_unsound() {
+        let sound = |source: &str| {
+            JsScopeFile::read("a.tsx", source)
+                .unwrap()
+                .blocks_are_sound()
+        };
+        assert!(sound(
+            "const r = /a{2}/;\nconst s = '{ x }';\nconst t = `{`;\nf({ a: <p>x</p> });\n"
+        ));
+        assert!(!sound(
+            "it('a', () => {\n  render(<div>{on && <p>x</p>}<A /></div>);\n});\nit('b', () => {\n  render(<p><i>a</i>{on && <b>*</b>}</p>);\n});\n"
+        ));
+        assert!(!sound(
+            "function A() {\n  return <p>{on && <b>Don't</b>}</p>;\n}\nfunction B() {\n  return (\n    <p>\n      It's {on && (\n        <b>x</b>\n      )}\n    </p>\n  );\n}\n"
+        ));
     }
 
     #[test]
