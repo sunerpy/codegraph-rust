@@ -17,10 +17,12 @@
 //!   is a `require(…)` or `import(…)`, or of a parameter's, through the
 //!   patterns it nests in (upstream `bindingElementAt`, `bindsPattern`). A
 //!   rename's key, a default value, a type literal and an object argument
-//!   bind nothing. Its brackets are read once into a [`Brackets`] tree, so
-//!   the file is read in time and memory linear in its length, and each
-//!   candidate element is judged in steps logarithmic in the brackets plus
-//!   their nesting.
+//!   bind nothing. Its brackets are read once into [`Brackets`], so the
+//!   file is read in time and memory linear in its length, and each
+//!   candidate element finds the bracket around it and each pattern it
+//!   nests in by halving, however deep a closed nest before it; reading
+//!   back over the space and the word before a pattern's opener, and a
+//!   parameter list's return type, is repeated for each element.
 //!
 //! - A tag outside every function, whose reference the file or a top-level
 //!   value makes, is that owner's local when a binding of the name written
@@ -370,13 +372,18 @@ impl FunctionNesting {
 /// Every `(…)`, `[…]` and `{…}` of a file's code, in the order they open:
 /// a closing bracket of any kind closes the last one still open (upstream's
 /// walks count them the same way), and one with none open closes nothing.
+/// The stack of open brackets the read keeps is recorded at every closing
+/// bracket, so the bracket open at an offset is found by halving, however
+/// deep a closed nest before it.
 #[derive(Debug, Default)]
 struct Brackets {
     open: Vec<usize>,
     /// Where each closes; `usize::MAX` for one that never does.
     close: Vec<usize>,
-    /// The bracket each opens inside, `usize::MAX` for none.
-    parent: Vec<usize>,
+    /// Each closing bracket's offset, in order, with the bracket still open
+    /// right after it (the stack's top once it closed), `usize::MAX` for
+    /// none.
+    closers: Vec<(usize, usize)>,
 }
 
 const NONE: usize = usize::MAX;
@@ -391,13 +398,14 @@ impl Brackets {
                 b'(' | b'[' | b'{' => {
                     brackets.open.push(at);
                     brackets.close.push(NONE);
-                    brackets.parent.push(stack.last().copied().unwrap_or(NONE));
                     stack.push(brackets.open.len() - 1);
                 }
                 b')' | b']' | b'}' => {
                     if let Some(index) = stack.pop() {
                         brackets.close[index] = at;
                     }
+                    let left = stack.last().copied().unwrap_or(NONE);
+                    brackets.closers.push((at, left));
                 }
                 _ => {}
             }
@@ -407,26 +415,24 @@ impl Brackets {
 
     /// The bracket around `from` that is still open there, `from` itself
     /// included, when it opens within [`PATTERN_REACH`] bytes of `from`
-    /// (upstream `enclosingOpener`).
+    /// (upstream `enclosingOpener`): the last bracket at or before `from`
+    /// when it opens, else the one its closing leaves open.
     fn enclosing(&self, from: usize) -> Option<usize> {
-        let mut index = self
-            .open
-            .partition_point(|&at| {
-                step!(1);
-                at <= from
-            })
-            .checked_sub(1)?;
-        loop {
+        let opened = self.open.partition_point(|&at| {
             step!(1);
-            if self.close[index] == NONE || self.close[index] > from {
-                let at = self.open[index];
-                return (from - at <= PATTERN_REACH).then_some(at);
-            }
-            index = self.parent[index];
-            if index == NONE {
-                return None;
-            }
-        }
+            at <= from
+        });
+        let closed = self.closers.partition_point(|&(at, _)| {
+            step!(1);
+            at <= from
+        });
+        let last_open = opened.checked_sub(1);
+        let index = match closed.checked_sub(1).map(|index| self.closers[index]) {
+            Some((at, left)) if last_open.is_none_or(|open| self.open[open] < at) => left,
+            _ => last_open?,
+        };
+        let at = *self.open.get(index)?;
+        (from - at <= PATTERN_REACH).then_some(at)
     }
 
     /// Where the bracket opened at `open` closes, within [`PATTERN_REACH`]
