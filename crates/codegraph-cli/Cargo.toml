@@ -50,7 +50,7 @@ time = { workspace = true }
 # transparent huge pages; a full index turns them off while it runs
 # (`HugePagesOff` in src/main.rs).
 [target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = { version = "0.1.52", default-features = false, features = ["v2"] }
+mimalloc = { version = "3.7.3", default-features = false, features = ["v2"] }
 
 # `signal` restores the default SIGPIPE disposition for the commands that write
 # only to their output and files (src/sigpipe.rs). The tests use it too:
