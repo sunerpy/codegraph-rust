@@ -827,13 +827,17 @@ mod tests {
     /// The readers take steps linear in the file: every byte once for the
     /// brackets and the names, and a candidate element in steps logarithmic
     /// in the brackets, however long the list it sits in (a long object of
-    /// capitalized values, a long pattern, many patterns).
+    /// capitalized values, a long pattern, many patterns) and however deep
+    /// a closed nest before it.
     #[test]
     fn the_pattern_reader_is_linear_in_the_file() {
         const N: usize = 5_000;
         let mut object = String::from("const table = {");
         let mut pattern = String::from("const {");
         let mut many = String::new();
+        // A deep nest of brackets, closed, then many elements in the list
+        // around it: each element's opener is found past the closed nest.
+        let mut nested = format!("use([{}{}", "[".repeat(N), "]".repeat(N));
         // A pattern is read within [`PATTERN_REACH`] bytes of its opener.
         const IN_REACH: usize = 1_000;
         for i in 0..N {
@@ -844,10 +848,17 @@ mod tests {
             many.push_str(&format!(
                 "function f{i}({{ A{i}, b }}) {{ return [A{i}, B{i}]; }}\n"
             ));
+            nested.push_str(&format!(", A{i}"));
         }
         object.push_str(" };\n");
         pattern.push_str(" } = lib;\n");
-        for (label, source) in [("object", object), ("pattern", pattern), ("many", many)] {
+        nested.push_str("]);\n");
+        for (label, source) in [
+            ("object", object),
+            ("pattern", pattern),
+            ("many", many),
+            ("nested", nested),
+        ] {
             reset();
             let file = JsScopeFile::read("src/a.tsx", &source).expect("a scope file");
             reset();
@@ -860,7 +871,7 @@ mod tests {
             );
             let bound: usize = index.elements.values().map(Vec::len).sum();
             let want = match label {
-                "object" => 0,
+                "object" | "nested" => 0,
                 "pattern" => IN_REACH,
                 _ => N,
             };
