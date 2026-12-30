@@ -291,7 +291,17 @@ pub(crate) fn initializer_at(body: &str, at: usize) -> Option<usize> {
 /// across, where JavaScript ends a statement without a semicolon (upstream
 /// `statementEnd`).
 pub(crate) fn statement_end(text: &str, from: usize, comma: bool) -> usize {
-    const CONTINUES_AFTER: &[u8] = b"=(,[{?:&|+-*/%<>!.";
+    statement_end_continuing(text, from, comma, b"=(,[{?:&|+-*/%<>!.")
+}
+
+/// [`statement_end`] where a line continues across its break when it ends
+/// with one of `continues_after` (or the next line starts with an operator).
+pub(crate) fn statement_end_continuing(
+    text: &str,
+    from: usize,
+    comma: bool,
+    continues_after: &[u8],
+) -> usize {
     const CONTINUES_BEFORE: &[u8] = b".?:&|+-*/%=<>,([";
     let bytes = text.as_bytes();
     let mut last: Option<u8> = None;
@@ -321,7 +331,7 @@ pub(crate) fn statement_end(text: &str, from: usize, comma: bool) -> usize {
                 j += 1;
             }
             if let Some(last) = last
-                && !CONTINUES_AFTER.contains(&last)
+                && !continues_after.contains(&last)
                 && !bytes
                     .get(j)
                     .is_some_and(|next| CONTINUES_BEFORE.contains(next))

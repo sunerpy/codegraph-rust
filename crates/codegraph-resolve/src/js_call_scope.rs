@@ -615,10 +615,18 @@ impl JsScopeFile {
         };
         let at = code.len() - code[site.at + keyword.len()..].trim_start().len();
         let starts = self.declaration(keyword, site.at, at, name, false).starts;
+        // A value's line continues across its break as a statement's does,
+        // but for a last `>` or `!`, which ends a type argument list
+        // (`as unknown as FC<{}>`) or a non-null assertion as often as it is
+        // an operator: without a semicolon, the value ends with its line
+        // when a new declaration or call starts the next.
         let end = match starts.last() {
-            Some(&value) if value > at => {
-                crate::frameworks::js_scan::statement_end(code, value, false)
-            }
+            Some(&value) if value > at => crate::frameworks::js_scan::statement_end_continuing(
+                code,
+                value,
+                false,
+                b"=(,[{?:&|+-*/%<.",
+            ),
             _ => at + name.len(),
         };
         (starts.first().copied().unwrap_or(site.at), end.min(site.to))
