@@ -532,6 +532,85 @@ fn a_file_whose_braces_the_readers_lose_keeps_its_owned_tags() {
     }
 }
 
+/// Misreads whose hidden braces cancel: a closing tag's `/` that reads as a
+/// regular expression's start (`{flag && <p>x</p>}<Card /`) or an
+/// apostrophe in JSX text that reads as a string to the line's end
+/// (`<b>Don't</b>}`) hides a `}`, a later one hides a `{` (`</span>{on &&
+/// <em>`, `It's {on && (`), and the file balances with every block between
+/// them shifted. No block reading of such a file is trusted: a second
+/// test's tag and a route table's lazy page render what they resolve to,
+/// and a pattern the shift moves to the file's top binds nothing there.
+#[test]
+fn misreads_whose_hidden_braces_cancel_keep_the_owned_tags() {
+    let test = "import { it } from 'vitest';\nimport { render } from '@testing-library/react';\nimport { Card } from './Card';\nit('stub', () => {\n  function Card() { return null; }\n  %STUB_TAG%\n});\nit('real', () => {\n  render(<Card />);\n});\nit('label', () => {\n%LABEL%\n});\n";
+    let project = Project::new()
+        .file(
+            "package.json",
+            "{\"dependencies\":{\"react\":\"^18.0.0\",\"react-dom\":\"^18.0.0\",\"react-router-dom\":\"^6.0.0\"}}",
+        )
+        .file(
+            "src/Card.tsx",
+            "export function Card() { return <div>card</div>; }\n",
+        )
+        .file("src/Title.tsx", "export function Title() { return <h1 />; }\n")
+        .file(
+            "src/pages/Home.tsx",
+            "export default function Home() { return <div />; }\n",
+        )
+        .file(
+            "src/regex.test.tsx",
+            &test
+                .replace("%STUB_TAG%", "render(<div>{flag && <p>x</p>}<Card /></div>);")
+                .replace(
+                    "%LABEL%",
+                    "  render(<label><span>a</span>{on && <em>*</em>}</label>);",
+                ),
+        )
+        .file(
+            "src/quote.test.tsx",
+            &test
+                .replace("%STUB_TAG%", "render(<div>{flag && <b>Don't</b>}<Card /></div>);")
+                .replace(
+                    "%LABEL%",
+                    "  render(\n    <p>\n      It's {on && (\n        <b>x</b>\n      )}\n    </p>\n  );",
+                ),
+        )
+        .file(
+            "src/routes.tsx",
+            "import { lazy } from 'react';\nexport function Fallback({ busy }) {\n  return <div>{busy && <b>Loading</b>}</div>;\n}\nconst Home = lazy(() => import('./pages/Home'));\nexport const routes = [{ path: '/', element: <Home /> }];\nexport function Label({ text, required }) {\n  return <label><span>{text}</span>{required && <em>*</em>}</label>;\n}\n",
+        )
+        .file(
+            "src/Show.tsx",
+            "import { Title } from './Title';\nexport function Label({ on, parts }) {\n  const node = (\n    <p>\n      It's {on && (\n        <b>x</b>\n      )}\n    </p>\n  );\n  const { Title } = parts;\n  return <div>{node}<Title /><p>Don't</p></div>; }\nexport function Page() {\n  return <Title />;\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    for file in ["src/regex.test.tsx", "src/quote.test.tsx"] {
+        let links = file_tag_links(graph, file, "Card");
+        assert!(
+            links.contains(&"9 -> src/Card.tsx:1".to_string()),
+            "{file}: {links:?}\n{}",
+            graph.report()
+        );
+        assert!(
+            links.iter().all(|link| link.ends_with("src/Card.tsx:1")),
+            "{file}: {links:?}"
+        );
+    }
+    assert_eq!(
+        renders_under(graph, "src/routes"),
+        ["constant:routes@src/routes.tsx -> Home@src/pages/Home.tsx"],
+        "{}",
+        graph.report()
+    );
+    graph.assert_edge(
+        "function Page",
+        "references",
+        "function Title @src/Title.tsx",
+        None,
+    );
+}
+
 /// Two tests that each declare a stub of the name: each tag renders the
 /// stub of its own test, whichever way the stub is declared, never the
 /// first test's stub.
