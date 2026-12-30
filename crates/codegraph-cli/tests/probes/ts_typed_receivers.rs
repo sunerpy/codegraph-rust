@@ -1,0 +1,1085 @@
+//! A TypeScript or JavaScript call on a typed receiver resolves through the
+//! type the call can see:
+//!
+//! - of several classes sharing a name, the one the call's file imports
+//!   under the written name, or declares, through a re-export, `import
+//!   type`, a namespace import, an alias, a default import and `require`, a
+//!   typed local's, a parameter's and a `this.<field>`'s alike, and the
+//!   supertype walk from the class the import names
+//!   (`ts-imported-type-receivers.test.ts`, `10e316d9` #2641; its `b860b214`
+//!   half is `ts_imported_value_types` in `main.rs`);
+//! - a local or parameter annotated as an array of a class calls an array's
+//!   method on the array, so no project method, and any other method on an
+//!   element, of the class; one annotated as a type's property
+//!   (`Widget['inputEditor']`) has the property's declared type
+//!   (`ts-array-annotated-receivers.test.ts`, `fb213d0b` #2639, `34b17f6b`
+//!   #2640, `449eefa7`);
+//! - a JS/TS method name may hold `$` (`ts-dollar-method-calls.test.ts`,
+//!   `0d33925a` #2662);
+//! - a call on an element of a class field (`this.items[0].save()`) is on
+//!   the element type the field's declaration writes
+//!   (`ts-this-field-element.test.ts`, `449eefa7`), and one on `new C()` is
+//!   on `C` (`new-expression-receiver.test.ts`, `0d46dba0`; the two commits'
+//!   cases of `expression-receiver-calls.test.ts`).
+//!
+//! Each upstream file is one fixture project here, its separate projects
+//! put in their own directories. Rust edges carry no `refName`, so a call is
+//! picked by the function or method it is made in, or by its line.
+
+use super::support::{EdgeRow, Graph, NodeRow, Project};
+
+const APP: &str = "{\"name\":\"app\"}";
+
+/// The one function or method of `file` whose qualified name is `qualified`.
+#[track_caller]
+fn caller<'g>(graph: &'g Graph, file: &str, qualified: &str) -> &'g NodeRow {
+    let found: Vec<&NodeRow> = graph
+        .nodes
+        .iter()
+        .filter(|node| {
+            node.file_path == file
+                && node.qualified_name == qualified
+                && matches!(node.kind.as_str(), "function" | "method")
+        })
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "one `{qualified}` in {file}: {found:?}\n{}",
+        graph.report()
+    );
+    found[0]
+}
+
+fn target_label(graph: &Graph, edge: &EdgeRow) -> Option<String> {
+    graph
+        .node(&edge.target)
+        .map(|target| format!("{}::{}", target.file_path, target.qualified_name))
+}
+
+/// `<target file>::<target qualified name>` of every `calls` edge out of the
+/// function or method `qualified` of `file`, sorted.
+#[track_caller]
+fn callees(graph: &Graph, file: &str, qualified: &str) -> Vec<String> {
+    let from = caller(graph, file, qualified);
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.source == from.id && edge.kind == "calls")
+        .filter_map(|edge| target_label(graph, edge))
+        .collect();
+    out.sort();
+    out
+}
+
+/// [`callees`] as a set: each target once.
+#[track_caller]
+fn distinct_callees(graph: &Graph, file: &str, qualified: &str) -> Vec<String> {
+    let mut out = callees(graph, file, qualified);
+    out.dedup();
+    out
+}
+
+/// `<target file>::<target qualified name>` of every `calls` edge made on
+/// line `line` of `file`, sorted.
+fn calls_at(graph: &Graph, file: &str, line: i64) -> Vec<String> {
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "calls" && edge.line == Some(line))
+        .filter(|edge| {
+            graph
+                .node(&edge.source)
+                .is_some_and(|source| source.file_path == file)
+        })
+        .filter_map(|edge| target_label(graph, edge))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Qualified names of every `calls` edge into the method `qualified` of
+/// `file`'s callers, sorted.
+fn callers(graph: &Graph, file: &str, qualified: &str) -> Vec<String> {
+    let into: Vec<&NodeRow> = graph
+        .nodes
+        .iter()
+        .filter(|node| node.file_path == file && node.qualified_name == qualified)
+        .collect();
+    let mut out: Vec<String> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "calls" && into.iter().any(|node| node.id == edge.target))
+        .filter_map(|edge| graph.node(&edge.source))
+        .map(|source| source.qualified_name.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+fn labels(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| (*item).to_string()).collect()
+}
+
+const STORE_ONE: &str = "export class Base {\n  reset() { return 1; }\n}\nexport class Store extends Base {\n  add(v: number) { return v; }\n}\n";
+const STORE_TWO: &str = "export class Base {\n  reset() { return 2; }\n}\nexport class Store extends Base {\n  add(v: number) { return -v; }\n}\n";
+const STORE_BARREL: &str = "export { Store } from './store';\n";
+
+/// Upstream's `STORES` under `dir`: two classes named `Store`, each with the
+/// same methods.
+fn with_stores(project: Project, dir: &str) -> Project {
+    project
+        .file(&format!("{dir}/src/one/store.ts"), STORE_ONE)
+        .file(&format!("{dir}/src/two/store.ts"), STORE_TWO)
+        .file(&format!("{dir}/src/two/index.ts"), STORE_BARREL)
+}
+
+/// `ts-imported-type-receivers.test.ts`'s `10e316d9` cases, each `it` in a
+/// directory of its own, but the one that reads a field off a namesake class
+/// ([`upstream_2641_a_field_read_off_a_namesake_class_follows_the_calls_file`]).
+fn imported_type_project() -> super::support::Indexed {
+    let mut project = Project::new().file("package.json", APP);
+    for dir in ["c1", "c2", "c3", "c4", "c7"] {
+        project = with_stores(project, dir);
+    }
+    project
+        .file(
+            "c1/src/use-one.ts",
+            "import { Store } from './one/store';\nexport function a(s: Store) {\n  return s.add(1);\n}\n",
+        )
+        .file(
+            "c1/src/use-two.ts",
+            "import { Store } from './two/store';\nexport function b(s: Store) {\n  return s.add(2);\n}\n",
+        )
+        .file(
+            "c2/src/use-barrel.ts",
+            "import { Store } from './two';\nexport function b(s: Store) {\n  return s.add(2);\n}\n",
+        )
+        .file(
+            "c2/src/use-type.ts",
+            "import type { Store } from './two/store';\nexport function t(s: Store) {\n  return s.add(3);\n}\n",
+        )
+        .file(
+            "c2/src/use-ns.ts",
+            "import * as two from './two/store';\nexport function n() {\n  const s = new two.Store();\n  return s.add(4);\n}\n",
+        )
+        .file(
+            "c3/src/use-two.ts",
+            "import { Store } from './two/store';\nexport function b(s: Store) {\n  return s.reset();\n}\n",
+        )
+        .file(
+            "c4/src/user.ts",
+            "import { Store } from './two/store';\nexport class User {\n  constructor(private readonly store: Store) {}\n  run() {\n    return this.store.add(3);\n  }\n}\n",
+        )
+        .file("c6/lib/one/store.js", "export class Store {\n  add(v) { return v; }\n}\n")
+        .file("c6/lib/two/store.js", "export class Store {\n  add(v) { return -v; }\n}\n")
+        .file(
+            "c6/lib/use-new.js",
+            "import { Store } from './two/store';\nexport function n() {\n  const s = new Store();\n  return s.add(5);\n}\n",
+        )
+        .file(
+            "c6/lib/use-require.js",
+            "const { Store } = require('./two/store');\nfunction r() {\n  const s = new Store();\n  return s.add(6);\n}\nmodule.exports = { r };\n",
+        )
+        .file(
+            "c7/src/own.ts",
+            "class Store {\n  add(v: number) { return v * 2; }\n}\nexport function o(s: Store) {\n  return s.add(7);\n}\n",
+        )
+        .index()
+}
+
+/// Upstream `ts-imported-type-receivers.test.ts` 59-74, 76-94, 96-104,
+/// 106-120, 143-162 and 164-172: a typed parameter, a barrel's re-export,
+/// `import type`, a namespace import's `new`, the base beside the imported
+/// class, a `this.<field>`, JavaScript's `new` of an imported or required
+/// class, and a class the call's own file declares.
+#[test]
+fn upstream_2641_a_typed_call_links_the_method_of_the_class_the_file_imports() {
+    let project = imported_type_project();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "c1/src/use-one.ts", "a"),
+        labels(&["c1/src/one/store.ts::Store::add"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "c1/src/use-two.ts", "b"),
+        labels(&["c1/src/two/store.ts::Store::add"])
+    );
+    assert_eq!(
+        callees(graph, "c2/src/use-barrel.ts", "b"),
+        labels(&["c2/src/two/store.ts::Store::add"])
+    );
+    assert_eq!(
+        callees(graph, "c2/src/use-type.ts", "t"),
+        labels(&["c2/src/two/store.ts::Store::add"])
+    );
+    assert_eq!(
+        callees(graph, "c2/src/use-ns.ts", "n"),
+        labels(&["c2/src/two/store.ts::Store::add"])
+    );
+    assert_eq!(
+        callees(graph, "c3/src/use-two.ts", "b"),
+        labels(&["c3/src/two/store.ts::Base::reset"])
+    );
+    assert_eq!(
+        callees(graph, "c4/src/user.ts", "User::run"),
+        labels(&["c4/src/two/store.ts::Store::add"])
+    );
+    assert_eq!(
+        callees(graph, "c6/lib/use-new.js", "n"),
+        labels(&["c6/lib/two/store.js::Store::add"])
+    );
+    assert_eq!(
+        callees(graph, "c6/lib/use-require.js", "r"),
+        labels(&["c6/lib/two/store.js::Store::add"])
+    );
+    assert_eq!(
+        callees(graph, "c7/src/own.ts", "o"),
+        labels(&["c7/src/own.ts::Store::add"])
+    );
+}
+
+/// Upstream `ts-imported-type-receivers.test.ts` 122-141: the field of a
+/// class whose own declaration isn't read is read off a same-named class
+/// elsewhere, and its type is the class the call's own file imports.
+#[test]
+#[ignore = "B-TS4: a this-field read off a namesake class (b210e0eb #2645)"]
+fn upstream_2641_a_field_read_off_a_namesake_class_follows_the_calls_file() {
+    let project = with_stores(Project::new().file("package.json", APP), "c5")
+        .file(
+            "c5/src/app/mock.ts",
+            "import { Store } from '../two/store';\nconst wrap = <T>(value: T) => value;\nexport class Mock {\n  private readonly store = wrap(new Store());\n  run() {\n    return this.store.add(1);\n  }\n}\n",
+        )
+        .file(
+            "c5/src/other/mock.ts",
+            "import { Store } from '../one/store';\nexport class Mock {\n  private readonly store = new Store();\n  run() {\n    return this.store.add(2);\n  }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "c5/src/app/mock.ts", "Mock::run"),
+        labels(&["c5/src/two/store.ts::Store::add"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "c5/src/other/mock.ts", "Mock::run"),
+        labels(&["c5/src/one/store.ts::Store::add"])
+    );
+}
+
+/// Upstream `ts-array-annotated-receivers.test.ts`'s `CLASSES` under `dir`.
+fn with_classes(project: Project, dir: &str, stack: &str) -> Project {
+    project
+        .file(
+            &format!("{dir}/src/item.ts"),
+            "export class Item {\n  find(key: string) { return key; }\n  push(value: number) { return value; }\n  flush() { return 0; }\n}\nexport class Repository<T> {\n  save(value: T) { return value; }\n  find(id: string) { return id; }\n}\n",
+        )
+        .file(&format!("{dir}/src/stack.ts"), stack)
+}
+
+const STACK: &str = "export class Stack {\n  findLast() { return 1; }\n}\n";
+const STACK_FLUSH: &str =
+    "export class Stack {\n  findLast() { return 1; }\n  flush() { return 2; }\n}\n";
+
+/// Upstream `ts-array-annotated-receivers.test.ts`, each `it` in a
+/// directory of its own (`a*` the arrays, `p*` the indexed types).
+fn array_annotated_project() -> super::support::Indexed {
+    let mut project = Project::new().file("package.json", APP);
+    for dir in [
+        "a1", "a2", "a3", "a4", "a5", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p9", "p10",
+    ] {
+        project = with_classes(project, dir, STACK);
+    }
+    project = with_classes(project, "p8", STACK_FLUSH);
+    project
+        .file(
+            "a1/src/use.ts",
+            "import { Item } from './item';\nexport function first(items: Item[]) {\n  return items.find((i) => i !== undefined);\n}\nexport function fill() {\n  const list: Item[] = [];\n  list.push(new Item());\n  return list;\n}\nexport function spaced(all: Item [], grid: Item[][]) {\n  all.find((i) => i !== undefined);\n  return grid.push([]);\n}\n",
+        )
+        .file(
+            "a2/src/use.ts",
+            "import { Item } from './item';\nexport function last(all: Item[]) {\n  return all.findLast((i) => i !== undefined);\n}\n",
+        )
+        .file(
+            "a3/src/use.ts",
+            "import { Repository } from './item';\nexport function saveAll(repos: Repository<string>[], value: string) {\n  repos.forEach((r) => r.save(value));\n  return repos.find((r) => r !== undefined);\n}\n",
+        )
+        .file(
+            "a4/src/use.ts",
+            "import { Item } from './item';\nexport function flushAll(d: Item[]) {\n  d.forEach((d) => d.flush());\n}\n",
+        )
+        .file(
+            "a5/src/use.ts",
+            "import { Item, Repository } from './item';\nexport function one(item: Item, repo: Repository<string>) {\n  repo.find('x');\n  return item.find('k');\n}\n",
+        )
+        .file(
+            "p1/src/widget.ts",
+            "export class CodeEditor {\n  executeEdits() { return true; }\n}\nexport interface Widget {\n  readonly inputEditor: CodeEditor;\n}\nexport class DiffEditor {\n  executeEdits() { return false; }\n}\n",
+        )
+        .file(
+            "p1/src/use.ts",
+            "import { Widget } from './widget';\nexport function edit(ed: Widget['inputEditor']) {\n  return ed.executeEdits();\n}\n",
+        )
+        .file(
+            "p2/src/service.ts",
+            "export class Visibility {\n  isVisible() { return true; }\n}\nexport class VisibilityService {\n  readonly pullRequests: Visibility = new Visibility();\n  isVisible() { return false; }\n}\n",
+        )
+        .file(
+            "p2/src/use.ts",
+            "import { VisibilityService } from './service';\nexport function shown(visibility: VisibilityService['pullRequests']) {\n  return visibility.isVisible();\n}\n",
+        )
+        .file(
+            "p3/src/service.ts",
+            "export interface Filter {\n  showAll(): boolean;\n}\nexport class VisibilityService {\n  readonly pullRequests!: Filter & { isVisible(): boolean };\n  isVisible() { return false; }\n}\n",
+        )
+        .file(
+            "p3/src/use.ts",
+            "import { VisibilityService } from './service';\nexport function shown(visibility: VisibilityService['pullRequests']) {\n  return visibility.isVisible();\n}\n",
+        )
+        .file(
+            "p4/src/element.ts",
+            "export class Element {\n  groupIds: string[] = [];\n  filter() { return this; }\n}\n",
+        )
+        .file(
+            "p4/src/use.ts",
+            "import { Element } from './element';\nexport function without(groupIds: Element['groupIds'], id: string) {\n  return groupIds.filter((g) => g !== id);\n}\n",
+        )
+        .file(
+            "p5/src/one/editor.ts",
+            "export class CodeEditor {\n  executeEdits() { return 1; }\n}\n",
+        )
+        .file(
+            "p5/src/two/editor.ts",
+            "export class CodeEditor {\n  executeEdits() { return 2; }\n}\n",
+        )
+        .file(
+            "p5/src/widget-one.ts",
+            "import { CodeEditor } from './one/editor';\nexport interface WidgetOne {\n  readonly inputEditor: CodeEditor;\n}\n",
+        )
+        .file(
+            "p5/src/widget-two.ts",
+            "import { CodeEditor } from './two/editor';\nexport interface WidgetTwo {\n  readonly inputEditor: CodeEditor;\n}\n",
+        )
+        .file(
+            "p5/src/use-one.ts",
+            "import { WidgetOne } from './widget-one';\nexport function edit(ed: WidgetOne['inputEditor']) {\n  return ed.executeEdits();\n}\n",
+        )
+        .file(
+            "p5/src/use-two.ts",
+            "import { WidgetTwo } from './widget-two';\nexport function edit(ed: WidgetTwo['inputEditor']) {\n  return ed.executeEdits();\n}\n",
+        )
+        .file(
+            "p6/src/a/widget.ts",
+            "export class CodeEditor {\n  executeEdits() { return 1; }\n}\nexport interface Widget {\n  readonly inputEditor: CodeEditor;\n}\n",
+        )
+        .file(
+            "p6/src/b/widget.ts",
+            "export class CodeEditor {\n  executeEdits() { return 2; }\n}\nexport interface Widget {\n  readonly inputEditor: CodeEditor;\n}\n",
+        )
+        .file(
+            "p6/src/use-a.ts",
+            "import { Widget } from './a/widget';\nexport function edit(ed: Widget['inputEditor']) {\n  return ed.executeEdits();\n}\n",
+        )
+        .file(
+            "p6/src/use-b.ts",
+            "import type { Widget } from './b/widget';\nexport function edit(ed: Widget['inputEditor']) {\n  return ed.executeEdits();\n}\n",
+        )
+        .file(
+            "p7/src/emitter.ts",
+            "export class Emitter<T> {\n  get event() { return (listener: (e: T) => void) => listener; }\n  fire(event: T) { return event; }\n}\n",
+        )
+        .file(
+            "p7/src/use.test.ts",
+            "import { Emitter } from './emitter';\ndeclare function suite(name: string, body: () => void): void;\nsuite('pty', () => {\n  let onDone: Emitter<number>;\n  let pty: {\n    onDone: Emitter<number>['event'];\n  };\n  suite('fires', () => {\n    onDone.fire(1);\n  });\n});\n",
+        )
+        .file(
+            "p8/src/state.ts",
+            "export type State<Item = unknown> = { current: Item };\nexport class Shaped<Item extends { id: string } = any> { current!: Item; }\n",
+        )
+        .file(
+            "p8/src/use.ts",
+            "import { State, Shaped } from './state';\nexport function viaAlias(x: State['current']) { return x.flush(); }\nexport function viaShaped(x: Shaped['current']) { return x.flush(); }\n",
+        )
+        .file(
+            "p10/src/holder.ts",
+            "import { Item } from './item';\nexport class Holder {\n  items: Item[] = [];\n}\n",
+        )
+        .file(
+            "p10/src/use.ts",
+            "import { Holder } from './holder';\nexport function pick(items: Holder['items']) {\n  items.find((i) => i !== undefined);\n  return items.flush();\n}\n",
+        )
+        .file(
+            "p9/src/logger.ts",
+            "export class Logger {\n  info(message: string) { return message; }\n}\n",
+        )
+        .file(
+            "p9/src/use.ts",
+            "import { Logger } from './logger';\nfunction make(logger: Logger) { return logger; }\nexport function log(logger: Parameters<typeof make>[0]) {\n  return logger.info('x');\n}\n",
+        )
+        .index()
+}
+
+/// Upstream `ts-array-annotated-receivers.test.ts` 70-139: an array's own
+/// method on a local or parameter annotated as an array of a class links to
+/// nothing, nor to another class's method by its name; any other method is
+/// an element's, of the class.
+#[test]
+fn upstream_2639_an_array_method_on_an_array_of_a_class_links_nothing() {
+    let project = array_annotated_project();
+    let graph = project.graph();
+    for function in ["first", "fill", "spaced"] {
+        assert_eq!(
+            callees(graph, "a1/src/use.ts", function),
+            Vec::<String>::new(),
+            "{function}\n{}",
+            graph.report()
+        );
+    }
+    assert_eq!(
+        callees(graph, "a2/src/use.ts", "last"),
+        Vec::<String>::new()
+    );
+    assert_eq!(calls_at(graph, "a3/src/use.ts", 4), Vec::<String>::new());
+    assert!(
+        !callees(graph, "a3/src/use.ts", "saveAll")
+            .contains(&"a3/src/item.ts::Repository::find".to_string())
+    );
+    assert_eq!(
+        callees(graph, "a4/src/use.ts", "flushAll"),
+        labels(&["a4/src/item.ts::Item::flush"])
+    );
+    assert_eq!(
+        callees(graph, "a5/src/use.ts", "one"),
+        labels(&[
+            "a5/src/item.ts::Item::find",
+            "a5/src/item.ts::Repository::find"
+        ])
+    );
+}
+
+/// Upstream `ts-array-annotated-receivers.test.ts` 141-305: a local
+/// annotated as a type's property has the property's declared type, read
+/// off the indexed type the call's file imports, its class the one the
+/// declaring file imports or declares; an array property follows the array
+/// rules; a property typed by a type parameter, or one whose type isn't
+/// written there, reads as before.
+#[test]
+fn upstream_2640_an_indexed_type_has_its_propertys_declared_type() {
+    let project = array_annotated_project();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "p1/src/use.ts", "edit"),
+        labels(&["p1/src/widget.ts::CodeEditor::executeEdits"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "p2/src/use.ts", "shown"),
+        labels(&["p2/src/service.ts::Visibility::isVisible"])
+    );
+    assert_eq!(
+        callees(graph, "p3/src/use.ts", "shown"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        callees(graph, "p4/src/use.ts", "without"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        callees(graph, "p5/src/use-one.ts", "edit"),
+        labels(&["p5/src/one/editor.ts::CodeEditor::executeEdits"])
+    );
+    assert_eq!(
+        callees(graph, "p5/src/use-two.ts", "edit"),
+        labels(&["p5/src/two/editor.ts::CodeEditor::executeEdits"])
+    );
+    assert_eq!(
+        callees(graph, "p6/src/use-a.ts", "edit"),
+        labels(&["p6/src/a/widget.ts::CodeEditor::executeEdits"])
+    );
+    assert_eq!(
+        callees(graph, "p6/src/use-b.ts", "edit"),
+        labels(&["p6/src/b/widget.ts::CodeEditor::executeEdits"])
+    );
+    assert_eq!(
+        calls_at(graph, "p7/src/use.test.ts", 9),
+        labels(&["p7/src/emitter.ts::Emitter::fire"])
+    );
+    assert_eq!(
+        callees(graph, "p8/src/use.ts", "viaAlias"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        callees(graph, "p8/src/use.ts", "viaShaped"),
+        Vec::<String>::new()
+    );
+    assert_eq!(callees(graph, "p9/src/use.ts", "log"), Vec::<String>::new());
+    // An array property of a class: an array's own method links nothing, any
+    // other is an element's.
+    assert_eq!(
+        callees(graph, "p10/src/use.ts", "pick"),
+        labels(&["p10/src/item.ts::Item::flush"])
+    );
+}
+
+/// Upstream `ts-dollar-method-calls.test.ts` 31-48, 50-62 and 99-109: a
+/// method whose name has a `$` is reached through a field's or a
+/// parameter's type, an RPC proxy's interface included, and not when the
+/// type lacks it.
+#[test]
+fn upstream_2662_a_dollar_method_resolves_through_its_receivers_type() {
+    let project = Project::new()
+        .file("package.json", APP)
+        .file(
+            "d1/src/common/organization.service.ts",
+            "export abstract class OrganizationService {\n  abstract organizations$(userId: string): string[];\n}\n",
+        )
+        .file(
+            "d1/src/legacy/organization.service.ts",
+            "export class OrganizationService {\n  organizations$(userId: string) {\n    return [userId];\n  }\n}\n",
+        )
+        .file(
+            "d1/src/app/vault.component.ts",
+            "import { OrganizationService } from '../common/organization.service';\nexport class VaultComponent {\n  constructor(private readonly organizationService: OrganizationService) {}\n  load() {\n    return this.organizationService.organizations$('u');\n  }\n}\nexport function load(service: OrganizationService) {\n  return service.organizations$('u');\n}\n",
+        )
+        .file(
+            "d2/src/api/extHost.protocol.ts",
+            "export interface MainThreadDocumentsShape {\n  $acceptModelChanged(uri: string): void;\n}\n",
+        )
+        .file(
+            "d2/src/api/extHostDocuments.ts",
+            "import { MainThreadDocumentsShape } from './extHost.protocol';\nexport class ExtHostDocuments {\n  constructor(private readonly _proxy: MainThreadDocumentsShape) {}\n  change() {\n    this._proxy.$acceptModelChanged('a');\n  }\n}\n",
+        )
+        .file(
+            "d4/src/state/store.ts",
+            "export class Store {\n  get(key: string) {\n    return key;\n  }\n}\n",
+        )
+        .file(
+            "d4/src/state/other.ts",
+            "export class Other {\n  state$() {\n    return 1;\n  }\n}\n",
+        )
+        .file(
+            "d4/src/app/view.ts",
+            "import { Store } from '../state/store';\nexport class View {\n  private readonly store = new Store();\n  run() {\n    return this.store.state$();\n  }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    let organizations =
+        "d1/src/common/organization.service.ts::OrganizationService::organizations$";
+    assert_eq!(
+        callees(
+            graph,
+            "d1/src/app/vault.component.ts",
+            "VaultComponent::load"
+        ),
+        labels(&[organizations]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "d1/src/app/vault.component.ts", "load"),
+        labels(&[organizations])
+    );
+    assert_eq!(
+        callees(
+            graph,
+            "d2/src/api/extHostDocuments.ts",
+            "ExtHostDocuments::change"
+        ),
+        labels(&["d2/src/api/extHost.protocol.ts::MainThreadDocumentsShape::$acceptModelChanged"])
+    );
+    assert_eq!(
+        callees(graph, "d4/src/app/view.ts", "View::run"),
+        Vec::<String>::new()
+    );
+}
+
+/// Upstream `ts-dollar-method-calls.test.ts` 64-97: a sync that adds the
+/// class after the caller links the call.
+#[test]
+fn upstream_2662_a_dollar_method_is_linked_by_a_sync_that_adds_the_class() {
+    let mut project = Project::new()
+        .file("package.json", APP)
+        .file(
+            "src/app/vault.component.ts",
+            "import { OrganizationService } from '../common/organization.service';\nexport function load(service: OrganizationService) {\n  return service.organizations$('u');\n}\n",
+        )
+        .index();
+    assert_eq!(
+        callees(project.graph(), "src/app/vault.component.ts", "load"),
+        Vec::<String>::new()
+    );
+    project.write(
+        "src/common/organization.service.ts",
+        "export abstract class OrganizationService {\n  abstract organizations$(userId: string): string[];\n}\n",
+    );
+    let graph = project.sync();
+    assert_eq!(
+        callees(graph, "src/app/vault.component.ts", "load"),
+        labels(&["src/common/organization.service.ts::OrganizationService::organizations$"]),
+        "{}",
+        graph.report()
+    );
+}
+
+/// Upstream `ts-this-field-element.test.ts`: a call on an element of a
+/// this-field reaches the element type its declaration writes (`X[]`,
+/// `Array<X>`, `Record<K, X>`), through a cast, `!` and a private field;
+/// `this['svc']` is the field; a built-in element, a class's own type
+/// parameter, a union with another type or an intersection reach nothing.
+#[test]
+fn upstream_449eefa7_a_call_on_a_this_field_element_reaches_the_element_type() {
+    let project = Project::new()
+        .file(
+            "src/model.ts",
+            "export class Item { save() { return 1; } }\nexport class Handler { handle(t: string) { return t; } start() { return 0; } }\n",
+        )
+        .file(
+            "src/decoy.ts",
+            "export class UndoStack { push(entry: string) { return entry; } }\nexport class Other { save() { return 2; } handle(t: string) { return t; } }\n",
+        )
+        .file(
+            "src/holder.ts",
+            "import { Item, Handler } from './model';\nexport class Holder {\n  private items: Item[] = [];\n  private list: Array<Item> = [];\n  private handlers: Record<string, Handler> = {};\n  private listeners: Record<string, string[]> = {};\n  private names: string[] = [];\n  private svc: Handler = new Handler();\n  #store: Item[] = [];\n  first() { return this.items[0].save(); }\n  fromList(i: number) { return this.list[i].save(); }\n  fire(t: string) { return this.handlers[t].handle(t); }\n  keyed() { return this.handlers[\"main\"].handle(\"x\"); }\n  cast() { return (this.items[1] as Item).save(); }\n  asserted() { return this.items![0]!.save(); }\n  privately() { return this.#store[0].save(); }\n  byKey() { return this['svc'].start(); }\n  on(type: string, h: string) { this.listeners[type].push(h); }\n  builtin(i: number) { return this.names[i].trim(); }\n}\n",
+        )
+        .file(
+            "src/store.ts",
+            "export class Store<Item> {\n  private items: Item[] = [];\n  private byKey: Record<string, Item> = {};\n  first() { return this.items[0].save(); }\n  keyed(k: string) { return this.byKey[k].save(); }\n}\nexport class Wide<\n  A,\n  B,\n  Item\n> {\n  private items: Item[] = [];\n  first() { return this.items[0].save(); }\n}\nexport class Shaped<Item extends { id: string }> {\n  private items: Item[] = [];\n  first() { return this.items[0].save(); }\n}\n",
+        )
+        .file(
+            "src/mixed.ts",
+            "import { Item } from './model';\nimport { Other } from './decoy';\nexport class Mixed {\n  private entries: Item[] | Other[] = [];\n  private maybe: Item[] | null = null;\n  either() { return this.entries[0].save(); }\n  nullable() { return this.maybe![0].save(); }\n  private below: Array<Item>\n    | Other = [];\n  private joined: Item[] & Other[] = [];\n  continued() { return this.below[0].save(); }\n  both() { return this.joined[0].save(); }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    for (method, target) in [
+        ("first", "src/model.ts::Item::save"),
+        ("fromList", "src/model.ts::Item::save"),
+        ("fire", "src/model.ts::Handler::handle"),
+        ("keyed", "src/model.ts::Handler::handle"),
+        ("cast", "src/model.ts::Item::save"),
+        ("asserted", "src/model.ts::Item::save"),
+        ("privately", "src/model.ts::Item::save"),
+        ("byKey", "src/model.ts::Handler::start"),
+    ] {
+        assert_eq!(
+            callees(graph, "src/holder.ts", &format!("Holder::{method}")),
+            labels(&[target]),
+            "{method}\n{}",
+            graph.report()
+        );
+    }
+    for method in ["on", "builtin"] {
+        assert_eq!(
+            callees(graph, "src/holder.ts", &format!("Holder::{method}")),
+            Vec::<String>::new(),
+            "{method}"
+        );
+    }
+    for qualified in [
+        "Store::first",
+        "Store::keyed",
+        "Wide::first",
+        "Shaped::first",
+    ] {
+        assert_eq!(
+            callees(graph, "src/store.ts", qualified),
+            Vec::<String>::new(),
+            "{qualified}"
+        );
+    }
+    for (method, expected) in [
+        ("either", vec![]),
+        ("nullable", labels(&["src/model.ts::Item::save"])),
+        ("continued", vec![]),
+        ("both", vec![]),
+    ] {
+        assert_eq!(
+            callees(graph, "src/mixed.ts", &format!("Mixed::{method}")),
+            expected,
+            "{method}"
+        );
+    }
+}
+
+/// Upstream `new-expression-receiver.test.ts` 60-74 and 76-112: a built-in
+/// or external constructed class binds no project method; a project class
+/// resolves its own and inherited methods, through an alias and a namespace
+/// too; JavaScript the same; of two classes sharing a name, the one the
+/// file imports is the one constructed.
+#[test]
+fn upstream_0d46dba0_a_call_on_new_c_resolves_through_c() {
+    let project = Project::new()
+        .file(
+            "n1/src/db.ts",
+            "export class SqliteDatabase { exec(sql: string) { return sql; } get(k: string) { return k; } }\nexport class Printer { toString() { return \"p\"; } }\n",
+        )
+        .file(
+            "n1/src/runner.ts",
+            "export class Base { baseMethod() { return 1; } }\nexport class Runner { run() { return 1; } }\nexport class Sub extends Base { own() { return 2; } }\n",
+        )
+        .file(
+            "n1/src/use.ts",
+            "import { Runner, Sub, Runner as R } from './runner';\nimport * as rr from './runner';\nexport function builtins(p: string, u: string, s: string) {\n  const a = new RegExp(p).exec(s);\n  const b = new URL(u).toString();\n  const c = new Map([[1, 2]]).get(1);\n  const d = new Date().getTime();\n  return [a, b, c, d];\n}\nexport function projectClasses() {\n  return new Runner().run() + new Sub().baseMethod() + new Sub().own() + new R().run() + new rr.Runner().run();\n}\n",
+        )
+        .file(
+            "n1/src/plain.js",
+            "const { Runner } = require('./runner');\nfunction jsCalls(p, s) {\n  new RegExp(p).exec(s);\n  new Set([1]).get(1);\n  return new Runner().run();\n}\nmodule.exports = { jsCalls };\n",
+        )
+        .file("n2/src/a/runner.ts", "export class Runner { run() { return 1; } }\n")
+        .file("n2/src/b/runner.ts", "export class Runner { run() { return 2; } }\n")
+        .file(
+            "n2/src/aa/use-a.ts",
+            "import { Runner } from '../a/runner';\nexport function useA() { return new Runner().run(); }\n",
+        )
+        .file(
+            "n2/src/zz/use-b.ts",
+            "import { Runner as Job } from '../b/runner';\nexport function useB() { return new Job().run(); }\n",
+        )
+        .file(
+            "n4/src/params.js",
+            "function Params() {}\nParams.prototype.render = function render() { return 1; };\nmodule.exports = { Params };\n",
+        )
+        .file("n4/src/other.js", "export class Other { render() { return 2; } }\n")
+        .file(
+            "n4/src/use.js",
+            "const { Params } = require('./params');\nfunction use() { return new Params().render(); }\nmodule.exports = { use };\n",
+        )
+        .file(
+            "n3/src/box.js",
+            "export class Box {\n  copy(other) { return this; }\n  init() { return this; }\n  clone() { return new this.constructor().copy(this); }\n  static create() { return new this().init(); }\n}\n",
+        )
+        .file(
+            "n3/src/other.js",
+            "export class Other {\n  copy(o) { return o; }\n  init() { return 1; }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "n1/src/use.ts", "builtins"),
+        Vec::<String>::new(),
+        "{}",
+        graph.report()
+    );
+    for method in [
+        "SqliteDatabase::exec",
+        "SqliteDatabase::get",
+        "Printer::toString",
+    ] {
+        assert_eq!(
+            callers(graph, "n1/src/db.ts", method),
+            Vec::<String>::new(),
+            "{method}"
+        );
+    }
+    assert_eq!(
+        distinct_callees(graph, "n1/src/use.ts", "projectClasses"),
+        labels(&[
+            "n1/src/runner.ts::Base::baseMethod",
+            "n1/src/runner.ts::Runner::run",
+            "n1/src/runner.ts::Sub::own",
+        ])
+    );
+    assert_eq!(
+        callees(graph, "n1/src/plain.js", "jsCalls"),
+        labels(&["n1/src/runner.ts::Runner::run"])
+    );
+    assert_eq!(
+        callees(graph, "n2/src/aa/use-a.ts", "useA"),
+        labels(&["n2/src/a/runner.ts::Runner::run"])
+    );
+    assert_eq!(
+        callees(graph, "n2/src/zz/use-b.ts", "useB"),
+        labels(&["n2/src/b/runner.ts::Runner::run"])
+    );
+    // An ES5 constructor function keeps the method assigned onto its
+    // prototype (upstream `matchNewReceiverCall`).
+    assert_eq!(
+        callees(graph, "n4/src/use.js", "use"),
+        labels(&["n4/src/params.js::render"])
+    );
+    // `new this.constructor().copy(this)` and a static `new this().init()`
+    // keep the bare name, as a call on `this` does (upstream 114-145).
+    assert_eq!(
+        callees(graph, "n3/src/box.js", "Box::clone"),
+        labels(&["n3/src/box.js::Box::copy"])
+    );
+    assert_eq!(
+        callees(graph, "n3/src/box.js", "Box::create"),
+        labels(&["n3/src/box.js::Box::init"])
+    );
+}
+
+/// Upstream `expression-receiver-calls.test.ts` 92-94 (`449eefa7`): a
+/// method on an element of a field does not bind by its bare name, here
+/// to an interface's function-typed property of the name.
+#[test]
+fn upstream_449eefa7_an_element_of_a_field_does_not_bind_by_its_bare_name() {
+    let project = Project::new()
+        .file(
+            "src/stack.ts",
+            "export interface UndoStack { push: (entry: string) => void; }\n",
+        )
+        .file(
+            "src/bus.ts",
+            "export class Bus {\n  private listeners: Record<string, string[]> = {};\n  on(type: string, handler: string) { this.listeners[type].push(handler); }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "src/bus.ts", "Bus::on"),
+        Vec::<String>::new(),
+        "{}",
+        graph.report()
+    );
+}
+
+/// The `c55efeef` probes (`$E2/B/research/f10f14-probes/probes/`): N 121's
+/// c6, G24's namespace `new`, B 28, B 30 and B 40.
+#[test]
+fn c55efeef_typed_receiver_probes() {
+    let project = Project::new()
+        .file("package.json", "{\"name\":\"app\",\"version\":\"1.0.0\"}")
+        .file("c6/src/a.ts", "export class Widget { run() { return 1 } }\n")
+        .file("c6/src/b.ts", "export class Widget { run() { return 2 } }\n")
+        .file(
+            "c6/src/use.ts",
+            "import { Widget } from './b'\nexport function go() {\n  const w = new Widget()\n  return w.run()\n}\n",
+        )
+        .file(
+            "g24/src/lib/index.ts",
+            "export class LRUCache { get(k: number) { return k } }\n",
+        )
+        .file(
+            "g24/src/use-namespace.ts",
+            "import * as lib from './lib'\nexport function use() {\n  const cache = new lib.LRUCache()\n  return cache.get(1)\n}\n",
+        )
+        .file(
+            "b28/src/arr.ts",
+            "import { Item } from './item'\nexport function arr(items: Item[]) {\n  items.find(x => x)\n  items.map(x => x)\n  items.dispose()\n}\n",
+        )
+        .file(
+            "b28/src/item.ts",
+            "export class Item { find() { return 1 } map() { return 2 } dispose() { return 3 } }\n",
+        )
+        .file(
+            "b30/src/idx.ts",
+            "import { IChatWidget } from './w'\nexport function idx(editor: IChatWidget['inputEditor']) {\n  editor.focus()\n}\n",
+        )
+        .file(
+            "b30/src/w.ts",
+            "export class Editor { focus() { return 1 } }\nexport class IChatWidget { inputEditor!: Editor\n  focus() { return 2 } }\n",
+        )
+        .file(
+            "b40/src/c.ts",
+            "import { DataService } from './data'\nexport class C {\n  constructor(private plain: DataService) {}\n  go() { this.plain.organizations$('x'); this.plain.$accept(); return this.plain.load() }\n}\n",
+        )
+        .file(
+            "b40/src/data.ts",
+            "export class DataService { organizations$(id: string) { return id } $accept() { return 1 } load() { return 2 } }\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "c6/src/use.ts", "go"),
+        labels(&["c6/src/b.ts::Widget::run"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "g24/src/use-namespace.ts", "use"),
+        labels(&["g24/src/lib/index.ts::LRUCache::get"])
+    );
+    assert_eq!(
+        callees(graph, "b28/src/arr.ts", "arr"),
+        labels(&["b28/src/item.ts::Item::dispose"])
+    );
+    assert_eq!(
+        callees(graph, "b30/src/idx.ts", "idx"),
+        labels(&["b30/src/w.ts::Editor::focus"])
+    );
+    assert_eq!(
+        callees(graph, "b40/src/c.ts", "C::go"),
+        labels(&[
+            "b40/src/data.ts::DataService::$accept",
+            "b40/src/data.ts::DataService::load",
+            "b40/src/data.ts::DataService::organizations$",
+        ])
+    );
+}
+
+/// The base a typed call inherits through is the one the imported class's
+/// own `extends` edge reaches, beside it or imported by its file, not a
+/// same-named base found by the base's name.
+#[test]
+fn a_typed_call_inherits_through_the_imported_class_own_supertypes() {
+    let store = "import { Base } from './base';\nexport class Store extends Base {\n  add(v: number) { return v; }\n}\n";
+    let project = Project::new()
+        .file("package.json", APP)
+        .file("src/one/base.ts", "export class Base {\n  reset() { return 1; }\n}\n")
+        .file("src/one/store.ts", store)
+        .file("src/two/base.ts", "export class Base {\n  reset() { return 2; }\n}\n")
+        .file("src/two/store.ts", store)
+        .file(
+            "src/use-two.ts",
+            "import { Store } from './two/store';\nexport function b(s: Store) {\n  return s.reset();\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "src/use-two.ts", "b"),
+        labels(&["src/two/base.ts::Base::reset"]),
+        "{}",
+        graph.report()
+    );
+}
+
+/// The import's class whichever of two same-named classes it is, in both
+/// directory orders (`a` before `b` and `b` before `a`); an alias, a default
+/// import and a barrel's `{ default as X }` are typed by the class they
+/// bind, under its own name (B 87's c1, B 90's n1); a type the file
+/// neither imports nor declares, and an import that binds no class, type
+/// nothing.
+#[test]
+fn a_typed_receiver_follows_the_import_binding_and_no_further() {
+    let project = Project::new()
+        .file("package.json", APP)
+        .file("o1/src/a.ts", "export class Widget { run() { return 1; } }\n")
+        .file("o1/src/b.ts", "export class Widget { run() { return 2; } }\n")
+        .file(
+            "o1/src/use-a.ts",
+            "import { Widget } from './a';\nexport function viaA(w: Widget) { return w.run(); }\n",
+        )
+        .file(
+            "o1/src/use-b.ts",
+            "import { Widget } from './b';\nexport function viaB(w: Widget) { return w.run(); }\n",
+        )
+        .file(
+            "o2/src/x.ts",
+            "export class A { static create() { return 1; } run(): number { return 1; } }\nexport class B { static create() { return 1; } run(): number { return 1; } }\nexport default B;\n",
+        )
+        .file(
+            "o2/src/t.ts",
+            "import T from './x';\nexport function typed(v: T): number { return v.run(); }\n",
+        )
+        .file(
+            "o2/src/alias.ts",
+            "import { A as Named } from './x';\nexport function aliased(v: Named): number { return v.run(); }\n",
+        )
+        .file("o3/src/lib/impl.ts", "export default class Impl { run() { return 1; } }\n")
+        .file(
+            "o3/src/lib/index.ts",
+            "export { default as Widget } from './impl';\n",
+        )
+        .file(
+            "o3/src/other/widget.ts",
+            "export class Widget { run() { return 2; } }\n",
+        )
+        .file(
+            "o3/src/use.ts",
+            "import { Widget } from './lib';\nexport function call(w: Widget) { return w.run(); }\n",
+        )
+        .file("o4/src/ghost.ts", "export class Ghost { run() { return 1; } }\n")
+        .file(
+            "o4/src/use.ts",
+            "export function haunt(g: Ghost) { return g.run(); }\n",
+        )
+        .file(
+            "o4/src/missing.ts",
+            "import { Ghost as Spook } from './nowhere';\nexport function scare(g: Spook) { return g.run(); }\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "o1/src/use-a.ts", "viaA"),
+        labels(&["o1/src/a.ts::Widget::run"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "o1/src/use-b.ts", "viaB"),
+        labels(&["o1/src/b.ts::Widget::run"])
+    );
+    assert_eq!(
+        callees(graph, "o2/src/t.ts", "typed"),
+        labels(&["o2/src/x.ts::B::run"])
+    );
+    assert_eq!(
+        callees(graph, "o2/src/alias.ts", "aliased"),
+        labels(&["o2/src/x.ts::A::run"])
+    );
+    assert_eq!(
+        callees(graph, "o3/src/use.ts", "call"),
+        labels(&["o3/src/lib/impl.ts::Impl::run"])
+    );
+    assert_eq!(
+        callees(graph, "o4/src/use.ts", "haunt"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        callees(graph, "o4/src/missing.ts", "scare"),
+        Vec::<String>::new()
+    );
+}
+
+/// G24 shape 1 through a namespace import: `new lib.C()`, a `lib.C`
+/// annotation and parameter (X25's `53ad0d48` ns1-ns3 fixture); and a class
+/// from a package, a built-in and an element of a built-in type reach no
+/// project method.
+#[test]
+fn a_namespace_qualified_type_and_an_outside_class_type_as_written() {
+    let project = Project::new()
+        .file("package.json", "{\"name\":\"app\",\"dependencies\":{\"pkg\":\"1.0.0\"}}")
+        .file(
+            "src/lru-cache.ts",
+            "export class LRUCache<K, V> {\n  constructor(private max: number) {}\n  get(key: K): V | undefined { return undefined; }\n  set(key: K, value: V) { return this; }\n}\n",
+        )
+        .file(
+            "src/ns-annotated.ts",
+            "import * as lib from './lru-cache';\nexport function h(make: () => lib.LRUCache<string, number>) {\n  const cache: lib.LRUCache<string, number> = make();\n  return cache.get('k');\n}\n",
+        )
+        .file(
+            "src/ns-new.ts",
+            "import * as lib from './lru-cache';\nexport function g() {\n  const cache = new lib.LRUCache<string, number>(3);\n  return cache.get('k');\n}\n",
+        )
+        .file(
+            "src/ns-param.ts",
+            "import * as lib from './lru-cache';\nexport function i(cache: lib.LRUCache<string, number>) {\n  return cache.get('k');\n}\n",
+        )
+        .file(
+            "src/pkg-class.ts",
+            "import { Client } from 'pkg';\nexport function fetchAll() { return new Client().get('k'); }\n",
+        )
+        .file(
+            "src/local.ts",
+            "export class Client { get(k: string) { return k; } }\nexport class Map { get(k: string) { return k; } }\n",
+        )
+        .file(
+            "src/builtin.ts",
+            "export function lookups(names: string[]) {\n  names.at(0);\n  return new Map<string, string>().get('k');\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    for (file, function) in [
+        ("src/ns-annotated.ts", "h"),
+        ("src/ns-new.ts", "g"),
+        ("src/ns-param.ts", "i"),
+    ] {
+        assert!(
+            callees(graph, file, function).contains(&"src/lru-cache.ts::LRUCache::get".to_string()),
+            "{file}\n{}",
+            graph.report()
+        );
+    }
+    assert_eq!(
+        callees(graph, "src/pkg-class.ts", "fetchAll"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        callees(graph, "src/builtin.ts", "lookups"),
+        Vec::<String>::new()
+    );
+}

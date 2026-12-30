@@ -10562,6 +10562,91 @@ mod tests {
         assert_eq!(by_tails(501).len(), 503);
     }
 
+    /// A JS/TS call on an element of a field (`this.items[].save`) or on a
+    /// constructed object (`new Item().save`) wakes by its tail past the
+    /// ceiling, and the calls it shares the tail with count without it: the
+    /// bare name such a call was recorded under before woke it with no
+    /// ceiling. A name that is neither shape, or such a shape outside the JS
+    /// family, counts as before.
+    #[test]
+    fn js_element_and_constructed_receiver_calls_wake_past_the_tail_ceiling() {
+        let mut store = store("js-shape-tail");
+        let mut ts = node("method:ts", "first", "Holder::first");
+        ts.language = Language::TypeScript;
+        let mut py = node("function:py", "py", "py");
+        py.language = Language::Python;
+        store.upsert_nodes(&[ts, py]).unwrap();
+        let mk = |from: &str, name: String, language: Language| UnresolvedRef {
+            id: None,
+            from_node_id: from.to_string(),
+            reference_name: name,
+            reference_kind: EdgeKind::Calls,
+            line: 1,
+            col: 0,
+            candidates: None,
+            file_path: String::new(),
+            language,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        let mut rows = vec![
+            mk(
+                "method:ts",
+                "this.items[].save".to_string(),
+                Language::TypeScript,
+            ),
+            mk(
+                "method:ts",
+                "new Item().save".to_string(),
+                Language::TypeScript,
+            ),
+            mk(
+                "method:ts",
+                "new ns.Item().save".to_string(),
+                Language::TypeScript,
+            ),
+            mk(
+                "function:py",
+                "new Item().save".to_string(),
+                Language::Python,
+            ),
+        ];
+        for index in 0..500 {
+            rows.push(mk(
+                "method:ts",
+                format!("n{index}.save"),
+                Language::TypeScript,
+            ));
+        }
+        store.insert_unresolved_refs(&rows).unwrap();
+        let names = vec!["save".to_string()];
+        let retried = |ceiling: usize| -> Vec<String> {
+            store
+                .unresolved_refs_retried_by_names(&names, ceiling, &[])
+                .unwrap()
+                .into_iter()
+                .map(|reference| reference.reference_name)
+                .collect()
+        };
+        let by_tails = |ceiling: usize| -> Vec<String> {
+            store
+                .unresolved_refs_by_name_tails(&names, ceiling)
+                .unwrap()
+                .into_iter()
+                .map(|reference| reference.reference_name)
+                .collect()
+        };
+        let shapes = ["this.items[].save", "new Item().save", "new ns.Item().save"];
+        // 500 plain calls and the Python row, 501 in one bucket: past the
+        // ceiling. The three shapes wake on their own.
+        assert_eq!(retried(500), shapes);
+        assert_eq!(by_tails(500), shapes);
+        assert_eq!(retried(1), shapes);
+        // At 501 the bucket wakes too, in id order after the shapes.
+        assert_eq!(retried(501).len(), 504);
+        assert_eq!(by_tails(501).len(), 504);
+    }
+
     /// The path retry reads the language and the site of each row of the
     /// tail lookup with no ceiling whose name is a `::` path its filter
     /// keeps, in id order, whatever the kind or a `/`, an arity or a leading

@@ -44037,3 +44037,275 @@ pub fn jsx_module_constant_renamed() -> Case {
         )
         .edge_after("function Nav", "references", "constant MENU_ITEMS")
 }
+
+/// B-TS3 (N 121's c6, upstream #2641): of two classes named `Widget`, a
+/// typed call takes the one its file imports; the edit moves the import
+/// from `./b` to `./a`.
+pub fn typescript_imported_class_choice_follows_the_import() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/a.ts", "export class Widget { run() { return 1 } }\n")
+        .file("src/b.ts", "export class Widget { run() { return 2 } }\n")
+        .file(
+            "src/use.ts",
+            "import { Widget } from './b'\nexport function go() {\n  const w = new Widget()\n  return w.run()\n}\n",
+        )
+        .write(
+            "src/use.ts",
+            "import { Widget } from './a'\nexport function go() {\n  const w = new Widget()\n  return w.run()\n}\n",
+        )
+        .edge_before("function go", "calls", "method Widget::run @src/b.ts")
+        .edge_after("function go", "calls", "method Widget::run @src/a.ts")
+        .no_edge_after("function go", "calls", "method Widget::run @src/b.ts")
+}
+
+/// [`typescript_imported_class_choice_follows_the_import`] back from `./a`
+/// to `./b`: the other directory order of the same pair.
+pub fn typescript_imported_class_choice_follows_the_import_back() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/a.ts", "export class Widget { run() { return 1 } }\n")
+        .file("src/b.ts", "export class Widget { run() { return 2 } }\n")
+        .file(
+            "src/use.ts",
+            "import { Widget } from './a'\nexport function go(w: Widget) {\n  return w.run()\n}\n",
+        )
+        .write(
+            "src/use.ts",
+            "import { Widget } from './b'\nexport function go(w: Widget) {\n  return w.run()\n}\n",
+        )
+        .edge_before("function go", "calls", "method Widget::run @src/a.ts")
+        .edge_after("function go", "calls", "method Widget::run @src/b.ts")
+        .no_edge_after("function go", "calls", "method Widget::run @src/a.ts")
+}
+
+/// B-TS3 (G24 shape 1): the class a namespace import's `new lib.LRUCache()`
+/// constructs gains the method the unchanged caller calls.
+pub fn typescript_namespace_class_gains_the_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/lib/index.ts", "export class LRUCache { size() { return 0 } }\n")
+        .file(
+            "src/use-namespace.ts",
+            "import * as lib from './lib'\nexport function use() {\n  const cache = new lib.LRUCache()\n  return cache.get(1)\n}\n",
+        )
+        .write(
+            "src/lib/index.ts",
+            "export class LRUCache { size() { return 0 }\n  get(k: number) { return k } }\n",
+        )
+        .edge_after("function use", "calls", "method LRUCache::get @src/lib/index.ts")
+}
+
+/// [`typescript_namespace_class_gains_the_method`] the other way: the
+/// class loses it.
+pub fn typescript_namespace_class_loses_the_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file(
+            "src/lib/index.ts",
+            "export class LRUCache { size() { return 0 }\n  get(k: number) { return k } }\n",
+        )
+        .file(
+            "src/use-namespace.ts",
+            "import * as lib from './lib'\nexport function use(cache: lib.LRUCache) {\n  return cache.get(1)\n}\n",
+        )
+        .write("src/lib/index.ts", "export class LRUCache { size() { return 0 } }\n")
+        .edge_before("function use", "calls", "method LRUCache::get @src/lib/index.ts")
+}
+
+/// B-TS3 (B 30, upstream #2640): a parameter annotated as one of a type's
+/// properties has the property's declared type, written in another file;
+/// the edit gives the property another type, whose class a third file
+/// declares, and the unchanged caller's call follows it.
+pub fn typescript_array_element_type_changes() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file(
+            "src/editors.ts",
+            "export class CodeEditor {\n  executeEdits() { return 1; }\n}\nexport class DiffEditor {\n  executeEdits() { return 2; }\n}\n",
+        )
+        .file(
+            "src/widget.ts",
+            "import { CodeEditor, DiffEditor } from './editors';\nexport interface Widget {\n  readonly inputEditor: CodeEditor;\n  readonly panes: DiffEditor[];\n}\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { Widget } from './widget';\nexport function edit(ed: Widget['inputEditor']) {\n  return ed.executeEdits();\n}\n",
+        )
+        .write(
+            "src/widget.ts",
+            "import { CodeEditor, DiffEditor } from './editors';\nexport interface Widget {\n  readonly inputEditor: DiffEditor;\n  readonly panes: CodeEditor[];\n}\n",
+        )
+        .edge_before("function edit", "calls", "method CodeEditor::executeEdits")
+        .edge_after("function edit", "calls", "method DiffEditor::executeEdits")
+        .no_edge_after("function edit", "calls", "method CodeEditor::executeEdits")
+}
+
+/// [`typescript_array_element_type_changes`] the other way: the edit drops
+/// the property, and the unchanged caller's call leaves its old type.
+pub fn typescript_indexed_property_leaves_its_type() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file(
+            "src/editors.ts",
+            "export class CodeEditor {\n  executeEdits() { return 1; }\n}\nexport class DiffEditor {\n  executeEdits() { return 2; }\n}\n",
+        )
+        .file(
+            "src/widget.ts",
+            "import { CodeEditor } from './editors';\nexport interface Widget {\n  readonly inputEditor: CodeEditor;\n}\n",
+        )
+        .file(
+            "src/use.ts",
+            "import { Widget } from './widget';\nexport function edit(ed: Widget<number>['inputEditor']) {\n  return ed.executeEdits();\n}\n",
+        )
+        .write(
+            "src/widget.ts",
+            "import { CodeEditor } from './editors';\nexport interface Widget {\n  readonly other: CodeEditor;\n}\n",
+        )
+        .edge_before("function edit", "calls", "method CodeEditor::executeEdits")
+        .no_edge_after("function edit", "calls", "method CodeEditor::executeEdits")
+}
+
+/// More unresolved `….save` calls than one tail retries in a sync:
+/// TypeScript calls on receivers nothing types.
+static TS_UNTYPED_SAVE_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("export function noise(): void {\n");
+    for index in 0..501 {
+        text.push_str(&format!("  n{index}.save({index});\n"));
+    }
+    text.push_str("}\n");
+    text
+});
+
+/// B-TS3 (N 43, N 45): a call on an element of a field (`this.items[0]`)
+/// and one on `new Item()`, parked while `Item` lacks `save`, link when the
+/// edit gives it one, however many parked calls share the tail, and never
+/// to another class's `save` by the name.
+pub fn typescript_element_receiver_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/model.ts", "export class Item { other() { return 0; } }\n")
+        .file(
+            "src/holder.ts",
+            "import { Item } from './model';\nexport class Holder {\n  private items: Item[] = [];\n  first() { return this.items[0].save(); }\n  made() { return new Item().save(); }\n}\n",
+        )
+        .file("src/noise.ts", TS_UNTYPED_SAVE_CALLS.as_str())
+        .file("src/decoy.ts", "export class Other { save() { return 2; } }\n")
+        .write(
+            "src/model.ts",
+            "export class Item { other() { return 0; }\n  save() { return 1; } }\n",
+        )
+        .edge_after("method Holder::first", "calls", "method Item::save")
+        .edge_after("method Holder::made", "calls", "method Item::save")
+        .no_edge_after("method Holder::first", "calls", "method Other::save")
+        .no_edge_after("method Holder::made", "calls", "method Other::save")
+}
+
+/// B-TS3 (N 43, N 45): the same calls on a class that inherits `save` from
+/// a base class in a third file, parked while the base lacks it, link when
+/// an edit of the base's file gives it one, however many parked calls share
+/// the tail: the calling file imports no node of the edited file, so no
+/// refresh of the call's site reaches them. Before the edit neither binds
+/// another class's `save` by the name.
+pub fn typescript_element_receiver_inherits_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/base.ts", "export class Base { other() { return 0; } }\n")
+        .file(
+            "src/model.ts",
+            "import { Base } from './base';\nexport class Item extends Base { more() { return 3; } }\n",
+        )
+        .file(
+            "src/holder.ts",
+            "import { Item } from './model';\nexport class Holder {\n  private items: Item[] = [];\n  first() { return this.items[0].save(); }\n  made() { return new Item().save(); }\n}\n",
+        )
+        .file("src/noise.ts", TS_UNTYPED_SAVE_CALLS.as_str())
+        .file("src/decoy.ts", "export class Other { save() { return 2; } }\n")
+        .no_edge_before("method Holder::first", "calls", "method Other::save")
+        .no_edge_before("method Holder::made", "calls", "method Other::save")
+        .write(
+            "src/base.ts",
+            "export class Base { other() { return 0; }\n  save() { return 1; } }\n",
+        )
+        .edge_after("method Holder::first", "calls", "method Base::save")
+        .edge_after("method Holder::made", "calls", "method Base::save")
+        .no_edge_after("method Holder::first", "calls", "method Other::save")
+        .no_edge_after("method Holder::made", "calls", "method Other::save")
+}
+
+/// More unresolved `….get` calls than one tail retries in a sync (X25's
+/// `53ad0d48` noise).
+static TS_UNTYPED_GET_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("export function noise(): void {\n");
+    for index in 0..501 {
+        text.push_str(&format!("  extApi.get({index});\n"));
+    }
+    text.push_str("}\n");
+    text
+});
+
+const LRU_CACHE: &str = "export class LRUCache<K, V> {\n  constructor(private max: number) {}\n  get(key: K): V | undefined { return undefined; }\n  set(key: K, value: V) { return this; }\n}\n";
+/// [`LRU_CACHE`] with a `find`, which arrays have too.
+const LRU_CACHE_FIND: &str = "export class LRUCache<K, V> {\n  constructor(private max: number) {}\n  get(key: K): V | undefined { return undefined; }\n  find(key: K): V | undefined { return undefined; }\n}\n";
+const NS_ANNOTATED: &str = "import * as lib from './lru-cache';\nexport function h(make: () => lib.LRUCache<string, number>) {\n  const cache: lib.LRUCache<string, number> = make();\n  return cache.get('k');\n}\n";
+const NS_NEW: &str = "import * as lib from './lru-cache';\nexport function g() {\n  const cache = new lib.LRUCache<string, number>(3);\n  return cache.get('k');\n}\n";
+const NS_PARAM: &str = "import * as lib from './lru-cache';\nexport function i(cache: lib.LRUCache<string, number>) {\n  return cache.get('k');\n}\n";
+
+/// X25's `53ad0d48` ns1 (B-TS3, G24 shape 1): locals typed through a
+/// namespace import, the class's module added after the callers.
+pub fn typescript_namespace_typed_locals_link_when_the_module_is_added() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_GET_CALLS.as_str())
+        .file("src/ns-annotated.ts", NS_ANNOTATED)
+        .file("src/ns-new.ts", NS_NEW)
+        .file("src/ns-param.ts", NS_PARAM)
+        .write("src/lru-cache.ts", LRU_CACHE)
+        .edge_after("function h", "calls", "method LRUCache::get")
+        .edge_after("function g", "calls", "method LRUCache::get")
+        .edge_after("function i", "calls", "method LRUCache::get")
+}
+
+/// X25's `53ad0d48` ns2: the module deleted, then restored.
+pub fn typescript_namespace_typed_locals_link_when_the_module_is_restored() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_GET_CALLS.as_str())
+        .file("src/lru-cache.ts", LRU_CACHE)
+        .file("src/ns-annotated.ts", NS_ANNOTATED)
+        .file("src/ns-new.ts", NS_NEW)
+        .file("src/ns-param.ts", NS_PARAM)
+        .remove("src/lru-cache.ts")
+        .then()
+        .write("src/lru-cache.ts", LRU_CACHE)
+        .edge_before("function g", "calls", "method LRUCache::get")
+        .edge_after("function h", "calls", "method LRUCache::get")
+        .edge_after("function g", "calls", "method LRUCache::get")
+        .edge_after("function i", "calls", "method LRUCache::get")
+}
+
+/// X25's `53ad0d48` ns3: an edit gives the module the class.
+pub fn typescript_namespace_typed_locals_link_when_an_edit_gives_the_module_the_class() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_GET_CALLS.as_str())
+        .file("src/lru-cache.ts", "export const version = 1;\n")
+        .file("src/ns-annotated.ts", NS_ANNOTATED)
+        .file("src/ns-new.ts", NS_NEW)
+        .file("src/ns-param.ts", NS_PARAM)
+        .write("src/lru-cache.ts", LRU_CACHE)
+        .edge_after("function h", "calls", "method LRUCache::get")
+        .edge_after("function g", "calls", "method LRUCache::get")
+        .edge_after("function i", "calls", "method LRUCache::get")
+}
+
+/// Upstream `sync-typed-local-member-retry.test.ts`'s `fb213d0b` callers
+/// (B-TS3, B 28): a call on an element that shares the array's name takes
+/// the element's class, an array's own method links nothing, and a property
+/// of the class has its own type; the class's module is added after the
+/// callers.
+pub fn typescript_array_element_call_links_when_its_class_module_is_added() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_GET_CALLS.as_str())
+        .file(
+            "src/use-each.ts",
+            "import { LRUCache } from './lru-cache';\nexport function h(cs: LRUCache<string, number>[]) {\n  cs.forEach((cs) => cs.get('k'));\n  return cs.find((c) => c !== undefined);\n}\n",
+        )
+        .file(
+            "src/use-prop.ts",
+            "import { LRUCache } from './lru-cache';\nexport function i(max: LRUCache<string, number>['max']) {\n  return max.toFixed(0);\n}\n",
+        )
+        .write("src/lru-cache.ts", LRU_CACHE_FIND)
+        .edge_after("function h", "calls", "method LRUCache::get")
+        .no_edge_after("function h", "calls", "method LRUCache::find")
+        .no_edge_after("function i", "calls", "method LRUCache::get")
+}

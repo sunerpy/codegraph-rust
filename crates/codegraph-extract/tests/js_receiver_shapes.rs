@@ -97,7 +97,7 @@ async function exprReceivers(x, y) {{
                 "c.has",
             ]);
         }
-        expected.extend(["f", "b.run", "stop", "go", "start"]);
+        expected.extend(["f", "b.run", "stop", "new Runner().go", "start"]);
         assert_eq!(calls_from(&result, "exprReceivers"), expected, "{ext}");
     }
 }
@@ -133,11 +133,90 @@ fn typescript_receiver_wrappers_follow_upstream_order() {
             "getTarget",
             "f",
             "b.run",
-            "go",
+            "new Runner().go",
             "start",
             "x.halt",
         ]
     );
+}
+
+/// Upstream `expression-receiver-calls.test.ts`'s TS extraction case at
+/// `461a5d87` (its `449eefa7` and `0d46dba0` lines): an element of a field
+/// is `this.<field>[].<m>`, a field named by a string key is the field, any
+/// other subscript in a `this` chain emits nothing, and `new C().m()` keeps
+/// its class. KEEP-RUST: `this.a.b.run()` keeps its last segment, `b.run`,
+/// where upstream emits `run`.
+#[test]
+fn typescript_this_subscripts_and_constructed_receivers_follow_upstream() {
+    let source = r#"async function f(x: X, y: any) {
+  (await list()).map(g);
+  x!.run();
+  (y as X).run();
+  (x satisfies X).stop();
+  getTarget("a")!.install();
+  (a ?? b).map(g);
+  arr[0].run();
+  f().list.map(g);
+  (() => 1).call(null);
+  this.a.b.run();
+  this.listeners[type].push(h);
+  this[k].stop();
+  this['svc'].start();
+  new Runner().go();
+  window.Api.start();
+}
+"#;
+    let result = extract("t.ts", source, Language::TypeScript);
+    assert_eq!(
+        calls(&result),
+        vec![
+            "list().map",
+            "list",
+            "x.run",
+            "y.run",
+            "x.stop",
+            "getTarget().install",
+            "getTarget",
+            "f",
+            "b.run",
+            "this.listeners[].push",
+            "this.svc.start",
+            "new Runner().go",
+            "start",
+        ]
+    );
+}
+
+/// Upstream `new-expression-receiver.test.ts` 147-165: extraction keeps the
+/// constructed class in the reference's name, a namespaced one and one
+/// written in parentheses with type arguments included; a constructor that
+/// is no plain name or member chain, and a member read off the new object,
+/// emit nothing for the call on it. The same in every JS-family language,
+/// and `new this.constructor()` and `new this()` keep the bare name, as a
+/// call on `this` does.
+#[test]
+fn constructed_receivers_keep_their_class() {
+    let typed = "function f(p, s) {\n  new RegExp(p).exec(s);\n  (new ns.Widget<T>(1)).draw();\n  new (pick())().go();\n  new Runner().a.run();\n}\n";
+    let result = extract("t.ts", typed, Language::TypeScript);
+    assert_eq!(
+        calls(&result),
+        vec!["new RegExp().exec", "new ns.Widget().draw", "pick"]
+    );
+    for (ext, language) in JS_FAMILY {
+        let source = "class Box {\n  clone() { return new this.constructor().copy(this); }\n  static create() { return new this().init(); }\n}\nfunction g(p) {\n  new RegExp(p).exec(p);\n  new ns.Widget(1).draw();\n  this.items[0].save();\n  this.a[0].b.run();\n  window.list[0].run();\n}\n";
+        let result = extract(&format!("fixture.{ext}"), source, language);
+        assert_eq!(calls_from(&result, "clone"), vec!["copy"], "{ext}");
+        assert_eq!(calls_from(&result, "create"), vec!["init"], "{ext}");
+        assert_eq!(
+            calls_from(&result, "g"),
+            vec![
+                "new RegExp().exec",
+                "new ns.Widget().draw",
+                "this.items[].save"
+            ],
+            "{ext}"
+        );
+    }
 }
 
 #[test]

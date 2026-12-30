@@ -49,6 +49,7 @@ mod support;
 mod swift_calls;
 mod ts_dispatch;
 mod ts_hierarchy;
+mod ts_typed_receivers;
 
 use support::{Project, assert_edge, assert_no_edge, assert_unresolved};
 
