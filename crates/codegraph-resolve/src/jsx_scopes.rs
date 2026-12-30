@@ -145,7 +145,7 @@ fn function_binder(
         return None;
     }
     // The parent's own `const` / parameter (upstream #2442), read as before.
-    if code_binds(name, &parent, reference.line, &facts) {
+    if code_binds(name, &parent, reference.line, facts) {
         return Some(parent);
     }
     // A file the scope readers do not read (too large, minified) has no
@@ -155,10 +155,10 @@ fn function_binder(
     let elements: &[usize] = file
         .as_deref()
         .map_or(&[], |file| scopes.patterns(file).elements(name));
-    let line_end = line_end(reference.line, &facts)?;
+    let line_end = line_end(reference.line, facts)?;
     let destructures = |function: &Node| {
         !elements.is_empty()
-            && node_line_start(function, &facts)
+            && node_line_start(function, facts)
                 .is_some_and(|start| any_in(elements, start, line_end))
     };
     if destructures(&parent) {
@@ -168,7 +168,7 @@ fn function_binder(
         .functions(&reference.file_path, context)
         .around(&parent);
     if let Some(binder) = around.iter().find(|function| {
-        code_binds(name, function, reference.line, &facts) || destructures(function)
+        code_binds(name, function, reference.line, facts) || destructures(function)
     }) {
         return Some(Arc::clone(binder));
     }
