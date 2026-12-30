@@ -696,6 +696,38 @@ fn a_tags_stub_is_one_its_binding_in_force_declares() {
     }
 }
 
+/// A stub whose binding wraps a named function (`const Probe =
+/// React.forwardRef(function Probe(props, ref) {…})`, `memo(function Row()
+/// {…})`) renders that function: the binding's value declares it, though
+/// its node starts inside the value.
+#[test]
+fn a_tags_stub_is_the_function_its_bindings_value_wraps() {
+    let project = project(&[
+        (
+            "src/Probe.tsx",
+            "export function Probe() { return <i />; }\nexport function Row() { return <tr />; }\n",
+        ),
+        (
+            "src/w.test.tsx",
+            "import React, { memo } from 'react';\nimport { describe, it } from 'vitest';\nimport { render } from '@testing-library/react';\nimport { Probe, Row } from './Probe';\ndescribe('d', () => {\n  const Probe = React.forwardRef<HTMLButtonElement, React.ComponentProps<'button'>>(\n    function Probe(props, ref) {\n      return <button type=\"button\" ref={ref} {...props} />;\n    },\n  );\n  const Row = memo(function Row() { return <tr />; });\n  it('a', () => {\n    render(<Probe />);\n    render(<Row />);\n  });\n});\n",
+        ),
+    ])
+    .index();
+    let graph = project.graph();
+    assert_eq!(
+        file_tag_links(graph, "src/w.test.tsx", "Probe"),
+        ["13 -> src/w.test.tsx:7"],
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        file_tag_links(graph, "src/w.test.tsx", "Row"),
+        ["14 -> src/w.test.tsx:11"],
+        "{}",
+        graph.report()
+    );
+}
+
 /// The other cases of `jsx-render-outside-function.test.ts`, each in its
 /// own directory, as guards: a tag outside every function renders from the
 /// value or the file the syntax tree gives it to.
