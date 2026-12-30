@@ -1383,10 +1383,15 @@ derives from one, one whose base started or stopped depending on its template
 parameters, with that base and the bases it derives from, four deep); and, for
 a file whose includes changed or whose include spells the name or stem of a
 file that came or went (a file added, removed, or gaining or losing its nodes
-across `max_file_size`), the names whose member readings differ among the declarations of a
-class declared in two files or more that its includes may reach, by what they
-spell, with the members of their bases when the declarations write different
-bases, into the member-site lane, since an `auto` local's initializer, a
+across `max_file_size`), the names whose member readings differ among the
+declarations of a class declared in two files or more where its moved includes
+may lead on either side of the sync, through the edges the resolver's include
+walk follows (`CppIncludeWalk`, the walk `cpp_members` reads a caller's file's
+includes by), less what it reaches on both sides through includes the walk
+follows to the same file before and after (past 64 such files in one sync,
+nothing is taken off), as data members' entries, with the members of their
+bases when the declarations write different bases, into the member-site lane,
+since an `auto` local's initializer, a
 chained call, an `auto` loop's range, a call on a member of the caller's class
 and a member chain read that text across files: of the unchanged C and C++
 files writing one, it re-resolves at their sites the references whose chain,

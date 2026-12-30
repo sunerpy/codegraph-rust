@@ -1940,6 +1940,7 @@ fn sync_paths_with_store(
             // caller's member lookup reads may now be another.
             let (included, included_bases) = cpp_members.included_namesakes(
                 store,
+                &resolver.store_context(store),
                 &changed_names.cpp_members,
                 changed_names
                     .added_files
@@ -1947,10 +1948,8 @@ fn sync_paths_with_store(
                     .chain(&changed_names.removed_files)
                     .chain(&changed_names.file_nodes_changed),
                 &changed_names.cpp.namesake_classes(),
+                &mut member_readings,
             )?;
-            for name in &included {
-                member_readings.call(name);
-            }
             member_names.extend(included);
             dependent.extend(included_bases);
             let dependent = changed_names.cpp.with_bases(&dependent);

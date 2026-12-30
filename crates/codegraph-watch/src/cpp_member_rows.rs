@@ -58,6 +58,7 @@ use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node};
 use codegraph_resolve::cpp_member_rows::{CppMemberRow, ROW_KEY_PREFIX, has_row, row_key};
+use codegraph_resolve::{CppIncludeWalk, ResolutionContext};
 use codegraph_store::Store;
 
 use crate::cpp_dependents::identifiers;
@@ -458,20 +459,30 @@ impl CppMemberRefresh {
     /// includes (upstream #2533 `cppScopeDeclarations`), so a file whose
     /// includes changed, or one whose include spells the name or stem of a
     /// file that came or went (`came_or_went_files`, or a C/C++ row's), may
-    /// now include another of them. For
-    /// each such file, the files its includes may reach, by what they spell
-    /// (a file named so, wherever it is: more than the include edge reaches),
-    /// before the change and after it; and for each class of `namesakes`
-    /// declared in one of those, the names whose member readings differ
-    /// among its declarations (the seeds), and the bases of its declarations
-    /// when they differ (whose members the lookup walks). Rows are read only
-    /// when a file's includes changed or a file came or went.
+    /// now include another of them. For each such file, where its moved
+    /// includes may lead on either side of the sync, through the edges the
+    /// resolver's include walk follows ([`CppIncludeWalk`] over `context`,
+    /// the store as the sync leaves it; a dropped include by any file named
+    /// as it spelled), less what it reaches on both sides through includes
+    /// the walk follows to the same file before and after (past
+    /// [`TRIGGERS_APART`] such files, nothing is taken off). A caller whose
+    /// file's reach changed reaches the first file whose include moved
+    /// along the way the same on both sides, so that file's difference
+    /// holds the declaration it gained or lost. For each class of
+    /// `namesakes` declared where one leads, the names whose member
+    /// readings differ among its declarations (the seeds, into `kinds` as
+    /// member entries: the lookup reads a namesake's data member as an
+    /// object), and the bases of its declarations when they differ (whose
+    /// members the lookup walks). Rows are read only when a file's includes
+    /// changed or a file came or went.
     pub(crate) fn included_namesakes<'p>(
         &self,
         store: &Store,
+        context: &dyn ResolutionContext,
         changes: &CppMemberChanges,
         came_or_went_files: impl IntoIterator<Item = &'p String>,
         namesakes: &BTreeMap<String, BTreeSet<String>>,
+        kinds: &mut SeedReadings,
     ) -> Result<(HashSet<String>, HashSet<String>)> {
         let mut seeds = HashSet::new();
         let mut bases = HashSet::new();
@@ -548,22 +559,67 @@ impl CppMemberRefresh {
                 .or_default()
                 .insert(path);
         }
-        let mut reached: HashSet<&str> = HashSet::new();
-        let mut queue: Vec<&str> = triggers.iter().map(String::as_str).collect();
-        while let Some(path) = queue.pop() {
-            for spelled in rows
-                .get(path)
-                .into_iter()
-                .flatten()
-                .flat_map(|row| &row.includes)
-            {
-                for &target in by_name.get(file_name(spelled)).into_iter().flatten() {
-                    if reached.insert(target) {
-                        queue.push(target);
-                    }
+        // An include whose file may differ across the sync: the file's old
+        // and new rows do not both write it, or it spells a file that came or
+        // went. The others take the walk to the same file on both sides.
+        let moved = |path: &str, spelled: &str| {
+            let name = file_name(spelled);
+            let writes = |row: &Option<CppMemberRow>| {
+                row.as_ref()
+                    .is_some_and(|row| row.includes.iter().any(|at| at == spelled))
+            };
+            came_or_went.contains(name)
+                || came_or_went.contains(file_stem(name))
+                || changes
+                    .changes
+                    .get(path)
+                    .is_some_and(|change| !(writes(&change.old_row) && writes(&change.new_row)))
+        };
+        let mut walk = Walked {
+            walk: CppIncludeWalk::default(),
+            context,
+            by_file: HashMap::new(),
+        };
+        let mut reached = HashSet::new();
+        let mut apart = Vec::new();
+        for trigger in &triggers {
+            // Where the trigger's moved includes lead on either side: what
+            // the walk follows them to now, or any file named as one spelled
+            // it before; then on through what the walk follows now (a file
+            // the walk took elsewhere before is a trigger of its own).
+            let mut starts: Vec<String> = walk
+                .of(trigger)
+                .iter()
+                .filter(|(spelled, _)| moved(trigger, spelled))
+                .map(|(_, to)| to.clone())
+                .collect();
+            let old = match changes.changes.get(trigger) {
+                Some(change) => change.old_row.as_ref(),
+                None => rows.get(trigger).and_then(|read| read.first()),
+            };
+            for spelled in old.into_iter().flat_map(|row| &row.includes) {
+                if moved(trigger, spelled) {
+                    let named = by_name.get(file_name(spelled)).into_iter().flatten();
+                    starts.extend(named.map(|path| path.to_string()));
                 }
             }
+            if triggers.len() > TRIGGERS_APART {
+                apart.extend(starts);
+                continue;
+            }
+            // Less what it reaches on both sides, through includes the walk
+            // follows to the same file before and after.
+            let kept = walk
+                .of(trigger)
+                .iter()
+                .filter(|(spelled, _)| !moved(trigger, spelled))
+                .map(|(_, to)| to.clone())
+                .collect();
+            let lower = walk.reach(kept, &|path: &str, spelled: &str| !moved(path, spelled));
+            let upper = walk.reach(starts, &|_: &str, _: &str| true);
+            reached.extend(upper.into_iter().filter(|path| !lower.contains(path)));
         }
+        reached.extend(walk.reach(apart, &|_: &str, _: &str| true));
         // Each namesake class declared where an include may reach: the
         // names its declarations read otherwise.
         for (class, files) in namesakes {
@@ -596,6 +652,9 @@ impl CppMemberRefresh {
                 if readings.iter().any(|of| of.get(name) != first)
                     && let Some(key) = scan_key(name)
                 {
+                    for reading in readings.iter().filter_map(|of| of.get(name)).flatten() {
+                        kinds.member(&key, reading);
+                    }
                     seeds.insert(key);
                 }
             }
@@ -606,6 +665,50 @@ impl CppMemberRefresh {
         Ok((seeds, bases))
     }
 }
+
+/// The files the include walk follows each C/C++ file's includes to after
+/// the sync ([`CppIncludeWalk`]), read once a file.
+struct Walked<'c> {
+    walk: CppIncludeWalk,
+    context: &'c dyn ResolutionContext,
+    by_file: HashMap<String, Vec<(String, String)>>,
+}
+
+impl Walked<'_> {
+    /// What each include of `path` spells, with the file the walk follows
+    /// it to.
+    fn of(&mut self, path: &str) -> &[(String, String)] {
+        if !self.by_file.contains_key(path) {
+            let walked = self.walk.walked_includes(path, self.context);
+            self.by_file.insert(path.to_string(), walked);
+        }
+        &self.by_file[path]
+    }
+
+    /// `starts`, and the files the walk reaches from them through the
+    /// includes `follow` keeps, by the includer and what the include spells.
+    fn reach(
+        &mut self,
+        starts: Vec<String>,
+        follow: &dyn Fn(&str, &str) -> bool,
+    ) -> HashSet<String> {
+        let mut reached: HashSet<String> = starts.iter().cloned().collect();
+        let mut queue = starts;
+        while let Some(path) = queue.pop() {
+            for (spelled, to) in self.of(&path).to_vec() {
+                if follow(&path, &spelled) && reached.insert(to.clone()) {
+                    queue.push(to);
+                }
+            }
+        }
+        reached
+    }
+}
+
+/// How many files whose includes changed in one sync
+/// [`CppMemberRefresh::included_namesakes`] reads apart; past it, what all
+/// their moved includes lead to, with nothing taken off.
+const TRIGGERS_APART: usize = 64;
 
 /// The last `/` segment of a path, as an include spells a file.
 fn file_name(path: &str) -> &str {

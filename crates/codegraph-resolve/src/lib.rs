@@ -115,6 +115,7 @@ pub mod types;
 pub mod workspace_packages;
 
 pub use context::StoreResolutionContext;
+pub use cpp_includers::CppIncludeWalk;
 pub use framework::FrameworkResolver;
 pub use name_matcher::CASE_INSENSITIVE_LANGUAGES;
 pub use resolver::{
