@@ -29,9 +29,9 @@
 //!   value makes, is that owner's local when a binding of the name written
 //!   before it holds at it below the file's top (a test callback's `const
 //!   Card = vi.fn()`; upstream #2611 `ownLinesBind`), and renders only a
-//!   stub declared in the block the innermost such binding holds through;
-//!   or it is the owner's local when the file destructures the name at its
-//!   top. Never in a file whose blocks are not sound, which the readers
+//!   stub the innermost such binding declares itself (a node starting at
+//!   its keyword, its name or the value it assigns), else nothing; or it is
+//!   the owner's local when the file destructures the name at its top. Never in a file whose blocks are not sound, which the readers
 //!   misread.
 //!
 //! The readers read the referencing file's [`JsScopeFile`] (B-TS7's
@@ -99,12 +99,12 @@ impl TagScopes {
 
 /// Where a JSX tag's name is bound ([`binder`]): the node whose local it
 /// is, and for a tag the file or a top-level value owns through a block's
-/// binding, the bytes that binding holds through, where the stub it
-/// renders is declared (`None`: the node's own lines).
+/// binding, the offsets a node that binding declares can start at, where
+/// the stub it renders starts (`None`: anywhere in the node's own lines).
 #[derive(Debug, Clone)]
 pub(crate) struct Binder {
     pub(crate) node: Arc<Node>,
-    pub(crate) holds: Option<(usize, usize)>,
+    pub(crate) declares_at: Option<Vec<usize>>,
 }
 
 /// Where a JSX tag's name is bound, or `None` when no binding around the
@@ -126,8 +126,10 @@ pub(crate) fn binder(
     ) {
         return owner_binder(name, reference, parent, context, &facts);
     }
-    function_binder(name, reference, parent, context, &facts)
-        .map(|node| Binder { node, holds: None })
+    function_binder(name, reference, parent, context, &facts).map(|node| Binder {
+        node,
+        declares_at: None,
+    })
 }
 
 /// [`binder`] for a tag a function, method or component's reference makes.
@@ -217,8 +219,9 @@ fn owner_binder(
     let at = reference_offset(reference, facts)?;
     let whole = file.code().len();
     // The binding in force: the innermost of those holding at the tag. A
-    // stub of the name is the one declared where it holds, not another
-    // test's.
+    // stub of the name is a node it declares itself, not another test's, a
+    // nested function's or an object's property in the block it holds
+    // through.
     let site = file
         .sites(name)
         .iter()
@@ -233,7 +236,7 @@ fn owner_binder(
     if let Some(site) = site {
         return Some(Binder {
             node: owner,
-            holds: Some((site.from, site.to)),
+            declares_at: Some(file.node_starts(&site, name)),
         });
     }
     facts
@@ -242,7 +245,7 @@ fn owner_binder(
         .destructures_at_top(name)
         .then_some(Binder {
             node: owner,
-            holds: None,
+            declares_at: None,
         })
 }
 

@@ -596,6 +596,23 @@ impl JsScopeFile {
         self.balanced && !self.hides_jsx_braces
     }
 
+    /// Where a node of the declaration of `name` that `site` writes can
+    /// start (a [`NameDeclaration`]'s starts: a class's first decorator, the
+    /// `async` or `abstract` before its keyword, its keyword, its name, the
+    /// value a `const`, `let` or `var` assigns); none for a parameter's,
+    /// whose site is its name.
+    pub(crate) fn node_starts(&self, site: &Site, name: &str) -> Vec<usize> {
+        let code = self.code.as_str();
+        let Some(keyword) = ["const", "let", "var", "function", "class"]
+            .into_iter()
+            .find(|keyword| code[site.at..].starts_with(keyword))
+        else {
+            return Vec::new();
+        };
+        let at = code.len() - code[site.at + keyword.len()..].trim_start().len();
+        self.declaration(keyword, site.at, at, name, false).starts
+    }
+
     /// The innermost block holding `offset` (upstream `jsScopeAt`).
     fn block_at(&self, offset: usize) -> Block {
         self.blocks[self.block_index_at(offset)]

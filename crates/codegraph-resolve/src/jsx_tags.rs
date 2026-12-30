@@ -53,10 +53,10 @@ pub(crate) fn gate_jsx_local_tag(
 }
 
 /// What a tag renders when `binder` binds its name: `result` when its
-/// target lies where the binder declares (its node's lines, or the block
-/// its binding holds through for a tag the file or a top-level value
-/// owns), else the first (by line, column and id) component, function or
-/// class of the name declared there, else nothing (upstream
+/// target lies where the binder declares (its node's lines, or, for a tag
+/// the file or a top-level value owns, where a node the binding in force
+/// declares starts), else the first (by line, column and id) component,
+/// function or class of the name declared there, else nothing (upstream
 /// `declaredInside`, which takes the first in its lookup's order and reads
 /// the owner's lines). Any other local is no node, and a same-named
 /// component elsewhere is only a guess at what it holds.
@@ -68,16 +68,17 @@ fn declared_inside(
 ) -> Option<ResolvedRef> {
     let owner = &binder.node;
     let facts = binder
-        .holds
+        .declares_at
+        .as_ref()
         .and_then(|_| context.source_facts(&owner.file_path));
     let inside = |node: &Node| {
         node.id != owner.id
             && node.file_path == owner.file_path
-            && match binder.holds {
-                Some((from, to)) => facts
+            && match &binder.declares_at {
+                Some(starts) => facts
                     .as_deref()
                     .and_then(|facts| crate::jsx_scopes::node_offset(node, facts))
-                    .is_some_and(|at| from <= at && at <= to),
+                    .is_some_and(|at| starts.contains(&at)),
                 None => node.start_line >= owner.start_line && node.start_line <= owner.end_line,
             }
     };
