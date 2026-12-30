@@ -10,7 +10,7 @@
 //! (upstream #2738's `wrapped` edges): in any TS/JS file a wrapper call is
 //! written in ([`JSX_WRAPPER_GATE`]), the name its declaration hands over
 //! ([`wrapped_component_name`]) binds only to what the file declares under
-//! it or to the project module the file imports it from
+//! it at its top or to the project module the file imports it from
 //! ([`resolve_via_import`], the import resolver's own reading of a default
 //! or a named export), read through the view.
 
@@ -229,12 +229,14 @@ pub(super) fn jsx_render_edges(view: &View<'_>) -> Result<Vec<Edge>> {
 /// A wrapper component renders the component it wraps (upstream #2738):
 /// outline's `const NudeButton = styled(ActionButton)…`, a `memo(Button)`.
 /// Without the link a render flow through it ends at the wrapper. The name
-/// its declaration hands over binds to the file's own declaration of it (a
-/// component, function, class or value; the first by position), else to
-/// what the file's import of it resolves to in the project, so a package's
-/// `styled(Link)`, a path no resolver follows and a name the file
-/// destructures render nothing. Each wrapper's declaration is read once:
-/// the work grows with the wrappers' text.
+/// its declaration hands over binds to the file's own top-level
+/// declaration of it (a component, function, class or value no function,
+/// method, component or class holds; the first by position), else to what
+/// the file's import of it resolves to in the project, so a package's
+/// `styled(Link)`, a path no resolver follows, a name the file destructures
+/// and a name only a function's local declares render nothing. Each
+/// wrapper's declaration is read once, and the file's top-level nodes at
+/// most once: the work grows with the wrappers' text and the file's nodes.
 fn wrapped_edges(
     view: &View<'_>,
     edges: &mut Vec<Edge>,
@@ -247,6 +249,7 @@ fn wrapped_edges(
     let context = view.context();
     for (file, _) in files {
         let nodes = view.nodes_in_file(&file)?;
+        let top = std::cell::OnceCell::new();
         for wrapper in nodes.iter().filter(|node| {
             node.kind == NodeKind::Component
                 && matches!(
@@ -260,7 +263,12 @@ fn wrapped_edges(
             let declared = nodes
                 .iter()
                 .filter(|node| {
-                    node.name == name && node.id != wrapper.id && CHILD_KINDS.contains(&node.kind)
+                    node.name == name
+                        && node.id != wrapper.id
+                        && CHILD_KINDS.contains(&node.kind)
+                        && top
+                            .get_or_init(|| top_level_ids(&nodes))
+                            .contains(node.id.as_str())
                 })
                 .min_by(|a, b| {
                     (a.start_line, a.start_column, &a.id).cmp(&(
@@ -311,6 +319,40 @@ fn wrapped_edges(
         }
     }
     Ok(())
+}
+
+/// The ids of the nodes no function, method, component or class of their
+/// file holds (by line and column; one spanning exactly what a node spans
+/// holds nothing): the file's top-level declarations. One sort and one
+/// sweep: a node is held when a holder starting at or before it ends at or
+/// after it.
+fn top_level_ids(nodes: &[Node]) -> HashSet<&str> {
+    let span = |node: &Node| {
+        (
+            (node.start_line, node.start_column),
+            (node.end_line, node.end_column),
+        )
+    };
+    let mut order: Vec<&Node> = nodes.iter().collect();
+    order.sort_by(|a, b| {
+        let (a, b) = (span(a), span(b));
+        a.0.cmp(&b.0).then(b.1.cmp(&a.1))
+    });
+    let mut top = HashSet::new();
+    let mut reach = None;
+    for same in order.chunk_by(|a, b| span(a) == span(b)) {
+        let end = span(same[0]).1;
+        if reach.is_none_or(|reach| reach < end) {
+            top.extend(same.iter().map(|node| node.id.as_str()));
+        }
+        if same
+            .iter()
+            .any(|node| PARENT_KINDS.contains(&node.kind) || node.kind == NodeKind::Class)
+        {
+            reach = reach.max(Some(end));
+        }
+    }
+    top
 }
 
 /// The tags `owner` (a top-level value or the file) holds: those on lines no
