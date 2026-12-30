@@ -439,6 +439,32 @@ fn a_wrapper_renders_no_blocks_declaration_of_the_name_it_wraps() {
     );
 }
 
+/// An apostrophe in JSX text hides a `(` and a later line's text holds the
+/// `)`, which closes nothing: the file's brackets do not pair as its blanked
+/// code reads them, so the node reading alone decides, and the stray `)`
+/// does not stretch an earlier bracket group over a component declared
+/// before it. The wrapper renders the file's own top-level declaration.
+#[test]
+fn a_wrapper_renders_its_files_declaration_where_its_brackets_do_not_pair() {
+    let project = Project::new()
+        .file(
+            "package.json",
+            "{\"dependencies\":{\"react\":\"^18.0.0\",\"styled-components\":\"^6.0.0\"}}",
+        )
+        .file(
+            "src/Tpl.tsx",
+            "import styled from 'styled-components';\nimport { memo } from 'react';\nexport const A = () => <p>Don't (</p>;\nconst Row = styled.li`x: y;`;\nexport const B = <p>see)</p>;\nexport const Rowed = memo(Row);\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        wrapped_edges(graph),
+        ["Rowed>Row@src/Tpl.tsx"],
+        "{}",
+        graph.report()
+    );
+}
+
 /// A wrapper's link and a default export: a default import's tag of a
 /// default-exported wrapper renders the component the wrapper hands over,
 /// as React's resolver already reads it (`handed_component`, unchanged),
