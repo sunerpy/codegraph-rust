@@ -830,7 +830,12 @@ to match.
   in `tree-sitter.ts`), and since #1926 (`642c7bb3`, before the v1.6.4 range;
   B 72 of the 2026-10-22 audit) it keeps a Python chain whole, as rows 191 and
   200 found. For those chains the port's kept `b.c` is the side that guesses.
-  A TS/JS chain rooted at `this` still gets colby's bare name. A C++ call
+  A TS/JS chain rooted at `this` through more than one field
+  (`this.a.b.m()`) still gets colby's bare name. A subscript in such a chain
+  is no difference since `449eefa7` (B-TS3): both engines record an element
+  of a field (`this.items[k].m()`) as `this.items[].m`, a field named by a
+  string key (`this['svc'].m()`) as `this.svc.m`, and nothing for any other
+  subscript. A C++ call
   chained on another call's result (`f->item()->Touch()`), which colby encodes
   as `f.item().Touch` (#645), keeps only the method's name here; the resolver
   reads the chain back from the source at the call's column and types it from
@@ -2401,6 +2406,22 @@ to match.
   deeper path (`f.a.b()`) links nothing, and sync follows the namespaces
   through lane B's digest of the file (`import_resolver.rs`,
   `binding_facts.rs`).
+- **A namespace's class as an annotation (G24, KEEP-RUST).** A local or
+  parameter annotated as `lib.LRUCache` after `import * as lib` is typed by
+  the class the namespace's module declares, as `new lib.LRUCache()` is in
+  both engines; colby's annotation pattern reads only a capitalized type, so
+  its call stays untyped and goes on to the name strategies. Where the
+  import binds the member to no project declaration (a package, a module
+  that does not export it, a path that finds nothing) the annotation is
+  passed over here too, and the call goes on as colby's does. A class field
+  annotated that way reads as before (`name_matcher.rs`).
+- **A constructed object of a class from outside the project (`0d46dba0`,
+  KEEP-RUST).** `new Client().get()` with `Client` imported from a package,
+  or by an import that finds no project node, links no project method;
+  colby's `newReceiverClass` takes the import's exported name and looks the
+  class up by it, so a project namesake's method takes the call. An import
+  that ends at an import statement names no class for any typed receiver,
+  where colby passes that statement's file (`ts_typed_receivers.rs`).
 - **C++ receivers that fail closed (#2532, #2533, KEEP-RUST).** Each of these
   gives no edge where colby takes one reading. An `auto` local read through
   other locals (`auto x1 = x0;`, `auto x2 = x1->Next();`) is read through at

@@ -1171,7 +1171,9 @@ another tree at the same path before the batch goes out is not seen as
 removed; on Windows the syncing watcher's idle drift sentinel finds the files
 it missed. A sync re-resolves the references that name what it changed, a
 qualified one (`User.create`) by its last segment as well (at most 500 per
-segment), and one written with `::` (an Erlang `util::double/1`, a MyBatis
+segment; a JS/TS call on an element of a field or on a constructed object,
+`this.items[].save` or `new Item().save`, however many share it, as the bare
+name it was recorded under before), and one written with `::` (an Erlang `util::double/1`, a MyBatis
 include's `app.CommonMapper::userColumns`) by the whole qualified name of a node
 that came, went or changed, however many share its segment, since a node's id
 holds no qualified name (a mapper namespace renamed in place keeps every id);
@@ -2008,7 +2010,17 @@ dependent refresh reads them; a binding whose site holds no import reference
 sends the importer whole. A module the module-surface lane re-resolves
 whole, because a barrel it imports a class through moved, counts as
 rewritten too. There is no ceiling, and an importer the sync re-extracts or
-re-resolves whole is left out. A sync that fails after its first write
+re-resolves whole is left out. A TS/JS typed receiver reads more of an
+edited file: a local annotated as one of a type's properties (`ed:
+Widget['inputEditor']`) reads the property's declaration in the file
+declaring `Widget`, and a local typed through a namespace import (`cache:
+lib.LRUCache`) waits, while the module declares no such class, under a
+method name many parked calls may share. No row records either: a dependent
+TS/JS file one of whose references into an edited file the sync refreshes at
+its site, on a line that writes an indexed type (`Name['key']`,
+`Name<T>["key"]`), is re-resolved whole, and one whose refreshed reference is
+on a line that writes a namespace import (`* as lib`) has its parked member
+calls retried at their sites, however many share a name (B-TS3). A sync that fails after its first write
 leaves the class-heads marker away, and its bootstrap re-resolves every file
 of both languages once. Framework nodes (a React Router route) are made
 by passes that run after a file's re-extraction, so comparing a
