@@ -41,6 +41,7 @@ use crate::member_types::TYPE_ARGS;
 use crate::object_literal::{LiteralLookup, object_literal_property, property_contains};
 use crate::source_facts::{SourceFacts, TsFieldDeclaration};
 use crate::strip_comments::{CommentLang, strip_comments_for_regex};
+use crate::ts_typed_receivers::leading_dotted_identifier;
 use crate::types::{
     RefView, ResolutionContext, ResolvedBy, ResolvedRef, declares_type_name, is_esm_language,
     node_is_eligible_target,
@@ -4904,12 +4905,16 @@ fn method_on_type(
             // A JavaScript or JSX walk climbs edges only.
             let js_walk =
                 edge_walk && matches!(reference.language, Language::JavaScript | Language::Jsx);
+            // From the declaration in the file `preferred_fqn` names, the
+            // class the call's file imports, when it names one; else in the
+            // call's own file (upstream `esInheritedMethod(…, preferredFqn ??
+            // ref.filePath)`, #2641).
             if depth == 0
                 && es
                 && let Some(inherited) = es_inherited_method(
                     type_name,
                     method_name,
-                    &reference.file_path,
+                    preferred_fqn.unwrap_or(&reference.file_path),
                     reference,
                     context,
                 )
@@ -5303,8 +5308,13 @@ pub(crate) fn ts_imported_type_file(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<String> {
-    let node = imported_binding(written, file_path, language, reference, context)??;
-    (node.kind != NodeKind::File && node.file_path != file_path).then(|| node.file_path.clone())
+    use crate::ts_typed_receivers::TsImportBinding;
+    match crate::ts_typed_receivers::ts_import_binding(
+        written, file_path, language, reference, context,
+    ) {
+        TsImportBinding::Declared { file, .. } | TsImportBinding::Statement { file } => Some(file),
+        TsImportBinding::Unbound | TsImportBinding::Outside => None,
+    }
 }
 
 /// The node `file_path`'s import binds under the name `written` starts
@@ -5339,28 +5349,6 @@ fn imported_binding(
         crate::import_resolver::resolve_via_import(&view, context)
             .and_then(|imported| context.get_node_by_id_shared(&imported.target_node_id)),
     )
-}
-
-/// The longest leading `a.b.c` run of JavaScript identifiers in `text`
-/// (upstream's `/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*/`), or `None`.
-fn leading_dotted_identifier(text: &str) -> Option<&str> {
-    let is_start = |c: u8| c.is_ascii_alphabetic() || c == b'_' || c == b'$';
-    let is_part = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
-    let bytes = text.as_bytes();
-    if !bytes.first().copied().is_some_and(is_start) {
-        return None;
-    }
-    let mut end = 1;
-    while end < bytes.len() && is_part(bytes[end]) {
-        end += 1;
-    }
-    while end + 1 < bytes.len() && bytes[end] == b'.' && is_start(bytes[end + 1]) {
-        end += 2;
-        while end < bytes.len() && is_part(bytes[end]) {
-            end += 1;
-        }
-    }
-    Some(&text[..end])
 }
 
 /// Whether an Erlang reference is a macro use, `?NAME` or `?NAME(…)`: the
@@ -8287,22 +8275,35 @@ fn match_ts_this_field_call(
         return None;
     }
 
-    let type_name = declaration.type_name.rsplit('.').next().unwrap_or_default();
-    if !type_name
+    let written_name = declaration.type_name.rsplit('.').next().unwrap_or_default();
+    if !written_name
         .chars()
         .next()
         .is_some_and(|first| first.is_ascii_uppercase())
     {
         return None;
     }
+    // The class the call's file imports under the written type, under its
+    // own name, is the field's (upstream #2641): the field is the calling
+    // class's own, written in the call's file.
+    use crate::ts_typed_receivers::TsImportBinding;
+    let (type_name, imported) = match crate::ts_typed_receivers::ts_call_type_binding(
+        &declaration.type_name,
+        reference,
+        context,
+    ) {
+        TsImportBinding::Declared { name, file } => (name, Some(file)),
+        TsImportBinding::Statement { .. } => return None,
+        TsImportBinding::Unbound | TsImportBinding::Outside => (written_name.to_string(), None),
+    };
     resolve_method_on_type(
-        type_name,
+        &type_name,
         method_name,
         reference,
         context,
         0.85,
         ResolvedBy::InstanceMethod,
-        None,
+        imported.as_deref(),
         0,
     )
 }
@@ -8925,6 +8926,9 @@ pub fn match_method_call(
         // declaring it (W4-GO-01).
         let mut cfml_written: Option<String> = None;
         let mut go_written: Option<String> = None;
+        // A TS/JS one, whose import says which of several same-named
+        // classes it is (upstream #2641).
+        let mut ts_written: Option<String> = None;
         // A Go call of a standard method name — `String`, `Error`, `Len`,
         // `Lock` — on a plain variable: a name nearly every type carries, so
         // the call says nothing of the receiver's type.
@@ -8949,6 +8953,8 @@ pub fn match_method_call(
                         cfml_written = Some(written);
                     } else if reference.language == Language::Go {
                         go_written = Some(written);
+                    } else if crate::ts_typed_receivers::is_esm_family(reference.language) {
+                        ts_written = Some(written);
                     }
                     name
                 })
@@ -9111,21 +9117,46 @@ pub fn match_method_call(
                 crate::member_types::TypeParameterBound::NotParameter => {}
             }
         }
-        if let Some(inferred) = inferred {
+        if let Some(mut inferred) = inferred {
+            // A TS/JS type the file imports is the declaration its import
+            // binds, under that declaration's own name (`{ Runner as R }`, a
+            // default import), in the file that declares it: of several
+            // same-named classes, the one the file means (upstream #2641).
+            // An import that ends at an import statement names no class.
+            let mut ts_type_file: Option<String> = None;
+            if crate::ts_typed_receivers::is_esm_family(reference.language) {
+                use crate::ts_typed_receivers::TsImportBinding;
+                match crate::ts_typed_receivers::ts_call_type_binding(
+                    ts_written.as_deref().unwrap_or(&inferred),
+                    reference,
+                    context,
+                ) {
+                    TsImportBinding::Declared { name, file } => {
+                        inferred = name;
+                        ts_type_file = Some(file);
+                    }
+                    TsImportBinding::Statement { .. } => return None,
+                    TsImportBinding::Unbound | TsImportBinding::Outside => {}
+                }
+            }
             // #1566 — an inferred type the call site cannot SEE is not this
             // project's type: a built-in `Map` must never resolve onto a
             // same-named project class. Refuse before typed resolution runs, and
             // before Strategies 1/2/3 below, because the hijack arrives via a
             // typed-resolution SUCCESS as readily as via its failure.
             if is_esm_language(reference.language)
+                && ts_type_file.is_none()
                 && !is_receiver_type_bound_at_call_site(&inferred, reference, context)
             {
                 return None;
             }
             // Java/Kotlin: the file's import pins WHICH same-named class (#314);
-            // Go: the package declaring the type (#2323); other languages
+            // Go: the package declaring the type (#2323); TS/JS: the file
+            // declaring the class the file imports (#2641); other languages
             // disambiguate by call-site file in resolve_method_on_type.
-            let imported_fqn = if matches!(reference.language, Language::Java | Language::Kotlin) {
+            let imported_fqn = if ts_type_file.is_some() {
+                ts_type_file.clone()
+            } else if matches!(reference.language, Language::Java | Language::Kotlin) {
                 imported_fqn_of(&inferred, reference, context)
             } else if reference.language == Language::Go {
                 // A type whose package is known calls only that package's

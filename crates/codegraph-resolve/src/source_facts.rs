@@ -160,6 +160,11 @@ pub struct SourceFacts {
     node_decisions: Mutex<HashMap<(&'static str, String), bool>>,
     ts_field_declarations: Mutex<HashMap<(String, String), Option<TsFieldDeclaration>>>,
     class_field_types: Mutex<HashMap<(String, String), Option<String>>>,
+    /// What the file's import binds under a written name's head, by the
+    /// name as written up to its first non-identifier and the language
+    /// asking ([`crate::ts_typed_receivers::ts_import_binding`]).
+    ts_import_bindings:
+        Mutex<HashMap<(String, &'static str), crate::ts_typed_receivers::TsImportBinding>>,
     value_declared_types: Mutex<HashMap<String, DeclaredTypes>>,
     receiver_scans: Mutex<HashMap<ReceiverScanKey, Arc<Mutex<ReceiverScan>>>>,
     js_get_state_file: OnceLock<bool>,
@@ -245,6 +250,7 @@ impl SourceFacts {
             node_decisions: Mutex::new(HashMap::new()),
             ts_field_declarations: Mutex::new(HashMap::new()),
             class_field_types: Mutex::new(HashMap::new()),
+            ts_import_bindings: Mutex::new(HashMap::new()),
             value_declared_types: Mutex::new(HashMap::new()),
             receiver_scans: Mutex::new(HashMap::new()),
             js_get_state_file: OnceLock::new(),
@@ -1169,6 +1175,34 @@ impl SourceFacts {
         }
         let found = compute(self);
         self.class_field_types
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, found.clone());
+        found
+    }
+
+    /// Memoised [`crate::ts_typed_receivers::TsImportBinding`] of the name
+    /// `name` (an identifier or a dotted run of them) in this file, asked in
+    /// `language`; `compute` runs at most once per key. The answer reads the
+    /// file's import mappings and the import resolver's answer for the name,
+    /// neither of which depends on where in the file the name is written.
+    pub(crate) fn ts_import_binding(
+        &self,
+        name: &str,
+        language: &'static str,
+        compute: impl FnOnce() -> crate::ts_typed_receivers::TsImportBinding,
+    ) -> crate::ts_typed_receivers::TsImportBinding {
+        let key = (name.to_string(), language);
+        if let Some(known) = self
+            .ts_import_bindings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+        {
+            return known.clone();
+        }
+        let found = compute();
+        self.ts_import_bindings
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key, found.clone());

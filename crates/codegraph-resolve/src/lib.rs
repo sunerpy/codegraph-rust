@@ -111,6 +111,7 @@ pub mod synthesis;
 #[path = "../../codegraph-core/src/test_fifo.rs"]
 mod test_fifo;
 mod ts_global_scope;
+mod ts_typed_receivers;
 mod type_parameters;
 pub mod types;
 pub mod workspace_packages;
