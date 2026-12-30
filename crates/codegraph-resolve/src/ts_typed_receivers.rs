@@ -21,6 +21,14 @@
 //!   A property typed by a type parameter of the indexed type, or whose type
 //!   isn't written there, says nothing new. [`indexed_property_call`].
 //!
+//! - A call on an element of a class field, `this.items[0].save()`, which
+//!   extraction records as `this.items[].save`, is on the element type the
+//!   field's declaration writes (`Item[]`, `Array<Item>`, `ReadonlyArray<Item>`,
+//!   `Record<string, Item>`), or on nothing: a type parameter of the class, a
+//!   union with another type, an array of arrays or an element that is no
+//!   plain name holds no one type (upstream `449eefa7`).
+//!   [`field_element_type`], [`split_this_element_call`].
+//!
 //! Every answer reads the calling file's import mappings and the import
 //! resolver's answer for one name, which depend on the file and the name
 //! alone; the file's facts remember it per (name, language), so a typed
@@ -407,6 +415,105 @@ pub(crate) fn indexed_property_call(
     None
 }
 
+/// `this.<field>[].<method>` (an ES private `#field` too) as the field and
+/// the method (upstream `/^this\.(#?[\w$]+)\[\]\.([\w$]+)$/`).
+pub(crate) fn split_this_element_call(name: &str) -> Option<(&str, &str)> {
+    let (field, method) = name.strip_prefix("this.")?.split_once("[].")?;
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let plain = field.strip_prefix('#').unwrap_or(field);
+    (!plain.is_empty()
+        && plain.chars().all(is_word)
+        && !method.is_empty()
+        && method.chars().all(is_word))
+    .then_some((field, method))
+}
+
+/// Whether what follows a field's type joins it with another type, `| Other[]`
+/// or `& Extra`; `| null` and `| undefined` do not (upstream
+/// `tsJoinsAnotherType`).
+pub(crate) fn joins_another_type(tail: &str) -> bool {
+    let mut rest = tail;
+    loop {
+        let trimmed = rest.trim_start();
+        let Some(after) = trimmed.strip_prefix('|') else {
+            break;
+        };
+        let after = after.trim_start();
+        let word = ["null", "undefined"].iter().find_map(|word| {
+            after.strip_prefix(word).filter(|next| {
+                !next
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+            })
+        });
+        match word {
+            Some(next) => rest = next,
+            None => break,
+        }
+    }
+    rest.trim_start().starts_with(['|', '&'])
+}
+
+/// The type an element of a field holds, from the field's written `type`
+/// and what follows it on the line (`rest`): `Item` of `Item[]`,
+/// `Array<Item>`, `ReadonlyArray<Item>` and `Record<string, Item>` (upstream
+/// `tsFieldElementType`, `449eefa7`). `None` for any other type, an array of
+/// arrays, an element that is no plain type name (a union, a generic), or a
+/// field typed as a union with another type (`Item[] | Other[]`); `| null`
+/// and `| undefined` leave the element as it is.
+pub(crate) fn field_element_type(type_name: &str, rest: &str) -> Option<String> {
+    let plain = |text: &str| -> Option<String> {
+        let text = text.trim();
+        let mut chars = text.chars();
+        (chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+            && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.')))
+        .then(|| text.to_string())
+    };
+    let trimmed = rest.trim_start();
+    if let Some(inside) = trimmed.strip_prefix('[')
+        && let Some(after) = inside.trim_start().strip_prefix(']')
+    {
+        return (!after.trim_start().starts_with('[') && !joins_another_type(after))
+            .then(|| type_name.to_string());
+    }
+    let (arguments, at) = match type_name {
+        "Array" | "ReadonlyArray" => (1, 0),
+        "Record" => (2, 1),
+        _ => return None,
+    };
+    let inside = trimmed.strip_prefix('<')?;
+    let mut depth = 0usize;
+    let mut from = 0;
+    let mut found: Vec<&str> = Vec::new();
+    for (index, c) in inside.char_indices() {
+        match c {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' if depth > 0 => depth -= 1,
+            ',' if depth == 0 => {
+                found.push(&inside[from..index]);
+                from = index + 1;
+            }
+            '>' => {
+                found.push(&inside[from..index]);
+                let after = &inside[index + 1..];
+                if after.trim_start().starts_with('[') || joins_another_type(after) {
+                    return None;
+                }
+                return if found.len() == arguments {
+                    plain(found[at])
+                } else {
+                    None
+                };
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Lines of a declaration's head the type-parameter reader looks through:
 /// decorators, then `class C<…>` over several lines (upstream
 /// `TS_CLASS_HEAD_LINES`).
@@ -605,6 +712,55 @@ mod tests {
             Some(11)
         );
         assert_eq!(type_parameter_list_start("class Plain {", "Plain"), None);
+    }
+
+    #[test]
+    fn field_elements_are_read_as_upstream_reads_them() {
+        let element = |t: &str, rest: &str| field_element_type(t, rest);
+        assert_eq!(element("Item", "[] = [];"), Some("Item".to_string()));
+        assert_eq!(
+            element("Item", "[] | null = null;"),
+            Some("Item".to_string())
+        );
+        assert_eq!(
+            element("Item", "[] | undefined | null;"),
+            Some("Item".to_string())
+        );
+        assert_eq!(element("Item", "[] | Other[] = [];"), None);
+        assert_eq!(element("Item", "[] & Other[] = [];"), None);
+        assert_eq!(element("Item", "[][] = [];"), None);
+        assert_eq!(element("Array", "<Item> = [];"), Some("Item".to_string()));
+        assert_eq!(
+            element("ReadonlyArray", "<ns.Item>;"),
+            Some("ns.Item".to_string())
+        );
+        assert_eq!(
+            element("Record", "<string, Handler> = {};"),
+            Some("Handler".to_string())
+        );
+        assert_eq!(element("Record", "<string, string[]> = {};"), None);
+        assert_eq!(element("Record", "<string, Map<K, V>> = {};"), None);
+        assert_eq!(element("Array", "<Item>[] = [];"), None);
+        assert_eq!(element("Map", "<string, Item>;"), None);
+        assert_eq!(element("Item", " = new Item();"), None);
+        assert!(joins_another_type(" | nullable"));
+        assert!(!joins_another_type(" = [];"));
+    }
+
+    #[test]
+    fn this_element_calls_split_into_field_and_method() {
+        assert_eq!(
+            split_this_element_call("this.items[].save"),
+            Some(("items", "save"))
+        );
+        assert_eq!(
+            split_this_element_call("this.#store[].save$"),
+            Some(("#store", "save$"))
+        );
+        assert_eq!(split_this_element_call("this.items.save"), None);
+        assert_eq!(split_this_element_call("this.a.b[].save"), None);
+        assert_eq!(split_this_element_call("items[].save"), None);
+        assert_eq!(split_this_element_call("this.[].save"), None);
     }
 
     #[test]

@@ -3459,23 +3459,30 @@ impl Store {
         let rows = stmt
             .query_map([], |row| {
                 let raw_kind = row.get::<_, String>(2)?;
-                let value = is_csharp_member_value(&raw_kind, text_column(row, 3)?);
+                let name = row.get::<_, String>(1)?;
+                let language = text_column(row, 3)?;
+                let value = is_csharp_member_value(&raw_kind, language);
+                let uncapped = wakes_past_the_tail_ceiling(&raw_kind, &name, language);
                 let kind = if raw_kind == "function_ref" {
                     EdgeKind::References
                 } else {
                     parse_edge_kind(raw_kind)?
                 };
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, kind, value))
+                Ok((row.get::<_, i64>(0)?, name, kind, value, uncapped))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut buckets: BTreeMap<(String, bool), Vec<usize>> = BTreeMap::new();
-        for (index, (_, name, kind, value)) in rows.iter().enumerate() {
+        let mut chosen = BTreeSet::new();
+        for (index, (_, name, kind, value, uncapped)) in rows.iter().enumerate() {
             let tail = reference_name_tail(name, *kind);
             if tail != *name && names.contains(tail.as_str()) {
-                buckets.entry((tail, *value)).or_default().push(index);
+                if *uncapped {
+                    chosen.insert(index);
+                } else {
+                    buckets.entry((tail, *value)).or_default().push(index);
+                }
             }
         }
-        let mut chosen = BTreeSet::new();
         for indexes in buckets.values() {
             if indexes.len() <= per_key_ceiling {
                 chosen.extend(indexes.iter().copied());
@@ -3613,8 +3620,12 @@ impl Store {
                 if name.contains(['.', ':']) {
                     let tail = reference_name_tail_of(name, edge_kind_of(raw_kind)?);
                     if tail != name && exact.contains(tail) {
-                        let value = is_csharp_member_value(raw_kind, language);
-                        tails.entry((tail.to_string(), value)).or_default().push(id);
+                        if wakes_past_the_tail_ceiling(raw_kind, name, language) {
+                            chosen.insert(id);
+                        } else {
+                            let value = is_csharp_member_value(raw_kind, language);
+                            tails.entry((tail.to_string(), value)).or_default().push(id);
+                        }
                     }
                 }
                 let is_php = language == php;
@@ -5842,6 +5853,24 @@ fn python_from_import_aliases(statement: &str) -> Vec<(String, String)> {
 /// it; the C# lane retries them past it (`csharp_surfaces`).
 fn is_csharp_member_value(raw_kind: &str, language: &str) -> bool {
     raw_kind == "function_ref" && language == Language::CSharp.as_str()
+}
+
+/// Whether a parked row is a JS/TS call that wakes by its tail however many
+/// rows share it: one on an element of a field (`this.items[].save`). The
+/// bare name such a call was recorded under before woke it with no ceiling
+/// (the whole-name lookup), and the sync retries it as it did (B-TS3).
+fn wakes_past_the_tail_ceiling(raw_kind: &str, name: &str, language: &str) -> bool {
+    raw_kind == "calls"
+        && [
+            Language::TypeScript,
+            Language::Tsx,
+            Language::JavaScript,
+            Language::Jsx,
+        ]
+        .iter()
+        .any(|family| family.as_str() == language)
+        && name.starts_with("this.")
+        && name.contains("[].")
 }
 
 fn text_column<'row>(row: &'row Row<'_>, index: usize) -> rusqlite::Result<&'row str> {

@@ -126,6 +126,9 @@ pub struct TsFieldDeclaration {
     /// Whether the field holds an array of it (`items: Item[]`, `items:
     /// Item<K>[]`).
     pub array: bool,
+    /// What one of the field's elements holds: `Item` of `Item[]`,
+    /// `Array<Item>`, `ReadonlyArray<Item>` or `Record<string, Item>`.
+    pub element: Option<String>,
 }
 
 /// The `(written, normalized)` types a value's declaration gives it, in
@@ -1448,6 +1451,7 @@ mod tests {
             value_type: false,
             type_name: "M".to_string(),
             array: false,
+            element: None,
         };
         let mut runs = 0;
         let mut compute = |_: &SourceFacts| {

@@ -746,9 +746,19 @@ const INSTANTIATION_KINDS: [&str; 6] = [
 /// `super` (resolution reads the owner off the enclosing class), a member
 /// chain rooted at either or at `window` (the project-global escape of
 /// [`is_unresolved_ts_js_chain`]), and `new C()` (its class is written at the
-/// call).
+/// call). A subscript anywhere in the chain does not: resolution cannot read
+/// the receiver back from it, so the bare name would exact-match any project
+/// method of that name (upstream `449eefa7`; an element of a this-field is
+/// typed instead, [`ts_this_subscript_receiver`]).
 fn keeps_bare_ts_js_receiver(node: SyntaxNode<'_>, source: &str) -> bool {
-    let Some(root) = ts_js_chain_root(node) else {
+    let mut current = Some(node);
+    while let Some(link) = current.filter(|link| is_ts_js_chain_receiver(*link)) {
+        if link.kind() == "subscript_expression" {
+            return false;
+        }
+        current = child_by_field(link, "object").map(peel_ts_js_receiver);
+    }
+    let Some(root) = current else {
         return false;
     };
     match root.kind() {
@@ -756,6 +766,43 @@ fn keeps_bare_ts_js_receiver(node: SyntaxNode<'_>, source: &str) -> bool {
         "identifier" => node_text(root, source) == "window",
         kind => root.id() == node.id() && kind == "new_expression",
     }
+}
+
+/// A TS/JS receiver that subscripts the enclosing class's object (upstream
+/// `tsThisSubscriptReceiver`, `449eefa7`): an element of a field,
+/// `this.<field>[k]` → `this.<field>[]`, or a field named by a string key,
+/// `this['svc']` → `this.svc`. `None` for any other subscript.
+fn ts_this_subscript_receiver(node: SyntaxNode<'_>, source: &str) -> Option<String> {
+    if node.kind() != "subscript_expression" {
+        return None;
+    }
+    let object = peel_ts_js_receiver(child_by_field(node, "object")?);
+    if object.kind() == "this" {
+        let index = child_by_field(node, "index")?;
+        if index.kind() != "string" {
+            return None;
+        }
+        let text = node_text(index, source);
+        let key = text
+            .strip_prefix('\'')
+            .and_then(|rest| rest.strip_suffix('\''))
+            .or_else(|| {
+                text.strip_prefix('"')
+                    .and_then(|rest| rest.strip_suffix('"'))
+            })?;
+        return is_js_identifier(key).then(|| format!("this.{key}"));
+    }
+    if object.kind() != "member_expression"
+        || child_by_field(object, "object").map(|inner| inner.kind()) != Some("this")
+    {
+        return None;
+    }
+    let property = child_by_field(object, "property")?;
+    matches!(
+        property.kind(),
+        "property_identifier" | "private_property_identifier"
+    )
+    .then(|| format!("this.{}[]", node_text(property, source)))
 }
 
 /// A retained untyped TS/JS chain (`holder.values.get`): at least three plain
@@ -8141,6 +8188,18 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                             // (`this.#items.add()`) is the same shape and keeps
                             // its `#` (#1987).
                             callee_name = format!("this.{field}.{method_name}");
+                        } else if ts_js
+                            && let Some(subscript) =
+                                ts_this_subscript_receiver(receiver, self.source)
+                        {
+                            // An element of a field of the enclosing class —
+                            // `this.listeners[type].push()`, `this.items[0]
+                            // .save()` — kept as `this.<field>[].<method>`:
+                            // resolution reads the element type off the
+                            // field's declaration (`Item[]`, `Record<K, V>`)
+                            // or leaves it unresolved. `this['svc'].start()`
+                            // is the field itself (upstream `449eefa7`).
+                            callee_name = format!("{subscript}.{method_name}");
                         } else if ts_js
                             && is_ts_js_chain_receiver(receiver)
                             && is_unresolved_ts_js_chain(receiver, self.source)

@@ -8283,6 +8283,7 @@ fn match_ts_this_field_call(
     method_name: &str,
     reference: &RefView,
     context: &dyn ResolutionContext,
+    element: bool,
 ) -> Option<ResolvedRef> {
     if !is_ts_field_name(field) {
         return None;
@@ -8310,6 +8311,25 @@ fn match_ts_this_field_call(
     let declaration = facts.ts_field_declaration(&owner.id, field, |facts| {
         scan_ts_field_declaration(facts, owner, field, context)
     })?;
+    // `this.<field>[k].<method>()` calls the element's type: what the field's
+    // declaration writes for it, or nothing; a type parameter of the
+    // declaring class names no type (`class Store<Item> { items: Item[] }`),
+    // whatever project class shares its name (upstream `449eefa7`).
+    let declaration = if element {
+        let held = declaration
+            .element
+            .as_ref()
+            .filter(|_| !declaration.value_type)
+            .filter(|held| !crate::ts_typed_receivers::ts_type_parameter(owner, held, context))?;
+        TsFieldDeclaration {
+            value_type: false,
+            type_name: held.clone(),
+            array: false,
+            element: None,
+        }
+    } else {
+        declaration
+    };
 
     if declaration.value_type {
         let value_name = declaration.type_name.rsplit('.').next().unwrap_or_default();
@@ -8426,7 +8446,19 @@ pub(crate) fn scan_ts_field_declaration(
             .is_some_and(|member| {
                 !(member.name == "constructor" && declares_parameter_property(line, field))
             });
-        if let Some(declaration) = ts_field_on_line(line, field, this_only) {
+        if let Some(mut declaration) = ts_field_on_line(line, field, this_only) {
+            // A type that goes on below with `| Other[]` holds no one element
+            // type (upstream `tsFieldRead`, `449eefa7`).
+            if declaration.element.is_some() {
+                let below = (index + 1..lines.line_count())
+                    .map(|row| lines.line(code, row))
+                    .take_while(|row| row.trim_start().starts_with(['|', '&']))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if crate::ts_typed_receivers::joins_another_type(&below) {
+                    declaration.element = None;
+                }
+            }
             return Some(declaration);
         }
     }
@@ -8492,13 +8524,21 @@ fn ts_field_on_line(line: &str, field: &str, this_only: bool) -> Option<TsFieldD
                 pattern
                     .captures(&line[end..])
                     .and_then(|captures| captures.get(1))
-                    .map(|capture| TsFieldDeclaration {
-                        value_type: *value_type,
-                        type_name: capture.as_str().to_string(),
-                        array: !*value_type
-                            && crate::ts_typed_receivers::is_array_suffix(
-                                &line[end + capture.end()..],
-                            ),
+                    .map(|capture| {
+                        let rest = &line[end + capture.end()..];
+                        TsFieldDeclaration {
+                            value_type: *value_type,
+                            type_name: capture.as_str().to_string(),
+                            array: !*value_type && crate::ts_typed_receivers::is_array_suffix(rest),
+                            element: (!*value_type)
+                                .then(|| {
+                                    crate::ts_typed_receivers::field_element_type(
+                                        capture.as_str(),
+                                        rest,
+                                    )
+                                })
+                                .flatten(),
+                        }
                     })
             })
         })
@@ -8823,7 +8863,17 @@ pub fn match_method_call(
     if is_js_ts(reference.language)
         && let Some((field, method)) = split_private_this_field_call(&reference.reference_name)
     {
-        return match_ts_this_field_call(field, method, reference, context);
+        return match_ts_this_field_call(field, method, reference, context, false);
+    }
+
+    // An element of a field, `this.listeners[type].push()`, emitted as
+    // `this.listeners[].push`: the element type the field's declaration
+    // writes, or nothing (upstream `449eefa7`).
+    if is_js_ts(reference.language)
+        && let Some((field, method)) =
+            crate::ts_typed_receivers::split_this_element_call(&reference.reference_name)
+    {
+        return match_ts_this_field_call(field, method, reference, context, true);
     }
 
     let parsed = parse_method_call(&reference.reference_name, reference.language)?;
@@ -8898,7 +8948,7 @@ pub fn match_method_call(
 
     if is_js_ts(reference.language) {
         if let Some(field) = object_or_class.strip_prefix("this.") {
-            return match_ts_this_field_call(field, &method_name, reference, context);
+            return match_ts_this_field_call(field, &method_name, reference, context, false);
         }
     }
 
