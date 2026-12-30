@@ -2359,31 +2359,40 @@ to match.
   `const`, `let` or `var`, its parameter or a function it declares. It
   renders only a component the innermost such binding declares itself (a
   node starting in its declaration, the value it assigns included, as a
-  function `forwardRef(function Probe(…) {…})` wraps), else nothing, so each
-  of two tests that declare a stub of the name renders its own, and a
+  function `forwardRef(function Probe(…) {…})` wraps; the value runs to its
+  statement's end, where without a semicolon a line ending in a type
+  argument list's `>` or a non-null `!`, `vi.fn() as unknown as FC<{}>`,
+  ends it unless the next line starts with an operator), else nothing, so
+  each of two tests that declare a stub of the name renders its own, and a
   `vi.fn()`, a `let` assigned later or a parameter renders nothing. colby
   reads every line its owner owns for a `const`, `let` or `var` of the name,
   wherever it holds, so a second test's tag of an imported name renders
   nothing there and the import here, and takes the first stub its lookup
   lists. The port reads blocks and top-level patterns from the file's
-  blanked code, which does not read JSX: a closing tag's `/` reads as a
-  regular expression's start (`{on && <b>x</b>}</div>`) and an apostrophe in
-  JSX text as a string to the line's end. A file where such a literal hides
-  a brace, or whose braces do not balance, gets neither reading (two such
-  lines can hide a `}` and a `{` and balance with every block between them
-  shifted), its tags outside every function keeping what they resolve to and
-  its top-level destructuring binding nothing. colby reads those through a
-  JSX-aware view of the code (`jsxCode`).
+  blanked code, which does not read JSX: a closing tag's `/`, and a
+  self-closing tag's after an expression attribute (`<Icon size={2} />`),
+  reads as a regular expression's start (`{on && <b>x</b>}</div>`) and an
+  apostrophe in JSX text as a string to the line's end. A file where such a
+  literal hides a brace, where any regular expression or quoted string hides
+  braces that do not pair by count, or whose braces do not balance, gets
+  neither reading (two such lines can hide a `}` and a `{` and balance with
+  every block between them shifted), its tags outside every function keeping
+  what they resolve to and its top-level destructuring binding nothing.
+  colby reads those through a JSX-aware view of the code (`jsxCode`).
 - **A wrapper's own declaration (#2738).** A wrapper component
   (`styled(Inner)`, `memo(Inner)`) renders the component of the name it
   wraps that its file declares at its top, a node no function, method,
   component, class, constant or variable holds (a top-level object's
-  property function is its constant's), else what the file's import of the
-  name resolves to in the project (`synthesis/jsx.rs`). colby's
-  `wrappedChild` hands the name to `jsxChild`, which takes a node of the
-  name anywhere in the file before the import, so a module-level
-  `styled(Inner)` beside a function's own `const Inner` reads that local
-  there and the imported `Inner` here
+  property function is its constant's) and that starts outside every bracket
+  of the file's blanked code (a TS namespace's member or a declaration in an
+  `if` or a bare block, which no node holds, is none; where that code does
+  not read the file's blocks soundly or its brackets do not pair, the node
+  reading alone decides), else what the file's import of the name resolves
+  to in the project (`synthesis/jsx.rs`). colby's `wrappedChild` hands the
+  name to `jsxChild`, which takes a node of the name anywhere in the file
+  before the import, so a module-level `styled(Inner)` beside a function's
+  own `const Inner`, a namespace's or a block's, reads that local there and
+  the imported `Inner` here
   (`src/resolution/callback-synthesizer.ts:2113-2182` at `461a5d87`).
 - **A namespace merged with an imported function (#3345).** A member call on
   a function imported by name links a declaration written directly in a
