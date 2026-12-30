@@ -2346,46 +2346,45 @@ to match.
   edges, the first of a name standing for every tag of it, so a nested
   function's local `Button` would become what the outer function renders.
   colby's pass reads each parent's tags off its own text (`name_matcher.rs`).
-- **A JSX tag's local bindings (#2676, #2677, #2611).** A tag whose name
-  the parent, a function around it or the file at its top binds, by
-  destructuring too, renders only what that function declares inside
-  itself, as in colby, judged once for the tag's reference
-  (`jsx_scopes.rs`): the functions around a parent are found by their span's
-  lines and columns, where colby compares lines alone, and of several
-  components of the name the binder declares the first by line and column
-  is taken, where colby takes the first its lookup lists. A tag outside
-  every function, which the file or a top-level value renders, is a local
-  where a binding of the name written before it holds at it below the
-  file's top: a test callback's `const`, `let` or `var`, its parameter or a
-  function it declares. It renders only a component the innermost such
-  binding declares itself (a node starting at its keyword, the `async`
-  before it, its name or the value it assigns), else nothing, so each of
-  two tests that declare a stub of the name renders its own, and a
+- **A JSX tag's local bindings (#2676, #2677, #2611).** A tag whose name the
+  parent, a function around it or the file at its top binds, by
+  destructuring too, renders only what that function declares inside itself,
+  as in colby, judged once for the tag's reference (`jsx_scopes.rs`): the
+  functions around a parent are found by their span's lines and columns,
+  where colby compares lines alone, and of several components of the name
+  the binder declares the first by line and column is taken, where colby
+  takes the first its lookup lists. A tag outside every function, which the
+  file or a top-level value renders, is a local where a binding of the name
+  written before it holds at it below the file's top: a test callback's
+  `const`, `let` or `var`, its parameter or a function it declares. It
+  renders only a component the innermost such binding declares itself (a
+  node starting in its declaration, the value it assigns included, as a
+  function `forwardRef(function Probe(…) {…})` wraps), else nothing, so each
+  of two tests that declare a stub of the name renders its own, and a
   `vi.fn()`, a `let` assigned later or a parameter renders nothing. colby
-  reads every line its
-  owner owns for a `const`, `let` or `var` of the name, wherever it holds,
-  so a second test's tag of an imported name renders nothing there and the
-  import here, and takes the first stub its lookup lists. The port reads
-  blocks and top-level patterns from the file's blanked code, which does
-  not read JSX: a closing tag's `/` reads as a regular expression's start
-  (`{on && <b>x</b>}</div>`) and an apostrophe in JSX text as a string to
-  the line's end. A file where such a literal hides a brace, or whose
-  braces do not balance, gets neither reading (two such lines can hide a
-  `}` and a `{` and balance with every block between them shifted), its
-  tags outside every function keeping what they resolve to and its
-  top-level destructuring binding nothing. colby reads those through a
+  reads every line its owner owns for a `const`, `let` or `var` of the name,
+  wherever it holds, so a second test's tag of an imported name renders
+  nothing there and the import here, and takes the first stub its lookup
+  lists. The port reads blocks and top-level patterns from the file's
+  blanked code, which does not read JSX: a closing tag's `/` reads as a
+  regular expression's start (`{on && <b>x</b>}</div>`) and an apostrophe in
+  JSX text as a string to the line's end. A file where such a literal hides
+  a brace, or whose braces do not balance, gets neither reading (two such
+  lines can hide a `}` and a `{` and balance with every block between them
+  shifted), its tags outside every function keeping what they resolve to and
+  its top-level destructuring binding nothing. colby reads those through a
   JSX-aware view of the code (`jsxCode`).
 - **A wrapper's own declaration (#2738).** A wrapper component
   (`styled(Inner)`, `memo(Inner)`) renders the component of the name it
   wraps that its file declares at its top, a node no function, method,
   component, class, constant or variable holds (a top-level object's
-  property function is its constant's), else what the file's import of the name
-  resolves to in the project (`synthesis/jsx.rs`). colby's `wrappedChild`
-  hands the name to `jsxChild`, which takes a node of the name anywhere in
-  the file before the import, so a module-level `styled(Inner)` beside a
-  function's own `const Inner` reads that local there and the imported
-  `Inner` here (`src/resolution/callback-synthesizer.ts:2113-2182` at
-  `461a5d87`).
+  property function is its constant's), else what the file's import of the
+  name resolves to in the project (`synthesis/jsx.rs`). colby's
+  `wrappedChild` hands the name to `jsxChild`, which takes a node of the
+  name anywhere in the file before the import, so a module-level
+  `styled(Inner)` beside a function's own `const Inner` reads that local
+  there and the imported `Inner` here
+  (`src/resolution/callback-synthesizer.ts:2113-2182` at `461a5d87`).
 - **A namespace merged with an imported function (#3345).** A member call on
   a function imported by name links a declaration written directly in a
   `namespace` of the function's name at the top level of the function's
