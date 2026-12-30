@@ -2396,7 +2396,7 @@ pub fn cpp_class_no_longer_derives_from_a_second_base_declaring_its_member() -> 
 
 // ----- an auto local's initializer read where it is written on its line (#2532) -----
 
-const CLOSED_BRANCH_MAKES_ENGINE_H: &str = "#include \"engines.h\"\nnamespace ns {\nEngine* Make() { return nullptr; }\n}  // namespace ns\n";
+const CLOSED_BRANCH_MAKES_ENGINE_H: &str = "#include \"engines.h\"\nnamespace ns {\nclass Spare {\n public:\n  void Start() {}\n};\nEngine* Make() { return nullptr; }\n}  // namespace ns\n";
 const CLOSED_BRANCH_MAKES_SPARE_H: &str = "#include \"engines.h\"\nnamespace ns {\nclass Spare {\n public:\n  void Start() {}\n};\nSpare* Make() { return nullptr; }\n}  // namespace ns\n";
 const CLOSED_BRANCH_USE_CC: &str = "#include \"other.h\"\n#include \"make.h\"\nnamespace ns {\nvoid Run(bool ok) {\n  if (ok) {\n    using other::Make;\n    Make();\n  } else { auto* e = Make();\n    e->Start();\n  }\n}\n}  // namespace ns\n";
 
