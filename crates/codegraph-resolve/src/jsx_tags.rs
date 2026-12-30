@@ -53,22 +53,33 @@ pub(crate) fn gate_jsx_local_tag(
 }
 
 /// What a tag renders when `binder` binds its name: `result` when its
-/// target lies in the binder's lines, else the first (by line, column and
-/// id) component, function or class of the name the binder declares in
-/// its lines, else nothing (upstream `declaredInside`, which takes the
-/// first in its lookup's order). Any other local is no node, and a
-/// same-named component elsewhere is only a guess at what it holds.
+/// target lies where the binder declares (its node's lines, or the block
+/// its binding holds through for a tag the file or a top-level value
+/// owns), else the first (by line, column and id) component, function or
+/// class of the name declared there, else nothing (upstream
+/// `declaredInside`, which takes the first in its lookup's order and reads
+/// the owner's lines). Any other local is no node, and a same-named
+/// component elsewhere is only a guess at what it holds.
 fn declared_inside(
     result: ResolvedRef,
     name: &str,
-    binder: &Node,
+    binder: &crate::jsx_scopes::Binder,
     context: &dyn ResolutionContext,
 ) -> Option<ResolvedRef> {
+    let owner = &binder.node;
+    let facts = binder
+        .holds
+        .and_then(|_| context.source_facts(&owner.file_path));
     let inside = |node: &Node| {
-        node.id != binder.id
-            && node.file_path == binder.file_path
-            && node.start_line >= binder.start_line
-            && node.start_line <= binder.end_line
+        node.id != owner.id
+            && node.file_path == owner.file_path
+            && match binder.holds {
+                Some((from, to)) => facts
+                    .as_deref()
+                    .and_then(|facts| crate::jsx_scopes::node_offset(node, facts))
+                    .is_some_and(|at| from <= at && at <= to),
+                None => node.start_line >= owner.start_line && node.start_line <= owner.end_line,
+            }
     };
     if context
         .get_node_by_id_shared(&result.target_node_id)
@@ -77,7 +88,7 @@ fn declared_inside(
         return Some(result);
     }
     let inner = context
-        .get_nodes_in_file_shared(&binder.file_path)
+        .get_nodes_in_file_shared(&owner.file_path)
         .into_iter()
         .filter(|node| {
             node.name == name

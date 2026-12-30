@@ -25,9 +25,11 @@
 //! - A tag outside every function, whose reference the file or a top-level
 //!   value makes, is that owner's local when a binding of the name written
 //!   before it holds at it below the file's top (a test callback's `const
-//!   Card = vi.fn()`; upstream #2611 `ownLinesBind`), or when the file
-//!   destructures the name at its top; never in a file whose braces do not
-//!   balance, whose blocks the readers misread.
+//!   Card = vi.fn()`; upstream #2611 `ownLinesBind`), and renders only a
+//!   stub declared in the block the innermost such binding holds through;
+//!   or it is the owner's local when the file destructures the name at its
+//!   top. Never in a file whose braces do not balance, whose blocks the
+//!   readers misread.
 //!
 //! The readers read the referencing file's [`JsScopeFile`] (B-TS7's
 //! blanked code: comments and literal contents are spaces) and its nodes
@@ -92,14 +94,24 @@ impl TagScopes {
     }
 }
 
-/// The node whose local a JSX tag's name is, or `None` when no binding
-/// around the tag holds the name (then the tag links by its name as
-/// before). See the module documentation.
+/// Where a JSX tag's name is bound ([`binder`]): the node whose local it
+/// is, and for a tag the file or a top-level value owns through a block's
+/// binding, the bytes that binding holds through, where the stub it
+/// renders is declared (`None`: the node's own lines).
+#[derive(Debug, Clone)]
+pub(crate) struct Binder {
+    pub(crate) node: Arc<Node>,
+    pub(crate) holds: Option<(usize, usize)>,
+}
+
+/// Where a JSX tag's name is bound, or `None` when no binding around the
+/// tag holds the name (then the tag links by its name as before). See the
+/// module documentation.
 pub(crate) fn binder(
     name: &str,
     reference: &RefView,
     context: &dyn ResolutionContext,
-) -> Option<Arc<Node>> {
+) -> Option<Binder> {
     if !crate::name_matcher::is_simple_js_identifier(name) {
         return None;
     }
@@ -111,6 +123,18 @@ pub(crate) fn binder(
     ) {
         return owner_binder(name, reference, parent, context, &facts);
     }
+    function_binder(name, reference, parent, context, &facts)
+        .map(|node| Binder { node, holds: None })
+}
+
+/// [`binder`] for a tag a function, method or component's reference makes.
+fn function_binder(
+    name: &str,
+    reference: &RefView,
+    parent: Arc<Node>,
+    context: &dyn ResolutionContext,
+    facts: &SourceFacts,
+) -> Option<Arc<Node>> {
     if !is_function_kind(parent.kind)
         || parent.file_path != reference.file_path
         || parent.start_line > reference.line
@@ -177,7 +201,7 @@ fn owner_binder(
     owner: Arc<Node>,
     context: &dyn ResolutionContext,
     facts: &SourceFacts,
-) -> Option<Arc<Node>> {
+) -> Option<Binder> {
     if owner.file_path != reference.file_path {
         return None;
     }
@@ -187,15 +211,34 @@ fn owner_binder(
     }
     let at = reference_offset(reference, facts)?;
     let whole = file.code().len();
-    let local = file.sites(name).iter().any(|site| {
-        site.shadows() && site.at < at && site.holds(at) && !(site.from == 0 && site.to == whole)
-    });
-    (local
-        || facts
-            .jsx_tag_scopes()
-            .patterns(&file)
-            .destructures_at_top(name))
-    .then_some(owner)
+    // The binding in force: the innermost of those holding at the tag. A
+    // stub of the name is the one declared where it holds, not another
+    // test's.
+    let site = file
+        .sites(name)
+        .iter()
+        .filter(|site| {
+            site.shadows()
+                && site.at < at
+                && site.holds(at)
+                && !(site.from == 0 && site.to == whole)
+        })
+        .max_by_key(|site| (site.from, site.at))
+        .copied();
+    if let Some(site) = site {
+        return Some(Binder {
+            node: owner,
+            holds: Some((site.from, site.to)),
+        });
+    }
+    facts
+        .jsx_tag_scopes()
+        .patterns(&file)
+        .destructures_at_top(name)
+        .then_some(Binder {
+            node: owner,
+            holds: None,
+        })
 }
 
 /// Whether `function`'s code from its first line through `line` declares
@@ -225,6 +268,11 @@ fn line_end(line: i64, facts: &SourceFacts) -> Option<usize> {
 fn node_line_start(node: &Node, facts: &SourceFacts) -> Option<usize> {
     let index = usize::try_from(node.start_line).ok()?.checked_sub(1)?;
     facts.lines().raw_line_start(index)
+}
+
+/// The byte offset where `node` starts (its column is in bytes).
+pub(crate) fn node_offset(node: &Node, facts: &SourceFacts) -> Option<usize> {
+    Some(node_line_start(node, facts)? + usize::try_from(node.start_column).ok()?)
 }
 
 /// Whether one of the sorted `offsets` lies in `from..to`, found by
