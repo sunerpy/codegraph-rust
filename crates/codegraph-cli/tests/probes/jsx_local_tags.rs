@@ -801,6 +801,53 @@ fn a_tags_stub_is_the_function_its_bindings_value_wraps() {
     );
 }
 
+/// Without semicolons, a binding whose value ends a line with a type
+/// argument list's `>` (`vi.fn() as unknown as FC<{}>`, `satisfies
+/// FC<{}>`) or a non-null `!` ends there: the next test's or a helper's
+/// function of the name is no node of that binding, so a tag the binding
+/// holds at renders nothing, as with the semicolon.
+#[test]
+fn a_semicolon_free_bindings_stub_ends_with_its_line() {
+    let describe = "import { describe, it, vi } from 'vitest'\nimport { render } from '@testing-library/react'\nimport type { FC } from 'react'\nimport { Card } from './Card'\ndescribe('d', () => {\n  const Card = %VALUE%\n  it('a', () => {\n    function Card() { return <b /> }\n    render(<Card />)\n  })\n  it('b', () => {\n    render(<Card />)\n  })\n})\n";
+    let project = project(&[
+        (
+            "src/Card.tsx",
+            "export function Card() { return <div>card</div> }\n",
+        ),
+        (
+            "src/b.test.tsx",
+            &describe.replace("%VALUE%", "vi.fn() as unknown as FC<{}>"),
+        ),
+        (
+            "src/bang.test.tsx",
+            &describe.replace("%VALUE%", "vi.mocked(stubs).get('Card')!"),
+        ),
+        (
+            "src/c.test.tsx",
+            "import { describe, it, vi } from 'vitest';\nimport { render } from '@testing-library/react';\nimport type { FC } from 'react';\nimport { Card } from './Card';\ndescribe('d', () => {\n  const Card = vi.fn() as unknown as FC<{}>;\n  it('a', () => {\n    function Card() { return <b />; }\n    render(<Card />);\n  });\n  it('b', () => {\n    render(<Card />);\n  });\n});\n",
+        ),
+        (
+            "src/n.test.tsx",
+            "import { it, vi } from 'vitest'\nimport { render } from '@testing-library/react'\nimport type { FC } from 'react'\nimport { Card } from './Card'\nit('n', () => {\n  const Card = vi.fn() satisfies FC<{}>\n  const helper = () => {\n    function Card() { return <b /> }\n    return <Card />\n  }\n  render(<Card />)\n})\n",
+        ),
+    ])
+    .index();
+    let graph = project.graph();
+    for (file, want) in [
+        ("src/b.test.tsx", vec!["9 -> src/b.test.tsx:8"]),
+        ("src/bang.test.tsx", vec!["9 -> src/bang.test.tsx:8"]),
+        ("src/c.test.tsx", vec!["9 -> src/c.test.tsx:8"]),
+        ("src/n.test.tsx", vec![]),
+    ] {
+        assert_eq!(
+            file_tag_links(graph, file, "Card"),
+            want,
+            "{file}\n{}",
+            graph.report()
+        );
+    }
+}
+
 /// The other cases of `jsx-render-outside-function.test.ts`, each in its
 /// own directory, as guards: a tag outside every function renders from the
 /// value or the file the syntax tree gives it to.
