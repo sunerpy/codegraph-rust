@@ -1587,6 +1587,18 @@ fn sync_paths_with_store(
     // in one may read its destination through the changed file (W7-23b's
     // N2).
     let extraction_dependents: BTreeSet<String> = dependent_sites.keys().cloned().collect();
+    // A TS/JS local annotated as one of a changed file's types' properties
+    // (`ed: Widget['inputEditor']`) reads the property's declaration from that
+    // file's text, and its call leads elsewhere: a dependent whose refreshed
+    // site is on such an annotation's line goes whole (B-TS3).
+    for file in crate::ts_indexed_types::indexed_type_readers(
+        project_root,
+        scope.options.max_file_size,
+        &dependent_sites,
+    ) {
+        dependent_sites.remove(&file);
+        dependent_fallbacks.insert(file);
+    }
 
     // What resolution reads of the control files and the Dart pubspec
     // manifests (W5-06), compared once the paths are processed and before any
