@@ -369,6 +369,76 @@ fn a_wrapper_renders_no_object_propertys_function_of_the_name_it_wraps() {
     );
 }
 
+/// A declaration inside any bracket of the file is no top-level declaration
+/// of it, though no node holds it: a TS namespace's member, a function in
+/// an `if` block, a constant in a bare block. A wrapper of that name renders
+/// the import. A declarator list's second declarator, a top-level call's
+/// callback and a class's static members read as before, and so does a
+/// file whose brackets the literal blanker loses (a self-closing tag read
+/// as a regular expression, an apostrophe that hides a `)`): its top-level
+/// declarations are the ones no node holds.
+#[test]
+fn a_wrapper_renders_no_blocks_declaration_of_the_name_it_wraps() {
+    let project = Project::new()
+        .file(
+            "package.json",
+            "{\"dependencies\":{\"react\":\"^18.0.0\",\"styled-components\":\"^6.0.0\"}}",
+        )
+        .file(
+            "src/Inner.tsx",
+            "export function Inner() { return <b />; }\nexport function Pill() { return <b />; }\nexport function Leaf() { return <b />; }\nexport function Mono() { return <b />; }\nexport function Icon() { return <i />; }\n",
+        )
+        .file(
+            "src/Ns.tsx",
+            "import styled from 'styled-components';\nimport { Pill } from './Inner';\nexport namespace UI {\n  export const Pill = () => <i />;\n}\nexport const Pilled = styled(Pill)`x: y;`;\n",
+        )
+        .file(
+            "src/Blk.tsx",
+            "import styled from 'styled-components';\nimport { Leaf } from './Inner';\nif (import.meta.env.DEV) {\n  function Leaf() { return <i />; }\n  console.log(Leaf);\n}\nexport const Leafed = styled(Leaf)`x: y;`;\n",
+        )
+        .file(
+            "src/Lbl.tsx",
+            "import styled from 'styled-components';\nimport { Mono } from './Inner';\n{\n  const Mono = () => <i />;\n  console.log(Mono);\n}\nexport const Monoed = styled(Mono)`x: y;`;\n",
+        )
+        .file(
+            "src/List.tsx",
+            "import styled from 'styled-components';\nimport { Inner } from './Inner';\nexport const size = 1, Inner2 = () => <i />;\nexport const Listed = styled(Inner2)`x: y;`;\n",
+        )
+        .file(
+            "src/Cb.tsx",
+            "import styled from 'styled-components';\nimport { Mono } from './Inner';\nexport const registry = register(() => { function Mono() { return <i />; } return Mono; });\nexport const Called = styled(Mono)`x: y;`;\n",
+        )
+        .file(
+            "src/Cls.tsx",
+            "import styled from 'styled-components';\nimport { Inner } from './Inner';\nexport class Holder { static Inner = () => <i />; static { const Pill = () => <i />; } }\nexport const Classed = styled(Inner)`x: y;`;\n",
+        )
+        .file(
+            "src/Shift.tsx",
+            "import { memo } from 'react';\nimport { Icon } from './Inner';\nexport function A({ on }) {\n  return <div>{on && <Icon size={2} />}</div>;\n}\nfunction Row() { return <li />; }\nexport const Shifted = memo(Row);\nexport function B({ on }) {\n  return <p><Icon size={1} /> {on && <em>*</em>}</p>;\n}\n",
+        )
+        .file(
+            "src/Paren.tsx",
+            "import { memo } from 'react';\nexport function Note() {\n  return <p>(Don't)</p>;\n}\nfunction Row() { return <li />; }\nexport const Parened = memo(Row);\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        wrapped_edges(graph),
+        [
+            "Called>Mono@src/Inner.tsx",
+            "Classed>Inner@src/Inner.tsx",
+            "Leafed>Leaf@src/Inner.tsx",
+            "Listed>Inner2@src/List.tsx",
+            "Monoed>Mono@src/Inner.tsx",
+            "Parened>Row@src/Paren.tsx",
+            "Pilled>Pill@src/Inner.tsx",
+            "Shifted>Row@src/Shift.tsx",
+        ],
+        "{}",
+        graph.report()
+    );
+}
+
 /// A wrapper's link and a default export: a default import's tag of a
 /// default-exported wrapper renders the component the wrapper hands over,
 /// as React's resolver already reads it (`handed_component`, unchanged),
