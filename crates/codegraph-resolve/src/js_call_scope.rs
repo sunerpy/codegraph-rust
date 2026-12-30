@@ -1992,6 +1992,32 @@ mod tests {
     }
 
     #[test]
+    fn a_self_closing_tag_or_a_literal_of_unpaired_braces_leaves_the_blocks_unsound() {
+        let sound = |source: &str| {
+            JsScopeFile::read("a.tsx", source)
+                .unwrap()
+                .blocks_are_sound()
+        };
+        // A self-closing tag's `/` after an expression attribute reads as a
+        // regular expression whose text starts with `>`; on one line it can
+        // hide one test's `}` and the next test's `{`.
+        assert!(!sound(
+            "it('a', () => { function Card() { return null; } render(<Icon size={2} />) }); it('b', () => { render(<b>x</b>); render(<Card />) });\n"
+        ));
+        // A division in JSX text reads as one too, each hiding one brace.
+        assert!(!sound(
+            "it('a', () => {\n  render(<p>{(n) / 2}</p>);\n});\nit('b', () => {\n  render(<p>{n} / {m && <b>x</b>}</p>);\n});\n"
+        ));
+        // Apostrophes in JSX text that pair on their line read as strings,
+        // each hiding one brace.
+        assert!(!sound(
+            "it('a', () => {\n  render(\n    <div>\n      {on && <b>Don't</b>}<i>won't</i>\n    </div>\n  );\n});\nit('b', () => {\n  render(\n    <p>\n      It's {on && <b>won't</b>}\n    </p>\n  );\n});\n"
+        ));
+        // So does a string of one brace.
+        assert!(!sound("if (c === '{') depth += 1;\n"));
+    }
+
+    #[test]
     fn sites_hold_through_their_block_body_or_statement() {
         let source = "describe('a', () => {\n  function setup() {}\n  it('x', () => { setup(); });\n});\nfor (const setup of xs) setup();\nsetup();\nconst setup = require('./setup');\nnew Promise((setup) => setup(1));\nlater(setup => setup(), 0)\nsetup()\n";
         let file = JsScopeFile::read("a.test.ts", source).unwrap();

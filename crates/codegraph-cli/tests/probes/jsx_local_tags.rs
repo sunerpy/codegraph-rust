@@ -611,6 +611,79 @@ fn misreads_whose_hidden_braces_cancel_keep_the_owned_tags() {
     );
 }
 
+/// A self-closing tag whose last attribute is an expression (`<Icon
+/// size={2} />`, `<Icon {...p} />`) has its `/` read as a regular
+/// expression's start, the expression running to the line's next `/`: one
+/// such line hides a `}` (`{flag && <Icon size={2} />}</div>`), a later one
+/// a `{` (`<Icon size={2} /> {on && <em>*</em>}`), or the other way round,
+/// and the file balances with every block between them shifted. No block
+/// reading of such a file is trusted: a second test's tag and a route
+/// table's lazy page render what they resolve to, and a pattern the shift
+/// moves to the file's top binds nothing there.
+#[test]
+fn misreads_of_a_self_closing_tag_keep_the_owned_tags() {
+    let project = Project::new()
+        .file(
+            "package.json",
+            "{\"dependencies\":{\"react\":\"^18.0.0\",\"react-dom\":\"^18.0.0\",\"react-router-dom\":\"^6.0.0\"}}",
+        )
+        .file(
+            "src/Card.tsx",
+            "export function Card() { return <div>card</div>; }\n",
+        )
+        .file(
+            "src/Icon.tsx",
+            "export function Icon({ size }: { size: number }) { return <i>{size}</i>; }\n",
+        )
+        .file("src/Title.tsx", "export function Title() { return <h1 />; }\n")
+        .file(
+            "src/pages/Home.tsx",
+            "export default function Home() { return <div>home</div>; }\n",
+        )
+        .file(
+            "src/c.test.tsx",
+            "import { it } from 'vitest';\nimport { render } from '@testing-library/react';\nimport { Card } from './Card';\nimport { Icon } from './Icon';\nit('stub', () => {\n  function Card() { return null; }\n  render(<div>{flag && <Icon size={2} />}</div>);\n  render(<Card />);\n});\nit('real', () => {\n  render(<Card />);\n});\nit('label', () => {\n  const on = true;\n  render(<p><Icon size={2} /> {on && <em>*</em>}</p>);\n});\n",
+        )
+        .file(
+            "src/m.test.tsx",
+            "import { it } from 'vitest';\nimport { render } from '@testing-library/react';\nimport { Card } from './Card';\nimport { Icon } from './Icon';\nit('stub', () => {\n  const Card = () => <b />;\n  render(<ul>{items.map((i) => <Icon key={i} {...p} />)}</ul>);\n  render(<Card />);\n});\nit('real', () => {\n  render(<Card />);\n});\nit('label', () => {\n  render(<p><Icon {...p} /> {on && <em>*</em>}</p>);\n});\n",
+        )
+        .file(
+            "src/routes.tsx",
+            "import { lazy } from 'react';\nimport { Icon } from './Icon';\nexport function Fallback({ busy }: { busy: boolean }) {\n  return <div>{busy && <Icon size={2} />}</div>;\n}\nconst Home = lazy(() => import('./pages/Home'));\nexport const routes = [{ path: 'home', element: <Home /> }];\nexport function Label({ text, required }: { text: string; required: boolean }) {\n  return <label><Icon size={1} /> {required && <em>*</em>}</label>;\n}\n",
+        )
+        .file(
+            "src/Show.tsx",
+            "import { Title } from './Title';\nimport { Icon } from './Icon';\nexport function Label({ on, parts }) {\n  const head = <p><Icon size={1} /> {on && <b>x</b>}</p>;\n  const { Title } = parts;\n  const tail = <div>{on && <Icon size={2} />}</div>;\n  return <div>{head}{tail}<Title /></div>;\n}\nexport function Page() {\n  return <Title />;\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    for file in ["src/c.test.tsx", "src/m.test.tsx"] {
+        let links = file_tag_links(graph, file, "Card");
+        assert!(
+            links.contains(&"11 -> src/Card.tsx:1".to_string()),
+            "{file}: {links:?}\n{}",
+            graph.report()
+        );
+        assert!(
+            links.iter().all(|link| link.ends_with("src/Card.tsx:1")),
+            "{file}: {links:?}"
+        );
+    }
+    assert!(
+        renders_under(graph, "src/routes")
+            .contains(&"constant:routes@src/routes.tsx -> Home@src/pages/Home.tsx".to_string()),
+        "{}",
+        graph.report()
+    );
+    graph.assert_edge(
+        "function Page",
+        "references",
+        "function Title @src/Title.tsx",
+        None,
+    );
+}
+
 /// Two tests that each declare a stub of the name: each tag renders the
 /// stub of its own test, whichever way the stub is declared, never the
 /// first test's stub.
