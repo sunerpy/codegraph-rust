@@ -309,6 +309,38 @@ fn pr2738_a_sync_draws_the_render_link_of_a_styles_file() {
     );
 }
 
+/// A wrapper written at the file's top binds the name it wraps as the top
+/// does: a function's local of that name is no declaration of the file's,
+/// so the file's import decides, and with none the wrapper renders nothing.
+#[test]
+fn a_wrapper_renders_no_functions_local_of_the_name_it_wraps() {
+    let project = Project::new()
+        .file(
+            "package.json",
+            "{\"dependencies\":{\"react\":\"^18.0.0\",\"styled-components\":\"^6.0.0\"}}",
+        )
+        .file(
+            "src/Inner.tsx",
+            "export function Inner() { return <i />; }\n",
+        )
+        .file(
+            "src/Nested.tsx",
+            "import styled from 'styled-components';\nimport { Inner } from './Inner';\nfunction Toolbar() {\n  const Inner = () => <b />;\n  return <Inner />;\n}\nexport const Fancy = styled(Inner)`x`;\n",
+        )
+        .file(
+            "src/Local.tsx",
+            "import styled from 'styled-components';\nfunction Shell() {\n  function Frame() { return <b />; }\n  return <Frame />;\n}\nexport const Framed = styled(Frame)`x`;\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        wrapped_edges(graph),
+        ["Fancy>Inner@src/Inner.tsx"],
+        "{}",
+        graph.report()
+    );
+}
+
 /// A wrapper's link and a default export: a default import's tag of a
 /// default-exported wrapper renders the component the wrapper hands over,
 /// as React's resolver already reads it (`handed_component`, unchanged),
