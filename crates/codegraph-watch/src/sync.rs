@@ -1941,6 +1941,11 @@ fn sync_paths_with_store(
             let (included, included_bases) = cpp_members.included_namesakes(
                 store,
                 &changed_names.cpp_members,
+                changed_names
+                    .added_files
+                    .iter()
+                    .chain(&changed_names.removed_files)
+                    .chain(&changed_names.file_nodes_changed),
                 &changed_names.cpp.namesake_classes(),
             )?;
             for name in &included {

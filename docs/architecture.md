@@ -1381,8 +1381,9 @@ budget's fallback closes them), and every member
 of a class named so (a class that came or went, whose bases changed or that
 derives from one, one whose base started or stopped depending on its template
 parameters, with that base and the bases it derives from, four deep); and, for
-a file whose includes changed or whose include spells a C or C++ file that came
-or went, the names whose member readings differ among the declarations of a
+a file whose includes changed or whose include spells the name or stem of a
+file that came or went (a file added, removed, or gaining or losing its nodes
+across `max_file_size`), the names whose member readings differ among the declarations of a
 class declared in two files or more that its includes may reach, by what they
 spell, with the members of their bases when the declarations write different
 bases, into the member-site lane, since an `auto` local's initializer, a

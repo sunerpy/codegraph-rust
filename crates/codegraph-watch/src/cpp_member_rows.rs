@@ -457,7 +457,8 @@ impl CppMemberRefresh {
     /// two files or more), a caller's member lookup reads the one its file
     /// includes (upstream #2533 `cppScopeDeclarations`), so a file whose
     /// includes changed, or one whose include spells the name or stem of a
-    /// C/C++ file that came or went, may now include another of them. For
+    /// file that came or went (`came_or_went_files`, or a C/C++ row's), may
+    /// now include another of them. For
     /// each such file, the files its includes may reach, by what they spell
     /// (a file named so, wherever it is: more than the include edge reaches),
     /// before the change and after it; and for each class of `namesakes`
@@ -465,10 +466,11 @@ impl CppMemberRefresh {
     /// among its declarations (the seeds), and the bases of its declarations
     /// when they differ (whose members the lookup walks). Rows are read only
     /// when a file's includes changed or a file came or went.
-    pub(crate) fn included_namesakes(
+    pub(crate) fn included_namesakes<'p>(
         &self,
         store: &Store,
         changes: &CppMemberChanges,
+        came_or_went_files: impl IntoIterator<Item = &'p String>,
         namesakes: &BTreeMap<String, BTreeSet<String>>,
     ) -> Result<(HashSet<String>, HashSet<String>)> {
         let mut seeds = HashSet::new();
@@ -490,6 +492,11 @@ impl CppMemberRefresh {
                 came_or_went.insert(name.to_string());
                 came_or_went.insert(file_stem(name).to_string());
             }
+        }
+        for path in came_or_went_files {
+            let name = file_name(path);
+            came_or_went.insert(name.to_string());
+            came_or_went.insert(file_stem(name).to_string());
         }
         if triggers.is_empty() && came_or_went.is_empty() {
             return Ok((seeds, bases));
