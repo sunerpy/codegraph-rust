@@ -26,6 +26,7 @@ use super::stage::View;
 use crate::frameworks::js_scan::is_js_space;
 use crate::frameworks::react::wrapped_component_name;
 use crate::import_resolver::resolve_via_import;
+use crate::js_call_scope::JsScopeFile;
 use crate::name_matcher::crosses_code_boundary;
 use crate::types::RefView;
 
@@ -235,9 +236,10 @@ pub(super) fn jsx_render_edges(view: &View<'_>) -> Result<Vec<Edge>> {
 /// function is its value's; the first by position), else to what
 /// the file's import of it resolves to in the project, so a package's
 /// `styled(Link)`, a path no resolver follows, a name the file destructures
-/// and a name only a function's local declares render nothing. Each
-/// wrapper's declaration is read once, and the file's top-level nodes at
-/// most once: the work grows with the wrappers' text and the file's nodes.
+/// and a name only a function's local or a block's declares render
+/// nothing. Each wrapper's declaration is read once, and the file's
+/// top-level nodes at most once: the work grows with the wrappers' text,
+/// the file's text and its nodes.
 fn wrapped_edges(
     view: &View<'_>,
     edges: &mut Vec<Edge>,
@@ -248,7 +250,7 @@ fn wrapped_edges(
         return Ok(());
     }
     let context = view.context();
-    for (file, _) in files {
+    for (file, content) in files {
         let nodes = view.nodes_in_file(&file)?;
         let top = std::cell::OnceCell::new();
         for wrapper in nodes.iter().filter(|node| {
@@ -268,7 +270,7 @@ fn wrapped_edges(
                         && node.id != wrapper.id
                         && CHILD_KINDS.contains(&node.kind)
                         && top
-                            .get_or_init(|| top_level_ids(&nodes))
+                            .get_or_init(|| top_level_ids(&nodes, &file, &content))
                             .contains(node.id.as_str())
                 })
                 .min_by(|a, b| {
@@ -324,11 +326,30 @@ fn wrapped_edges(
 
 /// The ids of the nodes no function, method, component, class, constant or
 /// variable of their file holds (by line and column; one spanning exactly
-/// what a node spans holds nothing): the file's top-level declarations,
-/// not a top-level object's property function. One sort and one sweep: a
+/// what a node spans holds nothing) and, where the file's brackets read
+/// soundly ([`outer_bracket_groups`]), that start outside every bracket
+/// group: the file's top-level declarations, not a top-level object's
+/// property function, nor a TS namespace's member or a declaration in an
+/// `if` or a bare block, which no node holds. One sort and one sweep: a
 /// node is held when a holder starting at or before it ends at or after
-/// it.
-fn top_level_ids(nodes: &[Node]) -> HashSet<&str> {
+/// it; each node's start is looked up in the groups by halving.
+fn top_level_ids<'n>(nodes: &'n [Node], file: &str, content: &str) -> HashSet<&'n str> {
+    let groups = outer_bracket_groups(file, content);
+    let starts = line_starts(content);
+    let outside = |node: &Node| {
+        let Some(groups) = &groups else {
+            return true;
+        };
+        let at = usize::try_from(node.start_line - 1)
+            .ok()
+            .and_then(|line| starts.get(line))
+            .zip(usize::try_from(node.start_column).ok())
+            .map(|(start, column)| start + column);
+        at.is_some_and(|at| {
+            let index = groups.partition_point(|&(open, _)| open < at);
+            index == 0 || groups[index - 1].1 < at
+        })
+    };
     let span = |node: &Node| {
         (
             (node.start_line, node.start_column),
@@ -345,7 +366,11 @@ fn top_level_ids(nodes: &[Node]) -> HashSet<&str> {
     for same in order.chunk_by(|a, b| span(a) == span(b)) {
         let end = span(same[0]).1;
         if reach.is_none_or(|reach| reach < end) {
-            top.extend(same.iter().map(|node| node.id.as_str()));
+            top.extend(
+                same.iter()
+                    .filter(|node| outside(node))
+                    .map(|node| node.id.as_str()),
+            );
         }
         if same
             .iter()
@@ -355,6 +380,36 @@ fn top_level_ids(nodes: &[Node]) -> HashSet<&str> {
         }
     }
     top
+}
+
+/// The outermost bracket groups (`(…)`, `[…]` and `{…}`) of `content`'s
+/// code with its comments and literals blanked ([`JsScopeFile`]), each as
+/// its opener's and closer's offsets, in order: one pass over the file.
+/// `None` where that reading is not the file's own: its blocks are unsound
+/// ([`JsScopeFile::blocks_are_sound`]) or its brackets do not pair by
+/// depth, as when an apostrophe hides a `)`.
+fn outer_bracket_groups(file: &str, content: &str) -> Option<Vec<(usize, usize)>> {
+    let scope = JsScopeFile::read(file, content).filter(JsScopeFile::blocks_are_sound)?;
+    let mut groups = Vec::new();
+    let mut depth = 0usize;
+    for (at, byte) in scope.code().bytes().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => {
+                if depth == 0 {
+                    groups.push((at, at));
+                }
+                depth += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    groups.last_mut()?.1 = at;
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(groups)
 }
 
 /// The tags `owner` (a top-level value or the file) holds: those on lines no
