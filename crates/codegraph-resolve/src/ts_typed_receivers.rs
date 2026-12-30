@@ -13,14 +13,25 @@
 //!   under the array's name (`d.forEach(d => d.dispose())`), so on the
 //!   element's class (upstream #2639). [`read_bracketed`].
 //!
+//! - One of a type's properties (`ed: IChatWidget['inputEditor']`) has the
+//!   type that property is declared with in the project class, interface or
+//!   type alias it indexes, the one the call's file imports, and that type
+//!   decides alone; its class is the one the declaring file imports or
+//!   declares, an array property follows the array rules (upstream #2640).
+//!   A property typed by a type parameter of the indexed type, or whose type
+//!   isn't written there, says nothing new. [`indexed_property_call`].
+//!
 //! Every answer reads the calling file's import mappings and the import
 //! resolver's answer for one name, which depend on the file and the name
 //! alone; the file's facts remember it per (name, language), so a typed
 //! call costs at most one more import resolution per written type and file.
 
-use codegraph_core::types::{EdgeKind, Language, NodeKind};
+use std::sync::Arc;
 
-use crate::types::{RefView, ResolutionContext};
+use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
+
+use crate::source_facts::SourceFacts;
+use crate::types::{RefView, ResolutionContext, ResolvedBy, ResolvedRef};
 
 /// What a file's import binds under the head of a written type
 /// ([`ts_import_binding`]).
@@ -266,6 +277,244 @@ pub(crate) fn read_bracketed(inferred: &str, written: &str, method: &str) -> Bra
     Bracketed::Plain(plain.to_string())
 }
 
+/// Whether what follows a declared type is the `[]` of an array of it, after
+/// any type arguments (upstream `TS_ARRAY_SUFFIX`: `items: Item[]`, `items:
+/// Item<K, V>[]`).
+pub(crate) fn is_array_suffix(rest: &str) -> bool {
+    let mut rest = rest.trim_start();
+    if let Some(arguments) = rest.strip_prefix('<') {
+        // The type arguments, one level of nesting, none of `;=(){}`.
+        let mut depth = 1usize;
+        let mut end = None;
+        for (at, c) in arguments.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(at + 1);
+                        break;
+                    }
+                }
+                ';' | '=' | '(' | ')' | '{' | '}' => return false,
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            return false;
+        };
+        rest = arguments[end..].trim_start();
+    }
+    rest.strip_prefix('[')
+        .is_some_and(|inside| inside.trim_start().starts_with(']'))
+}
+
+/// `Name['key']` or `Name["key"]`, the key a plain name, as the owner's name
+/// and the key (upstream's `/^([A-Za-z_$][\w$]*)\s*\[\s*(['"])([\w$]+)\2\s*\]$/`).
+fn indexed_type(text: &str) -> Option<(&str, &str)> {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let open = text.find('[')?;
+    let owner = text[..open].trim_end();
+    if owner.is_empty()
+        || owner.starts_with(|c: char| c.is_ascii_digit())
+        || !owner.chars().all(is_word)
+    {
+        return None;
+    }
+    let inside = text[open + 1..].strip_suffix(']')?.trim();
+    let quote = inside.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let key = inside[1..].strip_suffix(quote)?;
+    (!key.is_empty() && key.chars().all(is_word)).then_some((owner, key))
+}
+
+/// The call of `method` on a value whose type is `indexed`, one of a
+/// type's properties (`Widget['inputEditor']`; upstream
+/// `tsIndexedPropertyType`, #2640): `Some` with the method of the type the
+/// property is declared with, or `Some(None)` when that type has none, or
+/// an array's own method is called on an array property; `None` when
+/// `indexed` is no such property of a project class, interface or type
+/// alias, or its type isn't written there (a getter, `typeof`, a type
+/// parameter of the indexed type), and the value reads as the type it
+/// indexes, as before. The indexed type is the one the call's file imports
+/// under the name, else the one nearest the call's file; the property's
+/// class, the one the declaring file imports or declares.
+pub(crate) fn indexed_property_call(
+    indexed: &str,
+    method: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Option<ResolvedRef>> {
+    let (written, key) = indexed_type(indexed)?;
+    let (owner_name, near) = match ts_call_type_binding(written, reference, context) {
+        TsImportBinding::Declared { name, file } => (name, file),
+        _ => (written.to_string(), reference.file_path.clone()),
+    };
+    let owners = crate::name_matcher::prefer_call_site_file(
+        context.get_nodes_by_name_shared(&owner_name),
+        &near,
+    );
+    for owner in owners.iter().filter(|node| {
+        matches!(
+            node.kind,
+            NodeKind::Class | NodeKind::Interface | NodeKind::TypeAlias | NodeKind::Component
+        ) && crate::name_matcher::same_language_family(node.language, reference.language)
+    }) {
+        let Some(facts) = context.source_facts(&owner.file_path) else {
+            continue;
+        };
+        let Some(declared) = facts.ts_field_declaration(&owner.id, key, |facts| {
+            crate::name_matcher::scan_ts_field_declaration(facts, owner, key, context)
+        }) else {
+            continue;
+        };
+        // A type parameter of the indexed type names no type: `Emitter<T>`'s
+        // `fire(event: T)`, which the reader takes for its `event`.
+        if declared.value_type || ts_type_parameter(owner, &declared.type_name, context) {
+            return None;
+        }
+        if declared.array && is_js_array_method(method) {
+            return Some(None);
+        }
+        let Some(normalized) =
+            crate::name_matcher::normalize_inferred_type_name(&declared.type_name)
+        else {
+            return Some(None);
+        };
+        let (type_name, file) = match ts_import_binding(
+            &declared.type_name,
+            &owner.file_path,
+            owner.language,
+            reference,
+            context,
+        ) {
+            TsImportBinding::Declared { name, file } => (name, file),
+            TsImportBinding::Statement { .. } => return Some(None),
+            TsImportBinding::Unbound | TsImportBinding::Outside => {
+                (normalized, owner.file_path.clone())
+            }
+        };
+        return Some(crate::name_matcher::resolve_method_on_type(
+            &type_name,
+            method,
+            reference,
+            context,
+            0.9,
+            ResolvedBy::InstanceMethod,
+            Some(&file),
+            0,
+        ));
+    }
+    None
+}
+
+/// Lines of a declaration's head the type-parameter reader looks through:
+/// decorators, then `class C<…>` over several lines (upstream
+/// `TS_CLASS_HEAD_LINES`).
+const TYPE_HEAD_LINES: usize = 24;
+
+/// Whether `name` is one of the type parameters the head of the TS/JS
+/// class, interface or type alias `decl` declares (upstream
+/// `tsClassTypeParameter`, #2640, as `449eefa7` reads it): the list from the
+/// `class`, `interface` or `type` keyword and the name to its own `>`, over
+/// several lines and through constraints and defaults that hold braces. A
+/// list whose `>` is not found reads as declaring `name`: a caller drops the
+/// type rather than take a parameter for a project class. The list is read
+/// once per declaration.
+pub(crate) fn ts_type_parameter(decl: &Node, name: &str, context: &dyn ResolutionContext) -> bool {
+    let Some(facts) = context.source_facts(&decl.file_path) else {
+        return false;
+    };
+    match facts.ts_type_parameters(&decl.id, |facts| ts_type_parameters(facts, decl)) {
+        Some(parameters) => parameters.iter().any(|parameter| parameter == name),
+        None => true,
+    }
+}
+
+/// [`ts_type_parameter`]'s list for `decl`: `Some` with the parameters
+/// (none when the head writes no `<` after the name), `None` when the list's
+/// `>` is not found in [`TYPE_HEAD_LINES`] lines.
+pub(crate) fn ts_type_parameters(facts: &SourceFacts, decl: &Node) -> Option<Arc<Vec<String>>> {
+    let start = usize::try_from(decl.start_line)
+        .unwrap_or(1)
+        .saturating_sub(1);
+    let end = (start + TYPE_HEAD_LINES).min(facts.line_count());
+    if start >= end || decl.name.is_empty() {
+        return Some(Arc::new(Vec::new()));
+    }
+    let head = facts.join_lines(start, end, "\n");
+    let Some(open) = type_parameter_list_start(&head, &decl.name) else {
+        return Some(Arc::new(Vec::new()));
+    };
+    let named = |parameter: &str| -> String {
+        let parameter = parameter.trim();
+        let parameter = ["in ", "out ", "const "]
+            .iter()
+            .find_map(|keyword| parameter.strip_prefix(keyword))
+            .unwrap_or(parameter)
+            .trim_start();
+        parameter
+            .split(|c: char| c.is_whitespace() || c == '=')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let bytes = head.as_bytes();
+    let mut parameters = Vec::new();
+    let mut depth = 0i64;
+    let mut from = open;
+    for at in open..bytes.len() {
+        match bytes[at] {
+            b'<' | b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'>' if at == 0 || bytes[at - 1] != b'=' => {
+                if depth == 0 {
+                    parameters.push(named(&head[from..at]));
+                    return Some(Arc::new(parameters));
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                parameters.push(named(&head[from..at]));
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where the type parameter list of `name` opens in `head`, past its `<`:
+/// `name` written after `class`, `interface` or `type` and whitespace, a
+/// `<` after it past whitespace.
+fn type_parameter_list_start(head: &str, name: &str) -> Option<usize> {
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let bytes = head.as_bytes();
+    let mut from = 0;
+    while let Some(found) = head[from..].find(name) {
+        let at = from + found;
+        from = at + name.len();
+        if bytes.get(from).copied().is_some_and(is_word) {
+            continue;
+        }
+        let before = head[..at].trim_end_matches(|c: char| c.is_whitespace());
+        if before.len() == at {
+            continue;
+        }
+        let keyword = ["class", "interface", "type"].iter().any(|keyword| {
+            before
+                .strip_suffix(keyword)
+                .is_some_and(|rest| !rest.as_bytes().last().copied().is_some_and(is_word))
+        });
+        if !keyword {
+            continue;
+        }
+        if let Some(rest) = head[from..].trim_start().strip_prefix('<') {
+            return Some(head.len() - rest.len());
+        }
+    }
+    None
+}
+
 /// The languages whose typed calls read the import of their type (upstream
 /// `ESM_FAMILY`): the four script languages and ArkTS.
 pub(crate) fn is_esm_family(language: Language) -> bool {
@@ -312,6 +561,50 @@ mod tests {
             read_bracketed("Widget['inputEditor']", "Widget['inputEditor']", "find"),
             Bracketed::Plain("Widget".to_string())
         );
+    }
+
+    #[test]
+    fn array_suffixes_and_indexed_types_are_read_as_upstream_writes_them() {
+        assert!(is_array_suffix("[] = [];"));
+        assert!(is_array_suffix(" <K, Map<K, V>> [ ]"));
+        assert!(!is_array_suffix(" = new Item();"));
+        assert!(!is_array_suffix("<K = 1>[]"));
+        assert!(!is_array_suffix("['key']"));
+        assert_eq!(
+            indexed_type("Widget['inputEditor']"),
+            Some(("Widget", "inputEditor"))
+        );
+        assert_eq!(indexed_type("Widget [ \"a$\" ]"), Some(("Widget", "a$")));
+        assert_eq!(indexed_type("Parameters[0]"), None);
+        assert_eq!(indexed_type("T[K]"), None);
+        assert_eq!(indexed_type("Widget['a.b']"), None);
+        assert_eq!(indexed_type("Widget['a\"]"), None);
+    }
+
+    #[test]
+    fn type_parameter_lists_open_after_the_declaring_keyword() {
+        let head = "export class Store<Item> {";
+        assert_eq!(
+            type_parameter_list_start(head, "Store"),
+            Some(head.find('<').unwrap() + 1)
+        );
+        assert_eq!(
+            type_parameter_list_start("const Store = x<Item>", "Store"),
+            None
+        );
+        assert_eq!(
+            type_parameter_list_start("class StoreX<Item>", "Store"),
+            None
+        );
+        assert_eq!(
+            type_parameter_list_start("export type State<Item = unknown> = {}", "State"),
+            Some(18)
+        );
+        assert_eq!(
+            type_parameter_list_start("class Wide<\n  A,", "Wide"),
+            Some(11)
+        );
+        assert_eq!(type_parameter_list_start("class Plain {", "Plain"), None);
     }
 
     #[test]

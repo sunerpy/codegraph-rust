@@ -123,6 +123,9 @@ pub struct TsFieldDeclaration {
     pub value_type: bool,
     /// The declared or constructed type as spelled (`ns.Mailer`, `Mailer`).
     pub type_name: String,
+    /// Whether the field holds an array of it (`items: Item[]`, `items:
+    /// Item<K>[]`).
+    pub array: bool,
 }
 
 /// The `(written, normalized)` types a value's declaration gives it, in
@@ -165,6 +168,10 @@ pub struct SourceFacts {
     /// asking ([`crate::ts_typed_receivers::ts_import_binding`]).
     ts_import_bindings:
         Mutex<HashMap<(String, &'static str), crate::ts_typed_receivers::TsImportBinding>>,
+    /// The type parameters a TS/JS class, interface or type alias head
+    /// declares, by node id; `None` when the list's `>` is not found
+    /// ([`crate::ts_typed_receivers::ts_type_parameters`]).
+    ts_type_parameters: Mutex<HashMap<String, Option<Arc<Vec<String>>>>>,
     value_declared_types: Mutex<HashMap<String, DeclaredTypes>>,
     receiver_scans: Mutex<HashMap<ReceiverScanKey, Arc<Mutex<ReceiverScan>>>>,
     js_get_state_file: OnceLock<bool>,
@@ -251,6 +258,7 @@ impl SourceFacts {
             ts_field_declarations: Mutex::new(HashMap::new()),
             class_field_types: Mutex::new(HashMap::new()),
             ts_import_bindings: Mutex::new(HashMap::new()),
+            ts_type_parameters: Mutex::new(HashMap::new()),
             value_declared_types: Mutex::new(HashMap::new()),
             receiver_scans: Mutex::new(HashMap::new()),
             js_get_state_file: OnceLock::new(),
@@ -1209,6 +1217,30 @@ impl SourceFacts {
         found
     }
 
+    /// Memoised type parameters of the declaration `node_id` of this file
+    /// ([`crate::ts_typed_receivers::ts_type_parameters`]); `compute` runs at
+    /// most once per node.
+    pub(crate) fn ts_type_parameters(
+        &self,
+        node_id: &str,
+        compute: impl FnOnce(&Self) -> Option<Arc<Vec<String>>>,
+    ) -> Option<Arc<Vec<String>>> {
+        if let Some(known) = self
+            .ts_type_parameters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(node_id)
+        {
+            return known.clone();
+        }
+        let found = compute(self);
+        self.ts_type_parameters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(node_id.to_string(), found.clone());
+        found
+    }
+
     /// Memoised `(written, normalized)` type pairs the receiver-type patterns
     /// read, in pattern order, off the declaration of `value_id`, a value
     /// node of this file; `compute` runs at most once per value. A call
@@ -1415,6 +1447,7 @@ mod tests {
         let declared = TsFieldDeclaration {
             value_type: false,
             type_name: "M".to_string(),
+            array: false,
         };
         let mut runs = 0;
         let mut compute = |_: &SourceFacts| {

@@ -8392,7 +8392,7 @@ fn split_private_this_field_call(name: &str) -> Option<(&str, &str)> {
 /// parameter or variable of the same name is not the field — while a
 /// constructor's parameter properties (`constructor(private mailer: Mailer)`)
 /// read like class-level declarations.
-fn scan_ts_field_declaration(
+pub(crate) fn scan_ts_field_declaration(
     facts: &SourceFacts,
     owner: &Node,
     field: &str,
@@ -8495,6 +8495,10 @@ fn ts_field_on_line(line: &str, field: &str, this_only: bool) -> Option<TsFieldD
                     .map(|capture| TsFieldDeclaration {
                         value_type: *value_type,
                         type_name: capture.as_str().to_string(),
+                        array: !*value_type
+                            && crate::ts_typed_receivers::is_array_suffix(
+                                &line[end + capture.end()..],
+                            ),
                     })
             })
         })
@@ -9202,7 +9206,20 @@ pub fn match_method_call(
                         inferred = name;
                         ts_written = Some(written);
                     }
-                    Bracketed::Plain(name) => inferred = name,
+                    // One of a type's properties (`ed:
+                    // IChatWidget['inputEditor']`) has the type that property
+                    // is declared with, and it decides alone (upstream #2640).
+                    Bracketed::Plain(name) => {
+                        if let Some(answer) = crate::ts_typed_receivers::indexed_property_call(
+                            &inferred,
+                            &method_name,
+                            reference,
+                            context,
+                        ) {
+                            return answer;
+                        }
+                        inferred = name;
+                    }
                 }
             }
             if crate::ts_typed_receivers::is_esm_family(reference.language) {
