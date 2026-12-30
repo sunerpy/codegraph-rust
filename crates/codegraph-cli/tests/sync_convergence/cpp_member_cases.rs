@@ -2482,3 +2482,142 @@ pub fn cpp_second_base_comes_to_derive_from_the_first_base_of_a_member() -> Case
 pub fn cpp_second_base_no_longer_derives_from_the_first_base_of_a_member() -> Case {
     cpp_second_base_derives_from_the_first(false)
 }
+
+// ----- an include change that leaves, or changes, what a header reaches (#2533) -----
+
+/// Two `ns::Holder`s with an `item_` of their own class (`a/alpha_holder.h`
+/// `Alpha*`, `b/beta_holder.h` `Beta*`), and the caller's method, whose file
+/// includes `top.h`.
+const REACH_ALPHA_HOLDER_H: &str = INCLUDED_A_HOLDER_H;
+const REACH_BETA_HOLDER_H: &str = INCLUDED_B_HOLDER_H;
+const REACH_IMPL_CC: &str = "#include \"top.h\"\nnamespace ns {\nvoid Holder::Run() {\n  item_->Touch();\n}\n}  // namespace ns\n";
+const REACH_MID_H: &str = "#include \"a/alpha_holder.h\"\n";
+const REACH_MID_NOTHING_H: &str = "// nothing\n";
+const REACH_MID_ELSEWHERE_H: &str = "#include \"zz/alpha_holder.h\"\n";
+const REACH_TOP_BOTH_H: &str = "#include \"a/alpha_holder.h\"\n#include \"mid.h\"\n";
+const REACH_TOP_MID_H: &str = "#include \"mid.h\"\n";
+const REACH_TOP_A_H: &str = "#include \"a.h\"\n";
+const REACH_A_H: &str = "#include \"a/alpha_holder.h\"\n";
+const REACH_TOP_ELSEWHERE_H: &str = "#include \"zz/alpha_holder.h\"\n";
+
+/// `ns::Holder::Run` reads the `ns::Holder` its file reaches through
+/// `top.h`, and neither when it reaches none (their members' types
+/// differ): `files` are written from their first text to their second in
+/// one sync, and `reached` tells whether `a/alpha_holder.h` is reached
+/// before and after.
+fn cpp_namesake_reach(
+    files: &[(&'static str, &'static str, &'static str)],
+    reached: (bool, bool),
+) -> Case {
+    let mut case = Case::new(Change::AddImportTarget, &[Language::Cpp])
+        .file("a/alpha_holder.h", REACH_ALPHA_HOLDER_H)
+        .file("b/beta_holder.h", REACH_BETA_HOLDER_H)
+        .file("a.h", REACH_A_H)
+        .file("impl.cc", REACH_IMPL_CC);
+    for &(path, before, _) in files {
+        case = case.file(path, before);
+    }
+    for &(path, _, after) in files {
+        case = case.write(path, after);
+    }
+    let caller = "method ns::Holder::Run";
+    case = case
+        .no_edge_before(caller, "calls", "method ns::Beta::Touch")
+        .no_edge_after(caller, "calls", "method ns::Beta::Touch");
+    case = if reached.0 {
+        case.edge_before(caller, "calls", "method ns::Alpha::Touch")
+    } else {
+        case.no_edge_before(caller, "calls", "method ns::Alpha::Touch")
+    };
+    if reached.1 {
+        case.edge_after(caller, "calls", "method ns::Alpha::Touch")
+    } else {
+        case.no_edge_after(caller, "calls", "method ns::Alpha::Touch")
+    }
+}
+
+/// `top.h` drops its include of `a/alpha_holder.h`, which it still reaches
+/// through `mid.h`: the call reads the same declaration.
+pub fn cpp_header_drops_an_include_it_still_reaches_through_another() -> Case {
+    cpp_namesake_reach(
+        &[
+            ("mid.h", REACH_MID_H, REACH_MID_H),
+            ("top.h", REACH_TOP_BOTH_H, REACH_TOP_MID_H),
+        ],
+        (true, true),
+    )
+}
+
+pub fn cpp_header_takes_back_an_include_it_reaches_through_another() -> Case {
+    cpp_namesake_reach(
+        &[
+            ("mid.h", REACH_MID_H, REACH_MID_H),
+            ("top.h", REACH_TOP_MID_H, REACH_TOP_BOTH_H),
+        ],
+        (true, true),
+    )
+}
+
+/// `top.h` and `mid.h` both drop their include of `a/alpha_holder.h` in
+/// one sync: the call reaches neither declaration any more.
+pub fn cpp_two_headers_drop_the_include_of_a_namesake_header_in_one_sync() -> Case {
+    cpp_namesake_reach(
+        &[
+            ("mid.h", REACH_MID_H, REACH_MID_NOTHING_H),
+            ("top.h", REACH_TOP_BOTH_H, REACH_TOP_MID_H),
+        ],
+        (true, false),
+    )
+}
+
+pub fn cpp_two_headers_take_back_the_include_of_a_namesake_header_in_one_sync() -> Case {
+    cpp_namesake_reach(
+        &[
+            ("mid.h", REACH_MID_NOTHING_H, REACH_MID_H),
+            ("top.h", REACH_TOP_MID_H, REACH_TOP_BOTH_H),
+        ],
+        (false, true),
+    )
+}
+
+/// `top.h` drops its include of `a/alpha_holder.h`, which `mid.h`'s
+/// `#include "zz/alpha_holder.h"` spells by its name but does not include
+/// (the graph links it by its path's name, the include walk does not): the
+/// call reaches neither declaration any more.
+pub fn cpp_header_drops_an_include_another_spells_under_another_folder() -> Case {
+    cpp_namesake_reach(
+        &[
+            ("mid.h", REACH_MID_ELSEWHERE_H, REACH_MID_ELSEWHERE_H),
+            ("top.h", REACH_TOP_BOTH_H, REACH_TOP_MID_H),
+        ],
+        (true, false),
+    )
+}
+
+pub fn cpp_header_takes_back_an_include_another_spells_under_another_folder() -> Case {
+    cpp_namesake_reach(
+        &[
+            ("mid.h", REACH_MID_ELSEWHERE_H, REACH_MID_ELSEWHERE_H),
+            ("top.h", REACH_TOP_MID_H, REACH_TOP_BOTH_H),
+        ],
+        (false, true),
+    )
+}
+
+/// `top.h`'s include of `a.h`, which includes `a/alpha_holder.h`, gives
+/// way to `#include "zz/alpha_holder.h"`, which spells that header's name
+/// under a folder holding no such file: the call reaches neither
+/// declaration any more.
+pub fn cpp_include_spelling_a_namesake_header_s_name_replaces_the_one_reaching_it() -> Case {
+    cpp_namesake_reach(
+        &[("top.h", REACH_TOP_A_H, REACH_TOP_ELSEWHERE_H)],
+        (true, false),
+    )
+}
+
+pub fn cpp_include_reaching_a_namesake_header_replaces_one_spelling_its_name() -> Case {
+    cpp_namesake_reach(
+        &[("top.h", REACH_TOP_ELSEWHERE_H, REACH_TOP_A_H)],
+        (false, true),
+    )
+}

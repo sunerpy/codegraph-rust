@@ -17107,6 +17107,101 @@ pub(crate) mod tests {
         );
     }
 
+    /// Two `ns::Holder`s with an `item_` of their own class, and the
+    /// caller's method, whose file includes `top.h`.
+    const CPP_NAMESAKE_AB_H: (&str, &str) = (
+        "ab.h",
+        "namespace ns {\nclass Alpha {\n public:\n  void Touch() {}\n};\nclass Beta {\n public:\n  void Touch() {}\n};\n}  // namespace ns\n",
+    );
+    const CPP_NAMESAKE_ALPHA_H: (&str, &str) = (
+        "a/alpha_holder.h",
+        "#include \"ab.h\"\nnamespace ns {\nclass Holder {\n public:\n  void Run();\n private:\n  Alpha* item_;\n};\n}  // namespace ns\n",
+    );
+    const CPP_NAMESAKE_BETA_H: (&str, &str) = (
+        "b/beta_holder.h",
+        "#include \"ab.h\"\nnamespace ns {\nclass Holder {\n public:\n  void Run();\n private:\n  Beta* item_;\n};\n}  // namespace ns\n",
+    );
+    const CPP_NAMESAKE_IMPL_CC: (&str, &str) = (
+        "impl.cc",
+        "#include \"top.h\"\nnamespace ns {\nvoid Holder::Run() {\n  item_->Touch();\n}\n}  // namespace ns\n",
+    );
+
+    /// A header drops an include whose file it still reaches through
+    /// another of its includes: no file including it reads another of the
+    /// namesake class declarations, so no member site is re-resolved for
+    /// them (`impl.cc` re-resolves only its include of the changed header),
+    /// and the synced graph is a fresh index's.
+    #[test]
+    fn an_include_whose_file_a_header_still_reaches_re_resolves_no_namesake_member() {
+        let mid = ("mid.h", "#include \"a/alpha_holder.h\"\n");
+        let before = (
+            "top.h",
+            "#include \"a/alpha_holder.h\"\n#include \"mid.h\"\n",
+        );
+        let after = ("top.h", "#include \"mid.h\"\n");
+        let files = |top: (&'static str, &'static str)| {
+            [
+                CPP_NAMESAKE_AB_H,
+                CPP_NAMESAKE_ALPHA_H,
+                CPP_NAMESAKE_BETA_H,
+                mid,
+                top,
+                CPP_NAMESAKE_IMPL_CC,
+            ]
+        };
+        let (dir, db) = fully_indexed("cpp-include-kept", &files(before));
+        take_dependent_refreshes();
+        take_dependent_sites();
+
+        write_files(dir.path(), &[after]);
+        sync_changed_paths(dir.path(), &db, ["top.h"]).unwrap();
+
+        let sites = take_dependent_sites();
+        assert_eq!(sites.get("impl.cc"), Some(&1), "{sites:?}");
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("cpp-include-kept-fresh", &files(after))
+        );
+    }
+
+    /// A header comes to include one of two namesake class declarations,
+    /// whose `item_` the caller through it now reads: the member's seed is a
+    /// data member's, followed where a chain reads it as an object, not at
+    /// `funcs.cc`'s bare call of a function of its name.
+    #[test]
+    fn an_included_namesake_s_member_is_followed_where_it_is_read_as_an_object() {
+        let funcs = (
+            "funcs.cc",
+            "namespace ns {\nvoid item_() {}\nvoid Caller() {\n  item_();\n}\n}  // namespace ns\n",
+        );
+        let before = ("top.h", "#include \"ab.h\"\n");
+        let after = ("top.h", "#include \"a/alpha_holder.h\"\n");
+        let files = |top: (&'static str, &'static str)| {
+            [
+                CPP_NAMESAKE_AB_H,
+                CPP_NAMESAKE_ALPHA_H,
+                CPP_NAMESAKE_BETA_H,
+                funcs,
+                top,
+                CPP_NAMESAKE_IMPL_CC,
+            ]
+        };
+        let (dir, db) = fully_indexed("cpp-include-namesake-data", &files(before));
+        take_dependent_refreshes();
+        take_dependent_sites();
+
+        write_files(dir.path(), &[after]);
+        sync_changed_paths(dir.path(), &db, ["top.h"]).unwrap();
+
+        let sites = take_dependent_sites();
+        assert!(sites.get("impl.cc").is_some_and(|&n| n >= 2), "{sites:?}");
+        assert_eq!(sites.get("funcs.cc"), None, "{sites:?}");
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("cpp-include-namesake-data-fresh", &files(after))
+        );
+    }
+
     /// A header nobody includes adds the project's only type under `absl`,
     /// which makes `absl::Status` no type from outside the project: the
     /// unchanged caller declaring an `absl::Status` re-resolves its call at
