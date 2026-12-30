@@ -17202,6 +17202,81 @@ pub(crate) mod tests {
         );
     }
 
+    /// A header drops an include it still reaches through another, and the
+    /// dropped header's `#include "zz/beta_holder.h"` spells the name of a
+    /// namesake class declaration under a folder holding no such file: the
+    /// include walk does not follow it, before the change or after it, so
+    /// no member site is re-resolved for the declarations.
+    #[test]
+    fn an_include_the_walk_does_not_follow_re_resolves_no_namesake_member() {
+        let elsewhere = ("c.h", "#include \"zz/beta_holder.h\"\n");
+        let mid = ("mid.h", "#include \"c.h\"\n#include \"a/alpha_holder.h\"\n");
+        let before = ("top.h", "#include \"c.h\"\n#include \"mid.h\"\n");
+        let after = ("top.h", "#include \"mid.h\"\n");
+        let files = |top: (&'static str, &'static str)| {
+            [
+                CPP_NAMESAKE_AB_H,
+                CPP_NAMESAKE_ALPHA_H,
+                CPP_NAMESAKE_BETA_H,
+                elsewhere,
+                mid,
+                top,
+                CPP_NAMESAKE_IMPL_CC,
+            ]
+        };
+        let (dir, db) = fully_indexed("cpp-include-unfollowed", &files(before));
+        take_dependent_refreshes();
+        take_dependent_sites();
+
+        write_files(dir.path(), &[after]);
+        sync_changed_paths(dir.path(), &db, ["top.h"]).unwrap();
+
+        let sites = take_dependent_sites();
+        assert_eq!(sites.get("impl.cc"), Some(&1), "{sites:?}");
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("cpp-include-unfollowed-fresh", &files(after))
+        );
+    }
+
+    /// Past 64 files whose includes changed in one sync, what their moved
+    /// includes reach is read with nothing taken off for what they reach on
+    /// both sides: 65 headers each drop an include they still reach through
+    /// `mid.h`, and the namesake member is re-resolved at its site all the
+    /// same.
+    #[test]
+    fn past_64_changed_includers_what_their_moved_includes_reach_is_re_resolved() {
+        let mid = ("mid.h", "#include \"a/alpha_holder.h\"\n");
+        let headers: Vec<String> = std::iter::once("top.h".to_string())
+            .chain((1..65).map(|at| format!("h{at}.h")))
+            .collect();
+        let both = "#include \"a/alpha_holder.h\"\n#include \"mid.h\"\n";
+        let files = |text: &'static str| {
+            let mut files = vec![
+                CPP_NAMESAKE_AB_H,
+                CPP_NAMESAKE_ALPHA_H,
+                CPP_NAMESAKE_BETA_H,
+                mid,
+                CPP_NAMESAKE_IMPL_CC,
+            ];
+            files.extend(headers.iter().map(|path| (path.as_str(), text)));
+            files
+        };
+        let (dir, db) = fully_indexed("cpp-include-many", &files(both));
+        take_dependent_refreshes();
+        take_dependent_sites();
+
+        write_files(dir.path(), &files("#include \"mid.h\"\n")[5..]);
+        sync_changed_paths(dir.path(), &db, &headers).unwrap();
+
+        let sites = take_dependent_sites();
+        assert!(sites.get("impl.cc").is_some_and(|&n| n >= 2), "{sites:?}");
+        assert_eq!(
+            edge_projection(&db),
+            fresh_edges("cpp-include-many-fresh", &files("#include \"mid.h\"\n"))
+        );
+    }
+
     /// A header nobody includes adds the project's only type under `absl`,
     /// which makes `absl::Status` no type from outside the project: the
     /// unchanged caller declaring an `absl::Status` re-resolves its call at

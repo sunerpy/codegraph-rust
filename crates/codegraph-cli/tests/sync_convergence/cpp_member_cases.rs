@@ -1633,7 +1633,41 @@ fn cpp_middle_include_moves_a_member_call(
     edge_before: Option<&'static str>,
     edge_after: Option<&'static str>,
 ) -> Case {
-    let mut case = Case::new(Change::AddImportTarget, &[Language::Cpp])
+    cpp_middle_include_moves(
+        Case::new(Change::AddImportTarget, &[Language::Cpp]),
+        before,
+        after,
+        edge_before,
+        edge_after,
+    )
+}
+
+/// [`cpp_middle_include_moves_a_member_call`] among more parked `Touch`
+/// calls than one tail retries: the call is re-resolved at its site.
+fn cpp_middle_include_moves_a_member_call_past_the_tail_ceiling(
+    before: &'static str,
+    after: &'static str,
+    edge_before: Option<&'static str>,
+    edge_after: Option<&'static str>,
+) -> Case {
+    cpp_middle_include_moves(
+        Case::new(Change::AddImportTarget, &[Language::Cpp, Language::Python])
+            .file("noise.py", UNTYPED_PYTHON_TOUCH_CALLS.as_str()),
+        before,
+        after,
+        edge_before,
+        edge_after,
+    )
+}
+
+fn cpp_middle_include_moves(
+    case: Case,
+    before: &'static str,
+    after: &'static str,
+    edge_before: Option<&'static str>,
+    edge_after: Option<&'static str>,
+) -> Case {
+    let mut case = case
         .file("a/holder.h", INCLUDED_A_HOLDER_H)
         .file("b/holder.h", INCLUDED_B_HOLDER_H)
         .file("mid.h", before)
@@ -2509,7 +2543,19 @@ fn cpp_namesake_reach(
     files: &[(&'static str, &'static str, &'static str)],
     reached: (bool, bool),
 ) -> Case {
-    let mut case = Case::new(Change::AddImportTarget, &[Language::Cpp])
+    cpp_namesake_reach_in(
+        Case::new(Change::AddImportTarget, &[Language::Cpp]),
+        files,
+        reached,
+    )
+}
+
+fn cpp_namesake_reach_in(
+    case: Case,
+    files: &[(&'static str, &'static str, &'static str)],
+    reached: (bool, bool),
+) -> Case {
+    let mut case = case
         .file("a/alpha_holder.h", REACH_ALPHA_HOLDER_H)
         .file("b/beta_holder.h", REACH_BETA_HOLDER_H)
         .file("a.h", REACH_A_H)
@@ -2620,4 +2666,136 @@ pub fn cpp_include_reaching_a_namesake_header_replaces_one_spelling_its_name() -
         &[("top.h", REACH_TOP_ELSEWHERE_H, REACH_TOP_A_H)],
         (false, true),
     )
+}
+
+/// [`cpp_namesake_reach`] among more parked `Touch` calls than one tail
+/// retries: the call is re-resolved at its site.
+fn cpp_namesake_reach_past_the_tail_ceiling(
+    files: &[(&'static str, &'static str, &'static str)],
+    reached: (bool, bool),
+) -> Case {
+    cpp_namesake_reach_in(
+        Case::new(Change::AddImportTarget, &[Language::Cpp, Language::Python])
+            .file("noise.py", UNTYPED_PYTHON_TOUCH_CALLS.as_str()),
+        files,
+        reached,
+    )
+}
+
+const REACH_TOP_OF_MID_H: &str = "#include \"mid.h\"\n";
+const REACH_MID_OF_TOP_H: &str = "#include \"top.h\"\n";
+const REACH_TOP_OF_MID_AND_A_H: &str = "#include \"mid.h\"\n#include \"a/alpha_holder.h\"\n";
+const REACH_MID_OF_TOP_AND_A_H: &str = "#include \"top.h\"\n#include \"a/alpha_holder.h\"\n";
+
+/// `top.h` and `mid.h`, which include each other, both come to include
+/// `a/alpha_holder.h` in one sync: the call, parked among more `Touch`
+/// calls than one tail retries, now reads that declaration. Each header
+/// reaches it after the sync through the other's new include too, so
+/// neither reached it on both sides.
+pub fn cpp_headers_including_each_other_come_to_include_a_namesake_header() -> Case {
+    cpp_namesake_reach_past_the_tail_ceiling(
+        &[
+            ("mid.h", REACH_MID_OF_TOP_H, REACH_MID_OF_TOP_AND_A_H),
+            ("top.h", REACH_TOP_OF_MID_H, REACH_TOP_OF_MID_AND_A_H),
+        ],
+        (false, true),
+    )
+}
+
+pub fn cpp_headers_including_each_other_drop_the_include_of_a_namesake_header() -> Case {
+    cpp_namesake_reach_past_the_tail_ceiling(
+        &[
+            ("mid.h", REACH_MID_OF_TOP_AND_A_H, REACH_MID_OF_TOP_H),
+            ("top.h", REACH_TOP_OF_MID_AND_A_H, REACH_TOP_OF_MID_H),
+        ],
+        (true, false),
+    )
+}
+
+// ----- a middle header's include picks a namesake class, past the tail ceiling (#2533) -----
+
+/// [`cpp_middle_include_switches_the_namesake_class_a_member_call_reads`]
+/// among more parked `Touch` calls than one tail retries.
+pub fn cpp_middle_include_switches_the_namesake_class_past_the_tail_ceiling() -> Case {
+    cpp_middle_include_moves_a_member_call_past_the_tail_ceiling(
+        MID_INCLUDES_A_H,
+        MID_INCLUDES_B_H,
+        Some("method ns::Alpha::Touch"),
+        Some("method ns::Beta::Touch"),
+    )
+}
+
+pub fn cpp_middle_include_switches_back_the_namesake_class_past_the_tail_ceiling() -> Case {
+    cpp_middle_include_moves_a_member_call_past_the_tail_ceiling(
+        MID_INCLUDES_B_H,
+        MID_INCLUDES_A_H,
+        Some("method ns::Beta::Touch"),
+        Some("method ns::Alpha::Touch"),
+    )
+}
+
+/// The middle header gains the include, and the parked call reads the
+/// included declaration.
+pub fn cpp_middle_include_comes_to_pick_a_namesake_class_past_the_tail_ceiling() -> Case {
+    cpp_middle_include_moves_a_member_call_past_the_tail_ceiling(
+        MID_INCLUDES_NOTHING_H,
+        MID_INCLUDES_A_H,
+        None,
+        Some("method ns::Alpha::Touch"),
+    )
+}
+
+pub fn cpp_middle_include_goes_from_a_namesake_class_past_the_tail_ceiling() -> Case {
+    cpp_middle_include_moves_a_member_call_past_the_tail_ceiling(
+        MID_INCLUDES_A_H,
+        MID_INCLUDES_NOTHING_H,
+        Some("method ns::Alpha::Touch"),
+        None,
+    )
+}
+
+// ----- a header coming beside an include takes it from a namesake class (#2533) -----
+
+/// `src/mid.h`'s `#include "holder.h"` names its own folder's
+/// `holder.h` when there is one, else the project root's, which declares one
+/// of two `ns::Holder`s; the caller's file includes `src/mid.h`.
+const BESIDE_MID_H: &str = "#include \"holder.h\"\n";
+const BESIDE_IMPL_CC: &str = "#include \"src/mid.h\"\nnamespace ns {\nvoid Holder::Run() {\n  item_->Touch();\n}\n}  // namespace ns\n";
+const BESIDE_HOLDER_H: &str = "// beside mid.h\n";
+
+/// A `holder.h` comes beside `src/mid.h`, which now includes it rather
+/// than the root's: the caller reads neither declaration any more. The
+/// include's spelling is unchanged; the file it names moved folder.
+pub fn cpp_header_coming_beside_an_include_takes_it_from_a_namesake_class() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Cpp, Language::Python])
+        .file("holder.h", INCLUDED_A_HOLDER_H)
+        .file("b/holder.h", INCLUDED_B_HOLDER_H)
+        .file("src/mid.h", BESIDE_MID_H)
+        .file("impl.cc", BESIDE_IMPL_CC)
+        .file("noise.py", UNTYPED_PYTHON_TOUCH_CALLS.as_str())
+        .write("src/holder.h", BESIDE_HOLDER_H)
+        .edge_before("method ns::Holder::Run", "calls", "method ns::Alpha::Touch")
+        .no_edge_after("method ns::Holder::Run", "calls", "method ns::Alpha::Touch")
+        .no_edge_after("method ns::Holder::Run", "calls", "method ns::Beta::Touch")
+}
+
+/// [`cpp_header_coming_beside_an_include_takes_it_from_a_namesake_class`]
+/// the other way: the header beside `src/mid.h` goes, its include names the
+/// root's `holder.h` again, and the call, parked among more `Touch` calls
+/// than one tail retries, reads that declaration.
+pub fn cpp_header_going_from_beside_an_include_gives_it_back_to_a_namesake_class() -> Case {
+    Case::new(
+        Change::DeleteImportedModule,
+        &[Language::Cpp, Language::Python],
+    )
+    .file("holder.h", INCLUDED_A_HOLDER_H)
+    .file("b/holder.h", INCLUDED_B_HOLDER_H)
+    .file("src/mid.h", BESIDE_MID_H)
+    .file("src/holder.h", BESIDE_HOLDER_H)
+    .file("impl.cc", BESIDE_IMPL_CC)
+    .file("noise.py", UNTYPED_PYTHON_TOUCH_CALLS.as_str())
+    .remove("src/holder.h")
+    .no_edge_before("method ns::Holder::Run", "calls", "method ns::Alpha::Touch")
+    .no_edge_before("method ns::Holder::Run", "calls", "method ns::Beta::Touch")
+    .edge_after("method ns::Holder::Run", "calls", "method ns::Alpha::Touch")
 }
