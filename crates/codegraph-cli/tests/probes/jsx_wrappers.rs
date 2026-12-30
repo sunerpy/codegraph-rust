@@ -341,6 +341,34 @@ fn a_wrapper_renders_no_functions_local_of_the_name_it_wraps() {
     );
 }
 
+/// A top-level object's property function of the name a wrapper wraps is
+/// that object's, not the file's declaration of the name: the wrapper
+/// renders the import.
+#[test]
+fn a_wrapper_renders_no_object_propertys_function_of_the_name_it_wraps() {
+    let project = Project::new()
+        .file(
+            "package.json",
+            "{\"dependencies\":{\"react\":\"^18.0.0\",\"styled-components\":\"^6.0.0\"}}",
+        )
+        .file(
+            "src/Inner.tsx",
+            "export function Inner() { return <i />; }\n",
+        )
+        .file(
+            "src/Parts.tsx",
+            "import styled from 'styled-components';\nimport { Inner } from './Inner';\nconst parts = { Inner: () => <b />, Other() { return <i />; } };\nexport const Fancy = styled(Inner)`color: red;`;\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        wrapped_edges(graph),
+        ["Fancy>Inner@src/Inner.tsx"],
+        "{}",
+        graph.report()
+    );
+}
+
 /// A wrapper's link and a default export: a default import's tag of a
 /// default-exported wrapper renders the component the wrapper hands over,
 /// as React's resolver already reads it (`handed_component`, unchanged),
