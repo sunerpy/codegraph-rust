@@ -513,7 +513,6 @@ fn a_call_through_an_interface_reaches_the_method_its_supertype_declares() {
 /// interface: the member of the supertype that declares it, not a
 /// namesake's.
 #[test]
-#[ignore = "B-TS3: a typed parameter's type is looked up in the file it is imported from"]
 fn a_call_through_an_imported_interface_reaches_the_method_its_supertype_declares() {
     let project = interface_calls_project();
     let graph = project.graph();
