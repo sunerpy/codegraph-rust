@@ -2393,3 +2393,46 @@ pub fn cpp_class_no_longer_derives_from_a_second_base_declaring_its_member() -> 
         (None, Some("ns::Alpha")),
     )
 }
+
+// ----- an auto local's initializer read where it is written on its line (#2532) -----
+
+const CLOSED_BRANCH_MAKES_ENGINE_H: &str = "#include \"engines.h\"\nnamespace ns {\nEngine* Make() { return nullptr; }\n}  // namespace ns\n";
+const CLOSED_BRANCH_MAKES_SPARE_H: &str = "#include \"engines.h\"\nnamespace ns {\nclass Spare {\n public:\n  void Start() {}\n};\nSpare* Make() { return nullptr; }\n}  // namespace ns\n";
+const CLOSED_BRANCH_USE_CC: &str = "#include \"other.h\"\n#include \"make.h\"\nnamespace ns {\nvoid Run(bool ok) {\n  if (ok) {\n    using other::Make;\n    Make();\n  } else { auto* e = Make();\n    e->Start();\n  }\n}\n}  // namespace ns\n";
+
+/// `} else { auto* e = Make();`: the else branch sees no using of the if
+/// branch, so its local has what `ns::Make` returns; that function changes
+/// its return type in its header, among more parked `Start` calls than one
+/// tail retries, and the unchanged caller follows, as on a fresh index.
+fn cpp_auto_local_after_a_closed_branch_follows_its_function(to_spare: bool) -> Case {
+    let (before, after) = if to_spare {
+        (CLOSED_BRANCH_MAKES_ENGINE_H, CLOSED_BRANCH_MAKES_SPARE_H)
+    } else {
+        (CLOSED_BRANCH_MAKES_SPARE_H, CLOSED_BRANCH_MAKES_ENGINE_H)
+    };
+    let (from, to) = if to_spare {
+        ("method ns::Engine::Start", "method ns::Spare::Start")
+    } else {
+        ("method ns::Spare::Start", "method ns::Engine::Start")
+    };
+    Case::new(Change::BodyEdit, &[Language::Cpp, Language::Python])
+        .file("engines.h", USING_ENGINES_H)
+        .file("other.h", USING_OTHER_MAKES_OTHER_H)
+        .file("make.h", before)
+        .file("use.cc", CLOSED_BRANCH_USE_CC)
+        .file("noise.py", UNTYPED_PYTHON_START_CALLS.as_str())
+        .write("make.h", after)
+        .edge_before("function ns::Run", "calls", from)
+        .no_edge_before("function ns::Run", "calls", "method other::Other::Start")
+        .edge_after("function ns::Run", "calls", to)
+        .no_edge_after("function ns::Run", "calls", from)
+        .no_edge_after("function ns::Run", "calls", "method other::Other::Start")
+}
+
+pub fn cpp_auto_local_after_a_closed_branch_follows_its_function_s_new_return_type() -> Case {
+    cpp_auto_local_after_a_closed_branch_follows_its_function(true)
+}
+
+pub fn cpp_auto_local_after_a_closed_branch_follows_its_function_s_old_return_type() -> Case {
+    cpp_auto_local_after_a_closed_branch_follows_its_function(false)
+}

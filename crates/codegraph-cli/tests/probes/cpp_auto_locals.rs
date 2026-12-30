@@ -1536,4 +1536,59 @@ Other* Make() { return nullptr; }
         let file = "#include \"engines.h\"\nnamespace ns {\nEngine* Make() { return nullptr; }\nclass Holder : public lib::External {\n public:\n  using lib::External::Make;\n  void Run() {\n    auto* e = Make();\n    e->Start();\n  }\n  void Chain() {\n    Make()->Start();\n  }\n};\n}  // namespace ns\n";
         calls_reach(file, "ns::Holder::Run", "ns::Holder::Chain", None);
     }
+
+    /// The `Run` callees holding `::Start @0.9` of `file`, beside a header
+    /// declaring `ns::Engine` alone.
+    fn auto_reaches(file: &str, expected: &[&str]) {
+        let engine_h = "namespace ns {\nclass Engine {\n public:\n  void Start() {}\n};\n}  // namespace ns\nnamespace other {\nclass Other {\n public:\n  void Start() {}\n};\nOther* Make() { return nullptr; }\n}  // namespace other\n";
+        let project = index(&[&[("engines.h", engine_h), ("use.cc", file)]]);
+        let mut expect = Expect::new(&project);
+        typed_holding(&mut expect, "ns::Run", "::Start @0.9", expected);
+        expect.done();
+    }
+
+    #[test]
+    fn a_block_its_declaration_line_closes_before_an_auto_local_is_not_read() {
+        // `} else { auto* e = Make();`: the else branch sees no using of the
+        // if branch; the chain on that line was read where it is written.
+        let file = "#include \"engines.h\"\nnamespace ns {\nEngine* Make() { return nullptr; }\nvoid Run(bool ok) {\n  if (ok) {\n    using other::Make;\n    Make();\n  } else { auto* e = Make();\n    e->Start();\n  }\n}\nvoid Chain(bool ok) {\n  if (ok) {\n    using other::Make;\n    Make();\n  } else { Make()->Start();\n  }\n}\n}  // namespace ns\n";
+        calls_reach(file, "ns::Run", "ns::Chain", Some("ns::Engine"));
+    }
+
+    #[test]
+    fn a_block_closed_before_an_auto_local_on_its_line_is_not_read() {
+        // `} auto* e = Make();`: the block ended before the local.
+        let file = "#include \"engines.h\"\nnamespace ns {\nEngine* Make() { return nullptr; }\nvoid Run() {\n  {\n    using other::Make;\n    Make();\n  } auto* e = Make();\n  e->Start();\n}\nvoid Chain() {\n  {\n    using other::Make;\n    Make();\n  } Make()->Start();\n}\n}  // namespace ns\n";
+        calls_reach(file, "ns::Run", "ns::Chain", Some("ns::Engine"));
+    }
+
+    #[test]
+    fn a_using_hiding_an_auto_local_s_function_leaves_no_guess() {
+        // The function body's `using gone::Make;` names a function the index
+        // holds none of: the local has no type, and the namespaces' `Make`s,
+        // which agree on `Engine*`, give none either. The closed if branch's
+        // using is not read.
+        let file = "#include \"engines.h\"\nnamespace alt {\nns::Engine* Make() { return nullptr; }\n}  // namespace alt\nnamespace ns {\nEngine* Make() { return nullptr; }\nvoid Run(bool ok) {\n  using gone::Make;\n  if (ok) {\n    using alt::Make;\n    Make();\n  } else { auto* e = Make();\n    e->Start();\n  }\n}\n}  // namespace ns\n";
+        let project = index(&[&[
+            (
+                "engines.h",
+                "namespace ns {\nclass Engine {\n public:\n  void Start() {}\n};\n}  // namespace ns\n",
+            ),
+            ("use.cc", file),
+        ]]);
+        let mut expect = Expect::new(&project);
+        typed_holding(&mut expect, "ns::Run", "::Start @0.9", &[]);
+        expect.done();
+    }
+
+    #[test]
+    fn an_auto_local_read_through_another_s_initializer_reads_it_where_it_is_written() {
+        // `auto* f = e;` reads `e`'s initializer, which the function body's
+        // `using gone::Make;` leaves untyped: the closed if branch's using is
+        // not read there either.
+        auto_reaches(
+            "#include \"engines.h\"\nnamespace ns {\nEngine* Make() { return nullptr; }\nvoid Run(bool ok) {\n  using gone::Make;\n  if (ok) {\n    using other::Make;\n    Make();\n  } else { auto* e = Make();\n    auto* f = e;\n    f->Start();\n  }\n}\n}  // namespace ns\n",
+            &[],
+        );
+    }
 }
