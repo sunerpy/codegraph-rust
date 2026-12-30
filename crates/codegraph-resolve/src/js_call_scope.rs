@@ -589,10 +589,9 @@ impl JsScopeFile {
     }
 
     /// Whether the readers' blocks of the file are its own: its braces
-    /// balance as they read them, none was hidden where JSX text reads as a
-    /// literal and no literal hides braces that do not pair, since one such
-    /// line can hide a `}` and a later one a `{`, and the file balances
-    /// with every block between them shifted.
+    /// balance as they read them, and none was hidden where JSX text reads
+    /// as a literal, since one such line can hide a `}` and a later one a
+    /// `{`, and the file balances with every block between them shifted.
     pub(crate) fn blocks_are_sound(&self) -> bool {
         self.balanced && !self.hides_jsx_braces
     }

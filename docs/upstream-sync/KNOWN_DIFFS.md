@@ -2373,12 +2373,11 @@ to match.
   self-closing tag's after an expression attribute (`<Icon size={2} />`),
   reads as a regular expression's start (`{on && <b>x</b>}</div>`) and an
   apostrophe in JSX text as a string to the line's end. A file where such a
-  literal hides a brace, where any regular expression or quoted string hides
-  braces that do not pair by count, or whose braces do not balance, gets
-  neither reading (two such lines can hide a `}` and a `{` and balance with
-  every block between them shifted), its tags outside every function keeping
-  what they resolve to and its top-level destructuring binding nothing.
-  colby reads those through a JSX-aware view of the code (`jsxCode`).
+  literal hides a brace, or whose braces do not balance, gets neither
+  reading (two such lines can hide a `}` and a `{` and balance with every
+  block between them shifted), its tags outside every function keeping what
+  they resolve to and its top-level destructuring binding nothing. colby
+  reads those through a JSX-aware view of the code (`jsxCode`).
 - **A wrapper's own declaration (#2738).** A wrapper component
   (`styled(Inner)`, `memo(Inner)`) renders the component of the name it
   wraps that its file declares at its top, a node no function, method,

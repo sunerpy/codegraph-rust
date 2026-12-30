@@ -1070,22 +1070,14 @@ pub fn blank_string_contents(text: &str) -> String {
 /// With the result comes whether it blanked a `{` or `}` where JSX text
 /// reads as a literal: a regular expression opened right after a `<` (a
 /// closing tag's `/`) or whose text starts with `>` (a self-closing tag's
-/// `/>`; no regular expression is written either way), a quoted string
-/// that runs to its line's end (an apostrophe in JSX text), or any regular
-/// expression or quoted string whose braces do not pair by count.
+/// `/>`; no regular expression is written either way), or a quoted string
+/// that runs to its line's end (an apostrophe in JSX text).
 pub(crate) fn blank_js_literals_keeping_offsets(text: &str) -> (String, bool) {
     let bytes = text.as_bytes();
     let n = bytes.len();
     let char_len = |at: usize| text[at..].chars().next().map_or(1, char::len_utf8);
     let hides_brace =
         |from: usize, to: usize| bytes[from..to].iter().any(|b| matches!(b, b'{' | b'}'));
-    let unpaired = |from: usize, to: usize| {
-        bytes[from..to].iter().fold(0isize, |open, b| match b {
-            b'{' => open + 1,
-            b'}' => open - 1,
-            _ => open,
-        }) != 0
-    };
     let mut hides_jsx_braces = false;
     let mut out = String::with_capacity(n);
     // Bytes of `text` before this one are in `out`.
@@ -1110,10 +1102,9 @@ pub(crate) fn blank_js_literals_keeping_offsets(text: &str) -> (String, bool) {
                 end += 1;
             }
             if end < n && bytes[end] == b'/' {
-                hides_jsx_braces |= (((i > 0 && bytes[i - 1] == b'<')
+                hides_jsx_braces |= ((i > 0 && bytes[i - 1] == b'<')
                     || bytes.get(i + 1) == Some(&b'>'))
-                    && hides_brace(i + 1, end))
-                    || unpaired(i + 1, end);
+                    && hides_brace(i + 1, end);
                 blank_into(&mut out, text, &mut copied, i + 1, end, Blanking::Bytes);
                 i = end + 1;
                 continue;
@@ -1135,8 +1126,8 @@ pub(crate) fn blank_js_literals_keeping_offsets(text: &str) -> (String, bool) {
                 }
                 i += char_len(i);
             }
-            hides_jsx_braces |= quote != b'`'
-                && ((bytes.get(i) != Some(&quote) && hides_brace(start, i)) || unpaired(start, i));
+            hides_jsx_braces |=
+                quote != b'`' && bytes.get(i) != Some(&quote) && hides_brace(start, i);
             blank_into(&mut out, text, &mut copied, start, i, Blanking::Bytes);
             if i < n && bytes[i] == quote {
                 i += 1;
