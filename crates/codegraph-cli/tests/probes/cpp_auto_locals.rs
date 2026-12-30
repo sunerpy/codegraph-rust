@@ -1421,7 +1421,20 @@ Other* Make() { return nullptr; }
     /// `ns::...::Chain`, the chain form) reaches `expected`'s `Start` with
     /// the confidence each form types it with, or none when `None`.
     fn calls_reach(file: &str, run: &str, chain: &str, expected: Option<&str>) {
-        let project = index(&[&[("engines.h", ENGINES_H), ("use.cc", file)]]);
+        calls_reach_beside(&[], file, run, chain, expected);
+    }
+
+    /// [`calls_reach`] with the files `beside` indexed too.
+    fn calls_reach_beside(
+        beside: &[(&str, &str)],
+        file: &str,
+        run: &str,
+        chain: &str,
+        expected: Option<&str>,
+    ) {
+        let mut files = vec![("engines.h", ENGINES_H), ("use.cc", file)];
+        files.extend_from_slice(beside);
+        let project = index(&[files.as_slice()]);
         let mut expect = Expect::new(&project);
         let auto = expected.map(|class| format!("{class}::Start @0.9"));
         let chained = expected.map(|class| format!("{class}::Start @0.85"));
@@ -1590,5 +1603,48 @@ Other* Make() { return nullptr; }
             "#include \"engines.h\"\nnamespace ns {\nEngine* Make() { return nullptr; }\nvoid Run(bool ok) {\n  using gone::Make;\n  if (ok) {\n    using other::Make;\n    Make();\n  } else { auto* e = Make();\n    auto* f = e;\n    f->Start();\n  }\n}\n}  // namespace ns\n",
             &[],
         );
+    }
+
+    #[test]
+    fn a_using_of_an_inner_block_hides_one_of_the_block_around_it() {
+        // Only the innermost block with a using of the name is read: the
+        // outer block's `a::Make` is hidden.
+        let file = "#include \"engines.h\"\nnamespace a {\nns::Engine* Make() { return nullptr; }\n}  // namespace a\nnamespace ns {\nvoid Run() {\n  using a::Make;\n  {\n    using other::Make;\n    auto* e = Make();\n    e->Start();\n  }\n}\nvoid Chain() {\n  using a::Make;\n  {\n    using other::Make;\n    Make()->Start();\n  }\n}\n}  // namespace ns\n";
+        calls_reach(file, "ns::Run", "ns::Chain", Some("other::Other"));
+    }
+
+    #[test]
+    fn a_using_under_a_namespace_macro_the_call_is_not_under_types_no_call() {
+        // The using sits in the namespace `MAC_BEGIN` opens, which the braces
+        // do not show; the call is outside it, where C++ sees no `Make`
+        // through it.
+        let file = "#include \"engines.h\"\n#include \"mac.h\"\nns::Engine* Make() { return nullptr; }\nMAC_BEGIN\nusing other::Make;\nMAC_END\nnamespace ns {\nvoid Run() {\n  auto* e = Make();\n  e->Start();\n}\nvoid Chain() {\n  Make()->Start();\n}\n}  // namespace ns\n";
+        calls_reach_beside(
+            &[(
+                "mac.h",
+                "#define MAC_BEGIN namespace mac {\n#define MAC_END }\n",
+            )],
+            file,
+            "ns::Run",
+            "ns::Chain",
+            None,
+        );
+    }
+
+    #[test]
+    fn a_namespace_using_of_a_call_whose_caller_s_name_lacks_its_namespace_types_no_call() {
+        // The extractor names `Run` of an `export namespace ns` without
+        // `ns`, which the braces open: where the using sits for the caller
+        // can't be told.
+        let file = "#include \"engines.h\"\nns::Engine* Make() { return nullptr; }\nexport namespace ns {\nusing other::Make;\nvoid Run() {\n  auto* e = Make();\n  e->Start();\n}\nvoid Chain() {\n  Make()->Start();\n}\n}  // namespace ns\n";
+        calls_reach(file, "Run", "Chain", None);
+    }
+
+    #[test]
+    fn two_usings_of_one_line_in_two_scopes_type_no_call() {
+        // `{ using a::Make; } using other::Make;`: the line's two usings sit
+        // in two scopes, which a using's line alone does not tell apart.
+        let file = "#include \"engines.h\"\nnamespace a {\nns::Engine* Make() { return nullptr; }\n}  // namespace a\nnamespace ns {\nEngine* Make() { return nullptr; }\nvoid Run() {\n  { using a::Make; } using other::Make;\n  auto* e = Make();\n  e->Start();\n}\nvoid Chain() {\n  { using a::Make; } using other::Make;\n  Make()->Start();\n}\n}  // namespace ns\n";
+        calls_reach(file, "ns::Run", "ns::Chain", None);
     }
 }
