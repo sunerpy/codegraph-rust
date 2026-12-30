@@ -231,7 +231,8 @@ pub(super) fn jsx_render_edges(view: &View<'_>) -> Result<Vec<Edge>> {
 /// Without the link a render flow through it ends at the wrapper. The name
 /// its declaration hands over binds to the file's own top-level
 /// declaration of it (a component, function, class or value no function,
-/// method, component or class holds; the first by position), else to what
+/// method, component, class or value holds, so an object's property
+/// function is its value's; the first by position), else to what
 /// the file's import of it resolves to in the project, so a package's
 /// `styled(Link)`, a path no resolver follows, a name the file destructures
 /// and a name only a function's local declares render nothing. Each
@@ -321,11 +322,12 @@ fn wrapped_edges(
     Ok(())
 }
 
-/// The ids of the nodes no function, method, component or class of their
-/// file holds (by line and column; one spanning exactly what a node spans
-/// holds nothing): the file's top-level declarations. One sort and one
-/// sweep: a node is held when a holder starting at or before it ends at or
-/// after it.
+/// The ids of the nodes no function, method, component, class, constant or
+/// variable of their file holds (by line and column; one spanning exactly
+/// what a node spans holds nothing): the file's top-level declarations,
+/// not a top-level object's property function. One sort and one sweep: a
+/// node is held when a holder starting at or before it ends at or after
+/// it.
 fn top_level_ids(nodes: &[Node]) -> HashSet<&str> {
     let span = |node: &Node| {
         (
@@ -347,7 +349,7 @@ fn top_level_ids(nodes: &[Node]) -> HashSet<&str> {
         }
         if same
             .iter()
-            .any(|node| PARENT_KINDS.contains(&node.kind) || node.kind == NodeKind::Class)
+            .any(|node| CHILD_KINDS.contains(&node.kind) || PARENT_KINDS.contains(&node.kind))
         {
             reach = reach.max(Some(end));
         }
