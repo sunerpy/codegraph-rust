@@ -693,8 +693,8 @@ fn is_dependent_base(declaration: &Node, base: &Node, context: &dyn ResolutionCo
 /// bases are written in. Declarations that disagree on the member's type
 /// make it [`CallersMember::Ambiguous`] too, whether they declare it
 /// themselves or inherit it: each declaration's bases are walked on their
-/// own, past the classes `seen` holds, and the members found through them
-/// must agree. Upstream takes the first declaration's
+/// own, each base on its own path (`seen`, the classes on the way to it,
+/// with it), and the members found through them must agree. Upstream takes the first declaration's
 /// (`cppInheritedDataMember`), which the order of the files decides when the
 /// caller's file includes none of them, and the first base's (KEEP-RUST).
 pub(crate) fn inherited_data_member(
@@ -730,11 +730,14 @@ pub(crate) fn inherited_data_member(
         } else {
             template_parameters_around(declaration, context)
         };
-        let mut walked = seen.clone();
         let mut found = CallersMember::None;
         let mut named_a_base = false;
+        let mut direct: HashSet<String> = HashSet::new();
         for base in context.get_supertype_nodes(&declaration.id) {
-            if !is_class_kind(base.kind) || walked.contains(&base.qualified_name) {
+            if !is_class_kind(base.kind)
+                || seen.contains(&base.qualified_name)
+                || !direct.insert(base.qualified_name.clone())
+            {
                 continue;
             }
             if owners.is_empty() {
@@ -749,8 +752,11 @@ pub(crate) fn inherited_data_member(
             } else {
                 continue;
             }
-            walked.insert(base.qualified_name.clone());
-            match inherited_data_member(&[Arc::clone(&base)], name, context, depth + 1, &walked) {
+            // The path to this base alone: a base another base derives from
+            // too is found again through it.
+            let mut path = seen.clone();
+            path.insert(base.qualified_name.clone());
+            match inherited_data_member(&[Arc::clone(&base)], name, context, depth + 1, &path) {
                 CallersMember::None => {}
                 CallersMember::Ambiguous => return CallersMember::Ambiguous,
                 CallersMember::Found(member) => {
