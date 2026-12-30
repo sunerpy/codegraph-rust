@@ -1083,3 +1083,59 @@ fn a_namespace_qualified_type_and_an_outside_class_type_as_written() {
         Vec::<String>::new()
     );
 }
+
+/// A namespace's member as an annotation (`textChanges.ChangeTracker`)
+/// types nothing when the import binds the member to no project
+/// declaration (a module that does not export the namespace, a path that
+/// finds no file, a package): the line is no declaration, and the call
+/// keeps the link it had before such an annotation was read (the class
+/// the receiver's name spells, as typescript's `services/` calls through
+/// `_namespaces/ts.ts` do). A class field annotated that way gives a
+/// receiver named after it no type either, bound or not.
+#[test]
+fn a_namespace_annotation_the_import_does_not_bind_types_nothing() {
+    const CASES: [(&str, &str, &str); 3] = [
+        ("g1", "./_namespaces/ts", "Change"),
+        ("g2", "./nowhere", "Edit"),
+        ("g3", "pkg", "Text"),
+    ];
+    let mut project = Project::new().file("package.json", APP);
+    for (dir, from, word) in CASES {
+        let lower = word.to_lowercase();
+        project = project
+            .file(
+                &format!("{dir}/src/trackers.ts"),
+                &format!("export class {word}Tracker {{\n  replaceNode(n: number) {{ return n; }}\n}}\n"),
+            )
+            .file(
+                &format!("{dir}/src/fix.ts"),
+                &format!("import {{ ns }} from '{from}';\nexport function fix(make: () => ns.{word}Tracker) {{\n  const {lower}Tracker: ns.{word}Tracker = make();\n  return {lower}Tracker.replaceNode(1);\n}}\n"),
+            );
+    }
+    let project = project
+        .file("g1/src/_namespaces/ts.ts", "export const version = 1;\n")
+        .file(
+            "g4/src/trackers.ts",
+            "export class FieldTracker {\n  replaceNode(n: number) { return n; }\n}\n",
+        )
+        .file(
+            "g4/src/holder.ts",
+            "import { ns } from 'pkg';\nexport class Holder {\n  private fieldTracker: ns.FieldTracker;\n  peek(deps: any) {\n    const { fieldTracker } = deps;\n    return fieldTracker.replaceNode(1);\n  }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    for (dir, _, word) in CASES {
+        assert_eq!(
+            callees(graph, &format!("{dir}/src/fix.ts"), "fix"),
+            [format!("{dir}/src/trackers.ts::{word}Tracker::replaceNode")],
+            "{dir}\n{}",
+            graph.report()
+        );
+    }
+    assert_eq!(
+        callees(graph, "g4/src/holder.ts", "Holder::peek"),
+        ["g4/src/trackers.ts::FieldTracker::replaceNode"],
+        "{}",
+        graph.report()
+    );
+}

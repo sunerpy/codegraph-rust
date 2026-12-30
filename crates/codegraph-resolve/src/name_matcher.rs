@@ -7406,9 +7406,12 @@ fn local_receiver_type_patterns_tagged(language: Language, r: &str) -> Vec<(Rege
         | Language::Tsx
         | Language::JavaScript
         | Language::Jsx
+        // A type annotation names a type, or a namespace's member: `lib.Cache`
+        // through `import * as lib` (G24; the call takes the class the
+        // namespace's module declares, or nothing).
         | Language::ArkTs => vec![
             format!(r"\b{r}\b\s*=\s*new\s+([A-Za-z_$][\w.$]*)"),
-            format!(r"\b{r}\b\s*:\s*([A-Z][\w.$]*)"),
+            format!(r"\b{r}\b\s*:\s*([A-Z][\w.$]*|[a-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.[A-Z][\w$]*)"),
         ],
         Language::Python => {
             let mut out = Vec::new();
@@ -7765,6 +7768,27 @@ pub(crate) fn infer_local_receiver_declaration(
                 if !check.passes(line, whole, m) {
                     return None;
                 }
+                // A namespace's member as an annotation (`x: lib.Cache`, G24)
+                // declares the receiver only where the import binds the
+                // member to a project declaration; otherwise the line is no
+                // declaration, as before the pattern read such a type, and the
+                // scan goes on above it. The answer depends on the file and
+                // the name alone.
+                if crate::ts_typed_receivers::is_esm_family(reference.language)
+                    && is_namespace_member_annotation(whole.as_str(), m.as_str())
+                    && !matches!(
+                        crate::ts_typed_receivers::ts_import_binding(
+                            m.as_str(),
+                            &reference.file_path,
+                            reference.language,
+                            reference,
+                            context,
+                        ),
+                        crate::ts_typed_receivers::TsImportBinding::Declared { .. }
+                    )
+                {
+                    return None;
+                }
                 normalize_inferred_type_name(m.as_str()).map(|ty| (ty, m.as_str().to_string()))
             };
             // A Swift declaration a member call follows is no match, and
@@ -7877,9 +7901,9 @@ fn line_may_declare(language: Language, line: &str, receiver: &str) -> bool {
                         .trim_start()
                         .strip_prefix(':')
                         .is_some_and(|annotation| {
-                            annotation
-                                .trim_start()
-                                .starts_with(|c: char| c.is_ascii_uppercase())
+                            let annotation = annotation.trim_start();
+                            annotation.starts_with(|c: char| c.is_ascii_uppercase())
+                                || starts_with_namespace_member(annotation)
                         })
                 })
         }
@@ -7905,6 +7929,19 @@ fn line_may_declare(language: Language, line: &str, receiver: &str) -> bool {
             }
         }),
     }
+}
+
+/// Whether a TS annotation starts with a namespace's member, `lib.Cache`:
+/// an identifier that starts lowercase and a `.` after it (the second
+/// alternative of the annotation pattern, G24).
+fn starts_with_namespace_member(annotation: &str) -> bool {
+    let mut chars = annotation.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_' || c == '$')
+        && annotation
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .is_some_and(|end| annotation[end..].starts_with('.'))
 }
 
 /// Whether [`local_receiver_type_patterns_tagged`] has patterns for
@@ -8206,6 +8243,13 @@ fn infer_class_field_receiver_type(
                     if !check.passes(line, whole, m) {
                         continue;
                     }
+                    // A namespace's member as a field's annotation (`x:
+                    // lib.Cache`) is read only for a local or parameter, which
+                    // keeps the namespace for the import (G24): the field's
+                    // reading stays as it was, no type.
+                    if is_namespace_member_annotation(whole.as_str(), m.as_str()) {
+                        continue;
+                    }
                     if let Some(ty) = normalize_inferred_type_name(m.as_str()) {
                         return Some(ty);
                     }
@@ -8214,6 +8258,14 @@ fn infer_class_field_receiver_type(
         }
         None
     })
+}
+
+/// Whether a TS receiver-pattern match is an annotation (`x: …`, not `x =
+/// new …`) whose type starts lowercase: a namespace's member (`lib.Cache`).
+fn is_namespace_member_annotation(whole: &str, capture: &str) -> bool {
+    capture.starts_with(|c: char| !c.is_ascii_uppercase())
+        && !whole.contains('=')
+        && whole.contains(':')
 }
 
 /// Resolve a JS/TS `this.<field>.<method>()` exclusively through the field's
