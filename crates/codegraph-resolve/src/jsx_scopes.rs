@@ -29,9 +29,9 @@
 //!   value makes, is that owner's local when a binding of the name written
 //!   before it holds at it below the file's top (a test callback's `const
 //!   Card = vi.fn()`; upstream #2611 `ownLinesBind`), and renders only a
-//!   stub the innermost such binding declares itself (a node starting at
-//!   its keyword, its name or the value it assigns), else nothing; or it is
-//!   the owner's local when the file destructures the name at its top. Never in a file whose blocks are not sound, which the readers
+//!   stub the innermost such binding declares itself (a node starting in
+//!   its declaration, its value included), else nothing; or it is the
+//!   owner's local when the file destructures the name at its top. Never in a file whose blocks are not sound, which the readers
 //!   misread.
 //!
 //! The readers read the referencing file's [`JsScopeFile`] (B-TS7's
@@ -40,11 +40,11 @@
 //! and the jsx-render pass redraws the renders from them.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use codegraph_core::types::{Node, NodeKind};
 
-use crate::js_call_scope::{JsScopeFile, is_js_word_byte, reference_offset, scope_file};
+use crate::js_call_scope::{JsScopeFile, Site, is_js_word_byte, reference_offset, scope_file};
 use crate::source_facts::SourceFacts;
 use crate::types::{RefView, ResolutionContext};
 
@@ -84,6 +84,9 @@ fn is_function_kind(kind: NodeKind) -> bool {
 pub(crate) struct TagScopes {
     patterns: OnceLock<PatternIndex>,
     functions: OnceLock<FunctionNesting>,
+    /// Each binding in force's [`JsScopeFile::declaration_span`], by the
+    /// offset its site is written at, read once.
+    spans: Mutex<HashMap<usize, (usize, usize)>>,
 }
 
 impl TagScopes {
@@ -95,16 +98,25 @@ impl TagScopes {
         self.functions
             .get_or_init(|| FunctionNesting::read(&context.get_nodes_in_file_shared(file_path)))
     }
+
+    fn span(&self, file: &JsScopeFile, site: &Site, name: &str) -> (usize, usize) {
+        *self
+            .spans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(site.at)
+            .or_insert_with(|| file.declaration_span(site, name))
+    }
 }
 
 /// Where a JSX tag's name is bound ([`binder`]): the node whose local it
 /// is, and for a tag the file or a top-level value owns through a block's
-/// binding, the offsets a node that binding declares can start at, where
-/// the stub it renders starts (`None`: anywhere in the node's own lines).
+/// binding, the bytes that binding's declaration spans, where the stub it
+/// renders starts (`None`: anywhere in the node's own lines).
 #[derive(Debug, Clone)]
 pub(crate) struct Binder {
     pub(crate) node: Arc<Node>,
-    pub(crate) declares_at: Option<Vec<usize>>,
+    pub(crate) declares_at: Option<(usize, usize)>,
 }
 
 /// Where a JSX tag's name is bound, or `None` when no binding around the
@@ -236,7 +248,7 @@ fn owner_binder(
     if let Some(site) = site {
         return Some(Binder {
             node: owner,
-            declares_at: Some(file.node_starts(&site, name)),
+            declares_at: Some(facts.jsx_tag_scopes().span(&file, &site, name)),
         });
     }
     facts

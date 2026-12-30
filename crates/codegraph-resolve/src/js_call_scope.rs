@@ -596,21 +596,31 @@ impl JsScopeFile {
         self.balanced && !self.hides_jsx_braces
     }
 
-    /// Where a node of the declaration of `name` that `site` writes can
-    /// start (a [`NameDeclaration`]'s starts: a class's first decorator, the
-    /// `async` or `abstract` before its keyword, its keyword, its name, the
-    /// value a `const`, `let` or `var` assigns); none for a parameter's,
-    /// whose site is its name.
-    pub(crate) fn node_starts(&self, site: &Site, name: &str) -> Vec<usize> {
+    /// The bytes the declaration of `name` that `site` writes spans, where
+    /// a node of it starts: from its first start (a [`NameDeclaration`]'s:
+    /// a class's first decorator, the `async` or `abstract` before its
+    /// keyword, its keyword) through its name, or through the end of the
+    /// value a `const`, `let` or `var` assigns (a function the value wraps,
+    /// `forwardRef(function Card(…) {…})`, included), never past the block
+    /// the site holds through. Empty (its start past its end) for a
+    /// parameter's, whose site is its name.
+    pub(crate) fn declaration_span(&self, site: &Site, name: &str) -> (usize, usize) {
         let code = self.code.as_str();
         let Some(keyword) = ["const", "let", "var", "function", "class"]
             .into_iter()
             .find(|keyword| code[site.at..].starts_with(keyword))
         else {
-            return Vec::new();
+            return (site.at + 1, site.at);
         };
         let at = code.len() - code[site.at + keyword.len()..].trim_start().len();
-        self.declaration(keyword, site.at, at, name, false).starts
+        let starts = self.declaration(keyword, site.at, at, name, false).starts;
+        let end = match starts.last() {
+            Some(&value) if value > at => {
+                crate::frameworks::js_scan::statement_end(code, value, false)
+            }
+            _ => at + name.len(),
+        };
+        (starts.first().copied().unwrap_or(site.at), end.min(site.to))
     }
 
     /// The innermost block holding `offset` (upstream `jsScopeAt`).
