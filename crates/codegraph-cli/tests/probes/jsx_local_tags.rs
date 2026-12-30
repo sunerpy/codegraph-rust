@@ -437,6 +437,101 @@ fn a_test_callbacks_local_holds_in_its_block() {
     }
 }
 
+/// `line -> file:line` of each `references` edge out of `file`'s file node
+/// to a node named `name`, by line.
+fn file_tag_links(graph: &Graph, file: &str, name: &str) -> Vec<String> {
+    let mut out: Vec<(i64, String)> = graph
+        .edges
+        .iter()
+        .filter(|edge| edge.kind == "references")
+        .filter_map(|edge| Some((edge, graph.node(&edge.source)?, graph.node(&edge.target)?)))
+        .filter(|(_, source, target)| {
+            source.kind == "file" && source.file_path == file && target.name == name
+        })
+        .map(|(edge, _, target)| {
+            let line = edge.line.unwrap_or(0);
+            (
+                line,
+                format!("{line} -> {}:{}", target.file_path, target.start_line),
+            )
+        })
+        .collect();
+    out.sort();
+    out.into_iter().map(|(_, link)| link).collect()
+}
+
+/// A line like `{busy && <b>Loading</b>}</div>` hides its `}` from the
+/// scope readers (the closing tag's `/` reads as a regular expression's
+/// start), so they lose the file's blocks from there on, and a file whose
+/// braces do not balance has no block reading a tag outside every function
+/// trusts: a route table's lazy page, an entry's `render(<App />)` and a
+/// second test's tag of an imported component render what they resolve to.
+#[test]
+fn a_file_whose_braces_the_readers_lose_keeps_its_owned_tags() {
+    let stub = "import { it, vi } from \"vitest\";\nimport { render } from \"@testing-library/react\";\nimport { Card } from \"./Card\";\nconst flag = true;\nit(\"stub\", () => {\n  %STUB%\n  render(<div>{flag && <p>x</p>}<Card /></div>);\n});\nit(\"real\", () => {\n  render(<Card />);\n});\n";
+    let project = Project::new()
+        .file(
+            "package.json",
+            "{\"dependencies\":{\"react\":\"^18.0.0\",\"react-dom\":\"^18.0.0\",\"react-router-dom\":\"^6.0.0\"}}",
+        )
+        .file(
+            "src/pages/Home.tsx",
+            "export default function Home() { return <div />; }\n",
+        )
+        .file(
+            "src/routes.tsx",
+            "import { lazy } from 'react';\nexport function Fallback({ busy }) {\n  return <div>{busy && <b>Loading</b>}</div>;\n}\nconst Home = lazy(() => import('./pages/Home'));\nexport const routes = [{ path: '/', element: <Home /> }];\n",
+        )
+        .file(
+            "src/App.tsx",
+            "export default function App() { return <div />; }\n",
+        )
+        .file(
+            "src/main.tsx",
+            "import { lazy } from 'react';\nimport { createRoot } from 'react-dom/client';\nexport function Banner({ on }) {\n  return <div>{on && <b>x</b>}</div>;\n}\nconst App = lazy(() => import('./App'));\ncreateRoot(document.body).render(<App />);\n",
+        )
+        .file(
+            "src/Card.tsx",
+            "export function Card() { return <div>card</div>; }\n",
+        )
+        .file(
+            "src/Card.test.tsx",
+            &stub.replace("%STUB%", "function Card() { return null; }"),
+        )
+        .file(
+            "src/Stub.test.tsx",
+            &stub.replace("%STUB%", "const Card = vi.fn(() => null);"),
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        renders_under(graph, "src/routes"),
+        ["constant:routes@src/routes.tsx -> Home@src/pages/Home.tsx"],
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        renders_under(graph, "src/main"),
+        ["file:main.tsx@src/main.tsx -> App@src/App.tsx"],
+        "{}",
+        graph.report()
+    );
+    // The second test's tag (line 10) renders the import, never the first
+    // test's stub. The stub's own tag (line 7) keeps what the base reads.
+    for file in ["src/Card.test.tsx", "src/Stub.test.tsx"] {
+        let links = file_tag_links(graph, file, "Card");
+        assert!(
+            links.contains(&"10 -> src/Card.tsx:1".to_string()),
+            "{file}: {links:?}\n{}",
+            graph.report()
+        );
+        assert!(
+            links.iter().all(|link| link.ends_with("src/Card.tsx:1")),
+            "{file}: {links:?}"
+        );
+    }
+}
+
 /// The other cases of `jsx-render-outside-function.test.ts`, each in its
 /// own directory, as guards: a tag outside every function renders from the
 /// value or the file the syntax tree gives it to.
