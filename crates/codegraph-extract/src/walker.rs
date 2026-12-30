@@ -743,13 +743,13 @@ const INSTANTIATION_KINDS: [&str; 6] = [
 ];
 
 /// Whether a TS/JS receiver still collapses to the bare method name: `this` /
-/// `super` (resolution reads the owner off the enclosing class), a member
+/// `super` (resolution reads the owner off the enclosing class) and a member
 /// chain rooted at either or at `window` (the project-global escape of
-/// [`is_unresolved_ts_js_chain`]), and `new C()` (its class is written at the
-/// call). A subscript anywhere in the chain does not: resolution cannot read
-/// the receiver back from it, so the bare name would exact-match any project
-/// method of that name (upstream `449eefa7`; an element of a this-field is
-/// typed instead, [`ts_this_subscript_receiver`]).
+/// [`is_unresolved_ts_js_chain`]). `new C().m()` has its own encoding
+/// ([`ts_constructed_receiver`]). A subscript anywhere in the chain does not:
+/// resolution cannot read the receiver back from it, so the bare name would
+/// exact-match any project method of that name (upstream `449eefa7`; an
+/// element of a this-field is typed instead, [`ts_this_subscript_receiver`]).
 fn keeps_bare_ts_js_receiver(node: SyntaxNode<'_>, source: &str) -> bool {
     let mut current = Some(node);
     while let Some(link) = current.filter(|link| is_ts_js_chain_receiver(*link)) {
@@ -764,8 +764,30 @@ fn keeps_bare_ts_js_receiver(node: SyntaxNode<'_>, source: &str) -> bool {
     match root.kind() {
         "this" | "super" => true,
         "identifier" => node_text(root, source) == "window",
-        kind => root.id() == node.id() && kind == "new_expression",
+        _ => false,
     }
+}
+
+/// What a call on a TS/JS `new` expression is recorded under (upstream
+/// `0d46dba0`): `new C().m` for a constructor that is a plain name or member
+/// chain (`new ns.Widget<T>(1)` → `new ns.Widget().m`), the bare method name
+/// for `new this.constructor()` and a static `new this()`, an instance of the
+/// enclosing class no name is written for, as a call on `this` is; `None`
+/// (nothing recorded) for any other constructor, `new (pick())()`.
+fn ts_constructed_receiver(node: SyntaxNode<'_>, source: &str, method: &str) -> Option<String> {
+    let constructor = child_by_field(node, "constructor")?;
+    let written = node_text(constructor, source)
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>();
+    if written.is_empty() || !written.split('.').all(is_js_identifier) {
+        return None;
+    }
+    Some(if written == "this" || written == "this.constructor" {
+        method.to_string()
+    } else {
+        format!("new {written}().{method}")
+    })
 }
 
 /// A TS/JS receiver that subscripts the enclosing class's object (upstream
@@ -8213,6 +8235,19 @@ impl<'a, 'tree> TreeSitterWalker<'a, 'tree> {
                                 return;
                             };
                             callee_name = chain;
+                        } else if ts_js && receiver.kind() == "new_expression" {
+                            // A constructed receiver — `new Runner().run()`,
+                            // `new RegExp(p).exec(s)`: the class is written at
+                            // the call, so the method resolves on it (or a
+                            // supertype) or nowhere; the bare name exact-matched
+                            // any project method of the name (upstream
+                            // `0d46dba0`).
+                            let Some(name) =
+                                ts_constructed_receiver(receiver, self.source, &method_name)
+                            else {
+                                return;
+                            };
+                            callee_name = name;
                         } else if ts_js && !keeps_bare_ts_js_receiver(receiver, self.source) {
                             // Any other TS/JS receiver is an expression with no
                             // static type here — `(a ?? b).map()`,

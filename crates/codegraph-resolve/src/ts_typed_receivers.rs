@@ -29,6 +29,14 @@
 //!   plain name holds no one type (upstream `449eefa7`).
 //!   [`field_element_type`], [`split_this_element_call`].
 //!
+//! - A call on a constructed object, `new C().m()`, which extraction records
+//!   as `new C().m`, is on `C`: the class the file's import binds, under its
+//!   own name, or the one of that name; a JS built-in (`RegExp`, `Map`) the
+//!   file neither imports nor declares, a class from a package and one the
+//!   import cannot find have no project method; an ES5 constructor function
+//!   keeps its prototype method (upstream `0d46dba0`).
+//!   [`match_new_receiver_call`].
+//!
 //! Every answer reads the calling file's import mappings and the import
 //! resolver's answer for one name, which depend on the file and the name
 //! alone; the file's facts remember it per (name, language), so a typed
@@ -514,6 +522,117 @@ pub(crate) fn field_element_type(type_name: &str, rest: &str) -> Option<String> 
     None
 }
 
+/// `new <C>().<m>` as the constructor as written and the method (upstream
+/// `NEW_RECEIVER_SHAPE`, `/^new ([\w$.]+)\(\)\.([\w$]+)$/`).
+pub(crate) fn parse_new_receiver_call(name: &str) -> Option<(&str, &str)> {
+    let (written, method) = name.strip_prefix("new ")?.split_once("().")?;
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    (!written.is_empty()
+        && written.chars().all(|c| is_word(c) || c == '.')
+        && !method.is_empty()
+        && method.chars().all(is_word))
+    .then_some((written, method))
+}
+
+/// Resolve a [`parse_new_receiver_call`] call on the class constructed or
+/// one of its supertypes (validated by `resolve_method_on_type`), or on a
+/// function assigned onto an ES5 constructor function's prototype in its
+/// file, or not at all (upstream `matchNewReceiverCall`, `0d46dba0`). The
+/// class is the declaration the file's import binds under the written name,
+/// in the file that declares it, of several sharing the name; with no
+/// import, the class of the written name's last segment, but a JS built-in
+/// (`new Map().get()`) only when the file declares a class of its name. An
+/// import of a package's class, or one that finds nothing, binds no project
+/// class (KEEP-RUST: upstream looks such a class up by its name).
+pub(crate) fn match_new_receiver_call(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<ResolvedRef> {
+    let (written, method) = parse_new_receiver_call(&reference.reference_name)?;
+    let last = written.rsplit('.').next()?;
+    let (class, preferred) = match ts_call_type_binding(written, reference, context) {
+        TsImportBinding::Declared { name, file } => (name, Some(file)),
+        TsImportBinding::Outside | TsImportBinding::Statement { .. } => return None,
+        TsImportBinding::Unbound => {
+            if !written.contains('.')
+                && crate::resolver::js_built_ins().contains(last)
+                && !context
+                    .get_nodes_in_file_shared(&reference.file_path)
+                    .iter()
+                    .any(|node| node.kind == NodeKind::Class && node.name == last)
+            {
+                return None;
+            }
+            (last.to_string(), None)
+        }
+    };
+    crate::name_matcher::resolve_method_on_type(
+        &class,
+        method,
+        reference,
+        context,
+        0.9,
+        ResolvedBy::InstanceMethod,
+        preferred.as_deref(),
+        0,
+    )
+    .or_else(|| prototype_method(&class, method, reference, context))
+}
+
+/// The function named `method` assigned onto the prototype of the one ES5
+/// constructor function `class` of the call's language family
+/// (`Params.prototype.render = function render() {…}`), in that function's
+/// file: the one node of the name there whose first line writes `prototype`.
+fn prototype_method(
+    class: &str,
+    method: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<ResolvedRef> {
+    let constructors: Vec<Arc<Node>> = context
+        .get_nodes_by_name_shared(class)
+        .into_iter()
+        .filter(|node| {
+            node.kind == NodeKind::Function
+                && crate::name_matcher::same_language_family(node.language, reference.language)
+        })
+        .collect();
+    let [constructor] = constructors.as_slice() else {
+        return None;
+    };
+    let facts = context.source_facts(&constructor.file_path)?;
+    let writes_prototype = |node: &Node| {
+        usize::try_from(node.start_line - 1)
+            .ok()
+            .and_then(|row| facts.raw_line(row))
+            .is_some_and(|line| {
+                line.match_indices("prototype").any(|(at, word)| {
+                    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+                    !line[..at].chars().next_back().is_some_and(is_word)
+                        && !line[at + word.len()..].chars().next().is_some_and(is_word)
+                })
+            })
+    };
+    let on_prototype: Vec<Arc<Node>> = context
+        .get_nodes_in_file_shared(&constructor.file_path)
+        .into_iter()
+        .filter(|node| {
+            node.name == method
+                && matches!(node.kind, NodeKind::Function | NodeKind::Method)
+                && writes_prototype(node)
+        })
+        .collect();
+    let [target] = on_prototype.as_slice() else {
+        return None;
+    };
+    Some(ResolvedRef::new(
+        reference.clone(),
+        target.id.clone(),
+        0.8,
+        ResolvedBy::InstanceMethod,
+    ))
+}
+
 /// Lines of a declaration's head the type-parameter reader looks through:
 /// decorators, then `class C<…>` over several lines (upstream
 /// `TS_CLASS_HEAD_LINES`).
@@ -761,6 +880,22 @@ mod tests {
         assert_eq!(split_this_element_call("this.a.b[].save"), None);
         assert_eq!(split_this_element_call("items[].save"), None);
         assert_eq!(split_this_element_call("this.[].save"), None);
+    }
+
+    #[test]
+    fn constructed_receiver_calls_split_into_class_and_method() {
+        assert_eq!(
+            parse_new_receiver_call("new Runner().run"),
+            Some(("Runner", "run"))
+        );
+        assert_eq!(
+            parse_new_receiver_call("new ns.Widget().draw$"),
+            Some(("ns.Widget", "draw$"))
+        );
+        assert_eq!(parse_new_receiver_call("make().run"), None);
+        assert_eq!(parse_new_receiver_call("new ().run"), None);
+        assert_eq!(parse_new_receiver_call("new Runner().a.run"), None);
+        assert_eq!(parse_new_receiver_call("new Runner()."), None);
     }
 
     #[test]

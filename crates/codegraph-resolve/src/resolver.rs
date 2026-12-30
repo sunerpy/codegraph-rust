@@ -533,7 +533,7 @@ pub struct FrameworkExtractionCollection {
 }
 
 /// JS/TS built-in identifiers (`JS_BUILT_INS`, `index.ts:67-73`).
-fn js_built_ins() -> &'static BTreeSet<&'static str> {
+pub(crate) fn js_built_ins() -> &'static BTreeSet<&'static str> {
     static SET: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
     SET.get_or_init(|| {
         [
@@ -3123,6 +3123,20 @@ impl ReferenceResolver {
         // untyped member chain is the same kind of evidence: importing its
         // root does not make the root its call target (#1862).
         if call_result_chain {
+            // A constructed receiver, `new Runner().run`, is an instance of the
+            // class written at the call (upstream `0d46dba0`).
+            if crate::ts_typed_receivers::parse_new_receiver_call(&reference.reference_name)
+                .is_some()
+            {
+                if let Some(method) = self.gate_language(
+                    crate::ts_typed_receivers::match_new_receiver_call(reference, context),
+                    reference,
+                    context,
+                ) {
+                    candidates.push(method);
+                }
+                return (best_candidate(candidates, reference, context), None);
+            }
             // The one call-result receiver with an identified target is a store
             // accessor (`useStore.getState().reset`, #1862).
             if let Some(action) = self.gate_language(

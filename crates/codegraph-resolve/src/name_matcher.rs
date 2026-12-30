@@ -12492,6 +12492,11 @@ pub fn match_reference(
         && (is_js_ts(reference.language) || reference.language == Language::Python)
         && reference.reference_name.contains("().")
     {
+        // A constructed receiver, `new Runner().run`, resolves through the
+        // class written at the call, or not at all (upstream `0d46dba0`).
+        if crate::ts_typed_receivers::parse_new_receiver_call(&reference.reference_name).is_some() {
+            return crate::ts_typed_receivers::match_new_receiver_call(reference, context);
+        }
         return crate::js_store::match_store_accessor_chain(reference, context);
     }
 

@@ -5856,7 +5856,8 @@ fn is_csharp_member_value(raw_kind: &str, language: &str) -> bool {
 }
 
 /// Whether a parked row is a JS/TS call that wakes by its tail however many
-/// rows share it: one on an element of a field (`this.items[].save`). The
+/// rows share it: one on an element of a field (`this.items[].save`) or on a
+/// constructed object (`new Item().save`, `new ns.Item().save`). The
 /// bare name such a call was recorded under before woke it with no ceiling
 /// (the whole-name lookup), and the sync retries it as it did (B-TS3).
 fn wakes_past_the_tail_ceiling(raw_kind: &str, name: &str, language: &str) -> bool {
@@ -5869,8 +5870,8 @@ fn wakes_past_the_tail_ceiling(raw_kind: &str, name: &str, language: &str) -> bo
         ]
         .iter()
         .any(|family| family.as_str() == language)
-        && name.starts_with("this.")
-        && name.contains("[].")
+        && ((name.starts_with("this.") && name.contains("[]."))
+            || (name.starts_with("new ") && name.contains("().")))
 }
 
 fn text_column<'row>(row: &'row Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
