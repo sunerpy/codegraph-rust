@@ -7,6 +7,12 @@
 //!   and the default import under their declaration's name are the port's,
 //!   B 87's c1 and B 90's n1 of the X25 review). [`ts_import_binding`].
 //!
+//! - A type an annotation writes with brackets after it: an array of it
+//!   (`items: Item[]`) calls an array's own method on the array, which no
+//!   project class declares, and any other method on one of its elements
+//!   under the array's name (`d.forEach(d => d.dispose())`), so on the
+//!   element's class (upstream #2639). [`read_bracketed`].
+//!
 //! Every answer reads the calling file's import mappings and the import
 //! resolver's answer for one name, which depend on the file and the name
 //! alone; the file's facts remember it per (name, language), so a typed
@@ -160,6 +166,106 @@ fn binding_of(
     }
 }
 
+/// The methods an array has: `Array.prototype`'s and those every object
+/// inherits (upstream `JS_ARRAY_METHODS`, #2639). Sorted for binary search.
+pub(crate) const JS_ARRAY_METHODS: [&str; 42] = [
+    "at",
+    "concat",
+    "copyWithin",
+    "entries",
+    "every",
+    "fill",
+    "filter",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "flat",
+    "flatMap",
+    "forEach",
+    "hasOwnProperty",
+    "includes",
+    "indexOf",
+    "isPrototypeOf",
+    "join",
+    "keys",
+    "lastIndexOf",
+    "map",
+    "pop",
+    "propertyIsEnumerable",
+    "push",
+    "reduce",
+    "reduceRight",
+    "reverse",
+    "shift",
+    "slice",
+    "some",
+    "sort",
+    "splice",
+    "toLocaleString",
+    "toReversed",
+    "toSorted",
+    "toSpliced",
+    "toString",
+    "unshift",
+    "valueOf",
+    "values",
+    "with",
+];
+
+/// Whether `name` is a method every array has ([`JS_ARRAY_METHODS`]).
+pub(crate) fn is_js_array_method(name: &str) -> bool {
+    JS_ARRAY_METHODS.binary_search(&name).is_ok()
+}
+
+/// The element type of an array type an annotation gave (`Item[]`, `Item
+/// []` → `Item`; upstream `arrayElementType`, `/^(.+?)\s*\[\s*\]$/`), or
+/// `None`.
+pub(crate) fn array_element_type(written: &str) -> Option<&str> {
+    let open = written.strip_suffix(']')?;
+    let at = open.rfind('[')?;
+    if !open[at + 1..].trim().is_empty() {
+        return None;
+    }
+    let element = open[..at].trim_end();
+    (!element.is_empty()).then_some(element)
+}
+
+/// What a typed call's type, written with brackets after it, says
+/// ([`read_bracketed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Bracketed {
+    /// An array's own method on an array: no project method, and no guess
+    /// by the method's name.
+    ArrayMethod,
+    /// Any other method on an array: an element's, of this type, as the
+    /// annotation writes it and as a name.
+    Element { written: String, name: String },
+    /// Anything else: the type before the brackets, as before.
+    Plain(String),
+}
+
+/// What the type `inferred` (normalized, as a typed call reads it: `Item[]`,
+/// `Widget['inputEditor']`), annotated as `written`, says of a call of
+/// `method` on its value (upstream #2639).
+pub(crate) fn read_bracketed(inferred: &str, written: &str, method: &str) -> Bracketed {
+    if let Some(element) = array_element_type(inferred) {
+        if is_js_array_method(method) {
+            return Bracketed::ArrayMethod;
+        }
+        let written = array_element_type(written).unwrap_or(element);
+        return Bracketed::Element {
+            written: written.to_string(),
+            name: element.to_string(),
+        };
+    }
+    let plain = match inferred.rfind('[') {
+        Some(at) => inferred[..at].trim_end(),
+        None => inferred,
+    };
+    Bracketed::Plain(plain.to_string())
+}
+
 /// The languages whose typed calls read the import of their type (upstream
 /// `ESM_FAMILY`): the four script languages and ArkTS.
 pub(crate) fn is_esm_family(language: Language) -> bool {
@@ -176,6 +282,37 @@ pub(crate) fn is_esm_family(language: Language) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn array_methods_are_sorted_and_read_by_name() {
+        assert!(JS_ARRAY_METHODS.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(is_js_array_method("find") && is_js_array_method("with"));
+        assert!(!is_js_array_method("flush") && !is_js_array_method("get"));
+    }
+
+    #[test]
+    fn array_types_give_their_element_and_other_brackets_their_head() {
+        assert_eq!(array_element_type("Item[]"), Some("Item"));
+        assert_eq!(array_element_type("Item [ ]"), Some("Item"));
+        assert_eq!(array_element_type("Item[][]"), Some("Item[]"));
+        assert_eq!(array_element_type("Widget['a']"), None);
+        assert_eq!(array_element_type("[]"), None);
+        assert_eq!(
+            read_bracketed("Item[]", "Item<K>[]", "find"),
+            Bracketed::ArrayMethod
+        );
+        assert_eq!(
+            read_bracketed("Item[]", "Item<K>[]", "flush"),
+            Bracketed::Element {
+                written: "Item<K>".to_string(),
+                name: "Item".to_string()
+            }
+        );
+        assert_eq!(
+            read_bracketed("Widget['inputEditor']", "Widget['inputEditor']", "find"),
+            Bracketed::Plain("Widget".to_string())
+        );
+    }
 
     #[test]
     fn leading_dotted_identifiers_stop_at_the_first_non_identifier() {

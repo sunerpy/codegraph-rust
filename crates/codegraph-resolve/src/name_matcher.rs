@@ -7408,10 +7408,15 @@ fn local_receiver_type_patterns_tagged(language: Language, r: &str) -> Vec<(Rege
         | Language::Jsx
         // A type annotation names a type, or a namespace's member: `lib.Cache`
         // through `import * as lib` (G24; the call takes the class the
-        // namespace's module declares, or nothing).
+        // namespace's module declares, or nothing). A type followed by
+        // brackets, after its type arguments, is captured whole (upstream
+        // `TS_ANNOTATED_TYPE`, #2639), so a typed call can tell an array of
+        // it (`items: Item[]`) from one of its properties (`Element["ids"]`).
         | Language::ArkTs => vec![
             format!(r"\b{r}\b\s*=\s*new\s+([A-Za-z_$][\w.$]*)"),
-            format!(r"\b{r}\b\s*:\s*([A-Z][\w.$]*|[a-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.[A-Z][\w$]*)"),
+            format!(
+                r"\b{r}\b\s*:\s*((?:[A-Z][\w.$]*|[a-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.[A-Z][\w$]*)(?:(?:\s*<[^;=(){{}}<>]*(?:<[^;=(){{}}<>]*>[^;=(){{}}<>]*)*>)?\s*\[[^\]]*\])?)"
+            ),
         ],
         Language::Python => {
             let mut out = Vec::new();
@@ -9176,6 +9181,30 @@ pub fn match_method_call(
             // same-named classes, the one the file means (upstream #2641).
             // An import that ends at an import statement names no class.
             let mut ts_type_file: Option<String> = None;
+            // A TS annotation with brackets after the type (upstream #2639):
+            // an array's own method on an array is the array's, which no
+            // project class declares, where `distinctElements.find(…)` on
+            // vscode's `ExplorerItem[]` reached `ExplorerItem.find`; any
+            // other is called on an element under the array's name, as in
+            // `d.forEach(d => d.dispose())`, so it takes the element's type.
+            // Any other bracketed type reads as the type before it.
+            if crate::ts_typed_receivers::is_esm_family(reference.language)
+                && inferred.ends_with(']')
+            {
+                use crate::ts_typed_receivers::Bracketed;
+                match crate::ts_typed_receivers::read_bracketed(
+                    &inferred,
+                    ts_written.as_deref().unwrap_or(&inferred),
+                    &method_name,
+                ) {
+                    Bracketed::ArrayMethod => return None,
+                    Bracketed::Element { written, name } => {
+                        inferred = name;
+                        ts_written = Some(written);
+                    }
+                    Bracketed::Plain(name) => inferred = name,
+                }
+            }
             if crate::ts_typed_receivers::is_esm_family(reference.language) {
                 use crate::ts_typed_receivers::TsImportBinding;
                 match crate::ts_typed_receivers::ts_call_type_binding(
