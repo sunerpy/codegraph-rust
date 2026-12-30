@@ -10247,6 +10247,11 @@ fn match_rust_self_field_call(
 /// (name-matcher.ts:770-778 + #1112). The `:`/`$` separators are recognized ONLY
 /// for their owning language, so a `lg:log` ref elsewhere is not a call shape.
 fn parse_method_call(name: &str, language: Language) -> Option<(String, String)> {
+    if is_js_family(language)
+        && let Some(captures) = match_js_dot_call(name)
+    {
+        return Some(captures);
+    }
     if let Some(captures) = match_dot_call(name) {
         return Some(captures);
     }
@@ -10276,7 +10281,9 @@ fn parse_method_call(name: &str, language: Language) -> Option<(String, String)>
 /// name-matcher.ts:#1108/#1112). A `Class::method` colon-call is excluded — it is
 /// not an instance call.
 fn is_inferable_receiver_call(name: &str, language: Language) -> bool {
-    if match_dot_call(name).is_some() {
+    if match_dot_call(name).is_some()
+        || (is_js_family(language) && match_js_dot_call(name).is_some())
+    {
         return true;
     }
     if matches!(language, Language::C | Language::Cpp)
@@ -10334,6 +10341,28 @@ fn match_r_dollar_call(name: &str) -> Option<(String, String)> {
         return None;
     }
     if !is_word(method) {
+        return None;
+    }
+    Some((receiver.to_string(), method.to_string()))
+}
+
+/// Matches `/^([\w.]+)\.([\w$]+)$/`, the JS family's method call (upstream
+/// #2662): a method name may carry `$`, as an RxJS-style
+/// `this.organizationService.organizations$()` or vscode's RPC
+/// `this._proxy.$acceptModelChanged()` do. The receiver is read as
+/// [`match_dot_call`] reads it, with no `$`, so `this.destroy$.next()` stays
+/// out of the receiver rules.
+fn match_js_dot_call(name: &str) -> Option<(String, String)> {
+    let (receiver, method) = name.rsplit_once('.')?;
+    if receiver.is_empty()
+        || method.is_empty()
+        || !receiver
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        || !method
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    {
         return None;
     }
     Some((receiver.to_string(), method.to_string()))
