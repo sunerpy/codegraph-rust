@@ -1217,8 +1217,9 @@ its undotted name, whose statement links no file below the root), and the calls 
 module, since the global's type is read from statements no node records; a package
 `__init__.py` that comes to define a name, or stops (a top-level def, class or
 value), or whose import statement re-exporting it comes or goes, and a package
-re-resolved for a file it imports from (what its from-imports and star imports
-re-export is what that file holds), re-resolve the edges into the submodules of
+re-resolved for a file it imports from, or holding a parked import of a touched
+name (what its from-imports and star imports re-export is what the files they
+reach hold), re-resolve the edges into the submodules of
 those names beside it (`name.py`, `name/__init__.py`), since `from pkg import name`
 takes the package's own binding, where one is found, before the submodule; a changed `conftest.py`, or a module one pulls in, refreshes
 the functions under its reach that take a parameter named like one of its
