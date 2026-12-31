@@ -4841,6 +4841,11 @@ matrix! {
     python_grandparent_package_init_added,
     #[ignore = "B-F14-CEIL: a module key more than 500 parked imports share"]
     python_module_file_added_past_the_import_retry_ceiling,
+    python_overload_impl_added_later,
+    python_overload_impl_removed,
+    python_overload_decorator_added_in_place,
+    python_overload_decorator_removed_in_place,
+    python_overload_alias_flips,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named

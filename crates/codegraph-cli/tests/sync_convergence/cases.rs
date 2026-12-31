@@ -44961,3 +44961,73 @@ pub fn python_module_file_added_past_the_import_retry_ceiling() -> Case {
         .write("loader.py", PY_LOADER)
         .edge_after("file:packs.py", "imports", "file:loader.py")
 }
+
+// ----- a reference to a Python overload stub (B-F13-OVERLOAD) --------------
+
+const PY_OVERLOAD_STUBS: &str = "from typing import overload\n\n\n@overload\ndef go(x: int) -> int: ...\n\n\n@overload\ndef go(x: str) -> str: ...\n";
+const PY_OVERLOAD_WITH_IMPL: &str = "from typing import overload\n\n\n@overload\ndef go(x: int) -> int: ...\n\n\n@overload\ndef go(x: str) -> str: ...\n\n\ndef go(x):\n    return x\n";
+const PY_OVERLOAD_USER: &str = "from lib import go\n\n\ndef main():\n    return go(1)\n";
+
+/// Upstream #3349: an implementation appears below the stubs, and an
+/// unchanged caller moves to it.
+pub fn python_overload_impl_added_later() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Python])
+        .file("lib.py", PY_OVERLOAD_STUBS)
+        .file("use.py", PY_OVERLOAD_USER)
+        .write("lib.py", PY_OVERLOAD_WITH_IMPL)
+        .edge_before("function main", "calls", "function go @lib.py:5")
+        .edge_after("function main", "calls", "function go @lib.py:12")
+}
+
+/// Upstream #3349: the implementation goes, and the caller moves back to
+/// the first stub.
+pub fn python_overload_impl_removed() -> Case {
+    Case::new(Change::AddCompetitor, &[Language::Python])
+        .file("lib.py", PY_OVERLOAD_WITH_IMPL)
+        .file("use.py", PY_OVERLOAD_USER)
+        .write("lib.py", PY_OVERLOAD_STUBS)
+        .edge_before("function main", "calls", "function go @lib.py:12")
+        .edge_after("function main", "calls", "function go @lib.py:5")
+}
+
+const PY_CACHED_DEFS: &str = "from typing import overload\nfrom functools import cache\n\n\n@cache\ndef go(x: int) -> int: ...\n\n\n@cache\ndef go(x: str) -> str: ...\n\n\ndef go(x):\n    return x\n";
+const PY_OVERLOADED_DEFS: &str = "from typing import overload\nfrom functools import cache\n\n\n@overload\ndef go(x: int) -> int: ...\n\n\n@overload\ndef go(x: str) -> str: ...\n\n\ndef go(x):\n    return x\n";
+
+/// The defs of a name gain `@overload` in place of another decorator: no
+/// node moves, and an unchanged caller moves to the implementation.
+pub fn python_overload_decorator_added_in_place() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file("lib.py", PY_CACHED_DEFS)
+        .file("use.py", PY_OVERLOAD_USER)
+        .write("lib.py", PY_OVERLOADED_DEFS)
+        .edge_before("function main", "calls", "function go @lib.py:6")
+        .edge_after("function main", "calls", "function go @lib.py:13")
+}
+
+/// The stubs lose `@overload` in place: no node moves, and an unchanged
+/// caller moves back to the first def.
+pub fn python_overload_decorator_removed_in_place() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file("lib.py", PY_OVERLOADED_DEFS)
+        .file("use.py", PY_OVERLOAD_USER)
+        .write("lib.py", PY_CACHED_DEFS)
+        .edge_before("function main", "calls", "function go @lib.py:13")
+        .edge_after("function main", "calls", "function go @lib.py:6")
+}
+
+/// The alias the defs are decorated with comes to name another library's
+/// `overload`: no def changes, and an unchanged caller moves to the first.
+pub fn python_overload_alias_flips() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file(
+            "lib.py",
+            "from typing import overload as ov\n\n\n@ov\ndef go(x: int) -> int: ...\n\n\n@ov\ndef go(x: str) -> str: ...\n\n\ndef go(x):\n    return x\n",
+        )
+        .file("use.py", PY_OVERLOAD_USER)
+        .write(
+            "lib.py",
+            "from plum import overload as ov\n\n\n@ov\ndef go(x: int) -> int: ...\n\n\n@ov\ndef go(x: str) -> str: ...\n\n\ndef go(x):\n    return x\n",
+        )
+        .edge_before("function main", "calls", "function go @lib.py:12")
+        .edge_after("function main", "calls", "function go @lib.py:5")
+}
