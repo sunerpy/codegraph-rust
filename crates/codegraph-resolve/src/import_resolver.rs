@@ -2869,6 +2869,12 @@ fn resolve_module_import_to_file(
             continue;
         };
 
+        // A name the package binds itself is that, not the submodule.
+        let binds = |submodule: &str| {
+            reference.language == Language::Python
+                && !imp.is_namespace
+                && python_package_binds(submodule, &imp.exported_name, context)
+        };
         if let Some(resolved_path) = resolve_import_path(
             &module_path,
             &reference.file_path,
@@ -2876,6 +2882,9 @@ fn resolve_module_import_to_file(
             context,
         ) {
             if resolved_path != reference.file_path {
+                if binds(&resolved_path) {
+                    continue;
+                }
                 if let Some(file_node) = context
                     .get_nodes_in_file_shared(&resolved_path)
                     .into_iter()
@@ -2898,6 +2907,9 @@ fn resolve_module_import_to_file(
             if let Some(mod_file) =
                 find_python_module_file(&module_path, context, &reference.file_path)
             {
+                if binds(&mod_file) {
+                    continue;
+                }
                 if let Some(file_node) = context
                     .get_nodes_in_file_shared(&mod_file)
                     .into_iter()
@@ -4748,6 +4760,73 @@ fn python_offered_names(
             python_offered_names(&target, depth + 1, context, names, seen);
         }
     }
+}
+
+/// The names a Python import statement binds in the module it is written
+/// in, but the submodules of the package it is written in (`from . import
+/// views` binds the submodule `views` itself); `import a.b` binds `a`.
+fn python_statement_bindings(statement: &str) -> impl Iterator<Item = String> {
+    extract_import_mappings(statement, Language::Python)
+        .into_iter()
+        .filter(|mapping| mapping.source != ".")
+        .map(|mapping| match mapping.source.split_once('.') {
+            Some((head, tail))
+                if mapping.is_namespace && tail.rsplit('.').next() == Some(&mapping.local_name) =>
+            {
+                head.to_string()
+            }
+            _ => mapping.local_name,
+        })
+}
+
+/// Whether `node`, one of a Python module's, binds `name` in it: a top-level
+/// class, function or value of that name, or an import statement binding it.
+fn python_binds(node: &Node, name: &str) -> bool {
+    match node.kind {
+        NodeKind::Class | NodeKind::Function | NodeKind::Variable | NodeKind::Constant => {
+            node.name == name && !node.qualified_name.contains("::")
+        }
+        NodeKind::Import => node.signature.as_deref().is_some_and(|statement| {
+            statement.contains(name) && python_statement_bindings(statement).any(|n| n == name)
+        }),
+        _ => false,
+    }
+}
+
+/// The names the Python package whose `__init__.py` holds `nodes` binds
+/// itself ([`python_package_binds`]), as sync compares them.
+pub fn python_package_bindings(nodes: &[Node]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for node in nodes {
+        if node.kind == NodeKind::Import {
+            names.extend(
+                node.signature
+                    .iter()
+                    .flat_map(|s| python_statement_bindings(s)),
+            );
+        } else if python_binds(node, &node.name) {
+            names.insert(node.name.clone());
+        }
+    }
+    names
+}
+
+/// Whether the package holding the Python submodule file `submodule`
+/// (`pkg/name.py`, `pkg/name/__init__.py`) binds `name` in its
+/// `__init__.py`: `from pkg import name` then takes that attribute, not the
+/// submodule, as CPython's `_handle_fromlist` does (upstream
+/// `pythonPackageBinds`, `6fe9dc12`). Read from the package's nodes.
+fn python_package_binds(submodule: &str, name: &str, context: &dyn ResolutionContext) -> bool {
+    let module = submodule.strip_suffix("/__init__.py").unwrap_or(submodule);
+    let package = match module.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/__init__.py"),
+        None => "__init__.py".to_string(),
+    };
+    package != submodule
+        && context
+            .get_nodes_in_file_shared(&package)
+            .iter()
+            .any(|node| python_binds(node, name))
 }
 
 /// Find a Python module file by its absolute dotted path (`a.b.c` →
