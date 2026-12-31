@@ -653,6 +653,27 @@ fn g23_module_answers_before_a_same_named_package() {
 
 // ----- what links nothing ---------------------------------------------------
 
+/// The module of a from-import that no project file is links no project
+/// symbol of its name, a variable or a function: `from requests import
+/// Session` beside `requests = object()`, `from tqdm import tqdm` beside a
+/// `def tqdm`.
+#[test]
+fn b63_from_import_of_an_outside_module_links_no_namesake() {
+    let project = index(&[
+        (
+            "settings.py",
+            "requests = object()\n\n\ndef tqdm():\n    return 0\n",
+        ),
+        ("client.py", "from requests import Session\n"),
+        ("progress.py", "from tqdm import trange\n"),
+    ]);
+    let graph = project.graph();
+    assert_imports(graph, "client.py", &[]);
+    assert_imports(graph, "progress.py", &[]);
+    graph.assert_unresolved("file:client.py", "imports", "requests");
+    graph.assert_unresolved("file:progress.py", "imports", "tqdm");
+}
+
 /// A module from outside the project links nothing; a relative module above
 /// the project root names nothing; a function's own `import time` beside a
 /// project `def time` links no function; a from-import's name keeps its
