@@ -921,6 +921,26 @@ fn pr1921_from_import_takes_the_submodule_where_the_package_binding_finds_nothin
     );
 }
 
+/// Only a package's `__init__.py` binds a name before a submodule, as
+/// upstream's `pythonPackageBinds` asks: where the module `X.py` answers
+/// `from X import name` beside the package folder `X/`, what `X.py`
+/// defines is no attribute of the package, and the submodule `X/name.py`
+/// answers, under an alias too.
+#[test]
+fn pr1921_a_module_beside_the_package_folder_binds_no_submodule_name() {
+    let project = index(&[
+        ("X.py", "def name():\n    return 0\n"),
+        ("X/__init__.py", ""),
+        ("X/name.py", "def inner():\n    return 0\n"),
+        ("main.py", "from X import name\n"),
+        ("alias.py", "from X import name as nm\n"),
+    ]);
+    let graph = project.graph();
+    for file in ["main.py", "alias.py"] {
+        assert_takes(graph, file, "file:name.py@X/name.py", "function:name@X.py");
+    }
+}
+
 /// A name a from-import binds under an alias is what the module binds as
 /// the name imported, or the submodule of that name, and nothing else: where
 /// the module holds neither (a package with no such submodule yet, a module
