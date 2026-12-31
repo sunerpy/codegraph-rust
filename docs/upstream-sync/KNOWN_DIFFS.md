@@ -2433,6 +2433,25 @@ to match.
   Client().get()` links nothing. A typed local whose import finds no project
   node takes the namesake here too. B-TS4 gives the typed local and the
   field the constructed object's answer (`name_matcher.rs`).
+- **A member a `declare module` block adds to an imported type (B-TS3
+  review, left to B-TS4).** A local, parameter or `this.<field>` typed
+  through a namespace (`ts.SourceFile`), an alias or a default import takes
+  only the methods of the declaration the import binds and of its own
+  `extends` and `implements` chain. A method another file adds to that
+  declaration by module augmentation, `declare module '<spec>' { … }` with
+  `<spec>` the declaration's module, is not found, and the call links
+  nothing: typescript's `src/services/types.ts` adds `getStart`, `getText`
+  and `getLineAndCharacterOfPosition` to the compiler's `Node` and
+  `SourceFile` that way, so in `src/harness/typeWriter.ts`, on a
+  `ts.SourceFile` field,
+  `this.currentSourceFile.getLineAndCharacterOfPosition()` stays
+  unresolved. A type imported under its declaration's own name keeps the
+  lookup by that name, which finds the augmenting interface's method.
+  colby's chain walk (`tsKnownTypeCall`) reads no augmentation either;
+  where it finds no method, a typed local, unlike a field, goes on to
+  colby's lookup by the type's name (`resolveMethodOnType`). B-TS4 takes
+  the case up with B 37's chain lookup (`0c22acf3` #2656)
+  (`name_matcher.rs`).
 - **C++ receivers that fail closed (#2532, #2533, KEEP-RUST).** Each of these
   gives no edge where colby takes one reading. An `auto` local read through
   other locals (`auto x1 = x0;`, `auto x2 = x1->Next();`) is read through at
