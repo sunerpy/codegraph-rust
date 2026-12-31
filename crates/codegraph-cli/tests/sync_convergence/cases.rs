@@ -44707,3 +44707,112 @@ pub fn typescript_indexed_property_class_through_a_namespace_barrel_loses_the_me
         .write("src/lib/impl.ts", INDEXED_EDITOR)
         .edge_before("function indexed", "calls", "method Editor::focus")
 }
+
+const ITEM_SAVE: &str = "export class Item {\n  save() { return 1; }\n}\n";
+const ITEM_NO_SAVE: &str = "export class Item {\n  other() { return 3; }\n}\n";
+const HOLDER_UNSEEN_ITEMS: &str = "export class Holder {\n  items: Item[] = [];\n  first() {\n    return this.items[0].save();\n  }\n}\n";
+const HOLDER_IMPORTED_ITEMS: &str = "import { Item } from './b';\nexport class Imported {\n  items: Item[] = [];\n  first() {\n    return this.items[0].save();\n  }\n}\n";
+
+/// B-TS3: a call on an element of a field whose class the call's file
+/// neither imports nor declares (`items: Item[]`) converges when another
+/// file adds a namesake class without the method; the element class the
+/// call's file imports is that file's throughout.
+pub fn typescript_unseen_field_element_class_gets_a_namesake_without_the_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/b.ts", ITEM_SAVE)
+        .file("src/use.ts", HOLDER_UNSEEN_ITEMS)
+        .file("src/imported.ts", HOLDER_IMPORTED_ITEMS)
+        .write("src/c.ts", ITEM_NO_SAVE)
+        .edge_before("method Imported::first", "calls", "method Item::save")
+        .edge_after("method Imported::first", "calls", "method Item::save")
+}
+
+/// [`typescript_unseen_field_element_class_gets_a_namesake_without_the_method`]
+/// the other way: the namesake without the method goes.
+pub fn typescript_unseen_field_element_class_loses_a_namesake_without_the_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/b.ts", ITEM_SAVE)
+        .file("src/c.ts", ITEM_NO_SAVE)
+        .file("src/use.ts", HOLDER_UNSEEN_ITEMS)
+        .file("src/imported.ts", HOLDER_IMPORTED_ITEMS)
+        .remove("src/c.ts")
+        .edge_before("method Imported::first", "calls", "method Item::save")
+        .edge_after("method Imported::first", "calls", "method Item::save")
+}
+
+static TS_UNTYPED_READ_FILE_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("export function noise(): void {\n");
+    for index in 0..501 {
+        text.push_str(&format!("  n{index}.readFile({index});\n"));
+    }
+    text.push_str("}\n");
+    text
+});
+
+const SYSTEM_CLASS: &str = "export class System {\n  other() { return 0; }\n}\n";
+const SYSTEM_CLASS_READ_FILE: &str =
+    "export class System {\n  other() { return 0; }\n  readFile(p: string) { return p; }\n}\n";
+const VALUE_NAMESPACE_TYPED: &str = "import * as ts from './sys';\nexport const sysNs: ts.System = make();\nfunction make(): any { return {}; }\n";
+const VALUE_DIRECT_TYPED: &str = "import { System } from './sys';\nexport const sysDirect: System = make();\nfunction make(): any { return {}; }\n";
+const VALUE_CONSTRUCTED: &str =
+    "import { System } from './sys';\nexport const sysNew = new System();\n";
+const VALUE_NAMESPACE_CONSTRUCTED: &str =
+    "import * as ts from './sys';\nexport const sysNewNs = new ts.System();\n";
+const VALUE_THROUGH_BARREL: &str = "import * as ts from './lib';\nexport const sysBarrel: ts.System = make();\nfunction make(): any { return {}; }\n";
+const USE_IMPORTED_VALUES: &str = "import { sysNs } from './value-ns';\nimport { sysDirect } from './value-direct';\nimport { sysNew } from './value-new';\nimport { sysNewNs } from './value-newns';\nimport { sysBarrel } from './value-barrel';\nexport function viaNs() {\n  return sysNs.readFile('a');\n}\nexport function viaDirect() {\n  return sysDirect.readFile('b');\n}\nexport function viaNew() {\n  return sysNew.readFile('c');\n}\nexport function viaNewNs() {\n  return sysNewNs.readFile('d');\n}\nexport function viaBarrel() {\n  return sysBarrel.readFile('e');\n}\n";
+
+/// B-TS3: calls through imported values typed by a namespace's class
+/// (`sysNs: ts.System`, also through an `export *` barrel), by the class
+/// itself and by `new System()` or `new ts.System()`, which link the value
+/// while the class lacks the method, link the class's method when an edit
+/// of the class's file, which the calls' file does not import, gives it,
+/// however many parked calls share the tail.
+pub fn typescript_imported_values_class_gains_the_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_READ_FILE_CALLS.as_str())
+        .file("src/sys.ts", SYSTEM_CLASS)
+        .file("src/lib/index.ts", "export * from '../sys';\n")
+        .file("src/value-ns.ts", VALUE_NAMESPACE_TYPED)
+        .file("src/value-direct.ts", VALUE_DIRECT_TYPED)
+        .file("src/value-new.ts", VALUE_CONSTRUCTED)
+        .file("src/value-newns.ts", VALUE_NAMESPACE_CONSTRUCTED)
+        .file("src/value-barrel.ts", VALUE_THROUGH_BARREL)
+        .file("src/use.ts", USE_IMPORTED_VALUES)
+        .write("src/sys.ts", SYSTEM_CLASS_READ_FILE)
+        .edge_before("function viaNs", "calls", "constant sysNs")
+        .edge_before("function viaDirect", "calls", "constant sysDirect")
+        .edge_before("function viaNew", "calls", "constant sysNew")
+        .edge_before("function viaNewNs", "calls", "constant sysNewNs")
+        .edge_before("function viaBarrel", "calls", "constant sysBarrel")
+        .edge_after("function viaNs", "calls", "method System::readFile")
+        .edge_after("function viaDirect", "calls", "method System::readFile")
+        .edge_after("function viaNew", "calls", "method System::readFile")
+        .edge_after("function viaNewNs", "calls", "method System::readFile")
+        .edge_after("function viaBarrel", "calls", "method System::readFile")
+}
+
+/// [`typescript_imported_values_class_gains_the_method`] the other way: the
+/// class loses the method.
+pub fn typescript_imported_values_class_loses_the_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_READ_FILE_CALLS.as_str())
+        .file("src/sys.ts", SYSTEM_CLASS_READ_FILE)
+        .file("src/lib/index.ts", "export * from '../sys';\n")
+        .file("src/value-ns.ts", VALUE_NAMESPACE_TYPED)
+        .file("src/value-direct.ts", VALUE_DIRECT_TYPED)
+        .file("src/value-new.ts", VALUE_CONSTRUCTED)
+        .file("src/value-newns.ts", VALUE_NAMESPACE_CONSTRUCTED)
+        .file("src/value-barrel.ts", VALUE_THROUGH_BARREL)
+        .file("src/use.ts", USE_IMPORTED_VALUES)
+        .write("src/sys.ts", SYSTEM_CLASS)
+        .edge_before("function viaNs", "calls", "method System::readFile")
+        .edge_before("function viaDirect", "calls", "method System::readFile")
+        .edge_before("function viaNew", "calls", "method System::readFile")
+        .edge_before("function viaNewNs", "calls", "method System::readFile")
+        .edge_before("function viaBarrel", "calls", "method System::readFile")
+        .edge_after("function viaNs", "calls", "constant sysNs")
+        .edge_after("function viaDirect", "calls", "constant sysDirect")
+        .edge_after("function viaNew", "calls", "constant sysNew")
+        .edge_after("function viaNewNs", "calls", "constant sysNewNs")
+        .edge_after("function viaBarrel", "calls", "constant sysBarrel")
+}

@@ -1515,7 +1515,10 @@ fn an_indexed_type_the_calls_file_declares_is_read_there_alone() {
 /// `new C().m()` and `this.items[0].m()` on a class the call's file neither
 /// imports nor declares, of which several files declare one, link nothing,
 /// a namespace head nothing binds and a JS script alike; nor does an element
-/// class imported from a package. One class of the name is that class.
+/// class imported from a package. One class of the name is that class for a
+/// constructed object; a field's element class the call's file cannot see
+/// links nothing however many files declare one, a library's alike (#1566,
+/// as for a typed local).
 #[test]
 fn a_constructed_or_element_class_several_files_declare_unseen_links_nothing() {
     const RUNNER: &str = "export class Runner {\n  go() { return 2; }\n}\n";
@@ -1560,6 +1563,14 @@ fn a_constructed_or_element_class_several_files_declare_unseen_links_nothing() {
             "d7/src/use.ts",
             "export class Holder {\n  items: Lone[] = [];\n  first() {\n    return this.items[0].save();\n  }\n}\n",
         )
+        .file(
+            "d8/lib/lib.a.d.ts",
+            "interface Uint16Array {\n  fill(value: number): this;\n}\n",
+        )
+        .file(
+            "d8/src/use.ts",
+            "export class Holder {\n  items: Uint16Array[] = [];\n  first() {\n    return this.items[0].fill(0);\n  }\n}\n",
+        )
         .index();
     let graph = project.graph();
     for (file, function) in [
@@ -1568,6 +1579,8 @@ fn a_constructed_or_element_class_several_files_declare_unseen_links_nothing() {
         ("d3/src/use.js", "f"),
         ("d4/src/use.ts", "Holder::first"),
         ("d5/src/use.ts", "Holder::first"),
+        ("d7/src/use.ts", "Holder::first"),
+        ("d8/src/use.ts", "Holder::first"),
     ] {
         assert_eq!(
             callees(graph, file, function),
@@ -1579,12 +1592,6 @@ fn a_constructed_or_element_class_several_files_declare_unseen_links_nothing() {
     assert_eq!(
         callees(graph, "d6/src/use.ts", "f"),
         labels(&["d6/src/b.ts::Solo::go"]),
-        "{}",
-        graph.report()
-    );
-    assert_eq!(
-        callees(graph, "d7/src/use.ts", "Holder::first"),
-        labels(&["d7/src/b.ts::Lone::save"]),
         "{}",
         graph.report()
     );
@@ -1806,4 +1813,55 @@ fn a_class_the_calls_file_declares_in_a_namespace_is_that_class() {
         "{}",
         graph.report()
     );
+}
+
+/// A default import types a receiver by the name written in the importing
+/// file when the bound file declares a class of that name, whatever class
+/// the import's own edge names: `Sorter.ts` exports `class Helper` before
+/// `export default class Sorter`, and `this._sorter`, `new Sorter()`, `s:
+/// Sorter` and `t = new Sorter()` are that `Sorter` (upstream
+/// `newReceiverClass`), in TypeScript and JavaScript alike.
+#[test]
+fn a_default_import_after_another_exported_class_types_by_the_written_name() {
+    let project = Project::new()
+        .file("package.json", APP)
+        .file(
+            "k1/src/Sorter.ts",
+            "export class Helper {\n  help() { return 0; }\n}\nexport default class Sorter {\n  setField(f: number) { return f; }\n}\n",
+        )
+        .file(
+            "k1/src/Use.ts",
+            "import Sorter from './Sorter';\nexport class Items {\n  _sorter: Sorter;\n  constructor() {\n    this._sorter = new Sorter();\n  }\n  go() {\n    this._sorter.setField(1);\n    new Sorter().setField(2);\n    const s: Sorter = new Sorter();\n    s.setField(3);\n    const t = new Sorter();\n    t.setField(4);\n  }\n}\n",
+        )
+        .file(
+            "k2/src/Sorter.js",
+            "export class Helper {\n  help() { return 0; }\n}\nexport default class Sorter {\n  setField(f) { return f; }\n}\n",
+        )
+        .file(
+            "k2/src/Use.js",
+            "import Sorter from './Sorter';\nexport class Items {\n  _kept = new Sorter();\n  constructor() {\n    this._sorter = new Sorter();\n  }\n  go() {\n    this._sorter.setField(1);\n    this._kept.setField(2);\n    new Sorter().setField(3);\n    const t = new Sorter();\n    t.setField(4);\n  }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    for (file, lines, target) in [
+        (
+            "k1/src/Use.ts",
+            [8, 9, 11, 13],
+            "k1/src/Sorter.ts::Sorter::setField",
+        ),
+        (
+            "k2/src/Use.js",
+            [8, 9, 10, 12],
+            "k2/src/Sorter.js::Sorter::setField",
+        ),
+    ] {
+        for line in lines {
+            assert_eq!(
+                calls_at(graph, file, line),
+                labels(&[target]),
+                "{file} line {line}\n{}",
+                graph.report()
+            );
+        }
+    }
 }
