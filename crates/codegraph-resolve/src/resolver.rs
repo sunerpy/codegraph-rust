@@ -2405,6 +2405,9 @@ impl ReferenceResolver {
         // The module a Python import statement names is a module, never a
         // symbol (upstream #2603, #3331).
         let resolved = crate::python_module_refs::gate_module_target(resolved, reference, context);
+        // A Python `@overload` stub stands for the def below it that runs
+        // (upstream #3349).
+        let resolved = crate::python_overloads::past_overload_stub(resolved, reference, context);
         // A Java record's implicit accessor is no name-only answer from
         // outside the record (upstream `3a93f57a`).
         let resolved = crate::java_records::gate_record_accessor(resolved, reference, context);
