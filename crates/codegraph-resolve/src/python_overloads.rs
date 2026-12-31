@@ -29,6 +29,20 @@ use codegraph_core::types::{Language, Node, NodeKind};
 use crate::source_facts::SourceFacts;
 use crate::types::{ImportMapping, RefView, ResolutionContext, ResolvedRef};
 
+#[cfg(test)]
+thread_local! {
+    /// The steps the readers have taken on this thread ([`step!`]).
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `$n` steps, in a test build only.
+macro_rules! step {
+    ($n:expr) => {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get().saturating_add($n)));
+    };
+}
+
 /// The modules whose `overload` marks a stub.
 const TYPING: [&str; 2] = ["typing", "typing_extensions"];
 
@@ -115,6 +129,7 @@ fn has_overload_decorator(
     };
     let mut open: i64 = 0;
     for index in (def_index.saturating_sub(DECORATOR_REACH)..def_index).rev() {
+        step!(1);
         let Some(line) = facts.raw_line(index) else {
             continue;
         };
@@ -146,6 +161,7 @@ fn has_overload_decorator(
 fn runs_of(nodes: &[Arc<Node>]) -> Vec<Vec<Arc<Node>>> {
     let mut runs: BTreeMap<(&str, &str), Vec<Arc<Node>>> = BTreeMap::new();
     for node in nodes {
+        step!(1);
         if matches!(node.kind, NodeKind::Function | NodeKind::Method)
             && node.language == Language::Python
         {
@@ -166,12 +182,26 @@ fn runs_of(nodes: &[Arc<Node>]) -> Vec<Vec<Arc<Node>>> {
 }
 
 fn read_runs(file: &str, facts: &SourceFacts, context: &dyn ResolutionContext) -> OverloadRuns {
-    let runs = runs_of(&context.get_nodes_in_file_shared(file));
+    stub_implementations(&context.get_nodes_in_file_shared(file), facts, || {
+        context.get_import_mappings_shared(file, Language::Python)
+    })
+}
+
+/// [`read_runs`] over one file's `nodes` and source `facts`, its import
+/// table read only when the file has a run: one pass over the nodes, a sort
+/// of each run, and at most [`DECORATOR_REACH`] lines above each `def` of a
+/// run.
+fn stub_implementations(
+    nodes: &[Arc<Node>],
+    facts: &SourceFacts,
+    imports: impl FnOnce() -> Arc<Vec<ImportMapping>>,
+) -> OverloadRuns {
+    let runs = runs_of(nodes);
     let mut implementation = HashMap::new();
     if runs.is_empty() {
         return OverloadRuns { implementation };
     }
-    let spellings = typing_spellings(&context.get_import_mappings_shared(file, Language::Python));
+    let spellings = typing_spellings(&imports());
     let marks = |module: &str, name: &str| {
         if module.is_empty() {
             spellings.bare.contains(name)
@@ -228,6 +258,110 @@ pub(crate) fn past_overload_stub(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn steps() -> usize {
+        STEPS.with(std::cell::Cell::get)
+    }
+
+    fn reset() {
+        STEPS.with(|steps| steps.set(0));
+    }
+
+    fn def(name: &str, line: i64) -> Arc<Node> {
+        Arc::new(Node {
+            id: format!("function:{name}:{line}"),
+            kind: NodeKind::Function,
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            file_path: "lib.py".to_string(),
+            language: Language::Python,
+            start_line: line,
+            end_line: line,
+            start_column: 0,
+            end_column: 10,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        })
+    }
+
+    /// A run of 2,000 stubs of one name, each under 40 lines of decorator
+    /// arguments, then the implementation: every stub reaches it, the nodes
+    /// are passed once and at most 24 lines are read above each `def`.
+    #[test]
+    fn reading_a_run_is_bounded_by_its_defs() {
+        const N: usize = 2_000;
+        let mut text = String::from("from typing import overload\n");
+        let mut nodes = Vec::new();
+        let mut line = 1;
+        for _ in 0..N {
+            text.push_str("@overload\n@register(\n");
+            line += 2;
+            for arg in 0..40 {
+                text.push_str(&format!("    {arg},\n"));
+                line += 1;
+            }
+            text.push_str(")\ndef go(x): ...\n");
+            line += 2;
+            nodes.push(def("go", line));
+        }
+        text.push_str("def go(x):\n    return x\n");
+        nodes.push(def("go", line + 1));
+        let facts = SourceFacts::new(Arc::from(text.as_str()));
+        let imports = Arc::new(vec![ImportMapping {
+            local_name: "overload".to_string(),
+            exported_name: "overload".to_string(),
+            source: "typing".to_string(),
+            is_default: false,
+            is_namespace: false,
+        }]);
+        reset();
+        let runs = stub_implementations(&nodes, &facts, || Arc::clone(&imports));
+        let taken = steps();
+        assert!(
+            taken <= nodes.len() + (N + 1) * DECORATOR_REACH,
+            "{taken} steps"
+        );
+        // The `@overload` above 41 lines of a decorator's arguments is past
+        // the reach: no stub is read, and nothing moves.
+        assert!(runs.implementation.is_empty());
+        let near: Vec<Arc<Node>> = {
+            let mut text = String::from("from typing import overload\n");
+            let mut out = Vec::new();
+            let mut line = 1;
+            for _ in 0..N {
+                text.push_str("@overload\ndef go(x): ...\n");
+                line += 2;
+                out.push(def("go", line));
+            }
+            text.push_str("def go(x):\n    return x\n");
+            out.push(def("go", line + 1));
+            let facts = SourceFacts::new(Arc::from(text.as_str()));
+            reset();
+            let runs = stub_implementations(&out, &facts, || Arc::clone(&imports));
+            assert!(
+                steps() <= out.len() + (N + 1) * DECORATOR_REACH,
+                "{} steps",
+                steps()
+            );
+            assert_eq!(runs.implementation.len(), N);
+            assert!(
+                runs.implementation
+                    .values()
+                    .all(|implementation| *implementation == out[N].id)
+            );
+            out
+        };
+        assert_eq!(near.len(), N + 1);
+    }
 
     #[test]
     fn decorator_names_read_the_module_path_and_the_name() {
