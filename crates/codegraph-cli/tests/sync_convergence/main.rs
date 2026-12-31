@@ -4846,6 +4846,8 @@ matrix! {
     python_aliased_submodule_removed,
     python_aliased_submodule_added_past_the_tail_ceiling,
     python_aliased_submodule_removed_past_the_tail_ceiling,
+    python_aliased_submodule_added_beside_a_namesake,
+    python_aliased_submodule_removed_beside_a_namesake,
     python_package_binding_added,
     python_package_binding_removed,
     python_package_reexport_added,

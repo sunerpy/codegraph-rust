@@ -918,6 +918,34 @@ fn pr1921_from_import_takes_the_submodule_where_the_package_binding_finds_nothin
     );
 }
 
+/// A name a from-import binds under an alias is what the module binds as
+/// the name imported, or the submodule of that name, and nothing else: where
+/// the module holds neither (a package with no such submodule yet, a module
+/// outside the project, a module that defines no such name), the alias
+/// links nothing, never a namesake of the alias or of the name elsewhere.
+#[test]
+fn an_aliased_from_import_name_links_no_namesake() {
+    let project = index(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/impl.py", "def other():\n    return 0\n"),
+        ("lib/__init__.py", ""),
+        ("lib/sub/__init__.py", ""),
+        (
+            "names.py",
+            "def h():\n    return 0\n\n\ndef helpers():\n    return 0\n\n\ndef tt():\n    return 0\n\n\ndef thing():\n    return 0\n\n\ndef S():\n    return 0\n\n\ndef Session():\n    return 0\n\n\ndef nm():\n    return 0\n\n\ndef name():\n    return 0\n",
+        ),
+        ("pkg/u.py", "from . import helpers as h\n"),
+        ("w.py", "from lib.sub import thing as tt\n"),
+        ("out.py", "from requests import Session as S\n"),
+        ("pkg/v.py", "from .impl import name as nm\n"),
+    ]);
+    let graph = project.graph();
+    assert_imports(graph, "pkg/u.py", &["file:__init__.py@pkg/__init__.py"]);
+    assert_imports(graph, "w.py", &["file:__init__.py@lib/sub/__init__.py"]);
+    assert_imports(graph, "out.py", &[]);
+    assert_imports(graph, "pkg/v.py", &["file:impl.py@pkg/impl.py"]);
+}
+
 // ----- an undotted module at the project root -------------------------------
 
 /// A flat layout, the importers beside the modules at the project root: an

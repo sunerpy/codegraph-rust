@@ -45199,6 +45199,44 @@ pub fn python_aliased_submodule_removed_past_the_tail_ceiling() -> Case {
         .edge_before("file:w509.py", "imports", "file:lib/sub/thing.py")
 }
 
+/// Namesakes of the aliases and of the names they import, elsewhere.
+const PY_ALIAS_NAMESAKES: &str = "def h():\n    return 0\n\n\ndef helpers():\n    return 0\n\n\ndef tt():\n    return 0\n\n\ndef thing():\n    return 0\n";
+
+/// [`python_aliased_submodule_packages`] with one importer of each form and
+/// the namesakes in `names.py`.
+fn python_aliased_submodule_namesakes(case: Case) -> Case {
+    python_aliased_submodule_packages(case)
+        .file("names.py", PY_ALIAS_NAMESAKES)
+        .file("pkg/u.py", PY_ALIASED_HELPERS_USER)
+        .file("w.py", PY_ALIASED_THING_USER)
+}
+
+/// The aliased submodules appear beside namesakes of the aliases: before,
+/// an alias whose module holds no such name or submodule links nothing,
+/// never a namesake; after, the submodule, as a fresh index links it.
+pub fn python_aliased_submodule_added_beside_a_namesake() -> Case {
+    python_aliased_submodule_namesakes(Case::new(Change::AddImportTarget, &[Language::Python]))
+        .write("pkg/helpers.py", PY_HELPERS)
+        .write("lib/sub/thing.py", PY_THING)
+        .no_edge_before("file:pkg/u.py", "imports", "function h @names.py")
+        .no_edge_before("file:w.py", "imports", "function tt @names.py")
+        .edge_after("file:pkg/u.py", "imports", "file:pkg/helpers.py")
+        .edge_after("file:w.py", "imports", "file:lib/sub/thing.py")
+}
+
+/// The other way: the submodules go, and the aliases link nothing again.
+pub fn python_aliased_submodule_removed_beside_a_namesake() -> Case {
+    python_aliased_submodule_namesakes(Case::new(Change::DeleteImportedModule, &[Language::Python]))
+        .file("pkg/helpers.py", PY_HELPERS)
+        .file("lib/sub/thing.py", PY_THING)
+        .remove("pkg/helpers.py")
+        .remove("lib/sub/thing.py")
+        .edge_before("file:pkg/u.py", "imports", "file:pkg/helpers.py")
+        .edge_before("file:w.py", "imports", "file:lib/sub/thing.py")
+        .no_edge_after("file:pkg/u.py", "imports", "function h @names.py")
+        .no_edge_after("file:w.py", "imports", "function tt @names.py")
+}
+
 const PY_BINDS_F: &str = "def f():\n    return 0\n";
 const PY_REEXPORTS_F: &str = "from .impl import f\n";
 
