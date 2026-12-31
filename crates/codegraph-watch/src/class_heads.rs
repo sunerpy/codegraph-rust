@@ -502,6 +502,13 @@ impl ClassHeadRefresh {
         )?))
     }
 
+    /// Note `path` as compared: a file sent whole for its typed calls alone,
+    /// whose supertype edges were compared at its sites, as a site
+    /// dependent's are.
+    pub(crate) fn note_compared(&mut self, path: &str) {
+        self.compared.insert(path.to_string());
+    }
+
     /// Whether every file of `dependents` had its supertype edges compared,
     /// or none needed it (the rows were rebuilt).
     pub(crate) fn compared_every(&self, dependents: &BTreeSet<String>) -> bool {

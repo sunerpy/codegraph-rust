@@ -1594,16 +1594,16 @@ fn sync_paths_with_store(
     // namespace import of a changed module (`cache: lib.LRUCache`) may be
     // parked under a name many calls share: a dependent whose refreshed site
     // is on the line of a namespace import, an alias or a default import
-    // retries its parked member calls at their sites (B-TS3).
+    // retries its parked member calls at their sites (B-TS3). The files
+    // these typed calls send whole go whole after the class-head lane, which
+    // compares their supertype edges at their refreshed sites, as for any
+    // site dependent: the typed calls move no `extends` edge.
     let typed = crate::ts_typed_dependents::typed_dependents(
         project_root,
         scope.options.max_file_size,
         &dependent_sites,
     );
-    for file in typed.whole {
-        dependent_sites.remove(&file);
-        dependent_fallbacks.insert(file);
-    }
+    let mut ts_typed_whole = typed.whole;
     for (file, sites) in
         crate::ts_typed_dependents::parked_member_call_sites(store, &typed.renamed_importers)?
     {
@@ -1890,17 +1890,12 @@ fn sync_paths_with_store(
                 dependent_sites.entry(file).or_default().extend(sites);
             }
         }
-        for file in crate::ts_typed_dependents::indexed_readers(
+        ts_typed_whole.extend(crate::ts_typed_dependents::indexed_readers(
             store,
             project_root,
             scope.options.max_file_size,
             &surfaces.files,
-        )? {
-            if !reindexed.contains(&file) {
-                dependent_sites.remove(&file);
-                dependent_fallbacks.insert(file);
-            }
-        }
+        )?);
         // W7-31 (OD-B72) — a module re-extracted with its facts unchanged
         // may still import its value's class through a barrel that moved in
         // this sync (the two-hop), and the surface lane re-resolves no
@@ -3182,8 +3177,17 @@ fn sync_paths_with_store(
                 &mut dependent_fallbacks,
             )?;
         }
-        // No lane sends a file whole past this point: a lane that sends one
-        // goes above, where its supertype edges are compared. The refresh
+        // The files sent whole for their TS/JS typed calls alone, their
+        // supertype edges compared at their sites in the loop above (B-TS3).
+        for file in std::mem::take(&mut ts_typed_whole) {
+            if !reindexed.contains(&file) && !dependent_fallbacks.contains(&file) {
+                dependent_sites.remove(&file);
+                class_heads.note_compared(&file);
+                dependent_fallbacks.insert(file);
+            }
+        }
+        // No other lane sends a file whole past this point: a lane that sends
+        // one goes above, where its supertype edges are compared. The refresh
         // below still re-resolves whole a site dependent whose site matches
         // no stored reference (`needs_fallback`); its `extends` target moves
         // only with an import answer that moved, whose lane sent the file
