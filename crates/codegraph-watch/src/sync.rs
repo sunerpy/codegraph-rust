@@ -4620,6 +4620,34 @@ fn python_import_statements(nodes: &[Node]) -> BTreeSet<String> {
         .collect()
 }
 
+/// The Python files whose import statements name `module` by its undotted
+/// name, as a module global's reader finds the module by its path's suffix:
+/// `import settings` or `from settings import conn` for `settings.py` and
+/// `x/settings.py`, `import cfg` for `cfg/__init__.py`. Such a statement's
+/// module links no file, so no edge makes the importer a dependent of the
+/// module. One indexed name lookup, through no ceiling, linear in the nodes
+/// of that name.
+fn python_undotted_importers(store: &Store, module: &str) -> Result<BTreeSet<String>> {
+    let (dir, base) = module.rsplit_once('/').unwrap_or(("", module));
+    let name = match base
+        .strip_suffix(".py")
+        .or_else(|| base.strip_suffix(".pyi"))
+    {
+        Some("__init__") => dir.rsplit('/').next().unwrap_or(""),
+        Some(stem) => stem,
+        None => "",
+    };
+    if name.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    Ok(store
+        .nodes_by_name(name)?
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::Import && node.language == Language::Python)
+        .map(|node| node.file_path)
+        .collect())
+}
+
 /// The names of the Python module globals among `nodes`: variables and
 /// constants no class or function of the file holds.
 fn python_module_globals(nodes: &[Node]) -> BTreeSet<String> {
@@ -4867,6 +4895,7 @@ fn note_python_global_readers(
             if globals.is_empty() {
                 continue;
             }
+            readers.extend(python_undotted_importers(store, &module)?);
             if !reindexed.contains(&module) {
                 sites.extend(crate::class_heads::python_global_call_sites(
                     store,
