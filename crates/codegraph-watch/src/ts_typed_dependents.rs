@@ -37,6 +37,10 @@
 //! call of the JavaScript family whose method's name a changed file's class
 //! gained (a method it did not declare, by qualified name) is retried at
 //! its site, however many share the name ([`gained_method_call_sites`]).
+//! So is every call of the family through an imported value whose
+//! declaration types it (`export const sys: ts.System`, `new System()`):
+//! while the class lacks the method the call links the value itself
+//! (`resolvedBy` `import`), an edge into the value's file, not the class's.
 //!
 //! No rows: the dependent sites say which files hold an edge into a changed
 //! file. Each such file is read once, up to its last refreshed line, in
@@ -45,7 +49,10 @@
 //! query over the files they are retried for. The gained-method retry runs
 //! only when a class gained a method: one scan of the names of the parked
 //! references written with a `.` or `:`, then a row read and a retry for
-//! each one whose name ends in a gained name, linear in those references.
+//! each one whose name ends in a gained name, linear in those references;
+//! and one pass over the `calls` edges import resolution made into
+//! constants and variables, a site read for each and a retry for each
+//! whose name ends in a gained name, linear in those edges.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -199,13 +206,21 @@ pub(crate) fn indexed_readers(
 /// The sites of the parked references of the JavaScript family whose
 /// name's tail (`n.run`, `this.w.run`, `new C().run`) is one of `gained`,
 /// the methods a changed file's class gained, with no ceiling: what a call
-/// typed past the file it imports may now find.
+/// typed past the file it imports may now find. With them, the sites of
+/// the calls of that family through an imported value whose tail is one of
+/// `gained` (`sys.readFile` linked to an imported `sys` while its class
+/// lacked the method): one step per such reference, linear in them.
 pub(crate) fn gained_method_call_sites(
     store: &Store,
     gained: &[String],
 ) -> Result<BTreeMap<String, BTreeSet<ReferenceSite>>> {
     let mut sites: BTreeMap<String, BTreeSet<ReferenceSite>> = BTreeMap::new();
-    for (_, found) in store.unresolved_ref_sites_by_name_tails(gained, &[])? {
+    let parked = store
+        .unresolved_ref_sites_by_name_tails(gained, &[])?
+        .into_iter()
+        .map(|(_, found)| found);
+    let through_values = store.imported_value_call_sites_by_name_tails(gained)?;
+    for found in parked.chain(through_values) {
         step!(1);
         if let Some(site) = found.site
             && is_esm_family_path(&found.file_path)
@@ -360,7 +375,9 @@ mod tests {
     /// in a gained name once, however many share it: 600 and 6000 parked
     /// `n.run()` calls, with a tenth as many of another method and of
     /// another language, take steps linear in what is read, and every call
-    /// of the JavaScript family past the 500 tail ceiling is returned.
+    /// of the JavaScript family past the 500 tail ceiling is returned; so
+    /// is each of a tenth as many `v.run()` calls linked to an imported
+    /// constant `v` by import resolution, and none of as many `v.other()`.
     #[test]
     fn the_gained_method_retry_takes_steps_linear_in_the_parked_calls() {
         use codegraph_core::types::{Language, UnresolvedRef};
@@ -448,9 +465,66 @@ mod tests {
                 ));
             }
             store.insert_unresolved_refs(&rows).expect("refs");
+            // Calls through an imported constant, linked to it and kept as
+            // resolved references at their sites.
+            let mut value = node("constant:v", "src/value.ts", Language::TypeScript);
+            value.kind = NodeKind::Constant;
+            store
+                .upsert_nodes(&[
+                    value,
+                    node("function:use", "src/use.ts", Language::TypeScript),
+                ])
+                .expect("value nodes");
+            let mut linked = Vec::new();
+            let mut edges = Vec::new();
+            for index in 0..n / 10 {
+                for (offset, method) in [(0, "run"), (n, "other")] {
+                    let line = offset + index + 1;
+                    linked.push(parked(
+                        "function:use",
+                        format!("v.{method}"),
+                        line,
+                        "src/use.ts",
+                        Language::TypeScript,
+                    ));
+                    edges.push(codegraph_core::types::Edge {
+                        id: None,
+                        source: "function:use".to_string(),
+                        target: "constant:v".to_string(),
+                        kind: EdgeKind::Calls,
+                        metadata: Some(
+                            serde_json::json!({ "confidence": 0.9, "resolvedBy": "import" }),
+                        ),
+                        line: Some(i64::try_from(line).expect("line")),
+                        col: Some(2),
+                        provenance: None,
+                    });
+                }
+            }
+            store.insert_unresolved_refs(&linked).expect("linked refs");
+            store.insert_edges(&edges).expect("edges");
+            let moved: Vec<i64> = store
+                .all_unresolved_refs()
+                .expect("rows")
+                .into_iter()
+                .filter(|row| row.file_path == "src/use.ts")
+                .filter_map(|row| row.id)
+                .collect();
+            store
+                .delete_resolved_unresolved_refs(&moved)
+                .expect("resolved");
             STEPS.with(|steps| steps.set(0));
             let sites = gained_method_call_sites(&store, &["run".to_string()]).expect("sites");
-            assert_eq!(sites.keys().collect::<Vec<_>>(), ["src/noise.ts"]);
+            assert_eq!(
+                sites.keys().collect::<Vec<_>>(),
+                ["src/noise.ts", "src/use.ts"]
+            );
+            assert_eq!(sites["src/use.ts"].len(), n / 10);
+            assert!(
+                sites["src/use.ts"]
+                    .iter()
+                    .all(|site| site.line <= n as i64 / 10)
+            );
             (
                 STEPS.with(std::cell::Cell::get),
                 sites.values().map(BTreeSet::len).sum(),
@@ -459,7 +533,7 @@ mod tests {
         let (small, small_sites) = measure(600);
         let (large, large_sites) = measure(6000);
         std::fs::remove_dir_all(&dir).ok();
-        assert_eq!((small_sites, large_sites), (600, 6000));
+        assert_eq!((small_sites, large_sites), (660, 6600));
         assert!(
             large <= small * 11,
             "steps grew faster than the parked calls: {small} for 600, {large} for 6000"

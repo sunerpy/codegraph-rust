@@ -1876,7 +1876,8 @@ fn sync_paths_with_store(
         // an alias, a namespace, a barrel's renaming, a supertype or an
         // indexed type, which gained the method: every parked call of the
         // JavaScript family whose method's name a changed file's class
-        // gained is retried at its site, however many share the name.
+        // gained is retried at its site, however many share the name, and
+        // so is every such call that links an imported value.
         let gained: Vec<String> = changed_names
             .ts_gained
             .values()

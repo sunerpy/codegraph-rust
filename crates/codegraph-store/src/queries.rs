@@ -3432,6 +3432,57 @@ impl Store {
         Ok(out)
     }
 
+    /// The sites of the `calls` edges import resolution made into a
+    /// constant or variable of another file (`sys.readFile()` linked to an
+    /// imported `sys` whose type lacks the method) whose reference, kept in
+    /// `resolved_refs` at the edge's site, is written with a qualifier and
+    /// ends in one of `names`. One pass over the constant and variable nodes
+    /// and the `calls` edges into them, then the references at each such
+    /// edge's site: linear in those edges. Sorted, each site once.
+    pub fn imported_value_call_sites_by_name_tails(
+        &self,
+        names: &[String],
+    ) -> rusqlite::Result<Vec<FileReferenceSite>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names: HashSet<&str> = names.iter().map(String::as_str).collect();
+        // CROSS JOIN pins the order: from the value nodes to the edges into
+        // them, never from every `calls` edge (`idx_edges_kind`).
+        let mut stmt = self.conn.prepare_cached(
+            r#"SELECT s.file_path, e.source, e.line, e.col
+            FROM nodes t
+            CROSS JOIN edges e ON e.target = t.id AND e.kind = 'calls'
+            CROSS JOIN nodes s ON s.id = e.source
+            WHERE t.kind IN ('constant', 'variable') AND s.file_path <> t.file_path
+                AND e.line IS NOT NULL AND e.col IS NOT NULL
+                AND (CASE WHEN json_valid(e.metadata)
+                    THEN json_extract(e.metadata, '$.resolvedBy') END) = 'import'"#,
+        )?;
+        let edges = stmt
+            .query_map([], row_to_file_reference_site)?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        let mut at = self.conn.prepare_cached(
+            "SELECT reference_name FROM resolved_refs \
+             WHERE from_node_id = ?1 AND line = ?2 AND col = ?3 AND reference_kind = 'calls'",
+        )?;
+        let mut out = Vec::new();
+        for found in edges {
+            let Some(site) = &found.site else { continue };
+            let mut rows = at.query(params![site.from_node_id, site.line, site.col])?;
+            let mut gained = false;
+            while let Some(row) = rows.next()? {
+                let name = row.get_ref(0)?.as_str()?;
+                let tail = reference_name_tail_of(name, EdgeKind::Calls);
+                gained |= tail != name && names.contains(tail);
+            }
+            if gained {
+                out.push(found);
+            }
+        }
+        Ok(out)
+    }
+
     /// The unresolved references written with a qualifier (`User.create`,
     /// `objectType.IsEnum`) whose [`reference_name_tail`] is one of `names`,
     /// the symbol names a sync's changed files touched (upstream #1240's
@@ -10991,6 +11042,96 @@ mod tests {
         assert_eq!(values(&[], &["Run", "Count"]), [8, 13]);
         assert_eq!(values(&["take"], &["Run"]), [1, 2, 4, 5, 6, 8, 14]);
         assert_eq!(values(&["Run"], &["Run"]), [8, 9, 10, 11]);
+    }
+
+    /// The calls through an imported value a gained method may move: an
+    /// edge import resolution made into a constant or variable of another
+    /// file whose reference at the site ends in a gained name. An edge of
+    /// another resolution, into a function, into the caller's own file, of
+    /// another tail or with no reference at its site is none.
+    #[test]
+    fn the_imported_value_calls_of_a_gained_tail_are_their_edges_into_values() {
+        let mut store = store("imported-value-calls");
+        let mut value = node("constant:v", "v", "src/value.ts");
+        value.kind = NodeKind::Constant;
+        let mut local = node("variable:w", "w", "src/use.ts");
+        local.kind = NodeKind::Variable;
+        store
+            .upsert_nodes(&[
+                value,
+                local,
+                node("function:f", "f", "src/value.ts"),
+                node("function:use", "use", "src/use.ts"),
+            ])
+            .unwrap();
+        // (reference, target, resolvedBy, line)
+        let written = [
+            ("v.run", "constant:v", "import", 1),
+            ("v.other", "constant:v", "import", 2),
+            ("v.run", "constant:v", "exact-match", 3),
+            ("f.run", "function:f", "import", 4),
+            ("w.run", "variable:w", "import", 5),
+            ("v.a.run", "constant:v", "import", 6),
+        ];
+        let refs: Vec<UnresolvedRef> = written
+            .iter()
+            .map(|&(name, _, _, line)| UnresolvedRef {
+                id: None,
+                from_node_id: "function:use".to_string(),
+                reference_name: name.to_string(),
+                reference_kind: EdgeKind::Calls,
+                line,
+                col: 4,
+                candidates: None,
+                file_path: "src/use.ts".to_string(),
+                language: Language::TypeScript,
+                is_function_ref: false,
+                reference_subkind: None,
+            })
+            .collect();
+        store.insert_unresolved_refs(&refs).unwrap();
+        let ids: Vec<i64> = store
+            .all_unresolved_refs()
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| row.id)
+            .collect();
+        store.delete_resolved_unresolved_refs(&ids).unwrap();
+        let mut edges: Vec<Edge> = written
+            .iter()
+            .map(|&(_, target, by, line)| Edge {
+                id: None,
+                source: "function:use".to_string(),
+                target: target.to_string(),
+                kind: EdgeKind::Calls,
+                metadata: Some(serde_json::json!({ "confidence": 0.9, "resolvedBy": by })),
+                line: Some(line),
+                col: Some(4),
+                provenance: None,
+            })
+            .collect();
+        // An edge with no reference at its site.
+        edges.push(Edge {
+            line: Some(7),
+            ..edges[0].clone()
+        });
+        store.insert_edges(&edges).unwrap();
+        let lines = |list: &[&str]| -> Vec<i64> {
+            let names: Vec<String> = list.iter().map(|n| (*n).to_string()).collect();
+            store
+                .imported_value_call_sites_by_name_tails(&names)
+                .unwrap()
+                .into_iter()
+                .map(|found| {
+                    assert_eq!(found.file_path, "src/use.ts");
+                    found.site.unwrap().line
+                })
+                .collect()
+        };
+        assert_eq!(lines(&["run"]), [1, 6]);
+        assert_eq!(lines(&["other", "run"]), [1, 2, 6]);
+        assert_eq!(lines(&["nothing"]), Vec::<i64>::new());
+        assert_eq!(lines(&[]), Vec::<i64>::new());
     }
 
     /// The one-symbol answer's tail lookup reads the rows the two retry
