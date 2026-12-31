@@ -45079,6 +45079,94 @@ pub fn python_nested_module_global_retyped_in_its_module() -> Case {
         .edge_after("function cb", "references", "method Decoy::fetch")
 }
 
+const PY_ALIASED_HELPERS_USER: &str =
+    "from . import helpers as h\n\n\ndef go():\n    return h.h1()\n";
+const PY_ALIASED_THING_USER: &str =
+    "from lib.sub import thing as tt\n\n\ndef go():\n    return tt.t1()\n";
+const PY_HELPERS: &str = "def h1():\n    return 1\n";
+const PY_THING: &str = "def t1():\n    return 1\n";
+
+/// The packages the aliased-submodule cases import from, each with its
+/// `__init__.py` from the start.
+fn python_aliased_submodule_packages(case: Case) -> Case {
+    case.file("pkg/__init__.py", "")
+        .file("lib/__init__.py", "")
+        .file("lib/sub/__init__.py", "")
+}
+
+/// G23 under an alias: the submodule an unchanged `from . import helpers as
+/// h`, or `from lib.sub import thing as tt`, takes appears, and the
+/// importing file links it as a fresh index does. The alias is no key of
+/// the added file, and the statement's module already links its package.
+pub fn python_aliased_submodule_added_later() -> Case {
+    python_aliased_submodule_packages(Case::new(Change::AddImportTarget, &[Language::Python]))
+        .file("pkg/u.py", PY_ALIASED_HELPERS_USER)
+        .file("w.py", PY_ALIASED_THING_USER)
+        .write("pkg/helpers.py", PY_HELPERS)
+        .write("lib/sub/thing.py", PY_THING)
+        .edge_after("file:pkg/u.py", "imports", "file:pkg/helpers.py")
+        .edge_after("file:w.py", "imports", "file:lib/sub/thing.py")
+        .edge_after("function go @pkg/u.py", "calls", "function h1")
+}
+
+/// The other way: the aliased submodules go, and with them the edges.
+pub fn python_aliased_submodule_removed() -> Case {
+    python_aliased_submodule_packages(Case::new(Change::DeleteImportedModule, &[Language::Python]))
+        .file("pkg/u.py", PY_ALIASED_HELPERS_USER)
+        .file("w.py", PY_ALIASED_THING_USER)
+        .file("pkg/helpers.py", PY_HELPERS)
+        .file("lib/sub/thing.py", PY_THING)
+        .remove("pkg/helpers.py")
+        .remove("lib/sub/thing.py")
+        .edge_before("file:pkg/u.py", "imports", "file:pkg/helpers.py")
+        .edge_before("file:w.py", "imports", "file:lib/sub/thing.py")
+}
+
+/// How many files import each aliased submodule in the crowded cases: more
+/// than a retry key wakes.
+const PY_ALIASED_IMPORTERS: usize = 510;
+
+/// The paths of the crowded cases' importers: relative ones in `pkg/`,
+/// dotted ones at the root.
+static PY_ALIASED_IMPORTER_PATHS: LazyLock<(Vec<String>, Vec<String>)> = LazyLock::new(|| {
+    (0..PY_ALIASED_IMPORTERS)
+        .map(|index| (format!("pkg/u{index}.py"), format!("w{index}.py")))
+        .unzip()
+});
+
+/// [`python_aliased_submodule_packages`] with every crowded importer.
+fn python_aliased_submodule_importers(case: Case) -> Case {
+    let (relative, dotted) = &*PY_ALIASED_IMPORTER_PATHS;
+    let mut case = python_aliased_submodule_packages(case);
+    for (relative, dotted) in relative.iter().zip(dotted) {
+        case = case
+            .file(relative.as_str(), PY_ALIASED_HELPERS_USER)
+            .file(dotted.as_str(), PY_ALIASED_THING_USER);
+    }
+    case
+}
+
+/// The aliased submodules appear for more importers than a retry key
+/// wakes, and every importer links them, as a fresh index does.
+pub fn python_aliased_submodule_added_past_the_tail_ceiling() -> Case {
+    python_aliased_submodule_importers(Case::new(Change::AddImportTarget, &[Language::Python]))
+        .write("pkg/helpers.py", PY_HELPERS)
+        .write("lib/sub/thing.py", PY_THING)
+        .edge_after("file:pkg/u509.py", "imports", "file:pkg/helpers.py")
+        .edge_after("file:w509.py", "imports", "file:lib/sub/thing.py")
+}
+
+/// The other way, with as many importers: the submodules go.
+pub fn python_aliased_submodule_removed_past_the_tail_ceiling() -> Case {
+    python_aliased_submodule_importers(Case::new(Change::DeleteImportedModule, &[Language::Python]))
+        .file("pkg/helpers.py", PY_HELPERS)
+        .file("lib/sub/thing.py", PY_THING)
+        .remove("pkg/helpers.py")
+        .remove("lib/sub/thing.py")
+        .edge_before("file:pkg/u509.py", "imports", "file:pkg/helpers.py")
+        .edge_before("file:w509.py", "imports", "file:lib/sub/thing.py")
+}
+
 // ----- a reference to a Python overload stub (B-F13-OVERLOAD) --------------
 
 const PY_OVERLOAD_STUBS: &str = "from typing import overload\n\n\n@overload\ndef go(x: int) -> int: ...\n\n\n@overload\ndef go(x: str) -> str: ...\n";
