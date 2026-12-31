@@ -44574,3 +44574,136 @@ pub fn typescript_namespace_typed_receivers_through_barrels_lose_the_class() -> 
             "method LRUCache::get @src/lru.ts",
         )
 }
+
+const SUPER_BASE: &str = "export class Base {\n  other() { return 0; }\n}\n";
+const SUPER_BASE_RUN: &str =
+    "export class Base {\n  other() { return 0; }\n  run() { return 1; }\n}\n";
+const SUPER_SUB: &str =
+    "import { Base } from './base';\nexport class A extends Base {\n  own() { return 2; }\n}\n";
+const SUPER_SUB_DEFAULT: &str = "import { Base } from './base';\nexport default class D extends Base {\n  own() { return 2; }\n}\n";
+const SUPER_ALIAS: &str = "import { A as Named } from './x';\nexport function aliased(v: Named) {\n  return v.run();\n}\n";
+const SUPER_NAMESPACE: &str =
+    "import * as lib from './x';\nexport function spaced(v: lib.A) {\n  return v.run();\n}\n";
+const SUPER_DEFAULT: &str =
+    "import T from './d';\nexport function typed(v: T) {\n  return v.run();\n}\n";
+const SUPER_FIELD: &str = "import { A as Named } from './x';\nexport class Holder {\n  w!: Named;\n  go() {\n    return this.w.run();\n  }\n}\n";
+const SUPER_DIRECT: &str =
+    "import { A } from './x';\nexport function direct(v: A) {\n  return v.run();\n}\n";
+
+/// B-TS3: calls typed through an alias, a namespace, a default import and a
+/// field typed through an alias, and one through a direct import, on a class
+/// whose supertype in another file gains the method, link when the edit gives
+/// it, however many parked calls share the tail.
+pub fn typescript_supertype_gains_the_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_RUN_FOCUS_CALLS.as_str())
+        .file("src/base.ts", SUPER_BASE)
+        .file("src/x.ts", SUPER_SUB)
+        .file("src/d.ts", SUPER_SUB_DEFAULT)
+        .file("src/alias.ts", SUPER_ALIAS)
+        .file("src/ns.ts", SUPER_NAMESPACE)
+        .file("src/t.ts", SUPER_DEFAULT)
+        .file("src/h.ts", SUPER_FIELD)
+        .file("src/direct.ts", SUPER_DIRECT)
+        .write("src/base.ts", SUPER_BASE_RUN)
+        .edge_after("function aliased", "calls", "method Base::run")
+        .edge_after("function spaced", "calls", "method Base::run")
+        .edge_after("function typed", "calls", "method Base::run")
+        .edge_after("method Holder::go", "calls", "method Base::run")
+        .edge_after("function direct", "calls", "method Base::run")
+}
+
+/// [`typescript_supertype_gains_the_method_past_the_tail_ceiling`] the other
+/// way: the supertype loses the method.
+pub fn typescript_supertype_loses_the_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_RUN_FOCUS_CALLS.as_str())
+        .file("src/base.ts", SUPER_BASE_RUN)
+        .file("src/x.ts", SUPER_SUB)
+        .file("src/d.ts", SUPER_SUB_DEFAULT)
+        .file("src/alias.ts", SUPER_ALIAS)
+        .file("src/ns.ts", SUPER_NAMESPACE)
+        .file("src/t.ts", SUPER_DEFAULT)
+        .file("src/h.ts", SUPER_FIELD)
+        .file("src/direct.ts", SUPER_DIRECT)
+        .write("src/base.ts", SUPER_BASE)
+        .edge_before("function aliased", "calls", "method Base::run")
+        .edge_before("function spaced", "calls", "method Base::run")
+        .edge_before("function typed", "calls", "method Base::run")
+        .edge_before("method Holder::go", "calls", "method Base::run")
+        .edge_before("function direct", "calls", "method Base::run")
+}
+
+const RENAMED_BY_BARREL: &str =
+    "export { A as Named } from '../x';\nexport { default as Widget } from '../w';\n";
+const WIDGET_IMPL: &str = "export default class WidgetImpl {\n  other() { return 0; }\n}\n";
+const WIDGET_IMPL_RUN: &str =
+    "export default class WidgetImpl {\n  other() { return 0; }\n  run() { return 1; }\n}\n";
+const USE_BARREL_ALIAS: &str =
+    "import { Named } from './lib';\nexport function viaAlias(v: Named) {\n  return v.run();\n}\n";
+const USE_BARREL_DEFAULT: &str = "import { Widget } from './lib';\nexport function viaDefault(v: Widget) {\n  return v.run();\n}\n";
+
+/// B-TS3: calls typed through a plain import of the names a barrel gives a
+/// class (`export { A as Named }`, `export { default as Widget }`) link when
+/// the class gains the method, however many parked calls share the tail.
+pub fn typescript_barrel_renamed_class_gains_the_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_RUN_FOCUS_CALLS.as_str())
+        .file("src/x.ts", ALIASED_CLASS)
+        .file("src/w.ts", WIDGET_IMPL)
+        .file("src/lib/index.ts", RENAMED_BY_BARREL)
+        .file("src/use.ts", USE_BARREL_ALIAS)
+        .file("src/use-default.ts", USE_BARREL_DEFAULT)
+        .write("src/x.ts", ALIASED_CLASS_RUN)
+        .write("src/w.ts", WIDGET_IMPL_RUN)
+        .edge_after("function viaAlias", "calls", "method A::run")
+        .edge_after("function viaDefault", "calls", "method WidgetImpl::run")
+}
+
+/// [`typescript_barrel_renamed_class_gains_the_method_past_the_tail_ceiling`]
+/// the other way: the classes lose the method.
+pub fn typescript_barrel_renamed_class_loses_the_method_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_RUN_FOCUS_CALLS.as_str())
+        .file("src/x.ts", ALIASED_CLASS_RUN)
+        .file("src/w.ts", WIDGET_IMPL_RUN)
+        .file("src/lib/index.ts", RENAMED_BY_BARREL)
+        .file("src/use.ts", USE_BARREL_ALIAS)
+        .file("src/use-default.ts", USE_BARREL_DEFAULT)
+        .write("src/x.ts", ALIASED_CLASS)
+        .write("src/w.ts", WIDGET_IMPL)
+        .edge_before("function viaAlias", "calls", "method A::run")
+        .edge_before("function viaDefault", "calls", "method WidgetImpl::run")
+}
+
+const PANE_THROUGH_NAMESPACE: &str =
+    "import * as lib from './lib';\nexport interface Pane {\n  inputEditor: lib.Editor;\n}\n";
+const USE_PANE: &str = "import { Pane } from './pane';\nexport function indexed(ed: Pane['inputEditor']) {\n  return ed.focus();\n}\n";
+
+/// B-TS3 (B 30): a call typed as one of a type's properties, whose class the
+/// type's file reads through a namespace import of an `export *` barrel,
+/// links when the class gains the method, however many parked calls share
+/// the tail.
+pub fn typescript_indexed_property_class_through_a_namespace_barrel_gains_the_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_RUN_FOCUS_CALLS.as_str())
+        .file("src/lib/impl.ts", INDEXED_EDITOR)
+        .file("src/lib/index.ts", "export * from './impl';\n")
+        .file("src/pane.ts", PANE_THROUGH_NAMESPACE)
+        .file("src/use.ts", USE_PANE)
+        .write("src/lib/impl.ts", INDEXED_EDITOR_FOCUS)
+        .edge_after("function indexed", "calls", "method Editor::focus")
+}
+
+/// [`typescript_indexed_property_class_through_a_namespace_barrel_gains_the_method`]
+/// the other way: the class loses the method.
+pub fn typescript_indexed_property_class_through_a_namespace_barrel_loses_the_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_RUN_FOCUS_CALLS.as_str())
+        .file("src/lib/impl.ts", INDEXED_EDITOR_FOCUS)
+        .file("src/lib/index.ts", "export * from './impl';\n")
+        .file("src/pane.ts", PANE_THROUGH_NAMESPACE)
+        .file("src/use.ts", USE_PANE)
+        .write("src/lib/impl.ts", INDEXED_EDITOR)
+        .edge_before("function indexed", "calls", "method Editor::focus")
+}

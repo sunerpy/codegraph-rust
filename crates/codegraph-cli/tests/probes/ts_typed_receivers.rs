@@ -1379,3 +1379,346 @@ fn a_type_read_through_the_import_takes_the_bound_declarations_chain_alone() {
         graph.report()
     );
 }
+
+/// A receiver typed through an alias, a default import or a namespace
+/// whose bound declaration lacks the method takes no other class's of the
+/// name the receiver's name suggests (`widget` for `Widget`), one decoy or
+/// two, a parameter, a local or a constructed object alike; nor does a
+/// namespace's interface whose member is a property signature.
+#[test]
+fn a_strict_miss_through_the_import_takes_no_namesake_by_the_receivers_name() {
+    const LACKS: &str = "export class Widget {\n  other() { return 0; }\n}\n";
+    const LACKS_DEFAULT: &str = "export default class Widget {\n  other() { return 0; }\n}\n";
+    const DECOY: &str = "export class Widget {\n  run() { return 1; }\n}\n";
+    const DECOY_TWO: &str = "export class Widget {\n  run() { return 2; }\n}\n";
+    let project = Project::new()
+        .file("package.json", APP)
+        .file("b1/src/a.ts", LACKS)
+        .file("b1/src/b.ts", DECOY)
+        .file("b1/src/c.ts", DECOY_TWO)
+        .file(
+            "b1/src/use.ts",
+            "import { Widget as W } from './a';\nexport function f(widget: W) {\n  return widget.run();\n}\n",
+        )
+        .file("b2/src/a.ts", LACKS_DEFAULT)
+        .file("b2/src/b.ts", DECOY)
+        .file(
+            "b2/src/use.ts",
+            "import W from './a';\nexport function f(widget: W) {\n  return widget.run();\n}\n",
+        )
+        .file("b3/src/a.ts", LACKS)
+        .file("b3/src/b.ts", DECOY)
+        .file(
+            "b3/src/use.ts",
+            "import { Widget as W } from './a';\nexport function f(make: () => W) {\n  const widget: W = make();\n  return widget.run();\n}\n",
+        )
+        .file("b4/src/a.ts", LACKS)
+        .file("b4/src/b.ts", DECOY)
+        .file(
+            "b4/src/use.ts",
+            "import * as lib from './a';\nexport function f() {\n  const widget = new lib.Widget();\n  return widget.run();\n}\n",
+        )
+        .file("b5/src/a.ts", LACKS)
+        .file("b5/src/b.ts", DECOY)
+        .file(
+            "b5/src/use.ts",
+            "import * as lib from './a';\nexport function f(widget: lib.Widget) {\n  return widget.run();\n}\n",
+        )
+        .file(
+            "b6/src/a.ts",
+            "export interface Host {\n  writeFile: (name: string) => void;\n}\n",
+        )
+        .file(
+            "b6/src/b.ts",
+            "export class Host {\n  writeFile(name: string) { return 1; }\n}\n",
+        )
+        .file(
+            "b6/src/use.ts",
+            "import * as lib from './a';\nexport function f(host: lib.Host) {\n  return host.writeFile('x');\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    for dir in ["b1", "b2", "b4", "b5", "b6"] {
+        assert_eq!(
+            callees(graph, &format!("{dir}/src/use.ts"), "f"),
+            Vec::<String>::new(),
+            "{dir}\n{}",
+            graph.report()
+        );
+    }
+    assert_eq!(
+        calls_at(graph, "b3/src/use.ts", 4),
+        Vec::<String>::new(),
+        "{}",
+        graph.report()
+    );
+}
+
+/// An indexed type the call's file declares, and no import binds, reads its
+/// property in that declaration alone: a key it inherits, or lacks, takes
+/// no other file's type of the name; a key it declares is read there.
+#[test]
+fn an_indexed_type_the_calls_file_declares_is_read_there_alone() {
+    const EDITOR_A: &str = "export class EditorA {\n  focus() { return 1; }\n}\n";
+    const EDITOR_B: &str = "export class EditorB {\n  focus() { return 2; }\n}\n";
+    const OTHER: &str =
+        "import { EditorB } from './eb';\nexport interface Widget {\n  inputEditor: EditorB;\n}\n";
+    const CALL: &str = "export function f(ed: Widget['inputEditor']) {\n  return ed.focus();\n}\n";
+    let project = Project::new()
+        .file("package.json", APP)
+        .file("c1/src/ea.ts", EDITOR_A)
+        .file("c1/src/eb.ts", EDITOR_B)
+        .file(
+            "c1/src/base.ts",
+            "import { EditorA } from './ea';\nexport interface BaseWidget {\n  inputEditor: EditorA;\n}\n",
+        )
+        .file("c1/src/other.ts", OTHER)
+        .file(
+            "c1/src/use.ts",
+            &format!(
+                "import {{ BaseWidget }} from './base';\ninterface Widget extends BaseWidget {{\n  extra: number;\n}}\n{CALL}"
+            ),
+        )
+        .file("c2/src/eb.ts", EDITOR_B)
+        .file("c2/src/other.ts", OTHER)
+        .file(
+            "c2/src/use.ts",
+            &format!("interface Widget {{\n  extra: number;\n}}\n{CALL}"),
+        )
+        .file("c3/src/ea.ts", EDITOR_A)
+        .file("c3/src/eb.ts", EDITOR_B)
+        .file("c3/src/other.ts", OTHER)
+        .file(
+            "c3/src/use.ts",
+            &format!(
+                "import {{ EditorA }} from './ea';\ninterface Widget {{\n  inputEditor: EditorA;\n}}\n{CALL}"
+            ),
+        )
+        .index();
+    let graph = project.graph();
+    for dir in ["c1", "c2"] {
+        assert_eq!(
+            callees(graph, &format!("{dir}/src/use.ts"), "f"),
+            Vec::<String>::new(),
+            "{dir}\n{}",
+            graph.report()
+        );
+    }
+    assert_eq!(
+        callees(graph, "c3/src/use.ts", "f"),
+        labels(&["c3/src/ea.ts::EditorA::focus"]),
+        "{}",
+        graph.report()
+    );
+}
+
+/// `new C().m()` and `this.items[0].m()` on a class the call's file neither
+/// imports nor declares, of which several files declare one, link nothing,
+/// a namespace head nothing binds and a JS script alike; nor does an element
+/// class imported from a package. One class of the name is that class.
+#[test]
+fn a_constructed_or_element_class_several_files_declare_unseen_links_nothing() {
+    const RUNNER: &str = "export class Runner {\n  go() { return 2; }\n}\n";
+    const RUNNER_TWO: &str = "export class Runner {\n  go() { return 3; }\n}\n";
+    const ITEM: &str = "export class Item {\n  save() { return 2; }\n}\n";
+    const ITEM_TWO: &str = "export class Item {\n  save() { return 3; }\n}\n";
+    let project = Project::new()
+        .file("package.json", "{\"name\":\"app\",\"dependencies\":{\"pkg\":\"1.0.0\"}}")
+        .file("d1/src/b.ts", RUNNER)
+        .file("d1/src/c.ts", RUNNER_TWO)
+        .file(
+            "d1/src/use.ts",
+            "export function f() {\n  return new Runner().go();\n}\n",
+        )
+        .file(
+            "d2/src/use.ts",
+            "export function f() {\n  return new lib.Runner().go();\n}\n",
+        )
+        .file("d3/src/b.js", "class Runner {\n  go() { return 2; }\n}\n")
+        .file("d3/src/c.js", "class Runner {\n  go() { return 3; }\n}\n")
+        .file(
+            "d3/src/use.js",
+            "function f() {\n  return new Runner().go();\n}\n",
+        )
+        .file("d4/src/b.ts", ITEM)
+        .file("d4/src/c.ts", ITEM_TWO)
+        .file(
+            "d4/src/use.ts",
+            "export class Holder {\n  items: Item[] = [];\n  first() {\n    return this.items[0].save();\n  }\n}\n",
+        )
+        .file(
+            "d5/src/use.ts",
+            "import { Item } from 'pkg';\nexport class Holder {\n  items: Item[] = [];\n  first() {\n    return this.items[0].save();\n  }\n}\n",
+        )
+        .file("d6/src/b.ts", "export class Solo {\n  go() { return 1; }\n}\n")
+        .file(
+            "d6/src/use.ts",
+            "export function f() {\n  return new Solo().go();\n}\n",
+        )
+        .file("d7/src/b.ts", "export class Lone {\n  save() { return 1; }\n}\n")
+        .file(
+            "d7/src/use.ts",
+            "export class Holder {\n  items: Lone[] = [];\n  first() {\n    return this.items[0].save();\n  }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    for (file, function) in [
+        ("d1/src/use.ts", "f"),
+        ("d2/src/use.ts", "f"),
+        ("d3/src/use.js", "f"),
+        ("d4/src/use.ts", "Holder::first"),
+        ("d5/src/use.ts", "Holder::first"),
+    ] {
+        assert_eq!(
+            callees(graph, file, function),
+            Vec::<String>::new(),
+            "{file}\n{}",
+            graph.report()
+        );
+    }
+    assert_eq!(
+        callees(graph, "d6/src/use.ts", "f"),
+        labels(&["d6/src/b.ts::Solo::go"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "d7/src/use.ts", "Holder::first"),
+        labels(&["d7/src/b.ts::Lone::save"]),
+        "{}",
+        graph.report()
+    );
+}
+
+/// A call through an imported value whose declaration writes a
+/// namespace's type takes that type only where the value's file binds the
+/// namespace to a project declaration: winston's `winston.Logger` is a
+/// package's, so `logger.warn()` keeps its edge to the value and takes no
+/// project `Logger` interface's method; a project namespace's interface is
+/// read.
+#[test]
+fn an_imported_values_namespace_type_is_read_only_where_the_import_binds_it() {
+    let project = Project::new()
+        .file(
+            "package.json",
+            "{\"name\":\"app\",\"dependencies\":{\"winston\":\"^3.0.0\"}}",
+        )
+        .file(
+            "w1/ds/config/winston.ts",
+            "import winston from 'winston';\nconst logger: winston.Logger = winston.createLogger({});\nexport default logger;\n",
+        )
+        .file(
+            "w1/ds/app/memory.ts",
+            "import logger from '../config/winston';\nexport function m() {\n  logger.warn('a');\n  logger.error('b');\n  logger.info('c');\n}\n",
+        )
+        .file(
+            "w1/gw/types.ts",
+            "export interface Logger {\n  info(m: string): void;\n  warn(m: string): void;\n  error(m: string): void;\n}\n",
+        )
+        .file(
+            "w1/api/controller.ts",
+            "interface Logger {\n  error(m: string): void;\n}\nexport const x = 1;\n",
+        )
+        .file(
+            "w2/src/sys.ts",
+            "export interface System {\n  readFile(p: string): string;\n}\n",
+        )
+        .file("w2/src/ns.ts", "export * from './sys';\n")
+        .file(
+            "w2/src/value.ts",
+            "import * as ts from './ns';\nexport const sys: ts.System = make();\nfunction make(): any { return {}; }\n",
+        )
+        .file(
+            "w2/src/use.ts",
+            "import { sys } from './value';\nexport function u() {\n  return sys.readFile('x');\n}\n",
+        )
+        .file(
+            "w2/src/decoy.ts",
+            "export class System {\n  readFile(p: string) { return p; }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    for line in 3..=5 {
+        assert_eq!(
+            calls_at(graph, "w1/ds/app/memory.ts", line),
+            labels(&["w1/ds/config/winston.ts::logger"]),
+            "line {line}\n{}",
+            graph.report()
+        );
+    }
+    assert_eq!(
+        callees(graph, "w2/src/use.ts", "u"),
+        labels(&["w2/src/sys.ts::System::readFile"]),
+        "{}",
+        graph.report()
+    );
+}
+
+/// A default import types a receiver by the name written in the importing
+/// file, looked up in the file the import binds, whatever export the
+/// import's own edge names: redash's `import Sorter from "./Sorter"`, whose
+/// file exports `compile` before `export default class Sorter`, types
+/// `this._sorter`, `new Sorter()` and `s` as that `Sorter`, of two files'
+/// `Sorter`s; `export default B` still binds `B`.
+#[test]
+fn a_default_import_types_by_the_written_name_in_the_file_it_binds() {
+    const USE: &str = "import Sorter from \"./Sorter\";\nexport class Items {\n  constructor() {\n    this._sorter = new Sorter();\n  }\n  go() {\n    this._sorter.setField(1);\n    new Sorter().setField(2);\n    const s = new Sorter();\n    s.setField(3);\n  }\n}\n";
+    let project = Project::new()
+        .file("package.json", APP)
+        .file(
+            "f1/a/Sorter.js",
+            "export function compile(x) { return x; }\nexport function parse(x) { return x; }\nexport default class Sorter {\n  setField(f) { this.f = f; }\n}\n",
+        )
+        .file("f1/a/Use.js", USE)
+        .file(
+            "f1/b/Sorter.js",
+            "export default class Sorter {\n  setField(f) { this.f = f; }\n}\n",
+        )
+        .file("f1/b/Use.js", USE)
+        .file(
+            "f2/src/Sorter.js",
+            "import { isString } from \"lodash\";\nexport function compile(field, reverse) {\n  return reverse ? '-' + field : field;\n}\nexport function parse(compiled) {\n  return { field: compiled };\n}\nexport default class Sorter {\n  field = null;\n  setField(value) {\n    this.field = isString(value) ? value : null;\n  }\n  toggleField(field) {\n    this.field = field;\n  }\n}\n",
+        )
+        .file(
+            "f2/src/ItemsSource.js",
+            "import Sorter from \"./Sorter\";\nexport class ItemsSource {\n  setState(state) {\n    this._sorter = new Sorter(state);\n  }\n  toggleSorting = (field) => {\n    this._sorter.toggleField(field);\n  };\n  setSorting = (field) => {\n    this._sorter.setField(field);\n  };\n}\n",
+        )
+        .file(
+            "f3/src/x.ts",
+            "export class A { run() { return 1; } }\nexport class B { run() { return 2; } }\nexport default B;\n",
+        )
+        .file(
+            "f3/src/t.ts",
+            "import T from './x';\nexport function typed(v: T) { return v.run(); }\n",
+        )
+        .index();
+    let graph = project.graph();
+    for dir in ["a", "b"] {
+        for line in [7, 8, 10] {
+            assert_eq!(
+                calls_at(graph, &format!("f1/{dir}/Use.js"), line),
+                vec![format!("f1/{dir}/Sorter.js::Sorter::setField")],
+                "{dir} line {line}\n{}",
+                graph.report()
+            );
+        }
+    }
+    assert_eq!(
+        calls_at(graph, "f2/src/ItemsSource.js", 7),
+        labels(&["f2/src/Sorter.js::Sorter::toggleField"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        calls_at(graph, "f2/src/ItemsSource.js", 10),
+        labels(&["f2/src/Sorter.js::Sorter::setField"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "f3/src/t.ts", "typed"),
+        labels(&["f3/src/x.ts::B::run"]),
+        "{}",
+        graph.report()
+    );
+}
