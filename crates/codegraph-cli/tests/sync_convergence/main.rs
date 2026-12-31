@@ -4858,6 +4858,8 @@ matrix! {
     python_package_reexport_source_removed,
     #[ignore = "B-F14-CEIL: a module key more than 500 parked imports share"]
     python_module_file_added_past_the_import_retry_ceiling,
+    python_root_module_added_past_the_tail_ceiling,
+    python_root_module_removed_past_the_tail_ceiling,
     python_package_global_gains_an_external_write,
     python_nested_package_global_gains_an_external_write,
     python_nested_module_global_retyped_in_its_module,

@@ -45016,6 +45016,60 @@ pub fn python_module_file_added_past_the_import_retry_ceiling() -> Case {
         .edge_after("file:packs.py", "imports", "file:lib/loader.py")
 }
 
+/// The three undotted forms an importer of the root module `config` and of
+/// the root package `settings` writes, one a file in turn.
+const PY_ROOT_IMPORTER_FORMS: [&str; 3] = [
+    "from config import DEBUG\nfrom settings import LEVEL\n",
+    "import config as cfg\nimport settings as st\n",
+    "import config\nimport settings\n",
+];
+
+/// More undotted importers of each root module than a retry key wakes.
+const PY_ROOT_IMPORTERS: usize = 510;
+
+static PY_ROOT_IMPORTER_PATHS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    (0..PY_ROOT_IMPORTERS)
+        .map(|index| format!("m{index}.py"))
+        .collect()
+});
+
+/// Every crowded importer of `config` and `settings` at the project root.
+fn python_root_module_importers(case: Case) -> Case {
+    PY_ROOT_IMPORTER_PATHS
+        .iter()
+        .enumerate()
+        .fold(case, |case, (index, path)| {
+            case.file(path.as_str(), PY_ROOT_IMPORTER_FORMS[index % 3])
+        })
+}
+
+/// The root module `config.py` and the root package `settings/__init__.py`
+/// appear for more importers than a retry key wakes, and each importer's
+/// module links them in every form (`from config import …`, `import config
+/// as cfg`, `import config`), as a fresh index links them.
+pub fn python_root_module_added_past_the_tail_ceiling() -> Case {
+    python_root_module_importers(Case::new(Change::AddImportTarget, &[Language::Python]))
+        .write("config.py", "DEBUG = 1\n")
+        .write("settings/__init__.py", "LEVEL = 1\n")
+        .edge_after("file:m507.py", "imports", "file:config.py")
+        .edge_after("file:m508.py", "imports", "file:config.py")
+        .edge_after("file:m509.py", "imports", "file:config.py")
+        .edge_after("file:m507.py", "imports", "file:settings/__init__.py")
+        .edge_after("file:m508.py", "imports", "file:settings/__init__.py")
+        .edge_after("file:m509.py", "imports", "file:settings/__init__.py")
+}
+
+/// The other way, with as many importers: the root module and package go.
+pub fn python_root_module_removed_past_the_tail_ceiling() -> Case {
+    python_root_module_importers(Case::new(Change::DeleteImportedModule, &[Language::Python]))
+        .file("config.py", "DEBUG = 1\n")
+        .file("settings/__init__.py", "LEVEL = 1\n")
+        .remove("config.py")
+        .remove("settings/__init__.py")
+        .edge_before("file:m507.py", "imports", "file:config.py")
+        .edge_before("file:m509.py", "imports", "file:settings/__init__.py")
+}
+
 /// A package's global, which an unchanged importer reads through `import
 /// cfg`, gains a write of another class from a third module: the method
 /// value through it goes, as a fresh index finds.
