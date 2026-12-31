@@ -2428,12 +2428,15 @@ to match.
 - **A constructed object or field element of a class the file cannot see
   (B-TS3, KEEP-RUST).** `new Runner().go()`, `new lib.Runner().go()` or
   `this.items[0].save()` (`items: Item[]`), where the call's file neither
-  imports nor declares the class (or the namespace head), and two or more
-  project files outside `.d.ts` declare a class or interface of the name,
-  links nothing; colby's `matchNewReceiverCall` and its element lookup take
+  imports nor declares the class (by its last name or the namespace head),
+  and two or more project files outside `.d.ts` declare a class or
+  interface of the name, links nothing; colby's `matchNewReceiverCall` and its element lookup take
   the first by name. One such class, or a library's declarations, is still
-  the class. A field element whose class the file imports from a package
-  links nothing, as a constructed object does (`ts_typed_receivers.rs`,
+  the class. An import-equals alias (`import B = require("B/B")`) binds no
+  head here, so typescript's `tests/cases/projects/MultipleLevels/root.ts`
+  `new B.B().Create()` links nothing where colby guesses the first `B`. A
+  field element whose class the file imports from a package links nothing,
+  as a constructed object does (`ts_typed_receivers.rs`,
   `name_matcher.rs`).
 - **An indexed type the call's file declares (B-TS3, KEEP-RUST).** `ed:
   Widget['inputEditor']` with `Widget` declared in the call's file and not
