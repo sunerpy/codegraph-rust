@@ -45017,6 +45017,69 @@ pub fn python_module_file_added_past_the_import_retry_ceiling() -> Case {
         .edge_after("file:packs.py", "imports", "file:lib/loader.py")
 }
 
+/// A package's global, which an unchanged importer reads through `import
+/// cfg`, gains a write of another class from a third module: the method
+/// value through it goes, as a fresh index finds. The undotted `cfg` links
+/// no file, so no edge makes the importer a reader of `cfg/__init__.py`.
+pub fn python_package_global_gains_an_external_write() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file(
+            "store.py",
+            "class Store:\n    def fetch(self, ids):\n        return ids\n",
+        )
+        .file(
+            "decoy.py",
+            "class Decoy:\n    def fetch(self, ids):\n        return []\n",
+        )
+        .file(
+            "cfg/__init__.py",
+            "from store import Store\nconn = None\n\n\ndef init():\n    global conn\n    conn = Store()\n",
+        )
+        .file(
+            "consumer.py",
+            "import cfg\n\n\ndef cb(pool):\n    pool.submit(cfg.conn.fetch)\n",
+        )
+        .file(
+            "reset.py",
+            "import cfg\nfrom decoy import Decoy\n\n\ndef reset():\n    return Decoy\n",
+        )
+        .write(
+            "reset.py",
+            "import cfg\nfrom decoy import Decoy\n\n\ndef reset():\n    cfg.conn = Decoy()\n",
+        )
+        .edge_before("function cb", "references", "method Store::fetch")
+        .no_edge_after("function cb", "references", "method Store::fetch")
+}
+
+/// A module global below a folder that is no package, which an unchanged
+/// importer beside it reads through `import settings`, is retyped in its
+/// module: the method value follows, as a fresh index finds.
+pub fn python_nested_module_global_retyped_in_its_module() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file(
+            "site/store.py",
+            "class Store:\n    def fetch(self, ids):\n        return ids\n",
+        )
+        .file(
+            "site/decoy.py",
+            "class Decoy:\n    def fetch(self, ids):\n        return []\n",
+        )
+        .file(
+            "site/settings.py",
+            "from store import Store\nfrom decoy import Decoy\nconn = None\n\n\ndef init():\n    global conn\n    conn = Store()\n",
+        )
+        .file(
+            "site/consumer.py",
+            "import settings\n\n\ndef cb(pool):\n    pool.submit(settings.conn.fetch)\n",
+        )
+        .write(
+            "site/settings.py",
+            "from store import Store\nfrom decoy import Decoy\nconn = None\n\n\ndef init():\n    global conn\n    conn = Decoy()\n",
+        )
+        .edge_before("function cb", "references", "method Store::fetch")
+        .edge_after("function cb", "references", "method Decoy::fetch")
+}
+
 // ----- a reference to a Python overload stub (B-F13-OVERLOAD) --------------
 
 const PY_OVERLOAD_STUBS: &str = "from typing import overload\n\n\n@overload\ndef go(x: int) -> int: ...\n\n\n@overload\ndef go(x: str) -> str: ...\n";
