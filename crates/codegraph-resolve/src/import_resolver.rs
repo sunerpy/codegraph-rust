@@ -4752,7 +4752,7 @@ fn python_offered_names(
 
 /// Find a Python module file by its absolute dotted path (`a.b.c` →
 /// `a/b/c.py` or `a/b/c/__init__.py`). Ports `findPythonModuleFile`.
-pub(crate) fn find_python_module_file(
+pub fn find_python_module_file(
     module: &str,
     context: &dyn ResolutionContext,
     exclude_file_path: &str,

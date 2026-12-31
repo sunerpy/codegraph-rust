@@ -2748,8 +2748,15 @@ fn sync_paths_with_store(
             )
             .with_max_file_size(scope.options.max_file_size)
             .with_lua_loaders(Arc::clone(&scope.options.lua_loaders));
+            let aliased = crate::js_module_retry::python_aliased_submodule_files(
+                store,
+                &context,
+                &added_targets,
+            )?;
             for file in
                 crate::js_module_retry::js_module_retry_files(store, &context, &added_targets)?
+                    .into_iter()
+                    .chain(aliased)
             {
                 if !reindexed.contains(&file) {
                     dependent_fallbacks.insert(file);

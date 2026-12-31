@@ -26,7 +26,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 use codegraph_core::types::Language;
 use codegraph_resolve::ResolutionContext;
-use codegraph_resolve::import_resolver::resolve_import_path;
+use codegraph_resolve::import_resolver::{
+    extract_import_mappings, find_python_module_file, resolve_import_path,
+};
 use codegraph_store::Store;
 
 /// The files holding a failed scoped-package or folder import that now
@@ -63,6 +65,56 @@ pub(crate) fn js_module_retry_files(
         // An import that names its own file binds nothing (`.` in the
         // folder's index), in whichever file of the group it is.
         if added.contains(target.as_str()) {
+            files.extend(written.into_iter().filter(|file| *file != target));
+        }
+    }
+    Ok(files)
+}
+
+/// The files holding a failed name a Python from-import binds under an
+/// alias (`from . import helpers as h`, `from lib.sub import thing as tt`)
+/// whose submodule, the statement's module and the name it imports, is now
+/// one of `added`: the alias is no key of the added file, at any count.
+/// One scan of such names, and one resolution per distinct submodule and
+/// importing directory.
+pub(crate) fn python_aliased_submodule_files(
+    store: &Store,
+    context: &dyn ResolutionContext,
+    added: &BTreeSet<&str>,
+) -> Result<BTreeSet<String>> {
+    let mut files = BTreeSet::new();
+    if !added.iter().any(|path| path.ends_with(".py")) {
+        return Ok(files);
+    }
+    // submodule, importing directory -> the files written there.
+    let mut groups: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    for (alias, file, statement) in store.failed_python_aliased_imports()? {
+        for mapping in extract_import_mappings(&statement, Language::Python) {
+            if mapping.local_name != alias || mapping.exported_name == alias {
+                continue;
+            }
+            let dot = if mapping.source.ends_with('.') {
+                ""
+            } else {
+                "."
+            };
+            let submodule = format!("{}{dot}{}", mapping.source, mapping.exported_name);
+            let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir).to_string();
+            groups
+                .entry((submodule, dir))
+                .or_default()
+                .push(file.clone());
+        }
+    }
+    for ((submodule, _), written) in groups {
+        let Some(representative) = written.first() else {
+            continue;
+        };
+        let target = resolve_import_path(&submodule, representative, Language::Python, context)
+            .or_else(|| find_python_module_file(&submodule, context, ""));
+        if let Some(target) = target
+            && added.contains(target.as_str())
+        {
             files.extend(written.into_iter().filter(|file| *file != target));
         }
     }
