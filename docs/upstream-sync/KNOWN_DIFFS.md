@@ -2413,8 +2413,11 @@ to match.
   its call stays untyped and goes on to the name strategies. Where the
   import binds the member to no project declaration (a package, a module
   that does not export it, a path that finds nothing) the annotation is
-  passed over here too, and the call goes on as colby's does. A class field
-  annotated that way reads as before (`name_matcher.rs`).
+  passed over here too, and the call goes on as colby's does. An imported
+  value's declaration written that way is read under the same condition:
+  winston's `const logger: winston.Logger` leaves `logger.warn()` on the
+  value. A class field annotated that way reads as before
+  (`name_matcher.rs`, `import_resolver.rs`).
 - **A constructed object of a class from outside the project (`0d46dba0`,
   KEEP-RUST).** `new Client().get()` with `Client` imported from a package,
   or by an import that finds no project node, links no project method;
@@ -2422,6 +2425,24 @@ to match.
   class up by it, so a project namesake's method takes the call. An import
   that ends at an import statement names no class for any typed receiver,
   where colby passes that statement's file (`ts_typed_receivers.rs`).
+- **A constructed object or field element of a class the file cannot see
+  (B-TS3, KEEP-RUST).** `new Runner().go()`, `new lib.Runner().go()` or
+  `this.items[0].save()` (`items: Item[]`), where the call's file neither
+  imports nor declares the class (or the namespace head), and two or more
+  project files outside `.d.ts` declare a class or interface of the name,
+  links nothing; colby's `matchNewReceiverCall` and its element lookup take
+  the first by name. One such class, or a library's declarations, is still
+  the class. A field element whose class the file imports from a package
+  links nothing, as a constructed object does (`ts_typed_receivers.rs`,
+  `name_matcher.rs`).
+- **An indexed type the call's file declares (B-TS3, KEEP-RUST).** `ed:
+  Widget['inputEditor']` with `Widget` declared in the call's file and not
+  imported reads that declaration's own properties; a key it inherits
+  through `extends`, or lacks, types nothing. colby's
+  `tsIndexedPropertyType` tries every owner of the name, the call's file
+  first, so another file's `Widget` the call cannot see answers. The key is
+  not looked up along the declaration's own `extends` chain
+  (`ts_typed_receivers.rs`).
 - **A typed local's class from a package (B-TS3 review R6, left to
   B-TS4).** A local, parameter or `this.<field>` typed by a class the file
   imports from a package still takes a project class of that name here;
@@ -2445,13 +2466,16 @@ to match.
   `SourceFile` that way, so in `src/harness/typeWriter.ts`, on a
   `ts.SourceFile` field,
   `this.currentSourceFile.getLineAndCharacterOfPosition()` stays
-  unresolved. A type imported under its declaration's own name keeps the
-  lookup by that name, which finds the augmenting interface's method.
-  colby's chain walk (`tsKnownTypeCall`) reads no augmentation either;
-  where it finds no method, a typed local, unlike a field, goes on to
-  colby's lookup by the type's name (`resolveMethodOnType`). B-TS4 takes
-  the case up with B 37's chain lookup (`0c22acf3` #2656)
-  (`name_matcher.rs`).
+  unresolved, and so does `node.getText()` on a `ts.Node` parameter. No
+  strategy by the receiver's name follows (`node` for `Node`); a local
+  assigned an object literal keeps the literal's member. A type imported
+  under its declaration's own name keeps the lookup by that name, which
+  finds the augmenting interface's method. colby's chain walk
+  (`tsKnownTypeCall`) reads no augmentation either; where it finds no
+  method, a typed local, unlike a field, goes on to colby's lookup by the
+  type's name (`resolveMethodOnType`), and a namespace annotation it does
+  not read at all. B-TS4 takes the case up with B 37's chain lookup
+  (`0c22acf3` #2656) (`name_matcher.rs`).
 - **C++ receivers that fail closed (#2532, #2533, KEEP-RUST).** Each of these
   gives no edge where colby takes one reading. An `auto` local read through
   other locals (`auto x1 = x0;`, `auto x2 = x1->Next();`) is read through at

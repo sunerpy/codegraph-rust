@@ -2024,14 +2024,19 @@ an alias (`A as Named`, `default as X`) or a default import (`import T from`)
 has its parked member calls retried at their sites, however many share a name.
 The property's class may come through a barrel: when the module-surface lane
 re-resolves a file whole (a barrel it imports through moved), the files with a
-reference into it on a line that writes an indexed type go whole too, and so
-do those with such a reference into a dependent whose import of a changed file
-was refreshed, when that file's class gained a method. A method a re-extracted
-file's class gained (a qualified name it did not declare) also wakes the
-parked calls of that method's name in the files that import a barrel
-forwarding the file (the module-surface lane's forwarding closure) through
-such a binding, or any binding of a barrel whose text writes `* as` (`export *
-as lru`) (B-TS3). A sync that fails after its first write
+reference into it on a line that writes an indexed type go whole too. The
+class such a call reaches past the file it imports may gain the method (a
+supertype of the class the import binds, a class a barrel renames, a
+property's class read through a namespace barrel), and the call holds no edge
+into the edited file: when a re-extracted file's class gains a method (a
+qualified name it did not declare), every parked call of the JavaScript family
+whose method's name is one gained is retried at its site, however many share
+the name. That costs one scan of the parked names written with a `.` or `:`,
+then a row read and a retry per parked reference whose name ends in a gained
+name, and runs only when a method was gained. The files these typed calls
+send whole go whole after the class-head lane, which compares their supertype
+edges at their refreshed sites, as for any site dependent (B-TS3). A sync that
+fails after its first write
 leaves the class-heads marker away, and its bootstrap re-resolves every file
 of both languages once. Framework nodes (a React Router route) are made
 by passes that run after a file's re-extraction, so comparing a
