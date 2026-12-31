@@ -13,46 +13,88 @@
 //! which the extractor records with the statement's text as their signature,
 //! read once per file and pass: the names a from-import takes sit inside a
 //! `from` statement's node but never where it starts, and nothing but a
-//! module is referenced inside an `import` statement's node.
+//! module is referenced inside an `import` statement's node. Reading a file
+//! is one pass over its nodes and a sort of each name's import statements;
+//! telling a reference is a hash lookup and a binary search.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use codegraph_core::types::{EdgeKind, Language, NodeKind};
+use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 
 use crate::types::{RefView, ResolutionContext, ResolvedRef};
 
-/// Where an import node of a Python file sits, and whether a `from`
-/// statement made it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ImportSpan {
-    start: (i64, i64),
-    end: (i64, i64),
-    from: bool,
+#[cfg(test)]
+thread_local! {
+    /// The steps the readers have taken on this thread ([`step!`]).
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `$n` steps, in a test build only.
+macro_rules! step {
+    ($n:expr) => {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get().saturating_add($n)));
+    };
+}
+
+/// Where the import nodes of one name sit in a Python file: the start of
+/// each a `from` statement made, and the span of each an `import` statement
+/// made, in start order. Statements never overlap, so a position is inside
+/// one of the latter only if it is inside the last that starts before it.
+#[derive(Debug, Default)]
+pub(crate) struct NameSpans {
+    from_starts: HashSet<(i64, i64)>,
+    imports: Vec<((i64, i64), (i64, i64))>,
+}
+
+impl NameSpans {
+    /// Whether a reference of this name at `at` is a statement's module:
+    /// where a from-import's node starts, or inside an import statement's.
+    /// A hash lookup and a binary search.
+    fn holds(&self, at: (i64, i64)) -> bool {
+        step!(1);
+        if self.from_starts.contains(&at) {
+            return true;
+        }
+        let before = self.imports.partition_point(|&(start, _)| {
+            step!(1);
+            start < at
+        });
+        before > 0 && at <= self.imports[before - 1].1
+    }
 }
 
 /// A Python file's import nodes by the module each names.
-pub(crate) type ImportSpans = HashMap<String, Vec<ImportSpan>>;
+pub(crate) type ImportSpans = HashMap<String, NameSpans>;
 
-fn read_spans(file: &str, context: &dyn ResolutionContext) -> ImportSpans {
+/// The import spans of `nodes`, one file's: one pass over them, and a sort
+/// of each name's import statements.
+fn read_spans(nodes: &[Arc<Node>]) -> ImportSpans {
     let mut spans = ImportSpans::new();
-    for node in context.get_nodes_in_file_shared(file) {
+    for node in nodes {
+        step!(1);
         if node.kind != NodeKind::Import {
             continue;
         }
-        let from = match node.signature.as_deref() {
-            Some(statement) if statement.starts_with("from") => true,
-            Some(statement) if statement.starts_with("import") => false,
+        let start = (node.start_line, node.start_column);
+        let entry = match node.signature.as_deref() {
+            Some(statement) if statement.starts_with("from") => {
+                spans.entry(node.name.clone()).or_default()
+            }
+            Some(statement) if statement.starts_with("import") => {
+                let entry = spans.entry(node.name.clone()).or_default();
+                entry
+                    .imports
+                    .push((start, (node.end_line, node.end_column)));
+                continue;
+            }
             _ => continue,
         };
-        spans
-            .entry(node.name.clone())
-            .or_default()
-            .push(ImportSpan {
-                start: (node.start_line, node.start_column),
-                end: (node.end_line, node.end_column),
-                from,
-            });
+        entry.from_starts.insert(start);
+    }
+    for name in spans.values_mut() {
+        name.imports.sort_unstable();
     }
     spans
 }
@@ -67,20 +109,14 @@ pub(crate) fn is_statement_module_ref(
         return false;
     }
     let file = reference.file_path.as_str();
+    let read = || read_spans(&context.get_nodes_in_file_shared(file));
     let spans = match context.source_facts(file) {
-        Some(facts) => facts.python_import_spans(|| read_spans(file, context)),
-        None => Arc::new(read_spans(file, context)),
+        Some(facts) => facts.python_import_spans(read),
+        None => Arc::new(read()),
     };
-    let at = (reference.line, reference.column);
-    spans.get(&reference.reference_name).is_some_and(|spans| {
-        spans.iter().any(|span| {
-            if span.from {
-                span.start == at
-            } else {
-                span.start < at && at <= span.end
-            }
-        })
-    })
+    spans
+        .get(&reference.reference_name)
+        .is_some_and(|spans| spans.holds((reference.line, reference.column)))
 }
 
 /// `result`, unless `reference` is a Python statement's module and the
@@ -158,4 +194,89 @@ fn relative_module_file(
         .into_iter()
         .chain(std::iter::once(package))
         .find(|candidate| candidate != from_file && context.is_indexed_file(candidate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn steps() -> usize {
+        STEPS.with(std::cell::Cell::get)
+    }
+
+    fn reset() {
+        STEPS.with(|steps| steps.set(0));
+    }
+
+    fn import(name: &str, statement: &str, start: (i64, i64), end: (i64, i64)) -> Arc<Node> {
+        Arc::new(Node {
+            id: format!("import:{name}:{}:{}", start.0, start.1),
+            kind: NodeKind::Import,
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            file_path: "m.py".to_string(),
+            language: Language::Python,
+            start_line: start.0,
+            end_line: end.0,
+            start_column: start.1,
+            end_column: end.1,
+            docstring: None,
+            signature: Some(statement.to_string()),
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        })
+    }
+
+    /// A from-import's module where its statement starts, an import
+    /// statement's modules inside it, and nothing else of the name.
+    #[test]
+    fn a_statement_module_is_told_by_where_the_reference_sits() {
+        let nodes = vec![
+            import("app", "from app import email", (1, 0), (1, 21)),
+            import("os", "import os, time", (2, 0), (2, 15)),
+            import("time", "import os, time", (2, 0), (2, 15)),
+            import("time", "import time as t", (3, 4), (3, 20)),
+            import("pkg", "from pkg import pkg", (4, 0), (4, 19)),
+        ];
+        let spans = read_spans(&nodes);
+        assert!(spans["app"].holds((1, 0)));
+        assert!(!spans["app"].holds((1, 16)));
+        assert!(spans["os"].holds((2, 7)));
+        assert!(spans["time"].holds((2, 11)));
+        assert!(spans["time"].holds((3, 11)));
+        assert!(!spans["time"].holds((3, 4)), "the statement's own start");
+        assert!(!spans["time"].holds((5, 0)));
+        assert!(spans["pkg"].holds((4, 0)));
+        assert!(!spans["pkg"].holds((4, 16)), "the name a from-import takes");
+    }
+
+    /// Reading is linear in the file's nodes and a lookup logarithmic in the
+    /// import statements of its name, whatever their count: 20,000 `import
+    /// os` statements and a reference in each.
+    #[test]
+    fn reading_and_telling_are_bounded() {
+        const N: i64 = 20_000;
+        let nodes: Vec<Arc<Node>> = (1..=N)
+            .map(|line| import("os", "import os", (line, 0), (line, 9)))
+            .collect();
+        reset();
+        let spans = read_spans(&nodes);
+        assert_eq!(steps(), N as usize);
+        reset();
+        for line in 1..=N {
+            assert!(spans["os"].holds((line, 7)));
+        }
+        let per_reference = steps() / N as usize;
+        assert!(
+            per_reference <= 2 + 16,
+            "{per_reference} steps per reference"
+        );
+    }
 }
