@@ -45413,6 +45413,43 @@ pub fn python_package_reexport_source_removed() -> Case {
         .edge_after("file:alias.py", "imports", "file:pkg/f.py")
 }
 
+/// A package `pkg` re-exporting `f` from `.a`, which re-exports it from
+/// `.b`, beside the submodule `pkg/f.py` and two unchanged importers of
+/// `f`, as itself and under an alias; `pkg/b.py` holds `b_source`.
+fn python_package_reexport_chain(change: Change, b_source: &'static str) -> Case {
+    Case::new(change, &[Language::Python])
+        .file("pkg/__init__.py", "from .a import f\n")
+        .file("pkg/a.py", "from .b import f\n")
+        .file("pkg/b.py", b_source)
+        .file("pkg/f.py", "X = 1\n")
+        .file("main.py", "from pkg import f\n")
+        .file("alias.py", "from pkg import f as g\n")
+}
+
+/// The module at the end of the package's re-export chain comes to define
+/// `f`: the package's binding now finds it, two modules on, and the
+/// unchanged importers move from the submodule to it, as a fresh index
+/// takes them.
+pub fn python_package_reexport_chain_end_gains_the_name() -> Case {
+    python_package_reexport_chain(Change::ReexportEdit, PY_DEFINES_OTHER)
+        .write("pkg/b.py", PY_BINDS_F)
+        .edge_before("file:main.py", "imports", "file:pkg/f.py")
+        .edge_before("file:alias.py", "imports", "file:pkg/f.py")
+        .edge_after("file:main.py", "imports", "function f @pkg/b.py")
+        .edge_after("file:alias.py", "imports", "function f @pkg/b.py")
+}
+
+/// The other way: the end of the chain stops defining `f`, and the
+/// importers move back to the submodule.
+pub fn python_package_reexport_chain_end_loses_the_name() -> Case {
+    python_package_reexport_chain(Change::ReexportEdit, PY_BINDS_F)
+        .write("pkg/b.py", PY_DEFINES_OTHER)
+        .edge_before("file:main.py", "imports", "function f @pkg/b.py")
+        .edge_before("file:alias.py", "imports", "function f @pkg/b.py")
+        .edge_after("file:main.py", "imports", "file:pkg/f.py")
+        .edge_after("file:alias.py", "imports", "file:pkg/f.py")
+}
+
 /// An unchanged importer of `f` under an alias from a package `pkg` that
 /// binds no `f` and has no submodule of it: the name parks under the alias.
 const PY_ALIASED_F_USER: &str = "from pkg import f as g\n";

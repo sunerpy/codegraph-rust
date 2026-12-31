@@ -4856,6 +4856,8 @@ matrix! {
     python_package_reexport_source_loses_the_name,
     python_package_reexport_source_added,
     python_package_reexport_source_removed,
+    python_package_reexport_chain_end_gains_the_name,
+    python_package_reexport_chain_end_loses_the_name,
     #[ignore = "B-F14-PYSYNC: a name parked under its alias wakes by no name its module comes to bind"]
     python_aliased_name_parked_until_the_package_defines_it,
     #[ignore = "B-F14-PYSYNC: a name parked under its alias wakes by no name its module comes to bind"]
