@@ -195,6 +195,21 @@ fn pr3349_reads_the_decorator_in_each_spelling() {
     }
 }
 
+/// typing under an alias as the second module of an import list (`import
+/// os, typing as t`), which upstream's import table records.
+#[test]
+#[ignore = "next round: the Python import table records only the first module of `import a, b as c`"]
+fn pr3349_reads_typing_aliased_second_in_an_import_list() {
+    let source = lib("import os, typing as t\n", "@t.overload");
+    let project = index(&[("lib.py", source.as_str()), ("use.py", USE_GO)]);
+    assert_eq!(
+        calls_into(project.graph(), "go"),
+        [format!("calls main -> {}", implementation_line(&source))],
+        "{}",
+        project.graph().report()
+    );
+}
+
 /// A decorator whose arguments span lines, stacked above `@overload`, is
 /// read over its lines.
 #[test]
