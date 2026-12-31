@@ -15142,6 +15142,41 @@ pub(crate) mod tests {
         );
     }
 
+    /// The root-module retry reads the failed references of the modules a
+    /// sync adds at the project root by their names alone: with 600 parked
+    /// `import config` and 600 parked `import absent`, `config.py` appearing
+    /// takes one step for its name and one for each of its rows, none for
+    /// `absent`'s, and every importer links the module.
+    #[test]
+    fn the_python_root_module_retry_reads_only_the_parked_imports_of_its_names() {
+        let written: Vec<(String, &str)> = (0..600)
+            .flat_map(|index| {
+                [
+                    (format!("m{index}.py"), "import config\n"),
+                    (format!("n{index}.py"), "import absent\n"),
+                ]
+            })
+            .collect();
+        let files: Vec<(&str, &str)> = written
+            .iter()
+            .map(|(path, body)| (path.as_str(), *body))
+            .collect();
+        let (dir, db) = fully_indexed("python-root-module-retry", &files);
+        write_files(dir.path(), &[("config.py", "DEBUG = 1\n")]);
+        crate::js_module_retry::take_steps();
+        sync_changed_paths(dir.path(), &db, ["config.py"]).unwrap();
+        let steps = crate::js_module_retry::take_steps();
+        assert!(
+            steps <= 1 + 600,
+            "{steps} steps for 600 parked imports of `config`"
+        );
+        let linked = edge_projection(&db)
+            .iter()
+            .filter(|edge| edge.starts_with('m') && edge.contains(" -[imports]-> config.py:"))
+            .count();
+        assert_eq!(linked, 600, "{:#?}", edge_projection(&db));
+    }
+
     /// A tree where type `T0` of package `h` gains a method `Describe` in one
     /// new file, beside two files that name `T0` and park `receivers` calls
     /// `vF_I.Describe()` each, every one through a receiver of its own name,
