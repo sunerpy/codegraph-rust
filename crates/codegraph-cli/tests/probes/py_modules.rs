@@ -16,7 +16,8 @@
 //! path's suffix takes `tests/fixtures/json.py` for the standard library's
 //! `json`; those upstream cases are ignored until then. A name a
 //! from-import takes that is a submodule links the submodule's file, under
-//! an alias too (`from pkg import module as mod_alias`).
+//! an alias too (`from pkg import module as mod_alias`), unless the package
+//! binds that name itself.
 //!
 //! Each upstream case is a project of its own, as it is upstream, except
 //! where one project holds several importers of the same modules.
@@ -653,6 +654,136 @@ fn g23_module_answers_before_a_same_named_package() {
         graph,
         "app.py",
         &["file:util.py@pkg/util.py", "function:helper@pkg/util.py"],
+    );
+}
+
+// ----- what the package binds before a submodule (#1921) -----------------
+
+/// `imports_of(file)` holds `want` and not `never`.
+#[track_caller]
+fn assert_takes(graph: &Graph, file: &str, want: &str, never: &str) {
+    let out = imports_of(graph, file);
+    assert!(
+        out.iter().any(|edge| edge == want) && !out.iter().any(|edge| edge == never),
+        "{file}: want {want}, never {never}: {out:?}\n{}",
+        graph.report()
+    );
+}
+
+/// Upstream "from P import N: the package attribute before the submodule"
+/// (`6fe9dc12` #1921), the name each import takes: what the package's
+/// `__init__.py` defines (absolute and relative), re-exports, or assigns,
+/// bound as itself or under an alias, before a submodule or subpackage of
+/// that name, as CPython's `_handle_fromlist` reads the package's attribute
+/// first.
+#[test]
+fn pr1921_from_import_takes_the_package_attribute_before_the_submodule() {
+    let project = index(&[
+        ("pkg/__init__.py", "def f():\n    return 0\n"),
+        ("pkg/f.py", "X = 1\n"),
+        ("pkg/sub/__init__.py", "def f():\n    return 0\n"),
+        ("pkg/sub/f.py", "X = 1\n"),
+        ("pkg/a/__init__.py", ""),
+        (
+            "pkg/a/m.py",
+            "from ..sub import f\n\n\ndef main():\n    f()\n",
+        ),
+        ("rx/__init__.py", "from .impl import thing\n"),
+        ("rx/impl.py", "def thing():\n    return 1\n"),
+        ("rx/thing/__init__.py", ""),
+        ("foo/__init__.py", "from .bar import bar\n"),
+        ("foo/bar.py", "def bar():\n    return 1\n"),
+        ("lib/__init__.py", ""),
+        ("lib/sub/__init__.py", "mod = 5\n"),
+        ("lib/sub/mod.py", "Y = 1\n"),
+        ("main.py", "from pkg import f\n\n\ndef main():\n    f()\n"),
+        ("alias.py", "from pkg import f as g\n"),
+        ("reexport.py", "from rx import thing\n"),
+        ("bar_alias.py", "from foo import bar as b\n"),
+        ("mod_alias.py", "from lib.sub import mod as mm\n"),
+    ]);
+    let graph = project.graph();
+    assert_takes(
+        graph,
+        "main.py",
+        "function:f@pkg/__init__.py",
+        "file:f.py@pkg/f.py",
+    );
+    assert_takes(
+        graph,
+        "alias.py",
+        "function:f@pkg/__init__.py",
+        "file:f.py@pkg/f.py",
+    );
+    assert_takes(
+        graph,
+        "pkg/a/m.py",
+        "function:f@pkg/sub/__init__.py",
+        "file:f.py@pkg/sub/f.py",
+    );
+    assert_takes(
+        graph,
+        "reexport.py",
+        "function:thing@rx/impl.py",
+        "file:__init__.py@rx/thing/__init__.py",
+    );
+    assert_takes(
+        graph,
+        "bar_alias.py",
+        "function:bar@foo/bar.py",
+        "file:bar.py@foo/bar.py",
+    );
+    assert_takes(
+        graph,
+        "mod_alias.py",
+        "variable:mod@lib/sub/__init__.py",
+        "file:mod.py@lib/sub/mod.py",
+    );
+}
+
+/// Upstream "still binds the submodule when the package does not bind the
+/// name", and a package that imports the submodule itself (`from . import
+/// f`, `import dotted.f`, which binds `dotted`), whose attribute is the
+/// submodule.
+#[test]
+fn pr1921_from_import_takes_the_submodule_the_package_does_not_rebind() {
+    let project = index(&[
+        ("pkg/__init__.py", "X = 1\n"),
+        ("pkg/f.py", "def g():\n    return 1\n"),
+        ("own/__init__.py", "from . import f\n"),
+        ("own/f.py", "def g():\n    return 1\n"),
+        ("dotted/__init__.py", "import dotted.f\n"),
+        ("dotted/f.py", "def g():\n    return 1\n"),
+        ("main.py", "from pkg import f\n\n\ndef main():\n    f.g()\n"),
+        ("own_user.py", "from own import f as h\n"),
+        ("dotted_user.py", "from dotted import f\n"),
+    ]);
+    let graph = project.graph();
+    assert_takes(
+        graph,
+        "main.py",
+        "file:f.py@pkg/f.py",
+        "variable:X@pkg/__init__.py",
+    );
+    assert_eq!(
+        graph
+            .edges_matching("function main", "calls", "function g @pkg/f.py")
+            .len(),
+        1,
+        "{}",
+        graph.report()
+    );
+    assert_takes(
+        graph,
+        "own_user.py",
+        "file:f.py@own/f.py",
+        "function:g@own/f.py",
+    );
+    assert_takes(
+        graph,
+        "dotted_user.py",
+        "file:f.py@dotted/f.py",
+        "function:g@dotted/f.py",
     );
 }
 

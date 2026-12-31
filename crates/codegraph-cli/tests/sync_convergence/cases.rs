@@ -45167,6 +45167,64 @@ pub fn python_aliased_submodule_removed_past_the_tail_ceiling() -> Case {
         .edge_before("file:w509.py", "imports", "file:lib/sub/thing.py")
 }
 
+const PY_BINDS_F: &str = "def f():\n    return 0\n";
+const PY_REEXPORTS_F: &str = "from .impl import f\n";
+
+/// A package `pkg` whose `__init__.py` is `init`, beside a submodule
+/// `pkg/f.py` and `pkg/impl.py`, and two unchanged importers of `f`, as
+/// itself and under an alias.
+fn python_package_binding(change: Change, init: &'static str) -> Case {
+    Case::new(change, &[Language::Python])
+        .file("pkg/__init__.py", init)
+        .file("pkg/f.py", "X = 1\n")
+        .file("pkg/impl.py", PY_BINDS_F)
+        .file("main.py", "from pkg import f\n")
+        .file("alias.py", "from pkg import f as g\n")
+}
+
+/// Upstream #1921 on sync: the package's `__init__.py` comes to define
+/// `f`, and the unchanged importers move from the submodule `pkg/f.py` to
+/// it, as a fresh index takes the package's attribute.
+pub fn python_package_binding_added() -> Case {
+    python_package_binding(Change::BodyEdit, "")
+        .write("pkg/__init__.py", PY_BINDS_F)
+        .edge_before("file:main.py", "imports", "file:pkg/f.py")
+        .edge_before("file:alias.py", "imports", "file:pkg/f.py")
+        .edge_after("file:main.py", "imports", "function f @pkg/__init__.py")
+        .edge_after("file:alias.py", "imports", "function f @pkg/__init__.py")
+}
+
+/// The other way: the definition goes, and the importers move back to the
+/// submodule.
+pub fn python_package_binding_removed() -> Case {
+    python_package_binding(Change::BodyEdit, PY_BINDS_F)
+        .write("pkg/__init__.py", "")
+        .edge_before("file:main.py", "imports", "function f @pkg/__init__.py")
+        .edge_before("file:alias.py", "imports", "function f @pkg/__init__.py")
+        .edge_after("file:main.py", "imports", "file:pkg/f.py")
+        .edge_after("file:alias.py", "imports", "file:pkg/f.py")
+}
+
+/// The package's `__init__.py` comes to re-export `f` from `.impl`, and
+/// the unchanged importers move from the submodule to what it re-exports.
+pub fn python_package_reexport_added() -> Case {
+    python_package_binding(Change::ReexportEdit, "")
+        .write("pkg/__init__.py", PY_REEXPORTS_F)
+        .edge_before("file:main.py", "imports", "file:pkg/f.py")
+        .edge_after("file:main.py", "imports", "function f @pkg/impl.py")
+        .edge_after("file:alias.py", "imports", "function f @pkg/impl.py")
+}
+
+/// The other way: the re-export goes, and the importers move back to the
+/// submodule.
+pub fn python_package_reexport_removed() -> Case {
+    python_package_binding(Change::ReexportEdit, PY_REEXPORTS_F)
+        .write("pkg/__init__.py", "")
+        .edge_before("file:alias.py", "imports", "function f @pkg/impl.py")
+        .edge_after("file:main.py", "imports", "file:pkg/f.py")
+        .edge_after("file:alias.py", "imports", "file:pkg/f.py")
+}
+
 // ----- a reference to a Python overload stub (B-F13-OVERLOAD) --------------
 
 const PY_OVERLOAD_STUBS: &str = "from typing import overload\n\n\n@overload\ndef go(x: int) -> int: ...\n\n\n@overload\ndef go(x: str) -> str: ...\n";

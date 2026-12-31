@@ -4846,6 +4846,10 @@ matrix! {
     python_aliased_submodule_removed,
     python_aliased_submodule_added_past_the_tail_ceiling,
     python_aliased_submodule_removed_past_the_tail_ceiling,
+    python_package_binding_added,
+    python_package_binding_removed,
+    python_package_reexport_added,
+    python_package_reexport_removed,
     #[ignore = "B-F14-CEIL: a module key more than 500 parked imports share"]
     python_module_file_added_past_the_import_retry_ceiling,
     python_package_global_gains_an_external_write,
