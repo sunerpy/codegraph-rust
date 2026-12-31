@@ -45257,6 +45257,70 @@ pub fn python_package_reexport_removed() -> Case {
         .edge_after("file:alias.py", "imports", "file:pkg/f.py")
 }
 
+const PY_DEFINES_OTHER: &str = "def other():\n    return 0\n";
+
+/// A package `pkg` whose `__init__.py` re-exports `f` from `.impl`, beside
+/// the submodule `pkg/f.py` and two unchanged importers of `f`, as itself
+/// and under an alias; `pkg/impl.py` holds `impl_source` (`None`: no such
+/// file).
+fn python_package_reexport_source(change: Change, impl_source: Option<&'static str>) -> Case {
+    let case = Case::new(change, &[Language::Python])
+        .file("pkg/__init__.py", PY_REEXPORTS_F)
+        .file("pkg/f.py", "X = 1\n")
+        .file("main.py", "from pkg import f\n")
+        .file("alias.py", "from pkg import f as g\n");
+    match impl_source {
+        Some(source) => case.file("pkg/impl.py", source),
+        None => case,
+    }
+}
+
+/// The module the package re-exports `f` from comes to define it: the
+/// package's binding, which found nothing, now finds it, and the unchanged
+/// importers move from the submodule to it, as a fresh index takes them.
+pub fn python_package_reexport_source_gains_the_name() -> Case {
+    python_package_reexport_source(Change::ReexportEdit, Some(PY_DEFINES_OTHER))
+        .write("pkg/impl.py", PY_BINDS_F)
+        .edge_before("file:main.py", "imports", "file:pkg/f.py")
+        .edge_before("file:alias.py", "imports", "file:pkg/f.py")
+        .edge_after("file:main.py", "imports", "function f @pkg/impl.py")
+        .edge_after("file:alias.py", "imports", "function f @pkg/impl.py")
+}
+
+/// The other way: the module stops defining `f`, and the importers move
+/// back to the submodule.
+pub fn python_package_reexport_source_loses_the_name() -> Case {
+    python_package_reexport_source(Change::ReexportEdit, Some(PY_BINDS_F))
+        .write("pkg/impl.py", PY_DEFINES_OTHER)
+        .edge_before("file:main.py", "imports", "function f @pkg/impl.py")
+        .edge_before("file:alias.py", "imports", "function f @pkg/impl.py")
+        .edge_after("file:main.py", "imports", "file:pkg/f.py")
+        .edge_after("file:alias.py", "imports", "file:pkg/f.py")
+}
+
+/// The module the package re-exports `f` from appears: before, the
+/// re-export resolves to no file and the importers, aliased or not, take
+/// the submodule; after, what the module defines.
+pub fn python_package_reexport_source_added() -> Case {
+    python_package_reexport_source(Change::AddImportTarget, None)
+        .write("pkg/impl.py", PY_BINDS_F)
+        .edge_before("file:main.py", "imports", "file:pkg/f.py")
+        .edge_before("file:alias.py", "imports", "file:pkg/f.py")
+        .edge_after("file:main.py", "imports", "function f @pkg/impl.py")
+        .edge_after("file:alias.py", "imports", "function f @pkg/impl.py")
+}
+
+/// The other way: the module goes, and the importers move back to the
+/// submodule.
+pub fn python_package_reexport_source_removed() -> Case {
+    python_package_reexport_source(Change::DeleteImportedModule, Some(PY_BINDS_F))
+        .remove("pkg/impl.py")
+        .edge_before("file:main.py", "imports", "function f @pkg/impl.py")
+        .edge_before("file:alias.py", "imports", "function f @pkg/impl.py")
+        .edge_after("file:main.py", "imports", "file:pkg/f.py")
+        .edge_after("file:alias.py", "imports", "file:pkg/f.py")
+}
+
 // ----- a reference to a Python overload stub (B-F13-OVERLOAD) --------------
 
 const PY_OVERLOAD_STUBS: &str = "from typing import overload\n\n\n@overload\ndef go(x: int) -> int: ...\n\n\n@overload\ndef go(x: str) -> str: ...\n";

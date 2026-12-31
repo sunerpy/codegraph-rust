@@ -829,6 +829,95 @@ fn pr1921_from_import_takes_the_submodule_the_package_imports_by_its_name() {
     );
 }
 
+/// The package binds a name only where its attribute is found, as upstream's
+/// `pythonPackageBinds` asks `findExportedSymbol`: a from-import of a module
+/// outside the project (`from django.conf import settings`), a re-export
+/// whose module defines no such name, a plain `import logging` (no
+/// re-export), one inside `try` / `except`, and a re-export of a submodule
+/// of another package (`from .core import utils`) bind nothing, so the
+/// submodule of that name answers, never a namesake elsewhere; a class the
+/// package defines still answers before its submodule.
+#[test]
+fn pr1921_from_import_takes_the_submodule_where_the_package_binding_finds_nothing() {
+    let project = index(&[
+        ("outside/__init__.py", "from django.conf import settings\n"),
+        ("outside/settings.py", "DEBUG = 1\n"),
+        ("other/__init__.py", ""),
+        ("other/conf.py", "settings = {}\n"),
+        ("missing/__init__.py", "from .impl import name\n"),
+        ("missing/impl.py", "def other():\n    return 0\n"),
+        ("missing/name.py", "def n():\n    return 0\n"),
+        ("lib/__init__.py", ""),
+        ("lib/x.py", "def name():\n    return 0\n"),
+        ("plain/__init__.py", "import logging\nimport yaml\n"),
+        ("plain/logging.py", "def log():\n    return 0\n"),
+        ("plain/yaml.py", "def load():\n    return 0\n"),
+        (
+            "guarded/__init__.py",
+            "try:\n    import simplejson as json\nexcept ImportError:\n    import json\n\n\nclass Thing:\n    pass\n",
+        ),
+        ("guarded/json.py", "def j():\n    return 0\n"),
+        ("guarded/Thing.py", "def t():\n    return 0\n"),
+        ("deep/__init__.py", "from .core import utils\n"),
+        ("deep/core/__init__.py", ""),
+        ("deep/core/utils.py", "def cu():\n    return 0\n"),
+        ("deep/utils.py", "def pu():\n    return 0\n"),
+        ("n1.py", "from outside import settings\n"),
+        ("n1_alias.py", "from outside import settings as s\n"),
+        ("n3.py", "from missing import name\n"),
+        (
+            "n2.py",
+            "from plain import logging\nfrom plain import yaml\n",
+        ),
+        (
+            "n6.py",
+            "from guarded import json\nfrom guarded import Thing\n",
+        ),
+        ("n7.py", "from deep import utils\n"),
+    ]);
+    let graph = project.graph();
+    for file in ["n1.py", "n1_alias.py"] {
+        assert_takes(
+            graph,
+            file,
+            "file:settings.py@outside/settings.py",
+            "variable:settings@other/conf.py",
+        );
+    }
+    assert_takes(
+        graph,
+        "n3.py",
+        "file:name.py@missing/name.py",
+        "function:name@lib/x.py",
+    );
+    assert_imports(
+        graph,
+        "n2.py",
+        &[
+            "file:__init__.py@plain/__init__.py",
+            "file:logging.py@plain/logging.py",
+            "file:yaml.py@plain/yaml.py",
+        ],
+    );
+    assert_imports(
+        graph,
+        "n6.py",
+        &[
+            "class:Thing@guarded/__init__.py",
+            "file:__init__.py@guarded/__init__.py",
+            "file:json.py@guarded/json.py",
+        ],
+    );
+    assert_imports(
+        graph,
+        "n7.py",
+        &[
+            "file:__init__.py@deep/__init__.py",
+            "file:utils.py@deep/utils.py",
+        ],
+    );
+}
+
 // ----- an undotted module at the project root -------------------------------
 
 /// A flat layout, the importers beside the modules at the project root: an
