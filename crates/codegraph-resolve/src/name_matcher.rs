@@ -5109,6 +5109,43 @@ fn es_inherited_method(
     )
 }
 
+/// The method `method_name` of the TS/JS class or interface `type_name`
+/// that `file` declares: its own, else one its supertypes declare through
+/// that declaration's own `extends` and `implements` edges
+/// ([`es_method_above`]), else `None`, whatever other type of the name has
+/// one. For a receiver whose type the port reads through the import (a
+/// namespace's class, an alias, a default import, an element of a field, a
+/// constructed object, one of a type's properties): it is that declaration
+/// (B-TS3).
+pub(crate) fn es_method_on_declaration(
+    type_name: &str,
+    method_name: &str,
+    file: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+    confidence: f64,
+    resolved_by: ResolvedBy,
+) -> Option<ResolvedRef> {
+    let starts = es_declarations_in(type_name, file, context);
+    let want = format!("{type_name}::{method_name}");
+    let own = nodes_named(context, method_name).into_iter().find(|m| {
+        m.kind == NodeKind::Method
+            && m.file_path == file
+            && same_language_family(m.language, reference.language)
+            && (m.qualified_name == want || m.qualified_name.ends_with(&format!("::{want}")))
+            && starts
+                .iter()
+                .any(|decl| m.start_line >= decl.start_line && m.end_line <= decl.end_line)
+    });
+    let method = own.or_else(|| es_method_above(&starts, method_name, reference, context))?;
+    Some(ResolvedRef::new(
+        reference.clone(),
+        method.id.clone(),
+        confidence,
+        resolved_by,
+    ))
+}
+
 /// The TS/JS classes and interfaces named `type_name` that `file` declares.
 fn es_declarations_in(
     type_name: &str,
@@ -8369,6 +8406,25 @@ fn match_ts_this_field_call(
         reference,
         context,
     ) {
+        // An element's type, or one read through the import alone, is the
+        // bound declaration (B-TS3).
+        TsImportBinding::Declared { name, file }
+            if element
+                || crate::ts_typed_receivers::read_through_the_import(
+                    &declaration.type_name,
+                    &name,
+                ) =>
+        {
+            return es_method_on_declaration(
+                &name,
+                method_name,
+                &file,
+                reference,
+                context,
+                0.85,
+                ResolvedBy::InstanceMethod,
+            );
+        }
         TsImportBinding::Declared { name, file } => (name, Some(file)),
         TsImportBinding::Statement { .. } => return None,
         TsImportBinding::Unbound | TsImportBinding::Outside => (written_name.to_string(), None),
@@ -9235,6 +9291,9 @@ pub fn match_method_call(
             // same-named classes, the one the file means (upstream #2641).
             // An import that ends at an import statement names no class.
             let mut ts_type_file: Option<String> = None;
+            // Whether the type is read through the import alone (B-TS3): the
+            // method is the bound declaration's or its chain's.
+            let mut ts_bound_alone = false;
             // A TS annotation with brackets after the type (upstream #2639):
             // an array's own method on an array is the array's, which no
             // project class declares, where `distinctElements.find(…)` on
@@ -9280,6 +9339,10 @@ pub fn match_method_call(
                     context,
                 ) {
                     TsImportBinding::Declared { name, file } => {
+                        ts_bound_alone = crate::ts_typed_receivers::read_through_the_import(
+                            ts_written.as_deref().unwrap_or(&inferred),
+                            &name,
+                        );
                         inferred = name;
                         ts_type_file = Some(file);
                     }
@@ -9364,6 +9427,16 @@ pub fn match_method_call(
                     crate::cfml_scope::TypedReceiverCall::Ambiguous => return None,
                     crate::cfml_scope::TypedReceiverCall::Missing => None,
                 }
+            } else if ts_bound_alone && let Some(file) = ts_type_file.as_deref() {
+                es_method_on_declaration(
+                    &inferred,
+                    &method_name,
+                    file,
+                    reference,
+                    context,
+                    0.9,
+                    ResolvedBy::InstanceMethod,
+                )
             } else {
                 resolve_method_on_type(
                     &inferred,

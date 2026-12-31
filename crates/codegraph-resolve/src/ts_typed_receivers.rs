@@ -168,6 +168,17 @@ pub(crate) fn ts_call_type_binding(
     }
 }
 
+/// Whether a type written as `written`, which the import binds to the
+/// declaration `name`, is read through the import alone: a namespace's
+/// member (`lib.Cache`), or a name that is not the declaration's own (an
+/// alias, a default import). A call on it takes the method the declaration
+/// or its own chain has, or none ([`crate::name_matcher::es_method_on_declaration`]);
+/// a type written under the declaration's name is also looked up by that
+/// name, as before the import was read.
+pub(crate) fn read_through_the_import(written: &str, name: &str) -> bool {
+    leading_dotted_identifier(written.trim()).is_some_and(|head| head != name)
+}
+
 /// [`ts_import_binding`] of the dotted `name`, not remembered.
 fn binding_of(
     name: &str,
@@ -439,7 +450,17 @@ pub(crate) fn indexed_property_call(
             reference,
             context,
         ) {
-            TsImportBinding::Declared { name, file } => (name, file),
+            TsImportBinding::Declared { name, file } => {
+                return Some(crate::name_matcher::es_method_on_declaration(
+                    &name,
+                    method,
+                    &file,
+                    reference,
+                    context,
+                    0.9,
+                    ResolvedBy::InstanceMethod,
+                ));
+            }
             TsImportBinding::Statement { .. } | TsImportBinding::Outside => return Some(None),
             TsImportBinding::Unbound => (normalized, owner.file_path.clone()),
         };
@@ -573,7 +594,8 @@ pub(crate) fn parse_new_receiver_call(name: &str) -> Option<(&str, &str)> {
 /// function assigned onto an ES5 constructor function's prototype in its
 /// file, or not at all (upstream `matchNewReceiverCall`, `0d46dba0`). The
 /// class is the declaration the file's import binds under the written name,
-/// in the file that declares it, of several sharing the name; with no
+/// in the file that declares it, of several sharing the name, and the
+/// method that declaration or its own chain has, or none (B-TS3); with no
 /// import, the class of the written name's last segment, but a JS built-in
 /// (`new Map().get()`) only when the file declares a class of its name. An
 /// import of a package's class, or one that finds nothing, binds no project
@@ -584,8 +606,20 @@ pub(crate) fn match_new_receiver_call(
 ) -> Option<ResolvedRef> {
     let (written, method) = parse_new_receiver_call(&reference.reference_name)?;
     let last = written.rsplit('.').next()?;
-    let (class, preferred) = match ts_call_type_binding(written, reference, context) {
-        TsImportBinding::Declared { name, file } => (name, Some(file)),
+    let class = match ts_call_type_binding(written, reference, context) {
+        // The class the import binds, or its chain, or its ES5 prototype.
+        TsImportBinding::Declared { name, file } => {
+            return crate::name_matcher::es_method_on_declaration(
+                &name,
+                method,
+                &file,
+                reference,
+                context,
+                0.9,
+                ResolvedBy::InstanceMethod,
+            )
+            .or_else(|| prototype_method(&name, method, Some(&file), reference, context));
+        }
         TsImportBinding::Outside | TsImportBinding::Statement { .. } => return None,
         TsImportBinding::Unbound => {
             if !written.contains('.')
@@ -597,29 +631,31 @@ pub(crate) fn match_new_receiver_call(
             {
                 return None;
             }
-            (last.to_string(), None)
+            last
         }
     };
     crate::name_matcher::resolve_method_on_type(
-        &class,
+        class,
         method,
         reference,
         context,
         0.9,
         ResolvedBy::InstanceMethod,
-        preferred.as_deref(),
+        None,
         0,
     )
-    .or_else(|| prototype_method(&class, method, reference, context))
+    .or_else(|| prototype_method(class, method, None, reference, context))
 }
 
 /// The function named `method` assigned onto the prototype of the one ES5
-/// constructor function `class` of the call's language family
-/// (`Params.prototype.render = function render() {…}`), in that function's
-/// file: the one node of the name there whose first line writes `prototype`.
+/// constructor function `class` of the call's language family, in `file`
+/// when given (`Params.prototype.render = function render() {…}`), in that
+/// function's file: the one node of the name there whose first line writes
+/// `prototype`.
 fn prototype_method(
     class: &str,
     method: &str,
+    file: Option<&str>,
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<ResolvedRef> {
@@ -628,6 +664,7 @@ fn prototype_method(
         .into_iter()
         .filter(|node| {
             node.kind == NodeKind::Function
+                && file.is_none_or(|file| node.file_path == file)
                 && crate::name_matcher::same_language_family(node.language, reference.language)
         })
         .collect();
