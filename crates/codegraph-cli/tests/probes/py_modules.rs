@@ -836,7 +836,8 @@ fn pr1921_from_import_takes_the_submodule_the_package_imports_by_its_name() {
 /// re-export), one inside `try` / `except`, and a re-export of a submodule
 /// of another package (`from .core import utils`) bind nothing, so the
 /// submodule of that name answers, never a namesake elsewhere; a class the
-/// package defines still answers before its submodule.
+/// package defines still answers before its submodule. Each statement's
+/// module links the package once.
 #[test]
 fn pr1921_from_import_takes_the_submodule_where_the_package_binding_finds_nothing() {
     let project = index(&[
@@ -895,6 +896,7 @@ fn pr1921_from_import_takes_the_submodule_where_the_package_binding_finds_nothin
         "n2.py",
         &[
             "file:__init__.py@plain/__init__.py",
+            "file:__init__.py@plain/__init__.py",
             "file:logging.py@plain/logging.py",
             "file:yaml.py@plain/yaml.py",
         ],
@@ -904,6 +906,7 @@ fn pr1921_from_import_takes_the_submodule_where_the_package_binding_finds_nothin
         "n6.py",
         &[
             "class:Thing@guarded/__init__.py",
+            "file:__init__.py@guarded/__init__.py",
             "file:__init__.py@guarded/__init__.py",
             "file:json.py@guarded/json.py",
         ],
