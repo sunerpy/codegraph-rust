@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 
-use crate::types::{RefView, ResolutionContext, ResolvedRef};
+use crate::types::{RefView, ResolutionContext, ResolvedBy, ResolvedRef};
 
 #[cfg(test)]
 thread_local! {
@@ -136,6 +136,34 @@ pub(crate) fn gate_module_target(
     matches!(target.kind, NodeKind::File | NodeKind::Module).then_some(result)
 }
 
+/// `result`, unless `reference` is a name a Python from-import binds only
+/// under an alias (`h` of `from . import helpers as h`) and no import
+/// answered it: the alias is what the module binds as the name it imports,
+/// or the submodule of that name, both the import resolver's to find, and
+/// never a namesake of the alias or of the name elsewhere (fail closed). A
+/// name the file also imports unaliased keeps what answered it.
+pub(crate) fn gate_aliased_name(
+    result: Option<ResolvedRef>,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<ResolvedRef> {
+    let result = result?;
+    if result.resolved_by == ResolvedBy::Import
+        || reference.language != Language::Python
+        || reference.reference_kind != EdgeKind::Imports
+    {
+        return Some(result);
+    }
+    let mappings = context.get_import_mappings_shared(&reference.file_path, Language::Python);
+    let mut bound = mappings
+        .iter()
+        .filter(|imp| imp.local_name == reference.reference_name)
+        .peekable();
+    let aliased = bound.peek().is_some()
+        && bound.all(|imp| !imp.is_namespace && imp.exported_name != imp.local_name);
+    (!aliased).then_some(result)
+}
+
 /// The file a Python statement's module `reference` names, linked as the
 /// import resolver links a module (upstream #2823): a relative module from
 /// the importer's package, and a dotted absolute one by the lookup `import
@@ -174,7 +202,7 @@ pub(crate) fn resolve_statement_module(
         reference.clone(),
         node.id.clone(),
         0.9,
-        crate::types::ResolvedBy::Import,
+        ResolvedBy::Import,
     ))
 }
 

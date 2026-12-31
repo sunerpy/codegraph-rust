@@ -2405,6 +2405,9 @@ impl ReferenceResolver {
         // The module a Python import statement names is a module, never a
         // symbol (upstream #2603, #3331).
         let resolved = crate::python_module_refs::gate_module_target(resolved, reference, context);
+        // A name a Python from-import binds under an alias is what an import
+        // finds, never a namesake.
+        let resolved = crate::python_module_refs::gate_aliased_name(resolved, reference, context);
         // A Python `@overload` stub stands for the def below it that runs
         // (upstream #3349).
         let resolved = crate::python_overloads::past_overload_stub(resolved, reference, context);
