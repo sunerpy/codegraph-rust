@@ -8581,7 +8581,7 @@ fn declares_parameter_property(line: &str, field: &str) -> bool {
 /// edge, not a false one.
 ///
 /// [`ESM_LANGUAGES`]: crate::types::ESM_LANGUAGES
-fn is_receiver_type_bound_at_call_site(
+pub(crate) fn is_receiver_type_bound_at_call_site(
     type_name: &str,
     reference: &RefView,
     context: &dyn ResolutionContext,

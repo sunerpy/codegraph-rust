@@ -19,7 +19,9 @@
 //!   decides alone; its class is the one the declaring file imports or
 //!   declares, an array property follows the array rules (upstream #2640).
 //!   A property typed by a type parameter of the indexed type, or whose type
-//!   isn't written there, says nothing new. [`indexed_property_call`].
+//!   isn't written there, says nothing new; either type bound outside the
+//!   project, or an indexed type the file cannot see, types nothing.
+//!   [`indexed_property_call`].
 //!
 //! - A call on an element of a class field, `this.items[0].save()`, which
 //!   extraction records as `this.items[].save`, is on the element type the
@@ -373,8 +375,11 @@ fn indexed_type(text: &str) -> Option<(&str, &str)> {
 /// alias, or its type isn't written there (a getter, `typeof`, a type
 /// parameter of the indexed type), and the value reads as the type it
 /// indexes, as before. The indexed type is the one the call's file imports
-/// under the name, else the one nearest the call's file; the property's
-/// class, the one the declaring file imports or declares.
+/// under the name, else one the call's file declares, the one nearest it;
+/// the property's class, the one the declaring file imports or declares.
+/// An indexed type or a property type the import binds to no project
+/// declaration (a package's, one it cannot find) types nothing, nor does an
+/// indexed type the call's file neither imports nor declares (#1566).
 pub(crate) fn indexed_property_call(
     indexed: &str,
     method: &str,
@@ -382,19 +387,29 @@ pub(crate) fn indexed_property_call(
     context: &dyn ResolutionContext,
 ) -> Option<Option<ResolvedRef>> {
     let (written, key) = indexed_type(indexed)?;
-    let (owner_name, near) = match ts_call_type_binding(written, reference, context) {
-        TsImportBinding::Declared { name, file } => (name, file),
-        _ => (written.to_string(), reference.file_path.clone()),
+    let (owner_name, bound) = match ts_call_type_binding(written, reference, context) {
+        TsImportBinding::Declared { name, file } => (name, Some(file)),
+        TsImportBinding::Outside | TsImportBinding::Statement { .. } => return Some(None),
+        TsImportBinding::Unbound => {
+            if !crate::name_matcher::is_receiver_type_bound_at_call_site(
+                written, reference, context,
+            ) {
+                return None;
+            }
+            (written.to_string(), None)
+        }
     };
     let owners = crate::name_matcher::prefer_call_site_file(
         context.get_nodes_by_name_shared(&owner_name),
-        &near,
+        bound.as_deref().unwrap_or(&reference.file_path),
     );
     for owner in owners.iter().filter(|node| {
-        matches!(
-            node.kind,
-            NodeKind::Class | NodeKind::Interface | NodeKind::TypeAlias | NodeKind::Component
-        ) && crate::name_matcher::same_language_family(node.language, reference.language)
+        bound.as_ref().is_none_or(|file| node.file_path == *file)
+            && matches!(
+                node.kind,
+                NodeKind::Class | NodeKind::Interface | NodeKind::TypeAlias | NodeKind::Component
+            )
+            && crate::name_matcher::same_language_family(node.language, reference.language)
     }) {
         let Some(facts) = context.source_facts(&owner.file_path) else {
             continue;
@@ -425,10 +440,8 @@ pub(crate) fn indexed_property_call(
             context,
         ) {
             TsImportBinding::Declared { name, file } => (name, file),
-            TsImportBinding::Statement { .. } => return Some(None),
-            TsImportBinding::Unbound | TsImportBinding::Outside => {
-                (normalized, owner.file_path.clone())
-            }
+            TsImportBinding::Statement { .. } | TsImportBinding::Outside => return Some(None),
+            TsImportBinding::Unbound => (normalized, owner.file_path.clone()),
         };
         return Some(crate::name_matcher::resolve_method_on_type(
             &type_name,
