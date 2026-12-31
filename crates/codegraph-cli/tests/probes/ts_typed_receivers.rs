@@ -1722,3 +1722,51 @@ fn a_default_import_types_by_the_written_name_in_the_file_it_binds() {
         graph.report()
     );
 }
+
+/// A library class two declaration files declare (`lib.*.d.ts` merging
+/// `interface Uint16Array`, `Intl.NumberFormat`) is still that class for a
+/// constructed object the call's file cannot see: the declarations are one
+/// class, not namesakes that leave the call unresolved.
+#[test]
+fn a_constructed_library_class_two_declaration_files_declare_is_that_class() {
+    let project = Project::new()
+        .file("package.json", APP)
+        .file(
+            "g1/lib/lib.a.d.ts",
+            "declare namespace Intl {\n  interface NumberFormat {\n    format(n: number): string;\n  }\n  var NumberFormat: { new (): NumberFormat };\n}\n",
+        )
+        .file(
+            "g1/lib/lib.b.d.ts",
+            "declare namespace Intl {\n  interface NumberFormat {\n    formatToParts(n: number): string[];\n  }\n}\n",
+        )
+        .file(
+            "g1/src/use.ts",
+            "export function f() {\n  return new Intl.NumberFormat().format(1);\n}\n",
+        )
+        .file(
+            "g2/lib/lib.a.d.ts",
+            "interface Uint16Array {\n  fill(v: number): Uint16Array;\n}\ndeclare var Uint16Array: { new (n: number): Uint16Array };\n",
+        )
+        .file(
+            "g2/lib/lib.b.d.ts",
+            "interface Uint16Array {\n  at(i: number): number;\n}\n",
+        )
+        .file(
+            "g2/src/use.ts",
+            "export function f() {\n  return new Uint16Array(2).fill(0);\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "g1/src/use.ts", "f"),
+        labels(&["g1/lib/lib.a.d.ts::NumberFormat::format"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "g2/src/use.ts", "f"),
+        labels(&["g2/lib/lib.a.d.ts::Uint16Array::fill"]),
+        "{}",
+        graph.report()
+    );
+}
