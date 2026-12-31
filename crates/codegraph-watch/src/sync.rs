@@ -2864,13 +2864,21 @@ fn sync_paths_with_store(
                 dependent_fallbacks.insert(importer);
             }
         }
-        // A package `__init__.py` re-resolved for a file it imports from can
-        // come to bind a name it re-exports, or stop (what it binds is what
-        // that file holds): the edges into the submodules of those names
-        // re-resolve where they are written.
+        // A package `__init__.py` re-resolved for a file it imports from, or
+        // holding a parked import of a touched name (the end of a re-export
+        // chain came to define it), can come to bind a name it re-exports,
+        // or stop (what it binds is what that file holds): the edges into
+        // the submodules of those names re-resolve where they are written.
+        let parked_packages: Vec<String> = store
+            .unresolved_refs_by_names(&name_list)?
+            .into_iter()
+            .filter(|parked| parked.reference_kind == codegraph_core::types::EdgeKind::Imports)
+            .map(|parked| parked.file_path)
+            .collect();
         let packages: BTreeSet<String> = dependent_sites
             .keys()
             .chain(&dependent_fallbacks)
+            .chain(&parked_packages)
             .filter(|file| {
                 file.rsplit('/').next() == Some("__init__.py") && !reindexed.contains(*file)
             })
