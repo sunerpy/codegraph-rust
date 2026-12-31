@@ -448,8 +448,10 @@ the root's. A specifier shaped like a package is also read through that config
 `/imports/x` through `paths` only), binding only an indexed file and, for a
 package a manifest declares, only a declaration file the project keeps for it.
 A sync that adds files resolves again, where it is written, each failed import of
-a scoped package (`@acme/common`) or of the importing file's own folder or the
-one above (`.`, `..`): no added file's name key finds those, so each distinct
+a scoped package (`@acme/common`), of the importing file's own folder or the
+one above (`.`, `..`), or of a Python module written relative to the importer's
+package (`...`, `.models`), whose stem key a crowded tail would leave out: no
+added file's name key finds those, or none past the per-key ceiling, so each distinct
 name, directory and language is resolved once over the written store, and a
 file whose import now names an added file is re-resolved whole. A bare JS-family import of a workspace member's
 package resolves into the member's folder. The members are the folders the root
