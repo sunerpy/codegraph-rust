@@ -218,7 +218,10 @@ fn stub_implementations(
             if !stub[at] {
                 continue;
             }
-            if let Some(below) = (at + 1..run.len()).find(|&below| !stub[below]) {
+            if let Some(below) = (at + 1..run.len()).find(|&below| {
+                step!(1);
+                !stub[below]
+            }) {
                 implementation.insert(def.id.clone(), run[below].id.clone());
             }
         }
@@ -295,7 +298,8 @@ mod tests {
 
     /// A run of 2,000 stubs of one name, each under 40 lines of decorator
     /// arguments, then the implementation: every stub reaches it, the nodes
-    /// are passed once and at most 24 lines are read above each `def`.
+    /// are passed once, at most 24 lines are read above each `def`, and each
+    /// `def` takes one step to find the implementation below it.
     #[test]
     fn reading_a_run_is_bounded_by_its_defs() {
         const N: usize = 2_000;
@@ -327,7 +331,7 @@ mod tests {
         let runs = stub_implementations(&nodes, &facts, || Arc::clone(&imports));
         let taken = steps();
         assert!(
-            taken <= nodes.len() + (N + 1) * DECORATOR_REACH,
+            taken <= nodes.len() + (N + 1) * (DECORATOR_REACH + 1),
             "{taken} steps"
         );
         // The `@overload` above 41 lines of a decorator's arguments is past
@@ -348,7 +352,7 @@ mod tests {
             reset();
             let runs = stub_implementations(&out, &facts, || Arc::clone(&imports));
             assert!(
-                steps() <= out.len() + (N + 1) * DECORATOR_REACH,
+                steps() <= out.len() + (N + 1) * (DECORATOR_REACH + 1),
                 "{} steps",
                 steps()
             );
