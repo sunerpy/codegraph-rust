@@ -2422,6 +2422,17 @@ to match.
   class up by it, so a project namesake's method takes the call. An import
   that ends at an import statement names no class for any typed receiver,
   where colby passes that statement's file (`ts_typed_receivers.rs`).
+- **A typed local's class from a package (B-TS3 review R6, left to
+  B-TS4).** A local, parameter or `this.<field>` typed by a class the file
+  imports from a package still takes a project class of that name here;
+  colby's `matchMethodCall` gives such a type no project method unless a
+  project file declares the package (`tsOutsideTypeDeclaration`, B 32
+  `b210e0eb` #2645, B 37 `0c22acf3` #2656), as this port already does for
+  `new Client().get()` (above) and for an indexed type (`Widget['key']`). So
+  in one file `c.get()` on `c: Client` links the namesake while `new
+  Client().get()` links nothing. A typed local whose import finds no project
+  node takes the namesake here too. B-TS4 gives the typed local and the
+  field the constructed object's answer (`name_matcher.rs`).
 - **C++ receivers that fail closed (#2532, #2533, KEEP-RUST).** Each of these
   gives no edge where colby takes one reading. An `auto` local read through
   other locals (`auto x1 = x0;`, `auto x2 = x1->Next();`) is read through at

@@ -2010,17 +2010,28 @@ dependent refresh reads them; a binding whose site holds no import reference
 sends the importer whole. A module the module-surface lane re-resolves
 whole, because a barrel it imports a class through moved, counts as
 rewritten too. There is no ceiling, and an importer the sync re-extracts or
-re-resolves whole is left out. A TS/JS typed receiver reads more of an
-edited file: a local annotated as one of a type's properties (`ed:
-Widget['inputEditor']`) reads the property's declaration in the file
-declaring `Widget`, and a local typed through a namespace import (`cache:
-lib.LRUCache`) waits, while the module declares no such class, under a
-method name many parked calls may share. No row records either: a dependent
-TS/JS file one of whose references into an edited file the sync refreshes at
-its site, on a line that writes an indexed type (`Name['key']`,
-`Name<T>["key"]`), is re-resolved whole, and one whose refreshed reference is
-on a line that writes a namespace import (`* as lib`) has its parked member
-calls retried at their sites, however many share a name (B-TS3). A sync that fails after its first write
+re-resolves whole is left out. A TS/JS typed receiver reads more of an edited
+file: a local annotated as one of a type's properties (`ed:
+Widget['inputEditor']`) reads the property's declaration in the file declaring
+`Widget`, and a local typed through a namespace import (`cache:
+lib.LRUCache`), an alias or a default import waits, while the module declares
+no such class or method, under a method name many parked calls may share. No
+row records either: a dependent TS/JS file one of whose references into an
+edited file the sync refreshes at its site, on a line that writes an indexed
+type (`Name['key']`, `Name<T>["key"]`), is re-resolved whole, and one whose
+refreshed reference is on a line that writes a namespace import (`* as lib`),
+an alias (`A as Named`, `default as X`) or a default import (`import T from`)
+has its parked member calls retried at their sites, however many share a name.
+The property's class may come through a barrel: when the module-surface lane
+re-resolves a file whole (a barrel it imports through moved), the files with a
+reference into it on a line that writes an indexed type go whole too, and so
+do those with such a reference into a dependent whose import of a changed file
+was refreshed, when that file's class gained a method. A method a re-extracted
+file's class gained (a qualified name it did not declare) also wakes the
+parked calls of that method's name in the files that import a barrel
+forwarding the file (the module-surface lane's forwarding closure) through
+such a binding, or any binding of a barrel whose text writes `* as` (`export *
+as lru`) (B-TS3). A sync that fails after its first write
 leaves the class-heads marker away, and its bootstrap re-resolves every file
 of both languages once. Framework nodes (a React Router route) are made
 by passes that run after a file's re-extraction, so comparing a
