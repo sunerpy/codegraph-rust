@@ -24,12 +24,32 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
-use codegraph_core::types::Language;
+use codegraph_core::types::{EdgeKind, Language};
 use codegraph_resolve::ResolutionContext;
 use codegraph_resolve::import_resolver::{
     extract_import_mappings, find_python_module_file, resolve_import_path,
 };
 use codegraph_store::Store;
+
+#[cfg(test)]
+thread_local! {
+    /// The steps the root-module retry has taken on this thread ([`step!`]).
+    static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `$n` steps of the root-module retry, in a test build only.
+macro_rules! step {
+    ($n:expr) => {
+        #[cfg(test)]
+        STEPS.with(|steps| steps.set(steps.get().saturating_add($n)));
+    };
+}
+
+/// The steps counted on this thread since the last call, which resets them.
+#[cfg(test)]
+pub(crate) fn take_steps() -> usize {
+    STEPS.with(|steps| steps.replace(0))
+}
 
 /// The files holding a failed scoped-package or folder import that now
 /// resolves to one of `added`, the files a sync added (or whose file node
@@ -116,6 +136,36 @@ pub(crate) fn python_aliased_submodule_files(
             && added.contains(target.as_str())
         {
             files.extend(written.into_iter().filter(|file| *file != target));
+        }
+    }
+    Ok(files)
+}
+
+/// The files holding a failed undotted Python import of a module that is
+/// now one of `added` at the project root (`config.py`,
+/// `config/__init__.py`): `from config import DEBUG`, `import config as
+/// cfg`, `import config`, whose module only the root's direct path answers,
+/// at any count. One lookup of the failed references by those names, and
+/// one step a name and a row.
+pub(crate) fn python_root_module_files(
+    store: &Store,
+    added: &BTreeSet<&str>,
+) -> Result<BTreeSet<String>> {
+    let names: Vec<String> = added
+        .iter()
+        .filter_map(|path| {
+            path.strip_suffix("/__init__.py")
+                .or_else(|| path.strip_suffix(".py"))
+        })
+        .filter(|module| !module.is_empty() && !module.contains('/'))
+        .map(str::to_string)
+        .collect();
+    step!(names.len());
+    let mut files = BTreeSet::new();
+    for parked in store.unresolved_refs_by_names(&names)? {
+        step!(1);
+        if parked.language == Language::Python && parked.reference_kind == EdgeKind::Imports {
+            files.insert(parked.file_path);
         }
     }
     Ok(files)

@@ -2764,10 +2764,12 @@ fn sync_paths_with_store(
                 &context,
                 &added_targets,
             )?;
+            let roots = crate::js_module_retry::python_root_module_files(store, &added_targets)?;
             for file in
                 crate::js_module_retry::js_module_retry_files(store, &context, &added_targets)?
                     .into_iter()
                     .chain(aliased)
+                    .chain(roots)
             {
                 if !reindexed.contains(&file) {
                     dependent_fallbacks.insert(file);
