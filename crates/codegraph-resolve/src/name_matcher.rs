@@ -7348,6 +7348,49 @@ fn csharp_receiver_capture<'l>(index: usize, line: &'l str, receiver: &str) -> O
     }
 }
 
+/// The JavaScript family's receiver-type patterns past `\b{r}`: a
+/// construction and an annotation ([`local_receiver_type_patterns`]).
+const TS_RECEIVER_PATTERN_RESTS: [&str; 2] = [
+    r"\b\s*=\s*new\s+([A-Za-z_$][\w.$]*)",
+    r"\b\s*:\s*((?:[A-Z][\w.$]*|[a-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.[A-Z][\w$]*)(?:(?:\s*<[^;=(){}<>]*(?:<[^;=(){}<>]*>[^;=(){}<>]*)*>)?\s*\[[^\]]*\])?)",
+];
+
+/// Whether [`ts_receiver_capture`] answers for `receiver` as the compiled
+/// patterns do: an ASCII identifier short enough that they compile.
+fn is_plain_ts_receiver(receiver: &str) -> bool {
+    !receiver.is_empty()
+        && receiver.len() <= 128
+        && receiver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+/// The whole match and capture of the JavaScript family's receiver pattern
+/// `index` in `line` for a plain `receiver`, with no regex compiled for the
+/// receiver (each compile took milliseconds): the leftmost match is at the
+/// first occurrence with a word boundary before it and the rest right after.
+fn ts_receiver_capture<'l>(
+    index: usize,
+    line: &'l str,
+    receiver: &str,
+) -> Option<(&'l str, &'l str)> {
+    static BOUNDARY: OnceLock<Regex> = OnceLock::new();
+    static RESTS: [OnceLock<Regex>; 2] = [OnceLock::new(), OnceLock::new()];
+    let boundary = BOUNDARY.get_or_init(|| Regex::new(r"\b").expect("word boundary"));
+    let rest = RESTS[index].get_or_init(|| {
+        Regex::new(TS_RECEIVER_PATTERN_RESTS[index]).expect("TS receiver pattern part")
+    });
+    occurrences(line, receiver).find_map(|at| {
+        if !boundary.find_at(line, at).is_some_and(|m| m.start() == at) {
+            return None;
+        }
+        let end = at + receiver.len();
+        let caps = rest.captures_at(line, end)?;
+        let whole = caps.get(0).filter(|whole| whole.start() == end)?;
+        Some((&line[at..whole.end()], caps.get(1)?.as_str()))
+    })
+}
+
 /// Per-language patterns recovering a local variable's (or typed parameter's)
 /// declared type from its declaration/initializer line. Each regex captures the
 /// type in group 1; `r` is the already-escaped receiver name. Ordered
@@ -7449,12 +7492,10 @@ fn local_receiver_type_patterns_tagged(language: Language, r: &str) -> Vec<(Rege
         // brackets, after its type arguments, is captured whole (upstream
         // `TS_ANNOTATED_TYPE`, #2639), so a typed call can tell an array of
         // it (`items: Item[]`) from one of its properties (`Element["ids"]`).
-        | Language::ArkTs => vec![
-            format!(r"\b{r}\b\s*=\s*new\s+([A-Za-z_$][\w.$]*)"),
-            format!(
-                r"\b{r}\b\s*:\s*((?:[A-Z][\w.$]*|[a-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.[A-Z][\w$]*)(?:(?:\s*<[^;=(){{}}<>]*(?:<[^;=(){{}}<>]*>[^;=(){{}}<>]*)*>)?\s*\[[^\]]*\])?)"
-            ),
-        ],
+        | Language::ArkTs => TS_RECEIVER_PATTERN_RESTS
+            .iter()
+            .map(|rest| format!(r"\b{r}{rest}"))
+            .collect(),
         Language::Python => {
             let mut out = Vec::new();
             for (src, check) in [
@@ -7804,34 +7845,37 @@ pub(crate) fn infer_local_receiver_declaration(
         if !line_may_declare(reference.language, line, scan_receiver) {
             return None;
         }
+        let typed = |whole: &str, m: &str| {
+            // A namespace's member as an annotation (`x: lib.Cache`, G24)
+            // declares the receiver only where the import binds the member
+            // to a project declaration; otherwise the line is no
+            // declaration, as before the pattern read such a type, and the
+            // scan goes on above it. The answer depends on the file and the
+            // name alone.
+            if crate::ts_typed_receivers::is_esm_family(reference.language)
+                && is_namespace_member_annotation(whole, m)
+                && !matches!(
+                    crate::ts_typed_receivers::ts_import_binding(
+                        m,
+                        &reference.file_path,
+                        reference.language,
+                        reference,
+                        context,
+                    ),
+                    crate::ts_typed_receivers::TsImportBinding::Declared { .. }
+                )
+            {
+                return None;
+            }
+            normalize_inferred_type_name(m).map(|ty| (ty, m.to_string()))
+        };
         let declared = |re: &Regex, check: PatternCheck| {
             let read = |caps: regex::Captures<'_>| {
                 let (whole, m) = (caps.get(0)?, caps.get(1)?);
                 if !check.passes(line, whole, m) {
                     return None;
                 }
-                // A namespace's member as an annotation (`x: lib.Cache`, G24)
-                // declares the receiver only where the import binds the
-                // member to a project declaration; otherwise the line is no
-                // declaration, as before the pattern read such a type, and the
-                // scan goes on above it. The answer depends on the file and
-                // the name alone.
-                if crate::ts_typed_receivers::is_esm_family(reference.language)
-                    && is_namespace_member_annotation(whole.as_str(), m.as_str())
-                    && !matches!(
-                        crate::ts_typed_receivers::ts_import_binding(
-                            m.as_str(),
-                            &reference.file_path,
-                            reference.language,
-                            reference,
-                            context,
-                        ),
-                        crate::ts_typed_receivers::TsImportBinding::Declared { .. }
-                    )
-                {
-                    return None;
-                }
-                normalize_inferred_type_name(m.as_str()).map(|ty| (ty, m.as_str().to_string()))
+                typed(whole.as_str(), m.as_str())
             };
             // A Swift declaration a member call follows is no match, and
             // the pattern tries the line's next declaration, as upstream's
@@ -7841,6 +7885,16 @@ pub(crate) fn infer_local_receiver_declaration(
             }
             read(re.captures(line)?)
         };
+        // The JavaScript family's patterns, in their order, without
+        // compiling them for the receiver ([`ts_receiver_capture`]).
+        if crate::ts_typed_receivers::is_esm_family(reference.language)
+            && is_plain_ts_receiver(scan_receiver)
+        {
+            return (0..TS_RECEIVER_PATTERN_RESTS.len()).find_map(|index| {
+                let (whole, m) = ts_receiver_capture(index, line, scan_receiver)?;
+                typed(whole, m)
+            });
+        }
         // C#'s patterns, in their order, without compiling them for the
         // receiver ([`csharp_receiver_capture`]).
         if reference.language == Language::CSharp && is_plain_csharp_receiver(scan_receiver) {
@@ -13894,6 +13948,128 @@ mod tests {
         }
         for receiver in ["", "a.b", "x$y", "\u{e9}t\u{e9}", &"a".repeat(129)] {
             assert!(!is_plain_csharp_receiver(receiver), "{receiver}");
+        }
+    }
+
+    /// [`ts_receiver_capture`] matches what each of the JavaScript family's
+    /// compiled receiver patterns matches, the whole match and its capture,
+    /// on written declarations and on lines pieced together from the parts
+    /// the patterns read (Unicode words and whitespace, `$`, namespaces,
+    /// type arguments, brackets, overlapping receivers).
+    #[test]
+    fn ts_receiver_capture_is_what_the_compiled_patterns_capture() {
+        let templates = [
+            "const {r} = new Foo();",
+            "let {r}\u{3000}=\u{a0}new lib.Bar$()",
+            "function go({r}: Foo, depth: number)",
+            "{r} : lib.Cache<string, number>",
+            "{r}: Item[] = [];",
+            "{r}: Map<string, Item[]>[]",
+            "{r}: Foo<A<B>> [ ]",
+            "{r}: Element[\"ids\"]",
+            "{r}: ts.SourceFile; other: x.y.Z",
+            "{r}: string; {r}: Widget",
+            "a{r}: Foo; {r}: Bar",
+            "\u{e9}{r}: Foo; \u{c9}t\u{e9} {r}: Baz",
+            "x.{r}: Foo",
+            "{r}.call(); x = {r}",
+            "{r} == new X",
+            "{r}: Foo<(a: number) => void>[]",
+            "({r}: lib.a.B<T>[]) => {r}",
+            "{r}: lowercase.only",
+        ];
+        let receivers = [
+            "r", "aa", "_items", "x1", "Value", "$scope", "store$", "a$b",
+        ];
+        let compiled = |receiver: &str| {
+            local_receiver_type_patterns(Language::TypeScript, &regex_escape(receiver))
+        };
+        let check = |line: &str, receiver: &str, patterns: &[(Regex, PatternCheck)]| {
+            assert_eq!(patterns.len(), TS_RECEIVER_PATTERN_RESTS.len());
+            for (index, (re, _)) in patterns.iter().enumerate() {
+                let want = re
+                    .captures(line)
+                    .and_then(|caps| Some((caps.get(0)?.as_str(), caps.get(1)?.as_str())));
+                assert_eq!(
+                    ts_receiver_capture(index, line, receiver),
+                    want,
+                    "pattern {index}, receiver {receiver}, line `{line}`"
+                );
+            }
+        };
+        let mut matched = [0usize; 2];
+        for receiver in receivers {
+            assert!(is_plain_ts_receiver(receiver));
+            let patterns = compiled(receiver);
+            for template in templates {
+                let line = template.replace("{r}", receiver);
+                check(&line, receiver, &patterns);
+                for (index, (re, _)) in patterns.iter().enumerate() {
+                    matched[index] += usize::from(re.is_match(&line));
+                }
+            }
+        }
+        assert!(matched.iter().all(|&count| count > 0), "{matched:?}");
+        // Lines pieced from the parts, by a fixed generator.
+        let pieces = [
+            "Foo",
+            "lib.",
+            "Bar.Baz",
+            "a",
+            "aa",
+            "aaa",
+            "r",
+            "_items",
+            "x1",
+            "Value",
+            "$",
+            "$scope",
+            "store$",
+            "a$b",
+            "new",
+            " ",
+            "  ",
+            "\t",
+            "\u{a0}",
+            "\u{3000}",
+            "=",
+            ":",
+            ";",
+            ",",
+            ")",
+            "(",
+            "<",
+            ">",
+            "[",
+            "]",
+            "[]",
+            "\"ids\"",
+            ".",
+            "{",
+            "}",
+            "\u{e9}",
+            "\u{c9}t\u{e9}",
+            "Map<string, Item[]>",
+            "<A<B>>",
+            "ts.",
+            "x.y.",
+        ];
+        let mut seed: u64 = 0x2027_0101;
+        let mut next = |bound: usize| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 33) as usize) % bound
+        };
+        let all: Vec<_> = receivers.iter().map(|r| (*r, compiled(r))).collect();
+        for _ in 0..4000 {
+            let length = 2 + next(12);
+            let line: String = (0..length).map(|_| pieces[next(pieces.len())]).collect();
+            let (receiver, patterns) = &all[next(all.len())];
+            check(&line, receiver, patterns);
+        }
+        for receiver in ["", "a.b", "\u{e9}t\u{e9}", "a-b", &"a".repeat(129)] {
+            assert!(!is_plain_ts_receiver(receiver), "{receiver}");
         }
     }
 
