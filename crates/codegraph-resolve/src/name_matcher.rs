@@ -7348,15 +7348,13 @@ fn csharp_receiver_capture<'l>(index: usize, line: &'l str, receiver: &str) -> O
     }
 }
 
-/// The JavaScript family's receiver-type patterns past `\b{r}`: a
-/// construction and an annotation ([`local_receiver_type_patterns`]).
+/// The JavaScript family's receiver-type patterns past `\b{r}`.
 const TS_RECEIVER_PATTERN_RESTS: [&str; 2] = [
     r"\b\s*=\s*new\s+([A-Za-z_$][\w.$]*)",
     r"\b\s*:\s*((?:[A-Z][\w.$]*|[a-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\.[A-Z][\w$]*)(?:(?:\s*<[^;=(){}<>]*(?:<[^;=(){}<>]*>[^;=(){}<>]*)*>)?\s*\[[^\]]*\])?)",
 ];
 
-/// Whether [`ts_receiver_capture`] answers for `receiver` as the compiled
-/// patterns do: an ASCII identifier short enough that they compile.
+/// Whether [`ts_receiver_capture`] answers as the patterns do: a short ASCII name.
 fn is_plain_ts_receiver(receiver: &str) -> bool {
     !receiver.is_empty()
         && receiver.len() <= 128
@@ -7365,9 +7363,8 @@ fn is_plain_ts_receiver(receiver: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
-/// The whole match and capture of the JavaScript family's receiver pattern
-/// `index` in `line` for a plain `receiver`, with no regex compiled for the
-/// receiver (each compile took milliseconds): the leftmost match is at the
+/// The whole match and capture of receiver pattern `index` in `line`, with no
+/// regex compiled per receiver (milliseconds each): the leftmost match is the
 /// first occurrence with a word boundary before it and the rest right after.
 fn ts_receiver_capture<'l>(
     index: usize,
@@ -7847,11 +7844,9 @@ pub(crate) fn infer_local_receiver_declaration(
         }
         let typed = |whole: &str, m: &str| {
             // A namespace's member as an annotation (`x: lib.Cache`, G24)
-            // declares the receiver only where the import binds the member
-            // to a project declaration; otherwise the line is no
-            // declaration, as before the pattern read such a type, and the
-            // scan goes on above it. The answer depends on the file and the
-            // name alone.
+            // declares the receiver only where the import binds it to a
+            // project declaration; else the line declares nothing and the
+            // scan goes on above it (the file and the name alone decide).
             if crate::ts_typed_receivers::is_esm_family(reference.language)
                 && is_namespace_member_annotation(whole, m)
                 && !matches!(
@@ -7885,8 +7880,7 @@ pub(crate) fn infer_local_receiver_declaration(
             }
             read(re.captures(line)?)
         };
-        // The JavaScript family's patterns, in their order, without
-        // compiling them for the receiver ([`ts_receiver_capture`]).
+        // The JavaScript family's patterns, uncompiled ([`ts_receiver_capture`]).
         if crate::ts_typed_receivers::is_esm_family(reference.language)
             && is_plain_ts_receiver(scan_receiver)
         {
@@ -8483,8 +8477,7 @@ fn match_ts_this_field_call(
         TsImportBinding::Statement { .. } => return None,
         // An element's type from outside the project is no project class;
         // nor is one the file neither imports nor declares, under its head
-        // or its last name, however many files declare one (#1566, as for a
-        // typed local): what the call's file can see alone decides.
+        // or its last name, however many files declare one (#1566).
         TsImportBinding::Outside if element => return None,
         TsImportBinding::Unbound
             if element

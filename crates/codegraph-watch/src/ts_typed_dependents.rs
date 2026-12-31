@@ -37,10 +37,8 @@
 //! call of the JavaScript family whose method's name a changed file's class
 //! gained (a method it did not declare, by qualified name) is retried at
 //! its site, however many share the name ([`gained_method_call_sites`]).
-//! So is every call of the family through an imported value whose
-//! declaration types it (`export const sys: ts.System`, `new System()`):
-//! while the class lacks the method the call links the value itself
-//! (`resolvedBy` `import`), an edge into the value's file, not the class's.
+//! So is every call of the family linked to an imported value, which the
+//! call links while the value's class lacks the method.
 //!
 //! No rows: the dependent sites say which files hold an edge into a changed
 //! file. Each such file is read once, up to its last refreshed line, in
@@ -49,10 +47,8 @@
 //! query over the files they are retried for. The gained-method retry runs
 //! only when a class gained a method: one scan of the names of the parked
 //! references written with a `.` or `:`, then a row read and a retry for
-//! each one whose name ends in a gained name, linear in those references;
-//! and one pass over the `calls` edges import resolution made into
-//! constants and variables, a site read for each and a retry for each
-//! whose name ends in a gained name, linear in those edges.
+//! each one whose name ends in a gained name, linear in those references,
+//! and the same over the `calls` edges import resolution made into values.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -206,10 +202,8 @@ pub(crate) fn indexed_readers(
 /// The sites of the parked references of the JavaScript family whose
 /// name's tail (`n.run`, `this.w.run`, `new C().run`) is one of `gained`,
 /// the methods a changed file's class gained, with no ceiling: what a call
-/// typed past the file it imports may now find. With them, the sites of
-/// the calls of that family through an imported value whose tail is one of
-/// `gained` (`sys.readFile` linked to an imported `sys` while its class
-/// lacked the method): one step per such reference, linear in them.
+/// typed past the file it imports may now find; and those of the calls
+/// linked to an imported value, one step per site.
 pub(crate) fn gained_method_call_sites(
     store: &Store,
     gained: &[String],

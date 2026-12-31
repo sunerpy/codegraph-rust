@@ -28,9 +28,8 @@
 //!   field's declaration writes (`Item[]`, `Array<Item>`, `ReadonlyArray<Item>`,
 //!   `Record<string, Item>`), or on nothing: a type parameter of the class, a
 //!   union with another type, an array of arrays or an element that is no
-//!   plain name holds no one type (upstream `449eefa7`); an element class the
-//!   call's file neither imports nor declares is none either, however many
-//!   files declare one (#1566, as for a typed local).
+//!   plain name holds no one type (upstream `449eefa7`), nor does a class the
+//!   call's file neither imports nor declares (#1566).
 //!   [`field_element_type`], [`split_this_element_call`].
 //!
 //! - A call on a constructed object, `new C().m()`, which extraction records
@@ -225,9 +224,8 @@ fn binding_of(
     }
     // A default import binds the file; the type is the class, interface or
     // type alias of the written name there, whatever export the import's
-    // answer names (redash's `import Sorter from "./Sorter"` answers the
-    // file's first export, `compile` or another class, before `export
-    // default class Sorter`; upstream `newReceiverClass`).
+    // answer names (redash's `import Sorter from "./Sorter"` answers a first
+    // export before `export default class Sorter`; upstream `newReceiverClass`).
     if name == head
         && context
             .get_import_mappings(file_path, language)

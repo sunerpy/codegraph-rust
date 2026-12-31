@@ -3432,13 +3432,10 @@ impl Store {
         Ok(out)
     }
 
-    /// The sites of the `calls` edges import resolution made into a
-    /// constant or variable of another file (`sys.readFile()` linked to an
-    /// imported `sys` whose type lacks the method) whose reference, kept in
-    /// `resolved_refs` at the edge's site, is written with a qualifier and
-    /// ends in one of `names`. One pass over the constant and variable nodes
-    /// and the `calls` edges into them, then the references at each such
-    /// edge's site: linear in those edges. Sorted, each site once.
+    /// The sites of the `calls` edges import resolution made into another
+    /// file's constant or variable (`sys.readFile()` on an imported `sys`)
+    /// whose qualified reference at the site ends in one of `names`: one pass
+    /// over those edges, a site read each. Sorted, each site once.
     pub fn imported_value_call_sites_by_name_tails(
         &self,
         names: &[String],
