@@ -626,8 +626,9 @@ pub(crate) fn parse_new_receiver_call(name: &str) -> Option<(&str, &str)> {
 /// method that declaration or its own chain has, or none (B-TS3); with no
 /// import, the class of the written name's last segment, but a JS built-in
 /// (`new Map().get()`) only when the file declares a class of its name, and
-/// none when the file cannot see the written name's head and several files
-/// declare a class of the name ([`namesake_files`], #1566). An
+/// none when the file can see neither the written name's head nor a class
+/// of its last name and several files declare a class of the name
+/// ([`namesake_files`], #1566). An
 /// import of a package's class, or one that finds nothing, binds no project
 /// class (KEEP-RUST: upstream looks such a class up by its name).
 pub(crate) fn match_new_receiver_call(
@@ -662,9 +663,10 @@ pub(crate) fn match_new_receiver_call(
                 return None;
             }
             let head = written.split('.').next().unwrap_or(written);
-            if !crate::name_matcher::is_receiver_type_bound_at_call_site(head, reference, context)
-                && namesake_files(last, reference, context) > 1
-            {
+            let bound = |name: &str| {
+                crate::name_matcher::is_receiver_type_bound_at_call_site(name, reference, context)
+            };
+            if !bound(head) && !bound(last) && namesake_files(last, reference, context) > 1 {
                 return None;
             }
             last
