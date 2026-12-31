@@ -2857,10 +2857,13 @@ fn resolve_module_import_to_file(
         let module_path = if imp.is_namespace || imp.is_default {
             imp.source.clone()
         } else if reference.language == Language::Python {
+            // The submodule is the name the statement imports, whatever it
+            // binds it as: `from pkg import module as mod_alias` is
+            // `pkg.module`.
             if imp.source.ends_with('.') {
-                format!("{}{}", imp.source, imp.local_name)
+                format!("{}{}", imp.source, imp.exported_name)
             } else {
-                format!("{}.{}", imp.source, imp.local_name)
+                format!("{}.{}", imp.source, imp.exported_name)
             }
         } else {
             continue;
