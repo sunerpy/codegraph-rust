@@ -223,12 +223,12 @@ fn binding_of(
             file: node.file_path.clone(),
         };
     }
-    // A default import binds the file; the type is the one of the written
-    // name there when the import's answer is no type (redash's `import
-    // Sorter from "./Sorter"` answers the file's first export, `compile`,
-    // before `export default class Sorter`; upstream `newReceiverClass`).
+    // A default import binds the file; the type is the class, interface or
+    // type alias of the written name there, whatever export the import's
+    // answer names (redash's `import Sorter from "./Sorter"` answers the
+    // file's first export, `compile` or another class, before `export
+    // default class Sorter`; upstream `newReceiverClass`).
     if name == head
-        && !crate::types::declares_type_name(node.kind)
         && context
             .get_import_mappings(file_path, language)
             .iter()
