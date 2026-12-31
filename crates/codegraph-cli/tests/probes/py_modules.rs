@@ -10,10 +10,11 @@
 //! `python-from-import-module-file.test.ts` and the assertions
 //! `python-module-resolution.test.ts` gained, `23a80a84` #2823): a dotted
 //! one, and a relative one (`from .models import User`, `from . import
-//! views`). An undotted absolute module (`import json`, `from loader import
-//! Registry`) links no file until the package roots say which file it is:
-//! a path's suffix takes `tests/fixtures/json.py` for the standard
-//! library's `json`; those upstream cases are ignored until then. A name a
+//! views`). An undotted absolute module links the project root's module or
+//! package of its name (`import config`, `from app import email`), and no
+//! file below the root until the package roots say which file it is: a
+//! path's suffix takes `tests/fixtures/json.py` for the standard library's
+//! `json`; those upstream cases are ignored until then. A name a
 //! from-import takes that is a submodule links the submodule's file, under
 //! an alias too (`from pkg import module as mod_alias`).
 //!
@@ -137,9 +138,8 @@ fn pr2603_from_import_keeps_an_imported_variable() {
 
 /// The research probe `b63-from-import-module-not-variable` and D's
 /// `sk1-b63-module-ref-variable`: beside a FastAPI-style `app = FastAPI()`,
-/// `from app import email` links the submodule, and the variable never.
-/// The undotted package `app` itself stays unresolved until the package
-/// roots say which file it is.
+/// `from app import email` links the package and the submodule, and the
+/// variable never.
 #[test]
 fn b63_from_import_module_links_the_package_not_the_variable() {
     let project = index(&[
@@ -151,9 +151,14 @@ fn b63_from_import_module_links_the_package_not_the_variable() {
             "from app import email\n\n\ndef go():\n    return email.send(1)\n",
         ),
     ]);
-    let graph = project.graph();
-    assert_imports(graph, "notify.py", &["file:email.py@app/email.py"]);
-    graph.assert_unresolved("file:notify.py", "imports", "app");
+    assert_imports(
+        project.graph(),
+        "notify.py",
+        &[
+            "file:__init__.py@app/__init__.py",
+            "file:email.py@app/email.py",
+        ],
+    );
 }
 
 // ----- the module of `import X` is never a symbol (#3331) ------------------
@@ -292,7 +297,6 @@ const LOADER: &str = "class Registry:\n    def get(self, k):\n        return k\n
 /// Upstream "links a top-level module at the project root, as `import
 /// loader` does".
 #[test]
-#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_from_import_links_a_root_module() {
     let project = index(&[
         ("loader.py", LOADER),
@@ -321,7 +325,6 @@ fn pr2823_from_import_links_a_root_module() {
 /// Upstream "links a top-level package to its __init__.py, as a dotted
 /// from-import links its package".
 #[test]
-#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_from_import_links_a_top_level_package() {
     let project = index(&[
         ("pkg/__init__.py", "def helper():\n    return 1\n"),
@@ -367,7 +370,6 @@ fn pr2823_from_import_finds_the_module_from_the_package_roots() {
 
 /// Upstream "links a module named on a continuation line of the statement".
 #[test]
-#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_from_import_links_a_module_named_on_a_continuation_line() {
     let project = index(&[
         ("loader.py", LOADER),
@@ -397,7 +399,6 @@ fn pr2823_outside_module_links_nothing_beside_a_nested_namesake() {
 
 /// Upstream "keeps a submodule the statement imports by name".
 #[test]
-#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_from_import_keeps_a_submodule_it_imports_by_name() {
     let project = index(&[
         ("pkg/__init__.py", ""),
@@ -417,7 +418,6 @@ fn pr2823_from_import_keeps_a_submodule_it_imports_by_name() {
 /// Upstream "links the module once it is added, on sync as on a fresh
 /// index".
 #[test]
-#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_sync_links_a_module_added_later() {
     let mut project = index(&[("packs.py", "from loader import Registry\n")]);
     assert_imports(project.graph(), "packs.py", &[]);
@@ -452,7 +452,6 @@ fn named_imports(graph: &Graph, file: &str) -> Vec<String> {
 /// `analysis.py` itself beside its `summary`. The half about the name
 /// `analysis.py` imports from outside (no edge, no cycle) is #2566's.
 #[test]
-#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_from_import_module_beside_the_name_it_takes() {
     for (import_line, name, decl) in [
         (
@@ -489,7 +488,6 @@ fn pr2823_from_import_module_beside_the_name_it_takes() {
 /// package's own edge in its three cases; which of the attribute and the
 /// submodule the name takes is the package roots' rule.
 #[test]
-#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_from_import_of_a_package_links_its_init() {
     let attribute = index(&[
         ("pkg/__init__.py", "def f():\n    return 0\n"),
@@ -602,9 +600,7 @@ fn g23_dot_is_the_package_not_a_module_named_like_its_folder() {
 }
 
 /// A submodule a from-import takes under an alias links the submodule's
-/// file, as it does unaliased, and a relative statement's module its
-/// package; the undotted absolute `pkg` stays unresolved until the package
-/// roots say which file it is.
+/// file, as it does unaliased, and the statement's module its package.
 #[test]
 fn g23_aliased_submodule_links_the_submodule() {
     let project = index(&[
@@ -618,8 +614,14 @@ fn g23_aliased_submodule_links_the_submodule() {
         ("aliases.py", "from pkg import module as mod_alias\n"),
     ]);
     let graph = project.graph();
-    assert_imports(graph, "aliases.py", &["file:module.py@pkg/module.py"]);
-    graph.assert_unresolved("file:aliases.py", "imports", "pkg");
+    assert_imports(
+        graph,
+        "aliases.py",
+        &[
+            "file:__init__.py@pkg/__init__.py",
+            "file:module.py@pkg/module.py",
+        ],
+    );
     assert_imports(
         graph,
         "pkg/main.py",
@@ -651,6 +653,78 @@ fn g23_module_answers_before_a_same_named_package() {
         graph,
         "app.py",
         &["file:util.py@pkg/util.py", "function:helper@pkg/util.py"],
+    );
+}
+
+// ----- an undotted module at the project root -------------------------------
+
+/// A flat layout, the importers beside the modules at the project root: an
+/// undotted `import X`, aliased or not, and the module of `from X import
+/// …`, with or without an `import X` beside it, link the root's `X.py` or
+/// `X/__init__.py`, but a module's import of its own name links nothing,
+/// and `affected` lists the importer of a changed module.
+#[test]
+fn undotted_modules_at_the_project_root_link_their_files() {
+    let project = index(&[
+        ("config.py", "def load():\n    return 1\n"),
+        ("utils/__init__.py", "def slug(x):\n    return x\n"),
+        ("app/__init__.py", ""),
+        ("app/email.py", "def send():\n    return 1\n"),
+        (
+            "main.py",
+            "import config\nimport utils\n\n\ndef run():\n    return config.load(), utils.slug(1)\n",
+        ),
+        ("alias.py", "import app as application\n"),
+        ("both.py", "import app\nfrom app import email\n"),
+        (
+            "only_from.py",
+            "from app import email\nfrom config import load\n",
+        ),
+        ("selfish.py", "import selfish\n"),
+    ]);
+    let graph = project.graph();
+    assert_imports(
+        graph,
+        "main.py",
+        &[
+            "file:__init__.py@utils/__init__.py",
+            "file:config.py@config.py",
+        ],
+    );
+    assert_imports(graph, "alias.py", &["file:__init__.py@app/__init__.py"]);
+    assert_imports(
+        graph,
+        "both.py",
+        &[
+            "file:__init__.py@app/__init__.py",
+            "file:__init__.py@app/__init__.py",
+            "file:email.py@app/email.py",
+        ],
+    );
+    assert_imports(
+        graph,
+        "only_from.py",
+        &[
+            "file:__init__.py@app/__init__.py",
+            "file:config.py@config.py",
+            "file:email.py@app/email.py",
+            "function:load@config.py",
+        ],
+    );
+    assert_imports(graph, "selfish.py", &[]);
+    let root = project.root().to_str().expect("a UTF-8 root");
+    let out = super::support::codegraph(project.root(), ["affected", "config.py", "-p", root]);
+    let affected: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("affected prints JSON");
+    let files: Vec<&str> = affected["affectedFiles"]
+        .as_array()
+        .expect("affectedFiles")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        files.contains(&"main.py") && files.contains(&"only_from.py"),
+        "{files:?}"
     );
 }
 

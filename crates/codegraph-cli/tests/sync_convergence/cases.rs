@@ -44855,31 +44855,30 @@ pub fn typescript_default_import_module_states_its_default_again() -> Case {
 const PY_LOADER: &str = "class Registry:\n    def get(self, k):\n        return k\n";
 const PY_PACKS: &str = "from loader import Registry\n\n\ndef use():\n    return Registry()\n";
 
-/// The module an unchanged from-import names appears. Its name is undotted,
-/// which the package roots answer: until then the module stays unresolved
-/// on sync as on a fresh index, and the name it takes links the class.
+/// Upstream #2823: the root module an unchanged from-import names appears,
+/// and the importing file links it and the name it takes, as a fresh index
+/// does.
 pub fn python_module_file_added_later() -> Case {
     Case::new(Change::AddImportTarget, &[Language::Python])
         .file("packs.py", PY_PACKS)
         .write("loader.py", PY_LOADER)
-        .no_edge_after("file:packs.py", "imports", "file:loader.py")
+        .edge_after("file:packs.py", "imports", "file:loader.py")
         .edge_after("file:packs.py", "imports", "class Registry")
 }
 
-/// The other way: the undotted module goes; it was unresolved before, and
-/// only the name it takes loses its edge.
+/// Upstream #2823 the other way: the module goes, and with it both edges.
 pub fn python_module_file_removed() -> Case {
     Case::new(Change::DeleteImportedModule, &[Language::Python])
         .file("packs.py", PY_PACKS)
         .file("loader.py", PY_LOADER)
         .remove("loader.py")
-        .no_edge_before("file:packs.py", "imports", "file:loader.py")
+        .edge_before("file:packs.py", "imports", "file:loader.py")
         .edge_before("file:packs.py", "imports", "class Registry")
 }
 
-/// A module becomes a package of its name: `pkg.py` goes and
-/// `pkg/__init__.py` comes. The undotted module stays unresolved in both
-/// trees, and the name an unchanged from-import takes follows the swap.
+/// A root module becomes a package of its name: `pkg.py` goes and
+/// `pkg/__init__.py` comes, and an unchanged from-import's module and the
+/// name it takes follow the swap.
 pub fn python_module_swapped_for_package() -> Case {
     Case::new(Change::AddImportTarget, &[Language::Python])
         .file("pkg.py", "def helper():\n    return 1\n")
@@ -44889,8 +44888,8 @@ pub fn python_module_swapped_for_package() -> Case {
         )
         .remove("pkg.py")
         .write("pkg/__init__.py", "def helper():\n    return 2\n")
-        .no_edge_before("file:app.py", "imports", "file:pkg.py")
-        .no_edge_after("file:app.py", "imports", "file:pkg/__init__.py")
+        .edge_before("file:app.py", "imports", "file:pkg.py")
+        .edge_after("file:app.py", "imports", "file:pkg/__init__.py")
         .edge_before("file:app.py", "imports", "function helper @pkg.py")
         .edge_after("file:app.py", "imports", "function helper @pkg/__init__.py")
 }
