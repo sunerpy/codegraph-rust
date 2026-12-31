@@ -453,7 +453,11 @@ one above (`.`, `..`), or of a Python module written relative to the importer's
 package (`...`, `.models`), whose stem key a crowded tail would leave out: no
 added file's name key finds those, or none past the per-key ceiling, so each distinct
 name, directory and language is resolved once over the written store, and a
-file whose import now names an added file is re-resolved whole. A bare JS-family import of a workspace member's
+file whose import now names an added file is re-resolved whole. So is a file holding
+a failed name a Python from-import binds under an alias (`from . import helpers as h`)
+whose submodule, the statement's module and the name it imports, is now an added
+file: the alias is no key of that file, and each distinct submodule and directory
+is resolved once. A bare JS-family import of a workspace member's
 package resolves into the member's folder. The members are the folders the root
 `package.json`'s `workspaces` (an array, or Yarn's `{ "packages": [...] }`) and
 `pnpm-workspace.yaml`'s `packages` name, a glob matched folder by folder: `*`,
@@ -1205,8 +1209,12 @@ module offers, as deep as the re-export walk looks), since an importer's name
 then moves with no node of it changing; and a changed Python file refreshes the
 method values that read through a module global it declares or can write, in
 that module and its importers (those an edge reaches, and those that import it by
-its undotted name, whose statement links no file), and the calls through such a global in its own
-module, since the global's type is read from statements no node records; a changed `conftest.py`, or a module one pulls in, refreshes
+its undotted name, whose statement links no file below the root), and the calls through such a global in its own
+module, since the global's type is read from statements no node records; a package
+`__init__.py` that comes to bind a name, or stops (a top-level def, class or value,
+or what an import statement of it binds), re-resolves the edges into the submodule
+of that name beside it (`name.py`, `name/__init__.py`), since `from pkg import name`
+takes the package's own binding before the submodule; a changed `conftest.py`, or a module one pulls in, refreshes
 the functions under its reach that take a parameter named like one of its
 fixtures, since a fixture's return type types that parameter; a
 JavaScript-family file whose module surface moved (its re-exports, export
