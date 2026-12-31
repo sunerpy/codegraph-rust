@@ -2733,6 +2733,15 @@ fn sync_paths_with_store(
                 dependent_fallbacks.insert(parked.file_path);
             }
         }
+        // A package `__init__.py` that binds a name or stops moves `from pkg
+        // import name` between the name and the submodule of that name.
+        for submodule in &changed_names.python_package_submodules {
+            for affected in store.reference_sites_dependent_on_file(submodule)? {
+                if !reindexed.contains(&affected.file_path) {
+                    merge_dependent_site(&mut dependent_sites, &mut dependent_fallbacks, affected);
+                }
+            }
+        }
         // #2528 — a failed scoped-package or folder import no added file's
         // key finds, resolved again where it is written.
         let added_targets: BTreeSet<&str> = changed_names
@@ -4618,6 +4627,33 @@ fn remove_tracked_file(
     Ok(true)
 }
 
+/// The submodules whose importers a changed package `__init__.py` moves:
+/// `from pkg import name` takes what the package binds as `name` before
+/// `name.py` or `name/__init__.py` beside it, so for each name it binds
+/// before or after but not both, those two files' importers re-resolve.
+fn note_python_package_bindings(
+    changed_names: &mut ChangedNames,
+    relative: &str,
+    before: &[Node],
+    after: &[Node],
+) {
+    let Some(dir) = relative
+        .strip_suffix("__init__.py")
+        .filter(|dir| dir.is_empty() || dir.ends_with('/'))
+    else {
+        return;
+    };
+    let bindings = codegraph_resolve::import_resolver::python_package_bindings;
+    for name in bindings(before).symmetric_difference(&bindings(after)) {
+        for submodule in [
+            format!("{dir}{name}.py"),
+            format!("{dir}{name}/__init__.py"),
+        ] {
+            changed_names.python_package_submodules.insert(submodule);
+        }
+    }
+}
+
 /// The text of every Python import statement among `nodes`.
 fn python_import_statements(nodes: &[Node]) -> BTreeSet<String> {
     nodes
@@ -5253,6 +5289,7 @@ fn reextract_into_store(
             .symmetric_difference(&after)
             .map(|statement| (relative.to_string(), statement.clone())),
     );
+    note_python_package_bindings(changed_names, relative, &old_nodes, &result.nodes);
     if file.language == Language::Python
         || old_nodes
             .iter()
@@ -5334,6 +5371,9 @@ struct ChangedNames {
     /// What each changed Python file held before the change, for the module
     /// globals it declares or can write (upstream #2291 a).
     python_files: BTreeMap<String, PythonFileChange>,
+    /// The submodule files whose importers a changed package's bindings
+    /// move ([`note_python_package_bindings`]).
+    python_package_submodules: BTreeSet<String>,
     /// What each changed JavaScript-family file's module surface was and is
     /// (W4a-F3).
     js_surfaces: BTreeMap<String, crate::module_surfaces::SurfaceChange>,
