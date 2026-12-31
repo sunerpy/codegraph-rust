@@ -4856,6 +4856,12 @@ matrix! {
     python_package_reexport_source_loses_the_name,
     python_package_reexport_source_added,
     python_package_reexport_source_removed,
+    #[ignore = "B-F14-PYSYNC: a name parked under its alias wakes by no name its module comes to bind"]
+    python_aliased_name_parked_until_the_package_defines_it,
+    #[ignore = "B-F14-PYSYNC: a name parked under its alias wakes by no name its module comes to bind"]
+    python_aliased_name_parked_until_the_module_defines_it,
+    #[ignore = "B-F14-PYSYNC: a name parked under its alias wakes by no name its module comes to bind"]
+    python_aliased_name_parked_until_the_reexport_source_defines_it,
     #[ignore = "B-F14-CEIL: a module key more than 500 parked imports share"]
     python_module_file_added_past_the_import_retry_ceiling,
     python_root_module_added_past_the_tail_ceiling,

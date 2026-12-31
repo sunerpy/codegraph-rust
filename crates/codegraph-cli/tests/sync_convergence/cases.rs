@@ -45413,6 +45413,42 @@ pub fn python_package_reexport_source_removed() -> Case {
         .edge_after("file:alias.py", "imports", "file:pkg/f.py")
 }
 
+/// An unchanged importer of `f` under an alias from a package `pkg` that
+/// binds no `f` and has no submodule of it: the name parks under the alias.
+const PY_ALIASED_F_USER: &str = "from pkg import f as g\n";
+
+/// The package's `__init__.py` comes to define `f`: a fresh index links the
+/// alias to it, but the alias parked under `g` is woken by no name that
+/// came (B-F14-PYSYNC, the plan's b08).
+pub fn python_aliased_name_parked_until_the_package_defines_it() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file("pkg/__init__.py", "")
+        .file("al.py", PY_ALIASED_F_USER)
+        .write("pkg/__init__.py", PY_BINDS_F)
+        .edge_after("file:al.py", "imports", "function f @pkg/__init__.py")
+}
+
+/// The same through a module: `from mod import f as g`, and `mod.py` comes
+/// to define `f`.
+pub fn python_aliased_name_parked_until_the_module_defines_it() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file("mod.py", "X = 1\n")
+        .file("al.py", "from mod import f as g\n")
+        .write("mod.py", "X = 1\n\n\ndef f():\n    return 0\n")
+        .edge_after("file:al.py", "imports", "function f @mod.py")
+}
+
+/// The same through the package's re-export: `from .impl import f` in
+/// `pkg/__init__.py`, and `pkg/impl.py` comes to define `f`.
+pub fn python_aliased_name_parked_until_the_reexport_source_defines_it() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file("pkg/__init__.py", PY_REEXPORTS_F)
+        .file("pkg/impl.py", PY_DEFINES_OTHER)
+        .file("al.py", PY_ALIASED_F_USER)
+        .write("pkg/impl.py", PY_BINDS_F)
+        .edge_after("file:al.py", "imports", "function f @pkg/impl.py")
+}
+
 // ----- a reference to a Python overload stub (B-F13-OVERLOAD) --------------
 
 const PY_OVERLOAD_STUBS: &str = "from typing import overload\n\n\n@overload\ndef go(x: int) -> int: ...\n\n\n@overload\ndef go(x: str) -> str: ...\n";
