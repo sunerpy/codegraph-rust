@@ -99,3 +99,63 @@ pub(crate) fn gate_module_target(
     };
     matches!(target.kind, NodeKind::File | NodeKind::Module).then_some(result)
 }
+
+/// The file a Python statement's module `reference` names, linked as the
+/// import resolver links a module (upstream #2823): a relative module from
+/// the importer's package, an absolute one, dotted or not, by the lookup the
+/// statement's own names take ([`crate::import_resolver::python_import_target`]).
+/// `None` when no indexed file is the module: it stays unresolved, and no
+/// other strategy answers it.
+pub(crate) fn resolve_statement_module(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<ResolvedRef> {
+    let name = reference.reference_name.as_str();
+    let file = if name.starts_with('.') {
+        relative_module_file(name, &reference.file_path, context)
+    } else {
+        crate::import_resolver::python_import_target(name, &reference.file_path, context)
+    }?;
+    let node = context
+        .get_nodes_in_file_shared(&file)
+        .into_iter()
+        .find(|node| node.kind == NodeKind::File)?;
+    Some(ResolvedRef::new(
+        reference.clone(),
+        node.id.clone(),
+        0.9,
+        crate::types::ResolvedBy::Import,
+    ))
+}
+
+/// The file the relative module `name` of `from_file` is: `.` is the
+/// importer's package, each further dot the package above, and the dotted
+/// rest a module of it before a package of its name, as the statement's
+/// names find it. `None` past the project root.
+fn relative_module_file(
+    name: &str,
+    from_file: &str,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    let rest = name.trim_start_matches('.');
+    let dots = name.len() - rest.len();
+    let mut dir: Vec<&str> = from_file.split('/').collect();
+    dir.pop();
+    for _ in 1..dots {
+        dir.pop()?;
+    }
+    if !rest.is_empty() {
+        dir.extend(rest.split('.'));
+    }
+    let base = dir.join("/");
+    let package = if base.is_empty() {
+        "__init__.py".to_string()
+    } else {
+        format!("{base}/__init__.py")
+    };
+    let module = (!rest.is_empty()).then(|| format!("{base}.py"));
+    module
+        .into_iter()
+        .chain(std::iter::once(package))
+        .find(|candidate| candidate != from_file && context.is_indexed_file(candidate))
+}

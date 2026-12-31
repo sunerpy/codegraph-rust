@@ -3807,16 +3807,20 @@ impl Store {
     /// key finds: a scoped package (`@acme/common`), which a `tsconfig` path
     /// or a workspace member maps to a file under another name than its last
     /// segment, and an import of the importing file's own folder or the one
-    /// above (`.`, `./`, `..`, `../`), whose tail names nothing. Each
-    /// distinct name, file and language once, by name then file: one scan of
-    /// the failed imports, through no per-key ceiling, since the caller keeps
-    /// only those that now resolve to an added file.
+    /// above (`.`, `./`, `..`, `../`), whose tail names nothing, and a
+    /// Python module written relative to the importer's package (`...`,
+    /// `.models`, `..sub.mod`), which names a file only through where it is
+    /// written and which the tail ceiling would leave out of a crowded key.
+    /// Each distinct name, file and language once, by name then file: one
+    /// scan of the failed imports, through no per-key ceiling, since the
+    /// caller keeps only those that now resolve to an added file.
     pub fn failed_js_module_imports(&self) -> rusqlite::Result<Vec<(String, String, Language)>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT DISTINCT reference_name, file_path, language FROM unresolved_refs \
              WHERE reference_kind = 'imports' \
              AND (reference_name IN ('.', './', '..', '../') \
-             OR (reference_name GLOB '@?*/?*' AND reference_name NOT GLOB '@*/*/*')) \
+             OR (reference_name GLOB '@?*/?*' AND reference_name NOT GLOB '@*/*/*') \
+             OR (language = 'python' AND reference_name GLOB '.*')) \
              ORDER BY reference_name, file_path, language",
         )?;
         stmt.query_map([], |row| {

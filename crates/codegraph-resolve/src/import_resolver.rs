@@ -596,6 +596,16 @@ fn resolve_relative_import(
         let rest = import_path[dots..].replace('.', "/");
         let py_base = pathutil::resolve(from_dir, &format!("{up}{rest}"));
         let py_rel = pathutil::relative(project_root, &py_base);
+        // `.` and `..` alone are packages, never a module named like the
+        // package's folder beside it.
+        if rest.is_empty() {
+            let package = if py_rel.is_empty() {
+                "__init__.py".to_string()
+            } else {
+                format!("{py_rel}/__init__.py")
+            };
+            return context.is_indexed_file(&package).then_some(package);
+        }
         for ext in extensions {
             let candidate = format!("{py_rel}{ext}");
             if context.is_indexed_file(&candidate) {
@@ -2376,6 +2386,12 @@ pub fn resolve_via_import(
     // `from . import certs`), and absolute dotted module import
     // (`import pkg.mod`) (import-resolver.ts:1226-1238).
     if reference.language == Language::Python {
+        // The module a statement names is the file it names, or nothing
+        // (upstream #2823): never the generic loop's guess through another
+        // binding of its name.
+        if crate::python_module_refs::is_statement_module_ref(reference, context) {
+            return crate::python_module_refs::resolve_statement_module(reference, context);
+        }
         let py_module = lookup_python_module_member(reference, &imports, context);
         if let Some(py_result) = py_module.resolved {
             return Some(py_result);
@@ -4622,7 +4638,7 @@ fn python_module_symbol_uncached(
 }
 
 /// The file a Python import of `source` in `file` names, other than `file`.
-fn python_import_target(
+pub(crate) fn python_import_target(
     source: &str,
     file: &str,
     context: &dyn ResolutionContext,

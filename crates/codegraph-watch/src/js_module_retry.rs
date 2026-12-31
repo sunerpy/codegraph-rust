@@ -9,7 +9,9 @@
 //! project file names it under another name than its last segment
 //! (`packages/common/src/index.ts`). An import of the importing file's own
 //! folder or the one above (`.`, `..`) names a folder only through where it
-//! is written. So each such import is resolved again over the store the
+//! is written, and so does a Python module written relative to the
+//! importer's package (`...`, `.models`), whose stem key a crowded tail
+//! would skip. So each such import is resolved again over the store the
 //! sync has written, and its file goes down the whole-file lane when it now
 //! names one of the files the sync added, as a fresh index binds it.
 //!
