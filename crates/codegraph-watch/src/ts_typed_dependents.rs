@@ -13,12 +13,10 @@
 //! (`Name['key']`, `Name["key"]`) is re-resolved whole instead.
 //!
 //! The file declaring the property may import the property's class through
-//! a barrel, or from a file whose class gains the method: when the surface
-//! lane re-resolves the declaring file whole (a barrel it imports through
-//! moved), or a changed file's class gained a method and the declaring
-//! file's import of the changed file was refreshed, the files whose sites
-//! into the declaring file are on a line writing an indexed type go whole
-//! too ([`indexed_readers`]).
+//! a barrel: when the surface lane re-resolves the declaring file whole (a
+//! barrel it imports through moved), the files whose sites into the
+//! declaring file are on a line writing an indexed type go whole too
+//! ([`indexed_readers`]).
 //!
 //! A type read through the import (G24, B 29): a local typed as
 //! `lib.LRUCache`, or built as `new lib.LRUCache()`, after `import * as lib
@@ -29,15 +27,25 @@
 //! site; a dependent of the JavaScript family one of whose refreshed sites
 //! is on a line that writes such a binding (`* as lib`, `A as Named`,
 //! `import T from`) has its parked member calls retried at their sites,
-//! however many share a name. So do the parked calls of a method a changed
-//! file's class gained in the files that import, as a namespace, a barrel
-//! forwarding that file ([`namespace_importers_of`]).
+//! however many share a name.
+//!
+//! A class such a call reaches past the file it imports may gain the
+//! method: the supertype of the class the import binds, a class a barrel
+//! renames (`export { A as Named }`), an indexed type's property class read
+//! through a namespace barrel. The call holds no edge into the edited file,
+//! and its file's imports into it may not be refreshed, so every parked
+//! call of the JavaScript family whose method's name a changed file's class
+//! gained (a method it did not declare, by qualified name) is retried at
+//! its site, however many share the name ([`gained_method_call_sites`]).
 //!
 //! No rows: the dependent sites say which files hold an edge into a changed
 //! file. Each such file is read once, up to its last refreshed line, in
-//! steps linear in what is read ([`step!`]); the second hops read one query
-//! of edges into each file they start from, and each barrel's text once;
-//! the parked member calls are one query over the files they reach.
+//! steps linear in what is read ([`step!`]); the indexed hop reads one query
+//! of edges into each file it starts from; the parked member calls are one
+//! query over the files they are retried for. The gained-method retry runs
+//! only when a class gained a method: one scan of the names of the parked
+//! references written with a `.` or `:`, then a row read and a retry for
+//! each one whose name ends in a gained name, linear in those references.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -188,56 +196,35 @@ pub(crate) fn indexed_readers(
     Ok(whole)
 }
 
-/// The files of the JavaScript family that import one of `barrels` through
-/// a binding a type is read through: an import of theirs into it is on a
-/// line that writes one ([`writes_renamed_binding`]), or the barrel itself
-/// writes a namespace import or re-export (`export * as lru`), which a named
-/// import of it may bind.
-pub(crate) fn namespace_importers_of(
+/// The sites of the parked references of the JavaScript family whose
+/// name's tail (`n.run`, `this.w.run`, `new C().run`) is one of `gained`,
+/// the methods a changed file's class gained, with no ceiling: what a call
+/// typed past the file it imports may now find.
+pub(crate) fn gained_method_call_sites(
     store: &Store,
-    project_root: &Path,
-    max_file_size: u64,
-    barrels: &BTreeSet<String>,
-) -> Result<BTreeSet<String>> {
+    gained: &[String],
+) -> Result<BTreeMap<String, BTreeSet<ReferenceSite>>> {
     let mut sites: BTreeMap<String, BTreeSet<ReferenceSite>> = BTreeMap::new();
-    let mut found = BTreeSet::new();
-    for barrel in barrels.iter().filter(|file| is_esm_family_path(file)) {
-        let forwards_namespace = matches!(
-            read_stored_source(project_root, barrel, max_file_size),
-            Ok((_, SourceText::Text(text))) if text.split('\n').any(writes_namespace_import)
-        );
-        for (importer, _) in store.import_binding_sites_into_file(barrel)? {
-            match importer.site {
-                Some(site) if !forwards_namespace => {
-                    sites.entry(importer.file_path).or_default().insert(site);
-                }
-                _ => {
-                    found.insert(importer.file_path);
-                }
-            }
+    for (_, found) in store.unresolved_ref_sites_by_name_tails(gained, &[])? {
+        step!(1);
+        if let Some(site) = found.site
+            && is_esm_family_path(&found.file_path)
+        {
+            sites.entry(found.file_path).or_default().insert(site);
         }
     }
-    let read = typed_dependents(project_root, max_file_size, &sites);
-    found.extend(read.whole);
-    found.extend(read.renamed_importers);
-    found.retain(|file| is_esm_family_path(file));
-    Ok(found)
+    Ok(sites)
 }
 
-/// The sites of the parked member calls (`cache.get`) of `files`, of a
-/// method named one of `tails` when given.
+/// The sites of the parked member calls (`cache.get`) of `files`.
 pub(crate) fn parked_member_call_sites(
     store: &Store,
     files: &BTreeSet<String>,
-    tails: Option<&BTreeSet<String>>,
 ) -> Result<BTreeMap<String, BTreeSet<ReferenceSite>>> {
     let files: Vec<String> = files.iter().cloned().collect();
     let mut sites: BTreeMap<String, BTreeSet<ReferenceSite>> = BTreeMap::new();
     for reference in store.unresolved_refs_by_files(&files)? {
-        if reference.reference_kind == EdgeKind::Calls
-            && let Some((_, tail)) = reference.reference_name.rsplit_once('.')
-            && tails.is_none_or(|tails| tails.contains(tail))
-        {
+        if reference.reference_kind == EdgeKind::Calls && reference.reference_name.contains('.') {
             sites
                 .entry(reference.file_path)
                 .or_default()

@@ -1594,28 +1594,18 @@ fn sync_paths_with_store(
     // namespace import of a changed module (`cache: lib.LRUCache`) may be
     // parked under a name many calls share: a dependent whose refreshed site
     // is on the line of a namespace import, an alias or a default import
-    // retries its parked member calls at their sites (B-TS3). The
-    // dependents whose import of a changed file was refreshed are kept for
-    // the indexed types read through them.
+    // retries its parked member calls at their sites (B-TS3).
     let typed = crate::ts_typed_dependents::typed_dependents(
         project_root,
         scope.options.max_file_size,
         &dependent_sites,
     );
-    let import_dependents: BTreeSet<String> = dependent_sites
-        .iter()
-        .filter(|(file, sites)| {
-            let node = format!("file:{file}");
-            sites.iter().any(|site| site.from_node_id == node)
-        })
-        .map(|(file, _)| file.clone())
-        .collect();
     for file in typed.whole {
         dependent_sites.remove(&file);
         dependent_fallbacks.insert(file);
     }
     for (file, sites) in
-        crate::ts_typed_dependents::parked_member_call_sites(store, &typed.renamed_importers, None)?
+        crate::ts_typed_dependents::parked_member_call_sites(store, &typed.renamed_importers)?
     {
         dependent_sites.entry(file).or_default().extend(sites);
     }
@@ -1882,56 +1872,33 @@ fn sync_paths_with_store(
         changed_names.note_all(surfaces.names.iter().cloned());
         // B-TS3 — what a TS/JS typed call reads past the file it imports: an
         // indexed type's property class, which the type's file imports
-        // through a barrel that moved, or from a file whose class gained a
-        // method; and a namespace's class, through a barrel that forwards a
-        // file whose class gained one, however many parked calls share the
-        // method's name.
-        let gained: BTreeSet<String> = changed_names
+        // through a barrel that moved; and the class a call reaches through
+        // an alias, a namespace, a barrel's renaming, a supertype or an
+        // indexed type, which gained the method: every parked call of the
+        // JavaScript family whose method's name a changed file's class
+        // gained is retried at its site, however many share the name.
+        let gained: Vec<String> = changed_names
             .ts_gained
             .values()
             .flatten()
             .cloned()
+            .collect::<BTreeSet<String>>()
+            .into_iter()
             .collect();
-        let mut through = surfaces.files.clone();
-        if !gained.is_empty() {
-            through.extend(import_dependents.iter().cloned());
+        for (file, sites) in crate::ts_typed_dependents::gained_method_call_sites(store, &gained)? {
+            if !reindexed.contains(&file) && !dependent_fallbacks.contains(&file) {
+                dependent_sites.entry(file).or_default().extend(sites);
+            }
         }
         for file in crate::ts_typed_dependents::indexed_readers(
             store,
             project_root,
             scope.options.max_file_size,
-            &through,
+            &surfaces.files,
         )? {
             if !reindexed.contains(&file) {
                 dependent_sites.remove(&file);
                 dependent_fallbacks.insert(file);
-            }
-        }
-        if !gained.is_empty() {
-            let seeds: BTreeSet<String> = changed_names.ts_gained.keys().cloned().collect();
-            let mut barrels = surfaces.forwarding_closure(
-                store,
-                project_root,
-                scope.options.max_file_size,
-                &changed_names.js_surfaces,
-                &seeds,
-                !changed_names.added_files.is_empty() || !changed_names.removed_files.is_empty(),
-            )?;
-            barrels.retain(|file| !seeds.contains(file));
-            let importers = crate::ts_typed_dependents::namespace_importers_of(
-                store,
-                project_root,
-                scope.options.max_file_size,
-                &barrels,
-            )?;
-            for (file, sites) in crate::ts_typed_dependents::parked_member_call_sites(
-                store,
-                &importers,
-                Some(&gained),
-            )? {
-                if !reindexed.contains(&file) && !dependent_fallbacks.contains(&file) {
-                    dependent_sites.entry(file).or_default().extend(sites);
-                }
             }
         }
         // W7-31 (OD-B72) — a module re-extracted with its facts unchanged
