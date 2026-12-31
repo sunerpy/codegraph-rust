@@ -2426,18 +2426,26 @@ to match.
   that ends at an import statement names no class for any typed receiver,
   where colby passes that statement's file (`ts_typed_receivers.rs`).
 - **A constructed object or field element of a class the file cannot see
-  (B-TS3, KEEP-RUST).** `new Runner().go()`, `new lib.Runner().go()` or
-  `this.items[0].save()` (`items: Item[]`), where the call's file neither
-  imports nor declares the class (by its last name or the namespace head),
-  and two or more project files outside `.d.ts` declare a class or
-  interface of the name, links nothing; colby's `matchNewReceiverCall` and its element lookup take
-  the first by name. One such class, or a library's declarations, is still
-  the class. An import-equals alias (`import B = require("B/B")`) binds no
-  head here, so typescript's `tests/cases/projects/MultipleLevels/root.ts`
-  `new B.B().Create()` links nothing where colby guesses the first `B`. A
-  field element whose class the file imports from a package links nothing,
-  as a constructed object does (`ts_typed_receivers.rs`,
-  `name_matcher.rs`).
+  (B-TS3, KEEP-RUST).** `new Runner().go()` or `new lib.Runner().go()`,
+  where the call's file neither imports nor declares the class (by its last
+  name or the namespace head), and two or more project files outside
+  `.d.ts` declare a class or interface of the name, links nothing; colby's
+  `matchNewReceiverCall` takes the first by name. One such class, or a
+  library's declarations, is still the class. An import-equals alias
+  (`import B = require("B/B")`) binds no head here, so typescript's
+  `tests/cases/projects/MultipleLevels/root.ts` `new B.B().Create()` links
+  nothing where colby guesses the first `B`. A field element
+  (`this.items[0].save()`, `items: Item[]`) whose class the call's file
+  neither imports nor declares links nothing however many files declare one,
+  as a typed local's unbound type does (#1566): with one project `Item`, or
+  a library's `Uint16Array` from its `.d.ts`, colby's element lookup takes
+  that class's method and this port gives no edge. The answer reads the
+  call's file alone, so a sync that adds or removes a namesake elsewhere
+  leaves the call as a fresh index does; counting namesake files, as the
+  constructed object does, would make an edit of another file move a call
+  whose name holds no class name to wake it by. A field element whose class
+  the file imports from a package links nothing, as a constructed object
+  does (`ts_typed_receivers.rs`, `name_matcher.rs`).
 - **An indexed type the call's file declares (B-TS3, KEEP-RUST).** `ed:
   Widget['inputEditor']` with `Widget` declared in the call's file and not
   imported reads that declaration's own properties; a key it inherits

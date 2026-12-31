@@ -2031,9 +2031,15 @@ property's class read through a namespace barrel), and the call holds no edge
 into the edited file: when a re-extracted file's class gains a method (a
 qualified name it did not declare), every parked call of the JavaScript family
 whose method's name is one gained is retried at its site, however many share
-the name. That costs one scan of the parked names written with a `.` or `:`,
-then a row read and a retry per parked reference whose name ends in a gained
-name, and runs only when a method was gained. The files these typed calls
+the name. So is every call of the family through an imported value whose
+declaration types it (`export const sys: ts.System`, `new System()`): while the
+class lacks the method the call links the value itself (`resolvedBy`
+`import`), an edge into the value's file rather than the class's. That costs
+one scan of the parked names written with a `.` or `:`, then a row read and a
+retry per parked reference whose name ends in a gained name, and one pass over
+the `calls` edges import resolution made into constants and variables, with a
+site read per edge and a retry per one whose reference ends in a gained name;
+it runs only when a method was gained. The files these typed calls
 send whole go whole after the class-head lane, which compares their supertype
 edges at their refreshed sites, as for any site dependent (B-TS3). A sync that
 fails after its first write
