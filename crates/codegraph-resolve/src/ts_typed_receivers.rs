@@ -599,7 +599,9 @@ pub(crate) fn parse_new_receiver_call(name: &str) -> Option<(&str, &str)> {
 /// in the file that declares it, of several sharing the name, and the
 /// method that declaration or its own chain has, or none (B-TS3); with no
 /// import, the class of the written name's last segment, but a JS built-in
-/// (`new Map().get()`) only when the file declares a class of its name. An
+/// (`new Map().get()`) only when the file declares a class of its name, and
+/// none when the file cannot see the written name's head and several files
+/// declare a class of the name ([`namesake_files`], #1566). An
 /// import of a package's class, or one that finds nothing, binds no project
 /// class (KEEP-RUST: upstream looks such a class up by its name).
 pub(crate) fn match_new_receiver_call(
@@ -633,6 +635,12 @@ pub(crate) fn match_new_receiver_call(
             {
                 return None;
             }
+            let head = written.split('.').next().unwrap_or(written);
+            if !crate::name_matcher::is_receiver_type_bound_at_call_site(head, reference, context)
+                && namesake_files(last, reference, context) > 1
+            {
+                return None;
+            }
             last
         }
     };
@@ -647,6 +655,29 @@ pub(crate) fn match_new_receiver_call(
         0,
     )
     .or_else(|| prototype_method(class, method, None, reference, context))
+}
+
+/// How many files outside the ambient declarations (`.d.ts`) declare a
+/// class or interface named `name` of the call's language family: a class
+/// the call's file neither imports nor declares is one of them, and several
+/// say nothing of which (fail closed); one, or a library's declarations, is
+/// the class.
+pub(crate) fn namesake_files(
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> usize {
+    context
+        .get_nodes_by_name_shared(name)
+        .iter()
+        .filter(|node| {
+            matches!(node.kind, NodeKind::Class | NodeKind::Interface)
+                && crate::name_matcher::same_language_family(node.language, reference.language)
+                && !node.file_path.ends_with(".d.ts")
+        })
+        .map(|node| node.file_path.as_str())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
 }
 
 /// The function named `method` assigned onto the prototype of the one ES5

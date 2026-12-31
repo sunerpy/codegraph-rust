@@ -8427,6 +8427,22 @@ fn match_ts_this_field_call(
         }
         TsImportBinding::Declared { name, file } => (name, Some(file)),
         TsImportBinding::Statement { .. } => return None,
+        // An element's type from outside the project is no project class;
+        // nor is one the file neither imports nor declares, of which
+        // several files declare one (#1566).
+        TsImportBinding::Outside if element => return None,
+        TsImportBinding::Unbound
+            if element
+                && !is_receiver_type_bound_at_call_site(
+                    declaration.type_name.split('.').next().unwrap_or_default(),
+                    reference,
+                    context,
+                )
+                && crate::ts_typed_receivers::namesake_files(written_name, reference, context)
+                    > 1 =>
+        {
+            return None;
+        }
         TsImportBinding::Unbound | TsImportBinding::Outside => (written_name.to_string(), None),
     };
     resolve_method_on_type(
