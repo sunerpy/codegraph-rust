@@ -45018,8 +45018,7 @@ pub fn python_module_file_added_past_the_import_retry_ceiling() -> Case {
 
 /// A package's global, which an unchanged importer reads through `import
 /// cfg`, gains a write of another class from a third module: the method
-/// value through it goes, as a fresh index finds. The undotted `cfg` links
-/// no file, so no edge makes the importer a reader of `cfg/__init__.py`.
+/// value through it goes, as a fresh index finds.
 pub fn python_package_global_gains_an_external_write() -> Case {
     Case::new(Change::BodyEdit, &[Language::Python])
         .file(
@@ -45044,6 +45043,39 @@ pub fn python_package_global_gains_an_external_write() -> Case {
         )
         .write(
             "reset.py",
+            "import cfg\nfrom decoy import Decoy\n\n\ndef reset():\n    cfg.conn = Decoy()\n",
+        )
+        .edge_before("function cb", "references", "method Store::fetch")
+        .no_edge_after("function cb", "references", "method Store::fetch")
+}
+
+/// The same below a folder that is no package: the undotted `cfg` of
+/// `site/consumer.py` links no file, so no edge makes the importer a reader
+/// of `site/cfg/__init__.py`, which the package's folder name finds.
+pub fn python_nested_package_global_gains_an_external_write() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file(
+            "site/store.py",
+            "class Store:\n    def fetch(self, ids):\n        return ids\n",
+        )
+        .file(
+            "site/decoy.py",
+            "class Decoy:\n    def fetch(self, ids):\n        return []\n",
+        )
+        .file(
+            "site/cfg/__init__.py",
+            "from store import Store\nconn = None\n\n\ndef init():\n    global conn\n    conn = Store()\n",
+        )
+        .file(
+            "site/consumer.py",
+            "import cfg\n\n\ndef cb(pool):\n    pool.submit(cfg.conn.fetch)\n",
+        )
+        .file(
+            "site/reset.py",
+            "import cfg\nfrom decoy import Decoy\n\n\ndef reset():\n    return Decoy\n",
+        )
+        .write(
+            "site/reset.py",
             "import cfg\nfrom decoy import Decoy\n\n\ndef reset():\n    cfg.conn = Decoy()\n",
         )
         .edge_before("function cb", "references", "method Store::fetch")

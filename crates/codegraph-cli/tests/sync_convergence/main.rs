@@ -4853,6 +4853,7 @@ matrix! {
     #[ignore = "B-F14-CEIL: a module key more than 500 parked imports share"]
     python_module_file_added_past_the_import_retry_ceiling,
     python_package_global_gains_an_external_write,
+    python_nested_package_global_gains_an_external_write,
     python_nested_module_global_retyped_in_its_module,
     python_overload_impl_added_later,
     python_overload_impl_removed,
