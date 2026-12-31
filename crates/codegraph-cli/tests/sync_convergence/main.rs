@@ -4836,6 +4836,7 @@ matrix! {
     python_module_file_removed,
     python_module_swapped_for_package,
     python_relative_module_added,
+    python_relative_module_added_past_the_tail_ceiling,
     python_relative_package_init_added,
     python_grandparent_package_init_added,
     #[ignore = "B-F14-CEIL: a module key more than 500 parked imports share"]

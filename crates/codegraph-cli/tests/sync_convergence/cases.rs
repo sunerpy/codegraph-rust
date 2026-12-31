@@ -44896,6 +44896,29 @@ pub fn python_relative_module_added() -> Case {
         .edge_after("file:pkg/__init__.py", "imports", "file:pkg/models.py")
 }
 
+/// More parked relative from-imports of one absent module than a tail
+/// retry takes, in two files of the package.
+static PARKED_RELATIVE_MODELS_IMPORTS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::new();
+    for index in 0..300 {
+        text.push_str(&format!("from .models import Missing{index}\n"));
+    }
+    text
+});
+
+/// G23: the module of an unchanged relative from-import appears beside it
+/// however many parked imports share its stem, as a fresh index links them
+/// all.
+pub fn python_relative_module_added_past_the_tail_ceiling() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Python])
+        .file("pkg/__init__.py", "from .models import User\n")
+        .file("pkg/noise_a.py", PARKED_RELATIVE_MODELS_IMPORTS.as_str())
+        .file("pkg/noise_b.py", PARKED_RELATIVE_MODELS_IMPORTS.as_str())
+        .write("pkg/models.py", "class User:\n    pass\n")
+        .edge_after("file:pkg/__init__.py", "imports", "file:pkg/models.py")
+        .edge_after("file:pkg/noise_b.py", "imports", "file:pkg/models.py")
+}
+
 /// G23: the `__init__.py` an unchanged `from . import helpers as h` names
 /// appears, and the statement's module links it.
 pub fn python_relative_package_init_added() -> Case {
