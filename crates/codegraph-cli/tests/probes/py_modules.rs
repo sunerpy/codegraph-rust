@@ -787,6 +787,48 @@ fn pr1921_from_import_takes_the_submodule_the_package_does_not_rebind() {
     );
 }
 
+/// A package that imports its own submodules by its absolute name (redash's
+/// `from redash import settings` in `redash/__init__.py`, `from redash.cli
+/// import users` in `redash/cli/__init__.py`, a package below a folder that
+/// is no package), whose attributes are those submodules: an importer, the
+/// package itself included, takes the submodule, never a namesake elsewhere.
+#[test]
+fn pr1921_from_import_takes_the_submodule_the_package_imports_by_its_name() {
+    let project = index(&[
+        ("app/__init__.py", "from app import settings\n"),
+        ("app/settings/__init__.py", "DEBUG = 1\n"),
+        ("app/conf.py", "settings = object()\n"),
+        (
+            "app/cli/__init__.py",
+            "from app.cli import (\n    users,\n)\n",
+        ),
+        ("app/cli/users.py", "def add():\n    return 1\n"),
+        ("site/web/__init__.py", "from web import views\n"),
+        ("site/web/views.py", "def index():\n    return 1\n"),
+        ("run.py", "from app import settings\n"),
+        ("site/serve.py", "from web import views\n"),
+    ]);
+    let graph = project.graph();
+    assert_takes(
+        graph,
+        "run.py",
+        "file:__init__.py@app/settings/__init__.py",
+        "variable:settings@app/conf.py",
+    );
+    assert_takes(
+        graph,
+        "app/cli/__init__.py",
+        "file:users.py@app/cli/users.py",
+        "function:add@app/cli/users.py",
+    );
+    assert_takes(
+        graph,
+        "site/serve.py",
+        "file:views.py@site/web/views.py",
+        "function:index@site/web/views.py",
+    );
+}
+
 // ----- an undotted module at the project root -------------------------------
 
 /// A flat layout, the importers beside the modules at the project root: an
