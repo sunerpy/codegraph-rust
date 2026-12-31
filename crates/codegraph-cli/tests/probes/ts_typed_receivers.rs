@@ -1139,3 +1139,190 @@ fn a_namespace_annotation_the_import_does_not_bind_types_nothing() {
         graph.report()
     );
 }
+
+/// A receiver typed as one of a type's properties (`Widget['inputEditor']`)
+/// reads the import's answer for both types: an indexed type the call's file
+/// neither imports nor declares (one project type of the name or two), one
+/// it imports from a package, and a property whose type the declaring file
+/// imports from a package type nothing, whatever project types share the
+/// names (the rule a typed local's type follows, #1566).
+#[test]
+fn an_indexed_type_the_call_cannot_see_types_nothing() {
+    const EDITOR_A: &str = "export class EditorA {\n  focus() { return 1; }\n}\n";
+    const WIDGET_A: &str =
+        "import { EditorA } from '../ea';\nexport interface Widget {\n  inputEditor: EditorA;\n}\n";
+    const USE: &str = "export function f(ed: Widget['inputEditor']) {\n  return ed.focus();\n}\n";
+    let project = Project::new()
+        .file("package.json", "{\"name\":\"app\",\"dependencies\":{\"pkg\":\"1.0.0\"}}")
+        .file("i1/src/ea.ts", EDITOR_A)
+        .file("i1/src/eb.ts", "export class EditorB {\n  focus() { return 2; }\n}\n")
+        .file("i1/src/t1/types.ts", WIDGET_A)
+        .file(
+            "i1/src/t2/types.ts",
+            "import { EditorB } from '../eb';\nexport interface Widget {\n  inputEditor: EditorB;\n}\n",
+        )
+        .file("i1/src/use.ts", USE)
+        .file("i2/src/ea.ts", EDITOR_A)
+        .file("i2/src/t1/types.ts", WIDGET_A)
+        .file("i2/src/use.ts", USE)
+        .file("i3/src/ea.ts", EDITOR_A)
+        .file(
+            "i3/src/types.ts",
+            "import { EditorA } from './ea';\nexport interface Widget {\n  inputEditor: EditorA;\n}\n",
+        )
+        .file(
+            "i3/src/use.ts",
+            &format!("import {{ Widget }} from 'pkg';\n{USE}"),
+        )
+        .file("i4/src/ea.ts", "export class Editor {\n  focus() { return 1; }\n}\n")
+        .file(
+            "i4/src/types.ts",
+            "import { Editor } from 'pkg';\nexport interface Widget {\n  inputEditor: Editor;\n}\n",
+        )
+        .file(
+            "i4/src/use.ts",
+            &format!("import {{ Widget }} from './types';\n{USE}"),
+        )
+        .index();
+    let graph = project.graph();
+    for dir in ["i1", "i2", "i3", "i4"] {
+        assert_eq!(
+            callees(graph, &format!("{dir}/src/use.ts"), "f"),
+            Vec::<String>::new(),
+            "{dir}\n{}",
+            graph.report()
+        );
+    }
+}
+
+/// A receiver whose type this port reads through the import (a namespace's
+/// class, an alias, a default import, an element of a field, a constructed
+/// object, one of a type's properties) takes the method the bound
+/// declaration has, or one its own `extends` chain has, and no other
+/// type's of the name; when neither has it the type gives nothing, and a
+/// call on an object literal keeps the literal's member (typescript's
+/// `customTransforms.ts` `host.writeFile`).
+#[test]
+fn a_type_read_through_the_import_takes_the_bound_declarations_chain_alone() {
+    const BASE: &str = "export class Base {\n  run() { return 0; }\n}\n";
+    const DERIVED: &str = "import { Base } from './base';\nexport class Widget extends Base {\n  other() { return 1; }\n}\n";
+    const DECOY: &str = "export class Widget {\n  run() { return 2; }\n}\n";
+    let project = Project::new()
+        .file("package.json", APP)
+        // An alias, a default import and a namespace import of a class that
+        // inherits `run`; another `Widget` declares it.
+        .file("a1/src/base.ts", BASE)
+        .file("a1/src/a.ts", DERIVED)
+        .file(
+            "a1/src/d.ts",
+            "import { Base } from './base';\nexport default class Widget extends Base {\n  other() { return 1; }\n}\n",
+        )
+        .file("a1/src/b.ts", DECOY)
+        .file(
+            "a1/src/alias.ts",
+            "import { Widget as W } from './a';\nexport function aliased(w: W) {\n  return w.run();\n}\n",
+        )
+        .file(
+            "a1/src/default.ts",
+            "import D from './d';\nexport function defaulted(w: D) {\n  return w.run();\n}\n",
+        )
+        .file(
+            "a1/src/ns.ts",
+            "import * as lib from './a';\nexport function spaced(w: lib.Widget) {\n  return w.run();\n}\n",
+        )
+        // The alias's class has no `run` and nothing above it does.
+        .file("a2/src/a.ts", "export class Widget {\n  other() { return 1; }\n}\n")
+        .file("a2/src/b.ts", DECOY)
+        .file(
+            "a2/src/alias.ts",
+            "import { Widget as W } from './a';\nexport function aliased(w: W) {\n  return w.run();\n}\n",
+        )
+        // An element of a field and a constructed object of an imported class
+        // that inherits the method.
+        .file("e1/src/base.ts", "export class Base {\n  save() { return 0; }\n  go() { return 0; }\n}\n")
+        .file(
+            "e1/src/a.ts",
+            "import { Base } from './base';\nexport class Item extends Base {}\nexport class Runner extends Base {}\n",
+        )
+        .file(
+            "e1/src/b.ts",
+            "export class Item {\n  save() { return 2; }\n}\nexport class Runner {\n  go() { return 2; }\n}\n",
+        )
+        .file(
+            "e1/src/use.ts",
+            "import { Item, Runner } from './a';\nexport class Holder {\n  items: Item[] = [];\n  first() {\n    return this.items[0].save();\n  }\n  made() {\n    return new Runner().go();\n  }\n}\n",
+        )
+        // One of a type's properties, of a class that inherits the method.
+        .file("x1/src/base-editor.ts", "export class BaseEditor {\n  focus() { return 0; }\n}\n")
+        .file(
+            "x1/src/editor.ts",
+            "import { BaseEditor } from './base-editor';\nexport class Editor extends BaseEditor {}\n",
+        )
+        .file("x1/src/other.ts", "export class Editor {\n  focus() { return 2; }\n}\n")
+        .file(
+            "x1/src/widget.ts",
+            "import { Editor } from './editor';\nexport interface Widget {\n  inputEditor: Editor;\n}\n",
+        )
+        .file(
+            "x1/src/use.ts",
+            "import { Widget } from './widget';\nexport function f(ed: Widget['inputEditor']) {\n  return ed.focus();\n}\n",
+        )
+        // A namespace's interface whose `writeFile` is a property signature,
+        // and a class of the name elsewhere with such a method.
+        .file(
+            "n1/src/harness/fakesHosts.ts",
+            "export class CompilerHost {\n  writeFile(f: string) { return f; }\n}\n",
+        )
+        .file(
+            "n1/src/compiler/types.ts",
+            "export interface CompilerHost {\n  writeFile: (f: string) => void;\n}\n",
+        )
+        .file(
+            "n1/src/use.ts",
+            "import * as ts from './compiler/types';\nexport function emitsCorrectly() {\n  const host: ts.CompilerHost = {\n    writeFile: (f: string) => { return; },\n  };\n  return host.writeFile('x');\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    for (file, function) in [
+        ("a1/src/alias.ts", "aliased"),
+        ("a1/src/default.ts", "defaulted"),
+        ("a1/src/ns.ts", "spaced"),
+    ] {
+        assert_eq!(
+            callees(graph, file, function),
+            labels(&["a1/src/base.ts::Base::run"]),
+            "{file}\n{}",
+            graph.report()
+        );
+    }
+    assert_eq!(
+        callees(graph, "a2/src/alias.ts", "aliased"),
+        Vec::<String>::new(),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "e1/src/use.ts", "Holder::first"),
+        labels(&["e1/src/base.ts::Base::save"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "e1/src/use.ts", "Holder::made"),
+        labels(&["e1/src/base.ts::Base::go"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "x1/src/use.ts", "f"),
+        labels(&["x1/src/base-editor.ts::BaseEditor::focus"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        calls_at(graph, "n1/src/use.ts", 6),
+        labels(&["n1/src/use.ts::emitsCorrectly::host::writeFile"]),
+        "{}",
+        graph.report()
+    );
+}

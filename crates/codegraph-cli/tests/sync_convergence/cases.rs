@@ -44309,3 +44309,268 @@ pub fn typescript_array_element_call_links_when_its_class_module_is_added() -> C
         .no_edge_after("function h", "calls", "method LRUCache::find")
         .no_edge_after("function i", "calls", "method LRUCache::get")
 }
+
+const EDITOR_ONE: &str = "export class Editor {\n  focus() { return 1; }\n}\n";
+const EDITOR_TWO: &str = "export class Editor {\n  focus() { return 2; }\n}\n";
+/// The three ways [`typescript_indexed_property_type_follows_its_barrels`]'
+/// property types are imported: through a barrel by name, through it as a
+/// namespace, and from a module that re-exports the class.
+const WIDGET_BY_NAME: &str =
+    "import { Editor } from './lib';\nexport interface Widget {\n  inputEditor: Editor;\n}\n";
+const WIDGET_BY_NAMESPACE: &str =
+    "import * as lib from './lib';\nexport interface Pane {\n  inputEditor: lib.Editor;\n}\n";
+const WIDGET_BY_REEXPORT: &str =
+    "import { Editor } from './editor';\nexport interface Panel {\n  inputEditor: Editor;\n}\n";
+const USE_BY_NAME: &str = "import { Widget } from './widget';\nexport function byName(ed: Widget['inputEditor']) {\n  return ed.focus();\n}\n";
+const USE_BY_NAMESPACE: &str = "import { Pane } from './pane';\nexport function byNamespace(ed: Pane['inputEditor']) {\n  return ed.focus();\n}\n";
+const USE_BY_REEXPORT: &str = "import { Panel } from './panel';\nexport function byReexport(make: () => any) {\n  const ed: Panel['inputEditor'] = make();\n  return ed.focus();\n}\n";
+
+/// B-TS3 (B 30): a parameter or local annotated as one of a type's
+/// properties calls the method of the class the property's own file
+/// imports, through a barrel or a re-exporting module; the edit moves the
+/// barrel and the module from `./a` to `./b`, and the unchanged callers,
+/// which import only the indexed types, follow.
+pub fn typescript_indexed_property_type_follows_its_barrels() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/lib/a.ts", EDITOR_ONE)
+        .file("src/lib/b.ts", EDITOR_TWO)
+        .file("src/lib/index.ts", "export { Editor } from './a';\n")
+        .file("src/editor.ts", "export { Editor } from './lib/a';\n")
+        .file("src/widget.ts", WIDGET_BY_NAME)
+        .file("src/pane.ts", WIDGET_BY_NAMESPACE)
+        .file("src/panel.ts", WIDGET_BY_REEXPORT)
+        .file("src/use-name.ts", USE_BY_NAME)
+        .file("src/use-namespace.ts", USE_BY_NAMESPACE)
+        .file("src/use-reexport.ts", USE_BY_REEXPORT)
+        .write("src/lib/index.ts", "export { Editor } from './b';\n")
+        .write("src/editor.ts", "export { Editor } from './lib/b';\n")
+        .edge_before(
+            "function byName",
+            "calls",
+            "method Editor::focus @src/lib/a.ts",
+        )
+        .edge_before(
+            "function byNamespace",
+            "calls",
+            "method Editor::focus @src/lib/a.ts",
+        )
+        .edge_before(
+            "function byReexport",
+            "calls",
+            "method Editor::focus @src/lib/a.ts",
+        )
+        .edge_after(
+            "function byName",
+            "calls",
+            "method Editor::focus @src/lib/b.ts",
+        )
+        .edge_after(
+            "function byNamespace",
+            "calls",
+            "method Editor::focus @src/lib/b.ts",
+        )
+        .edge_after(
+            "function byReexport",
+            "calls",
+            "method Editor::focus @src/lib/b.ts",
+        )
+}
+
+/// [`typescript_indexed_property_type_follows_its_barrels`] back from `./b`
+/// to `./a`.
+pub fn typescript_indexed_property_type_follows_its_barrels_back() -> Case {
+    Case::new(Change::ReexportEdit, &[Language::TypeScript])
+        .file("src/lib/a.ts", EDITOR_ONE)
+        .file("src/lib/b.ts", EDITOR_TWO)
+        .file("src/lib/index.ts", "export { Editor } from './b';\n")
+        .file("src/editor.ts", "export { Editor } from './lib/b';\n")
+        .file("src/widget.ts", WIDGET_BY_NAME)
+        .file("src/pane.ts", WIDGET_BY_NAMESPACE)
+        .file("src/panel.ts", WIDGET_BY_REEXPORT)
+        .file("src/use-name.ts", USE_BY_NAME)
+        .file("src/use-namespace.ts", USE_BY_NAMESPACE)
+        .file("src/use-reexport.ts", USE_BY_REEXPORT)
+        .write("src/lib/index.ts", "export { Editor } from './a';\n")
+        .write("src/editor.ts", "export { Editor } from './lib/a';\n")
+        .edge_before(
+            "function byName",
+            "calls",
+            "method Editor::focus @src/lib/b.ts",
+        )
+        .edge_before(
+            "function byNamespace",
+            "calls",
+            "method Editor::focus @src/lib/b.ts",
+        )
+        .edge_before(
+            "function byReexport",
+            "calls",
+            "method Editor::focus @src/lib/b.ts",
+        )
+        .edge_after(
+            "function byName",
+            "calls",
+            "method Editor::focus @src/lib/a.ts",
+        )
+        .edge_after(
+            "function byNamespace",
+            "calls",
+            "method Editor::focus @src/lib/a.ts",
+        )
+        .edge_after(
+            "function byReexport",
+            "calls",
+            "method Editor::focus @src/lib/a.ts",
+        )
+}
+
+/// More unresolved `….run` and `….focus` calls than one tail retries in a
+/// sync: TypeScript calls on receivers nothing types.
+static TS_UNTYPED_RUN_FOCUS_CALLS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::from("export function noise(): void {\n");
+    for index in 0..501 {
+        text.push_str(&format!(
+            "  n{index}.run({index});\n  f{index}.focus({index});\n"
+        ));
+    }
+    text.push_str("}\n");
+    text
+});
+
+const ALIASED_CLASS: &str = "export class A {\n  other() { return 0; }\n}\n";
+const ALIASED_CLASS_RUN: &str =
+    "export class A {\n  other() { return 0; }\n  run() { return 1; }\n}\n";
+const DEFAULT_CLASS: &str = "export default class D {\n  other() { return 0; }\n}\n";
+const DEFAULT_CLASS_RUN: &str =
+    "export default class D {\n  other() { return 0; }\n  run() { return 1; }\n}\n";
+const INDEXED_EDITOR: &str = "export class Editor {\n  other() { return 0; }\n}\n";
+const INDEXED_EDITOR_FOCUS: &str =
+    "export class Editor {\n  other() { return 0; }\n  focus() { return 1; }\n}\n";
+const RENAMED_ALIAS: &str = "import { A as Named } from './x';\nexport function aliased(v: Named) {\n  return v.run();\n}\n";
+const RENAMED_DEFAULT: &str =
+    "import T from './d';\nexport function defaulted(v: T) {\n  return v.run();\n}\n";
+const RENAMED_DEFAULT_AS: &str = "import { default as X } from './d';\nexport function defaultAs(v: X) {\n  return v.run();\n}\n";
+const RENAMED_WIDGET: &str =
+    "import { Editor } from './editor';\nexport interface Widget {\n  inputEditor: Editor;\n}\n";
+const RENAMED_INDEXED: &str = "import { Widget } from './widget';\nexport function indexed(ed: Widget['inputEditor']) {\n  return ed.focus();\n}\n";
+
+/// B-TS3 (B 29, B 30): calls typed through an alias, a default import,
+/// `{ default as X }` and one of a type's properties, parked while the class
+/// lacks the method, link when the edit gives the class one, however many
+/// parked calls share the tail.
+pub fn typescript_renamed_import_receivers_wake_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_RUN_FOCUS_CALLS.as_str())
+        .file("src/x.ts", ALIASED_CLASS)
+        .file("src/d.ts", DEFAULT_CLASS)
+        .file("src/editor.ts", INDEXED_EDITOR)
+        .file("src/widget.ts", RENAMED_WIDGET)
+        .file("src/alias.ts", RENAMED_ALIAS)
+        .file("src/default.ts", RENAMED_DEFAULT)
+        .file("src/default-as.ts", RENAMED_DEFAULT_AS)
+        .file("src/use.ts", RENAMED_INDEXED)
+        .write("src/x.ts", ALIASED_CLASS_RUN)
+        .write("src/d.ts", DEFAULT_CLASS_RUN)
+        .write("src/editor.ts", INDEXED_EDITOR_FOCUS)
+        .edge_after("function aliased", "calls", "method A::run")
+        .edge_after("function defaulted", "calls", "method D::run")
+        .edge_after("function defaultAs", "calls", "method D::run")
+        .edge_after("function indexed", "calls", "method Editor::focus")
+}
+
+/// [`typescript_renamed_import_receivers_wake_past_the_tail_ceiling`] the
+/// other way: the classes lose the methods.
+pub fn typescript_renamed_import_receivers_lose_the_method() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_RUN_FOCUS_CALLS.as_str())
+        .file("src/x.ts", ALIASED_CLASS_RUN)
+        .file("src/d.ts", DEFAULT_CLASS_RUN)
+        .file("src/editor.ts", INDEXED_EDITOR_FOCUS)
+        .file("src/widget.ts", RENAMED_WIDGET)
+        .file("src/alias.ts", RENAMED_ALIAS)
+        .file("src/default.ts", RENAMED_DEFAULT)
+        .file("src/default-as.ts", RENAMED_DEFAULT_AS)
+        .file("src/use.ts", RENAMED_INDEXED)
+        .write("src/x.ts", ALIASED_CLASS)
+        .write("src/d.ts", DEFAULT_CLASS)
+        .write("src/editor.ts", INDEXED_EDITOR)
+        .edge_before("function aliased", "calls", "method A::run")
+        .edge_before("function defaulted", "calls", "method D::run")
+        .edge_before("function defaultAs", "calls", "method D::run")
+        .edge_before("function indexed", "calls", "method Editor::focus")
+}
+
+const NS_THROUGH_STAR: &str = "import * as lib from './lib';\nexport function star() {\n  const cache = new lib.LRUCache<string, number>(3);\n  return cache.get('k');\n}\nexport function starParam(cache: lib.LRUCache<string, number>) {\n  return cache.get('k');\n}\n";
+const NS_THROUGH_REEXPORT: &str = "import { lru } from './ns';\nexport function reexported() {\n  const cache = new lru.LRUCache<string, number>(3);\n  return cache.get('k');\n}\nexport function reexportedParam(cache: lru.LRUCache<string, number>) {\n  return cache.get('k');\n}\n";
+
+/// B-TS3 (G24): locals typed through a namespace import of a barrel that
+/// `export *`s the class's module, and through a named import of a
+/// namespace re-export (`export * as lru`), link when an edit gives the
+/// module the class, however many parked calls share the tail.
+pub fn typescript_namespace_typed_receivers_through_barrels_wake_past_the_tail_ceiling() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_GET_CALLS.as_str())
+        .file("src/lib/index.ts", "export * from './impl';\n")
+        .file("src/lib/impl.ts", "export const version = 1;\n")
+        .file("src/ns.ts", "export * as lru from './lru';\n")
+        .file("src/lru.ts", "export const version = 1;\n")
+        .file("src/use-star.ts", NS_THROUGH_STAR)
+        .file("src/use-reexport.ts", NS_THROUGH_REEXPORT)
+        .write("src/lib/impl.ts", LRU_CACHE)
+        .write("src/lru.ts", LRU_CACHE)
+        .edge_after(
+            "function star",
+            "calls",
+            "method LRUCache::get @src/lib/impl.ts",
+        )
+        .edge_after(
+            "function starParam",
+            "calls",
+            "method LRUCache::get @src/lib/impl.ts",
+        )
+        .edge_after(
+            "function reexported",
+            "calls",
+            "method LRUCache::get @src/lru.ts",
+        )
+        .edge_after(
+            "function reexportedParam",
+            "calls",
+            "method LRUCache::get @src/lru.ts",
+        )
+}
+
+/// [`typescript_namespace_typed_receivers_through_barrels_wake_past_the_tail_ceiling`]
+/// the other way: the modules lose the class.
+pub fn typescript_namespace_typed_receivers_through_barrels_lose_the_class() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/noise.ts", TS_UNTYPED_GET_CALLS.as_str())
+        .file("src/lib/index.ts", "export * from './impl';\n")
+        .file("src/lib/impl.ts", LRU_CACHE)
+        .file("src/ns.ts", "export * as lru from './lru';\n")
+        .file("src/lru.ts", LRU_CACHE)
+        .file("src/use-star.ts", NS_THROUGH_STAR)
+        .file("src/use-reexport.ts", NS_THROUGH_REEXPORT)
+        .write("src/lib/impl.ts", "export const version = 1;\n")
+        .write("src/lru.ts", "export const version = 1;\n")
+        .edge_before(
+            "function star",
+            "calls",
+            "method LRUCache::get @src/lib/impl.ts",
+        )
+        .edge_before(
+            "function starParam",
+            "calls",
+            "method LRUCache::get @src/lib/impl.ts",
+        )
+        .edge_before(
+            "function reexported",
+            "calls",
+            "method LRUCache::get @src/lru.ts",
+        )
+        .edge_before(
+            "function reexportedParam",
+            "calls",
+            "method LRUCache::get @src/lru.ts",
+        )
+}
