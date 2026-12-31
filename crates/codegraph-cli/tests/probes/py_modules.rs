@@ -969,6 +969,32 @@ fn an_aliased_from_import_name_links_no_namesake() {
     assert_imports(graph, "pkg/v.py", &["file:impl.py@pkg/impl.py"]);
 }
 
+/// A fallback that defines an aliased name again when the import fails
+/// (`try: from ujson import dumps as fast_dumps` / `except ImportError: def
+/// fast_dumps`): the statement's alias, whose module is outside the project,
+/// links nothing, but a call of the name is the call it always was, to the
+/// file's own def, which only the name matcher finds.
+#[test]
+fn an_aliased_name_the_file_defines_again_keeps_its_calls() {
+    let project = index(&[
+        ("names.py", "def fast_dumps(obj):\n    return 1\n"),
+        (
+            "codec.py",
+            "try:\n    from ujson import dumps as fast_dumps\nexcept ImportError:\n    def fast_dumps(obj):\n        return str(obj)\n\n\ndef encode(obj):\n    return fast_dumps(obj)\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_imports(graph, "codec.py", &[]);
+    assert_eq!(
+        graph
+            .edges_matching("function encode", "calls", "function fast_dumps @codec.py")
+            .len(),
+        1,
+        "{}",
+        graph.report()
+    );
+}
+
 // ----- an undotted module at the project root -------------------------------
 
 /// A flat layout, the importers beside the modules at the project root: an
