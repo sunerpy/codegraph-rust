@@ -45016,20 +45016,23 @@ pub fn python_module_file_added_past_the_import_retry_ceiling() -> Case {
         .edge_after("file:packs.py", "imports", "file:lib/loader.py")
 }
 
-/// The three undotted forms an importer of the root module `config` and of
-/// the root package `settings` writes, one a file in turn.
-const PY_ROOT_IMPORTER_FORMS: [&str; 3] = [
-    "from config import DEBUG\nfrom settings import LEVEL\n",
-    "import config as cfg\nimport settings as st\n",
-    "import config\nimport settings\n",
+/// The three undotted forms an importer of the root module `config`
+/// writes, and of the root package `settings`, one a file in turn.
+const PY_ROOT_IMPORTER_FORMS: [(&str, &str); 3] = [
+    ("from config import DEBUG\n", "from settings import LEVEL\n"),
+    ("import config as cfg\n", "import settings as st\n"),
+    ("import config\n", "import settings\n"),
 ];
 
 /// More undotted importers of each root module than a retry key wakes.
 const PY_ROOT_IMPORTERS: usize = 510;
 
-static PY_ROOT_IMPORTER_PATHS: LazyLock<Vec<String>> = LazyLock::new(|| {
+/// The importers of `config` (`m*.py`) and of `settings` (`s*.py`), apart,
+/// so that the files one module's retry resolves again hold no import of
+/// the other.
+static PY_ROOT_IMPORTER_PATHS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
     (0..PY_ROOT_IMPORTERS)
-        .map(|index| format!("m{index}.py"))
+        .map(|index| (format!("m{index}.py"), format!("s{index}.py")))
         .collect()
 });
 
@@ -45038,8 +45041,10 @@ fn python_root_module_importers(case: Case) -> Case {
     PY_ROOT_IMPORTER_PATHS
         .iter()
         .enumerate()
-        .fold(case, |case, (index, path)| {
-            case.file(path.as_str(), PY_ROOT_IMPORTER_FORMS[index % 3])
+        .fold(case, |case, (index, (module, package))| {
+            let (to_module, to_package) = PY_ROOT_IMPORTER_FORMS[index % 3];
+            case.file(module.as_str(), to_module)
+                .file(package.as_str(), to_package)
         })
 }
 
@@ -45054,9 +45059,9 @@ pub fn python_root_module_added_past_the_tail_ceiling() -> Case {
         .edge_after("file:m507.py", "imports", "file:config.py")
         .edge_after("file:m508.py", "imports", "file:config.py")
         .edge_after("file:m509.py", "imports", "file:config.py")
-        .edge_after("file:m507.py", "imports", "file:settings/__init__.py")
-        .edge_after("file:m508.py", "imports", "file:settings/__init__.py")
-        .edge_after("file:m509.py", "imports", "file:settings/__init__.py")
+        .edge_after("file:s507.py", "imports", "file:settings/__init__.py")
+        .edge_after("file:s508.py", "imports", "file:settings/__init__.py")
+        .edge_after("file:s509.py", "imports", "file:settings/__init__.py")
 }
 
 /// The other way, with as many importers: the root module and package go.
@@ -45067,7 +45072,7 @@ pub fn python_root_module_removed_past_the_tail_ceiling() -> Case {
         .remove("config.py")
         .remove("settings/__init__.py")
         .edge_before("file:m507.py", "imports", "file:config.py")
-        .edge_before("file:m509.py", "imports", "file:settings/__init__.py")
+        .edge_before("file:s509.py", "imports", "file:settings/__init__.py")
 }
 
 /// A package's global, which an unchanged importer reads through `import
