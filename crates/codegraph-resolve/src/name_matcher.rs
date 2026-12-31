@@ -8304,7 +8304,7 @@ fn infer_class_field_receiver_type(
 
 /// Whether a TS receiver-pattern match is an annotation (`x: …`, not `x =
 /// new …`) whose type starts lowercase: a namespace's member (`lib.Cache`).
-fn is_namespace_member_annotation(whole: &str, capture: &str) -> bool {
+pub(crate) fn is_namespace_member_annotation(whole: &str, capture: &str) -> bool {
     capture.starts_with(|c: char| !c.is_ascii_uppercase())
         && !whole.contains('=')
         && whole.contains(':')

@@ -4019,7 +4019,23 @@ fn resolve_imported_instance_member(
     // call through the value neither re-reads its file nor compiles the
     // patterns for its name again (W7-24 cost, OD-B73).
     let facts = context.source_facts(&value.file_path)?;
-    let declared = facts.value_declared_types(&value.id, |facts| declared_types_of(value, facts));
+    // A namespace's type (`winston.Logger`) is read only where the value's
+    // file binds it to a project declaration: a package's names no project
+    // class, and the strategies by name would take any `Logger`.
+    let binds = |written: &str| {
+        matches!(
+            crate::ts_typed_receivers::ts_import_binding(
+                written,
+                &value.file_path,
+                value.language,
+                reference,
+                context,
+            ),
+            crate::ts_typed_receivers::TsImportBinding::Declared { .. }
+        )
+    };
+    let declared =
+        facts.value_declared_types(&value.id, |facts| declared_types_of(value, facts, &binds));
     let es_value = is_esm_import_language(value.language);
     for (written, type_name) in declared.iter() {
         let resolved = if es_value {
@@ -4064,8 +4080,14 @@ fn resolve_imported_instance_member(
 
 /// The `(written, normalized)` types the receiver-type patterns read, in
 /// their order, off the declaration lines of `value` in its file (`facts`):
-/// [`resolve_imported_instance_member`]'s candidates, each tried in turn.
-fn declared_types_of(value: &Node, facts: &SourceFacts) -> Vec<(String, String)> {
+/// [`resolve_imported_instance_member`]'s candidates, each tried in turn. A
+/// TS/JS namespace member annotation counts only when `binds` says the
+/// value's file binds it to a project declaration.
+fn declared_types_of(
+    value: &Node,
+    facts: &SourceFacts,
+    binds: &dyn Fn(&str) -> bool,
+) -> Vec<(String, String)> {
     let lines: Vec<&str> = facts
         .source()
         .split('\n')
@@ -4088,6 +4110,15 @@ fn declared_types_of(value: &Node, facts: &SourceFacts) -> Vec<(String, String)>
             continue;
         };
         if !check.passes(&decl_slice, whole, captured) {
+            continue;
+        }
+        if crate::ts_typed_receivers::is_esm_family(value.language)
+            && crate::name_matcher::is_namespace_member_annotation(
+                whole.as_str(),
+                captured.as_str(),
+            )
+            && !binds(captured.as_str())
+        {
             continue;
         }
         let Some(type_name) = normalize_inferred_type_name(captured.as_str()) else {
