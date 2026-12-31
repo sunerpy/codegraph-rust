@@ -28,7 +28,9 @@
 //!   field's declaration writes (`Item[]`, `Array<Item>`, `ReadonlyArray<Item>`,
 //!   `Record<string, Item>`), or on nothing: a type parameter of the class, a
 //!   union with another type, an array of arrays or an element that is no
-//!   plain name holds no one type (upstream `449eefa7`).
+//!   plain name holds no one type (upstream `449eefa7`); an element class the
+//!   call's file neither imports nor declares is none either, however many
+//!   files declare one (#1566, as for a typed local).
 //!   [`field_element_type`], [`split_this_element_call`].
 //!
 //! - A call on a constructed object, `new C().m()`, which extraction records
@@ -690,11 +692,7 @@ pub(crate) fn match_new_receiver_call(
 /// the call's file neither imports nor declares is one of them, and several
 /// say nothing of which (fail closed); one, or a library's declarations, is
 /// the class.
-pub(crate) fn namesake_files(
-    name: &str,
-    reference: &RefView,
-    context: &dyn ResolutionContext,
-) -> usize {
+fn namesake_files(name: &str, reference: &RefView, context: &dyn ResolutionContext) -> usize {
     context
         .get_nodes_by_name_shared(name)
         .iter()
