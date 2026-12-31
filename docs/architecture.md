@@ -1204,7 +1204,8 @@ can re-export as changed (what it binds, and for a star import every name the
 module offers, as deep as the re-export walk looks), since an importer's name
 then moves with no node of it changing; and a changed Python file refreshes the
 method values that read through a module global it declares or can write, in
-that module and its importers, and the calls through such a global in its own
+that module and its importers (those an edge reaches, and those that import it by
+its undotted name, whose statement links no file), and the calls through such a global in its own
 module, since the global's type is read from statements no node records; a changed `conftest.py`, or a module one pulls in, refreshes
 the functions under its reach that take a parameter named like one of its
 fixtures, since a fixture's return type types that parameter; a
