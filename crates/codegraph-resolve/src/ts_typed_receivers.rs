@@ -221,6 +221,32 @@ fn binding_of(
             file: node.file_path.clone(),
         };
     }
+    // A default import binds the file; the type is the one of the written
+    // name there when the import's answer is no type (redash's `import
+    // Sorter from "./Sorter"` answers the file's first export, `compile`,
+    // before `export default class Sorter`; upstream `newReceiverClass`).
+    if name == head
+        && !crate::types::declares_type_name(node.kind)
+        && context
+            .get_import_mappings(file_path, language)
+            .iter()
+            .any(|mapping| mapping.local_name == head && mapping.is_default)
+        && context
+            .get_nodes_in_file_shared(&node.file_path)
+            .iter()
+            .any(|declared| {
+                declared.name == head
+                    && matches!(
+                        declared.kind,
+                        NodeKind::Class | NodeKind::Interface | NodeKind::TypeAlias
+                    )
+            })
+    {
+        return TsImportBinding::Declared {
+            name: head.to_string(),
+            file: node.file_path.clone(),
+        };
+    }
     TsImportBinding::Declared {
         name: node.name.clone(),
         file: node.file_path.clone(),
