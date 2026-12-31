@@ -133,8 +133,9 @@ fn pr2603_from_import_keeps_an_imported_variable() {
 
 /// The research probe `b63-from-import-module-not-variable` and D's
 /// `sk1-b63-module-ref-variable`: beside a FastAPI-style `app = FastAPI()`,
-/// `from app import email` links the package and the submodule, and the
-/// variable never.
+/// `from app import email` links the submodule, and the variable never.
+/// The undotted package `app` itself stays unresolved until the package
+/// roots say which file it is.
 #[test]
 fn b63_from_import_module_links_the_package_not_the_variable() {
     let project = index(&[
@@ -146,14 +147,9 @@ fn b63_from_import_module_links_the_package_not_the_variable() {
             "from app import email\n\n\ndef go():\n    return email.send(1)\n",
         ),
     ]);
-    assert_imports(
-        project.graph(),
-        "notify.py",
-        &[
-            "file:__init__.py@app/__init__.py",
-            "file:email.py@app/email.py",
-        ],
-    );
+    let graph = project.graph();
+    assert_imports(graph, "notify.py", &["file:email.py@app/email.py"]);
+    graph.assert_unresolved("file:notify.py", "imports", "app");
 }
 
 // ----- the module of `import X` is never a symbol (#3331) ------------------
@@ -595,7 +591,9 @@ fn g23_dot_is_the_package_not_a_module_named_like_its_folder() {
 }
 
 /// A submodule a from-import takes under an alias links the submodule's
-/// file, as it does unaliased, and the statement's module its package.
+/// file, as it does unaliased, and a relative statement's module its
+/// package; the undotted absolute `pkg` stays unresolved until the package
+/// roots say which file it is.
 #[test]
 fn g23_aliased_submodule_links_the_submodule() {
     let project = index(&[
@@ -609,14 +607,8 @@ fn g23_aliased_submodule_links_the_submodule() {
         ("aliases.py", "from pkg import module as mod_alias\n"),
     ]);
     let graph = project.graph();
-    assert_imports(
-        graph,
-        "aliases.py",
-        &[
-            "file:__init__.py@pkg/__init__.py",
-            "file:module.py@pkg/module.py",
-        ],
-    );
+    assert_imports(graph, "aliases.py", &["file:module.py@pkg/module.py"]);
+    graph.assert_unresolved("file:aliases.py", "imports", "pkg");
     assert_imports(
         graph,
         "pkg/main.py",
@@ -672,6 +664,66 @@ fn b63_from_import_of_an_outside_module_links_no_namesake() {
     assert_imports(graph, "progress.py", &[]);
     graph.assert_unresolved("file:client.py", "imports", "requests");
     graph.assert_unresolved("file:progress.py", "imports", "tqdm");
+}
+
+/// An undotted module of the standard library links no module of its name
+/// a package of the project holds: `from datetime import date` beside
+/// `utils/datetime.py`. Which file an undotted module is waits for the
+/// package roots; until then it stays unresolved.
+#[test]
+fn an_undotted_from_import_links_no_package_module_of_its_name() {
+    let project = index(&[
+        ("utils/__init__.py", ""),
+        ("utils/datetime.py", "def parse(text):\n    return text\n"),
+        (
+            "dates.py",
+            "from datetime import date\n\n\ndef today():\n    return date.today()\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_imports(graph, "dates.py", &[]);
+    graph.assert_unresolved("file:dates.py", "imports", "datetime");
+}
+
+/// `import json` links no test fixture named `json.py`.
+#[test]
+fn an_undotted_import_links_no_fixture_named_like_it() {
+    let project = index(&[
+        (
+            "tests/fixtures/json.py",
+            "def load_fixture():\n    return {}\n",
+        ),
+        (
+            "codec.py",
+            "import json\n\n\ndef encode(value):\n    return json.dumps(value)\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_imports(graph, "codec.py", &[]);
+    graph.assert_unresolved("file:codec.py", "imports", "json");
+}
+
+/// The project's own package `users`, in a folder below the repository's
+/// root that is no package (netbox's `netbox/`), links no deeper module
+/// named `users.py`, aliased or not.
+#[test]
+fn an_undotted_package_import_links_no_deeper_module_of_its_name() {
+    let project = index(&[
+        ("site/users/__init__.py", "VERSION = 1\n"),
+        ("site/users/api/__init__.py", ""),
+        ("site/users/api/x/__init__.py", ""),
+        (
+            "site/users/api/x/users.py",
+            "class UserSerializer:\n    pass\n",
+        ),
+        (
+            "site/main.py",
+            "import users\nimport users as accounts\n\n\ndef version():\n    return users.VERSION\n",
+        ),
+    ]);
+    let graph = project.graph();
+    assert_imports(graph, "site/main.py", &[]);
+    graph.assert_unresolved("file:site/main.py", "imports", "users");
 }
 
 /// A module from outside the project links nothing; a relative module above

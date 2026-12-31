@@ -44855,26 +44855,31 @@ pub fn typescript_default_import_module_states_its_default_again() -> Case {
 const PY_LOADER: &str = "class Registry:\n    def get(self, k):\n        return k\n";
 const PY_PACKS: &str = "from loader import Registry\n\n\ndef use():\n    return Registry()\n";
 
-/// Upstream #2823: the module an unchanged from-import names appears, and
-/// the importing file links it, as a fresh index does.
+/// The module an unchanged from-import names appears. Its name is undotted,
+/// which the package roots answer: until then the module stays unresolved
+/// on sync as on a fresh index, and the name it takes links the class.
 pub fn python_module_file_added_later() -> Case {
     Case::new(Change::AddImportTarget, &[Language::Python])
         .file("packs.py", PY_PACKS)
         .write("loader.py", PY_LOADER)
-        .edge_after("file:packs.py", "imports", "file:loader.py")
+        .no_edge_after("file:packs.py", "imports", "file:loader.py")
+        .edge_after("file:packs.py", "imports", "class Registry")
 }
 
-/// Upstream #2823 the other way: the module goes, and with it the edge.
+/// The other way: the undotted module goes; it was unresolved before, and
+/// only the name it takes loses its edge.
 pub fn python_module_file_removed() -> Case {
     Case::new(Change::DeleteImportedModule, &[Language::Python])
         .file("packs.py", PY_PACKS)
         .file("loader.py", PY_LOADER)
         .remove("loader.py")
-        .edge_before("file:packs.py", "imports", "file:loader.py")
+        .no_edge_before("file:packs.py", "imports", "file:loader.py")
+        .edge_before("file:packs.py", "imports", "class Registry")
 }
 
 /// A module becomes a package of its name: `pkg.py` goes and
-/// `pkg/__init__.py` comes, and an unchanged from-import of `pkg` follows.
+/// `pkg/__init__.py` comes. The undotted module stays unresolved in both
+/// trees, and the name an unchanged from-import takes follows the swap.
 pub fn python_module_swapped_for_package() -> Case {
     Case::new(Change::AddImportTarget, &[Language::Python])
         .file("pkg.py", "def helper():\n    return 1\n")
@@ -44884,8 +44889,54 @@ pub fn python_module_swapped_for_package() -> Case {
         )
         .remove("pkg.py")
         .write("pkg/__init__.py", "def helper():\n    return 2\n")
-        .edge_before("file:app.py", "imports", "file:pkg.py")
-        .edge_after("file:app.py", "imports", "file:pkg/__init__.py")
+        .no_edge_before("file:app.py", "imports", "file:pkg.py")
+        .no_edge_after("file:app.py", "imports", "file:pkg/__init__.py")
+        .edge_before("file:app.py", "imports", "function helper @pkg.py")
+        .edge_after("file:app.py", "imports", "function helper @pkg/__init__.py")
+}
+
+/// Upstream #2823 through a submodule: the module an unchanged `from pkg
+/// import loader` takes appears in the package, and the importing file
+/// links it, as a fresh index does.
+pub fn python_submodule_file_added_later() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Python])
+        .file("pkg/__init__.py", "")
+        .file(
+            "app.py",
+            "from pkg import loader\n\n\ndef use():\n    return loader.Registry()\n",
+        )
+        .write("pkg/loader.py", PY_LOADER)
+        .edge_after("file:app.py", "imports", "file:pkg/loader.py")
+}
+
+/// Upstream #2823 the other way, relative: the module an unchanged `from
+/// .loader import Registry` names goes, and with it the edge.
+pub fn python_relative_module_file_removed() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Python])
+        .file(
+            "pkg/__init__.py",
+            "from .loader import Registry\n\n\ndef use():\n    return Registry()\n",
+        )
+        .file("pkg/loader.py", PY_LOADER)
+        .remove("pkg/loader.py")
+        .edge_before("file:pkg/__init__.py", "imports", "file:pkg/loader.py")
+}
+
+/// A relative module becomes a package of its name: `app/pkg.py` goes and
+/// `app/pkg/__init__.py` comes, and an unchanged `from .pkg import helper`
+/// follows.
+pub fn python_relative_module_swapped_for_package() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Python])
+        .file("app/__init__.py", "")
+        .file("app/pkg.py", "def helper():\n    return 1\n")
+        .file(
+            "app/main.py",
+            "from .pkg import helper\n\n\ndef run():\n    return helper()\n",
+        )
+        .remove("app/pkg.py")
+        .write("app/pkg/__init__.py", "def helper():\n    return 2\n")
+        .edge_before("file:app/main.py", "imports", "file:app/pkg.py")
+        .edge_after("file:app/main.py", "imports", "file:app/pkg/__init__.py")
 }
 
 /// G23: the module of an unchanged relative from-import appears beside it.
@@ -44946,7 +44997,7 @@ pub fn python_grandparent_package_init_added() -> Case {
 static PARKED_LOADER_IMPORTS: LazyLock<String> = LazyLock::new(|| {
     let mut text = String::new();
     for index in 0..300 {
-        text.push_str(&format!("from loader import Missing{index}\n"));
+        text.push_str(&format!("from lib.loader import Missing{index}\n"));
     }
     text
 });
@@ -44955,11 +45006,15 @@ static PARKED_LOADER_IMPORTS: LazyLock<String> = LazyLock::new(|| {
 /// fresh index links them.
 pub fn python_module_file_added_past_the_import_retry_ceiling() -> Case {
     Case::new(Change::AddImportTarget, &[Language::Python])
-        .file("packs.py", PY_PACKS)
+        .file("lib/__init__.py", "")
+        .file(
+            "packs.py",
+            "from lib.loader import Registry\n\n\ndef use():\n    return Registry()\n",
+        )
         .file("noise_a.py", PARKED_LOADER_IMPORTS.as_str())
         .file("noise_b.py", PARKED_LOADER_IMPORTS.as_str())
-        .write("loader.py", PY_LOADER)
-        .edge_after("file:packs.py", "imports", "file:loader.py")
+        .write("lib/loader.py", PY_LOADER)
+        .edge_after("file:packs.py", "imports", "file:lib/loader.py")
 }
 
 // ----- a reference to a Python overload stub (B-F13-OVERLOAD) --------------
