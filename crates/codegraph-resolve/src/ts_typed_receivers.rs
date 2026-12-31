@@ -386,8 +386,10 @@ fn indexed_type(text: &str) -> Option<(&str, &str)> {
 /// alias, or its type isn't written there (a getter, `typeof`, a type
 /// parameter of the indexed type), and the value reads as the type it
 /// indexes, as before. The indexed type is the one the call's file imports
-/// under the name, else one the call's file declares, the one nearest it;
-/// the property's class, the one the declaring file imports or declares.
+/// under the name, else the one the call's file declares, whose own lines
+/// alone are read (a key it inherits or lacks types nothing: another
+/// file's type of the name is not the one the call sees); the property's
+/// class, the one the declaring file imports or declares.
 /// An indexed type or a property type the import binds to no project
 /// declaration (a package's, one it cannot find) types nothing, nor does an
 /// indexed type the call's file neither imports nor declares (#1566).
@@ -407,7 +409,7 @@ pub(crate) fn indexed_property_call(
             ) {
                 return None;
             }
-            (written.to_string(), None)
+            (written.to_string(), Some(reference.file_path.clone()))
         }
     };
     let owners = crate::name_matcher::prefer_call_site_file(
