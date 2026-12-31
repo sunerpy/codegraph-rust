@@ -167,7 +167,8 @@ fn implementation_line(lib: &str) -> usize {
 /// under an alias; through the typing module; from typing_extensions; with
 /// a blank line and a comment before the def. Beside them the module under
 /// an alias (`import typing as t`, `@t.overload`, as the repro writes it),
-/// and the bare name a star import of typing binds.
+/// the bare name a star import of typing binds, and typing written through
+/// its module where the module is the second of an import list.
 #[test]
 fn pr3349_reads_the_decorator_in_each_spelling() {
     for (header, decorator) in [
@@ -181,6 +182,7 @@ fn pr3349_reads_the_decorator_in_each_spelling() {
         ),
         ("import typing as t\n", "@t.overload"),
         ("from typing import *\n", "@overload"),
+        ("import os, typing\n", "@typing.overload"),
     ] {
         let source = lib(header, decorator);
         let project = index(&[("lib.py", source.as_str()), ("use.py", USE_GO)]);
