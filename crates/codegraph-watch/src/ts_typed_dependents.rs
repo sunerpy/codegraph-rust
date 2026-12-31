@@ -356,6 +356,116 @@ mod tests {
         );
     }
 
+    /// The gained-method retry reads each parked reference whose name ends
+    /// in a gained name once, however many share it: 600 and 6000 parked
+    /// `n.run()` calls, with a tenth as many of another method and of
+    /// another language, take steps linear in what is read, and every call
+    /// of the JavaScript family past the 500 tail ceiling is returned.
+    #[test]
+    fn the_gained_method_retry_takes_steps_linear_in_the_parked_calls() {
+        use codegraph_core::types::{Language, UnresolvedRef};
+        let dir = std::env::temp_dir().join(format!(
+            "cg-ts-gained-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let node = |id: &str, file: &str, language: Language| Node {
+            id: id.to_string(),
+            kind: NodeKind::Function,
+            name: id.to_string(),
+            qualified_name: id.to_string(),
+            file_path: file.to_string(),
+            language,
+            start_line: 1,
+            end_line: 1,
+            start_column: 0,
+            end_column: 0,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        };
+        let parked =
+            |from: &str, name: String, line: usize, file: &str, language: Language| UnresolvedRef {
+                id: None,
+                from_node_id: from.to_string(),
+                reference_name: name,
+                reference_kind: EdgeKind::Calls,
+                line: i64::try_from(line).expect("line"),
+                col: 2,
+                candidates: None,
+                file_path: file.to_string(),
+                language,
+                is_function_ref: false,
+                reference_subkind: None,
+            };
+        let measure = |n: usize| -> (usize, usize) {
+            let mut store = Store::open(&dir.join(format!("index-{n}.db"))).expect("open");
+            store
+                .upsert_nodes(&[
+                    node("function:noise", "src/noise.ts", Language::TypeScript),
+                    node("function:py", "app.py", Language::Python),
+                ])
+                .expect("nodes");
+            let mut rows = Vec::new();
+            for index in 0..n {
+                let name = format!("n{index}.run");
+                rows.push(parked(
+                    "function:noise",
+                    name,
+                    index + 1,
+                    "src/noise.ts",
+                    Language::TypeScript,
+                ));
+            }
+            for index in 0..n / 10 {
+                let other = format!("o{index}.other");
+                rows.push(parked(
+                    "function:noise",
+                    other,
+                    n + index + 1,
+                    "src/noise.ts",
+                    Language::TypeScript,
+                ));
+                let python = format!("p{index}.run");
+                rows.push(parked(
+                    "function:py",
+                    python,
+                    index + 1,
+                    "app.py",
+                    Language::Python,
+                ));
+            }
+            store.insert_unresolved_refs(&rows).expect("refs");
+            STEPS.with(|steps| steps.set(0));
+            let sites = gained_method_call_sites(&store, &["run".to_string()]).expect("sites");
+            assert_eq!(sites.keys().collect::<Vec<_>>(), ["src/noise.ts"]);
+            (
+                STEPS.with(std::cell::Cell::get),
+                sites.values().map(BTreeSet::len).sum(),
+            )
+        };
+        let (small, small_sites) = measure(600);
+        let (large, large_sites) = measure(6000);
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!((small_sites, large_sites), (600, 6000));
+        assert!(
+            large <= small * 11,
+            "steps grew faster than the parked calls: {small} for 600, {large} for 6000"
+        );
+    }
+
     #[test]
     fn the_scan_stops_at_an_indexed_type_and_sees_a_namespace_import_before_it() {
         let text = "import * as lib from './lib';\nlet ed: Widget['input'];\nimport * as other from './o';\n";
