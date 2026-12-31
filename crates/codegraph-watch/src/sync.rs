@@ -1594,12 +1594,21 @@ fn sync_paths_with_store(
     // namespace import of a changed module (`cache: lib.LRUCache`) may be
     // parked under a name many calls share: a dependent whose refreshed site
     // is on a namespace import's line retries its parked member calls at
-    // their sites (B-TS3).
+    // their sites (B-TS3). The dependents whose import of a changed file was
+    // refreshed are kept for the indexed types read through them.
     let typed = crate::ts_typed_dependents::typed_dependents(
         project_root,
         scope.options.max_file_size,
         &dependent_sites,
     );
+    let import_dependents: BTreeSet<String> = dependent_sites
+        .iter()
+        .filter(|(file, sites)| {
+            let node = format!("file:{file}");
+            sites.iter().any(|site| site.from_node_id == node)
+        })
+        .map(|(file, _)| file.clone())
+        .collect();
     for file in typed.whole {
         dependent_sites.remove(&file);
         dependent_fallbacks.insert(file);
@@ -1870,6 +1879,31 @@ fn sync_paths_with_store(
             dependent_fallbacks.insert(file.clone());
         }
         changed_names.note_all(surfaces.names.iter().cloned());
+        // B-TS3 — what a TS/JS typed call reads past the file it imports: an
+        // indexed type's property class, which the type's file imports
+        // through a barrel that moved, or from a file whose class gained a
+        // method.
+        let gained: BTreeSet<String> = changed_names
+            .ts_gained
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        let mut through = surfaces.files.clone();
+        if !gained.is_empty() {
+            through.extend(import_dependents.iter().cloned());
+        }
+        for file in crate::ts_typed_dependents::indexed_readers(
+            store,
+            project_root,
+            scope.options.max_file_size,
+            &through,
+        )? {
+            if !reindexed.contains(&file) {
+                dependent_sites.remove(&file);
+                dependent_fallbacks.insert(file);
+            }
+        }
         // W7-31 (OD-B72) — a module re-extracted with its facts unchanged
         // may still import its value's class through a barrel that moved in
         // this sync (the two-hop), and the surface lane re-resolves no
@@ -4962,6 +4996,12 @@ fn reextract_into_store(
     let old_nodes = store.nodes_by_file_path(relative)?;
     let mut touched = ChangedNames::default();
     touched.note_node_diff(&old_nodes, &result.nodes);
+    crate::ts_typed_dependents::note_gained_methods(
+        &mut changed_names.ts_gained,
+        relative,
+        &old_nodes,
+        &result.nodes,
+    );
     // The stored nodes stay for the restore check when the comparison
     // touched a name: a framework's nodes are among them, and no
     // re-extraction makes those (W7-19a0).
@@ -5243,6 +5283,9 @@ struct ChangedNames {
     quiet_bindings: BTreeMap<String, BTreeMap<String, BTreeSet<ReferenceSite>>>,
     /// The binding-facts rows of the files this sync rewrote (OD-B72).
     binding_rows: crate::binding_facts::RowChanges,
+    /// The TS/JS methods each re-extracted file's classes gained, by name
+    /// (B-TS3).
+    ts_gained: BTreeMap<String, BTreeSet<String>>,
     /// The namespaces and modules the changed files declare, which a parked
     /// import may name whole (`using Foo.Bar`, `import com.z.*`).
     module_names: HashSet<String>,

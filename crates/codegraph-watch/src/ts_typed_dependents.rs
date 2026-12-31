@@ -12,6 +12,14 @@
 //! of whose refreshed sites is on a line that writes an indexed type
 //! (`Name['key']`, `Name["key"]`) is re-resolved whole instead.
 //!
+//! The file declaring the property may import the property's class through
+//! a barrel, or from a file whose class gains the method: when the surface
+//! lane re-resolves the declaring file whole (a barrel it imports through
+//! moved), or a changed file's class gained a method and the declaring
+//! file's import of the changed file was refreshed, the files whose sites
+//! into the declaring file are on a line writing an indexed type go whole
+//! too ([`indexed_readers`]).
+//!
 //! A namespace import (G24): a local typed as `lib.LRUCache`, or built as
 //! `new lib.LRUCache()`, after `import * as lib from './lru-cache'`, calls a
 //! method of the class that module declares, and while it declares none the
@@ -23,15 +31,16 @@
 //!
 //! No rows: the dependent sites say which files hold an edge into a changed
 //! file. Each such file is read once, up to its last refreshed line, in
-//! steps linear in what is read ([`step!`]); the parked member calls of a
-//! namespace importer are one query over those files.
+//! steps linear in what is read ([`step!`]); the second hop reads one query
+//! of edges into each file it starts from; the parked member calls of an
+//! importer are one query over those files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
-use codegraph_core::types::EdgeKind;
+use codegraph_core::types::{EdgeKind, Node, NodeKind};
 use codegraph_store::Store;
 use codegraph_store::queries::ReferenceSite;
 
@@ -117,6 +126,62 @@ fn reads_at(text: &str, lines: &BTreeSet<usize>, last: usize) -> (bool, bool) {
         }
     }
     (indexed, namespace)
+}
+
+/// Note under `file` the names of the TS/JS methods `after` declares that
+/// `before` did not, by qualified name: what a call parked on the class may
+/// now find.
+pub(crate) fn note_gained_methods(
+    gained: &mut BTreeMap<String, BTreeSet<String>>,
+    file: &str,
+    before: &[Node],
+    after: &[Node],
+) {
+    if !is_esm_family_path(file) {
+        return;
+    }
+    let had: BTreeSet<&str> = before
+        .iter()
+        .filter(|node| node.kind == NodeKind::Method)
+        .map(|node| node.qualified_name.as_str())
+        .collect();
+    for node in after {
+        if node.kind == NodeKind::Method && !had.contains(node.qualified_name.as_str()) {
+            gained
+                .entry(file.to_string())
+                .or_default()
+                .insert(node.name.clone());
+        }
+    }
+}
+
+/// The files of the JavaScript family to re-resolve whole because they read
+/// an indexed type through one of `through`: one of their sites into it is
+/// on a line that writes an indexed type ([`typed_dependents`]), or has no
+/// coordinates to tell.
+pub(crate) fn indexed_readers(
+    store: &Store,
+    project_root: &Path,
+    max_file_size: u64,
+    through: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let mut sites: BTreeMap<String, BTreeSet<ReferenceSite>> = BTreeMap::new();
+    let mut whole = BTreeSet::new();
+    for file in through.iter().filter(|file| is_esm_family_path(file)) {
+        for found in store.reference_sites_dependent_on_file(file)? {
+            match found.site {
+                Some(site) => {
+                    sites.entry(found.file_path).or_default().insert(site);
+                }
+                None if is_esm_family_path(&found.file_path) => {
+                    whole.insert(found.file_path);
+                }
+                None => {}
+            }
+        }
+    }
+    whole.extend(typed_dependents(project_root, max_file_size, &sites).whole);
+    Ok(whole)
 }
 
 /// The sites of the parked member calls (`cache.get`) of `files`.
@@ -245,6 +310,49 @@ mod tests {
         assert!(!writes_namespace_import("import { a as b } from './lib';"));
         assert!(!writes_namespace_import("const n = a * asNumber;"));
         assert!(!writes_namespace_import("/* asides */"));
+    }
+
+    #[test]
+    fn gained_methods_are_those_a_class_did_not_declare() {
+        let node = |kind: NodeKind, name: &str, qualified: &str| Node {
+            id: format!("{}:{qualified}", kind.as_str()),
+            kind,
+            name: name.to_string(),
+            qualified_name: qualified.to_string(),
+            file_path: "src/a.ts".to_string(),
+            language: codegraph_core::types::Language::TypeScript,
+            start_line: 1,
+            end_line: 1,
+            start_column: 0,
+            end_column: 0,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        };
+        let before = [
+            node(NodeKind::Class, "A", "A"),
+            node(NodeKind::Method, "run", "A::run"),
+        ];
+        let after = [
+            node(NodeKind::Class, "A", "A"),
+            node(NodeKind::Method, "run", "A::run"),
+            node(NodeKind::Method, "get", "A::get"),
+            node(NodeKind::Method, "run", "B::run"),
+            node(NodeKind::Function, "free", "free"),
+        ];
+        let mut gained = BTreeMap::new();
+        note_gained_methods(&mut gained, "src/a.ts", &before, &after);
+        note_gained_methods(&mut gained, "src/a.py", &before, &after);
+        let names: BTreeSet<String> = ["get", "run"].map(String::from).into();
+        assert_eq!(gained, BTreeMap::from([("src/a.ts".to_string(), names)]));
     }
 
     #[test]
