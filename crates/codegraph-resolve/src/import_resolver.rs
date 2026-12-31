@@ -4762,13 +4762,24 @@ fn python_offered_names(
     }
 }
 
-/// The names a Python import statement binds in the module it is written
-/// in, but the submodules of the package it is written in (`from . import
-/// views` binds the submodule `views` itself); `import a.b` binds `a`.
-fn python_statement_bindings(statement: &str) -> impl Iterator<Item = String> {
+/// The names a Python import statement of the package `init` (its
+/// `__init__.py`) binds there, but the package's own submodules: `from .
+/// import views`, or the package by its dotted name (`from redash import
+/// settings` in `redash/__init__.py`), binds the submodule itself; `import
+/// a.b` binds `a`.
+fn python_statement_bindings<'a>(
+    statement: &str,
+    init: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    let package = init.rsplit_once('/').map_or("", |(dir, _)| dir);
     extract_import_mappings(statement, Language::Python)
         .into_iter()
-        .filter(|mapping| mapping.source != ".")
+        .filter(move |mapping| {
+            let path = mapping.source.replace('.', "/");
+            mapping.source != "."
+                && (mapping.source.starts_with('.')
+                    || (package != path && !package.ends_with(&format!("/{path}"))))
+        })
         .map(|mapping| match mapping.source.split_once('.') {
             Some((head, tail))
                 if mapping.is_namespace && tail.rsplit('.').next() == Some(&mapping.local_name) =>
@@ -4787,7 +4798,8 @@ fn python_binds(node: &Node, name: &str) -> bool {
             node.name == name && !node.qualified_name.contains("::")
         }
         NodeKind::Import => node.signature.as_deref().is_some_and(|statement| {
-            statement.contains(name) && python_statement_bindings(statement).any(|n| n == name)
+            statement.contains(name)
+                && python_statement_bindings(statement, &node.file_path).any(|n| n == name)
         }),
         _ => false,
     }
@@ -4802,7 +4814,7 @@ pub fn python_package_bindings(nodes: &[Node]) -> BTreeSet<String> {
             names.extend(
                 node.signature
                     .iter()
-                    .flat_map(|s| python_statement_bindings(s)),
+                    .flat_map(|s| python_statement_bindings(s, &node.file_path)),
             );
         } else if python_binds(node, &node.name) {
             names.insert(node.name.clone());
