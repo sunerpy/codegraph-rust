@@ -1770,3 +1770,40 @@ fn a_constructed_library_class_two_declaration_files_declare_is_that_class() {
         graph.report()
     );
 }
+
+/// A class the call's file declares in a namespace, reached through an
+/// import-equals alias of the namespace (`import Services = App.Services;
+/// new Services.UserServices().getUserName()`, typescript's
+/// `import_reference-to-type-alias.ts`), is the file's class for a
+/// constructed object and a field element, whatever other file declares a
+/// class of the name.
+#[test]
+fn a_class_the_calls_file_declares_in_a_namespace_is_that_class() {
+    const NAMESPACE: &str = "export namespace App {\n  export namespace Services {\n    export class UserServices {\n      getUserName() { return 'a'; }\n    }\n    export class Item {\n      save() { return 1; }\n    }\n  }\n}\nimport Services = App.Services;\n";
+    let project = Project::new()
+        .file("package.json", APP)
+        .file(
+            "h1/src/use.ts",
+            &format!(
+                "{NAMESPACE}export function f() {{\n  return new Services.UserServices().getUserName();\n}}\nexport class Holder {{\n  items: Services.Item[] = [];\n  first() {{\n    return this.items[0].save();\n  }}\n}}\n"
+            ),
+        )
+        .file(
+            "h1/src/other.ts",
+            "export class UserServices {\n  getUserName() { return 'b'; }\n}\nexport class Item {\n  save() { return 2; }\n}\n",
+        )
+        .index();
+    let graph = project.graph();
+    assert_eq!(
+        callees(graph, "h1/src/use.ts", "f"),
+        labels(&["h1/src/use.ts::UserServices::getUserName"]),
+        "{}",
+        graph.report()
+    );
+    assert_eq!(
+        callees(graph, "h1/src/use.ts", "Holder::first"),
+        labels(&["h1/src/use.ts::Item::save"]),
+        "{}",
+        graph.report()
+    );
+}
