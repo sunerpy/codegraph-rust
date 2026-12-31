@@ -1145,7 +1145,9 @@ fn a_namespace_annotation_the_import_does_not_bind_types_nothing() {
 /// neither imports nor declares (one project type of the name or two), one
 /// it imports from a package, and a property whose type the declaring file
 /// imports from a package type nothing, whatever project types share the
-/// names (the rule a typed local's type follows, #1566).
+/// names (the rule a typed local's type follows, #1566); nor does an
+/// imported indexed type whose declaration lacks the property, though
+/// another type of the name declares it.
 #[test]
 fn an_indexed_type_the_call_cannot_see_types_nothing() {
     const EDITOR_A: &str = "export class EditorA {\n  focus() { return 1; }\n}\n";
@@ -1183,9 +1185,19 @@ fn an_indexed_type_the_call_cannot_see_types_nothing() {
             "i4/src/use.ts",
             &format!("import {{ Widget }} from './types';\n{USE}"),
         )
+        .file("i5/src/ea.ts", EDITOR_A)
+        .file("i5/src/w1/types.ts", "export interface Widget {\n  other: number;\n}\n")
+        .file(
+            "i5/src/w2/types.ts",
+            "import { EditorA } from '../ea';\nexport interface Widget {\n  inputEditor: EditorA;\n}\n",
+        )
+        .file(
+            "i5/src/use.ts",
+            &format!("import {{ Widget }} from './w1/types';\n{USE}"),
+        )
         .index();
     let graph = project.graph();
-    for dir in ["i1", "i2", "i3", "i4"] {
+    for dir in ["i1", "i2", "i3", "i4", "i5"] {
         assert_eq!(
             callees(graph, &format!("{dir}/src/use.ts"), "f"),
             Vec::<String>::new(),
@@ -1197,11 +1209,13 @@ fn an_indexed_type_the_call_cannot_see_types_nothing() {
 
 /// A receiver whose type this port reads through the import (a namespace's
 /// class, an alias, a default import, an element of a field, a constructed
-/// object, one of a type's properties) takes the method the bound
-/// declaration has, or one its own `extends` chain has, and no other
-/// type's of the name; when neither has it the type gives nothing, and a
-/// call on an object literal keeps the literal's member (typescript's
-/// `customTransforms.ts` `host.writeFile`).
+/// object, one of a type's properties, a field typed through an alias or a
+/// default import) takes the method the bound declaration has, or one its
+/// own `extends` chain has, and no other type's of the name, and a
+/// constructed object of an ES5 constructor function the import binds the
+/// method on that function's prototype, of two of the name; when neither
+/// has it the type gives nothing, and a call on an object literal keeps the
+/// literal's member (typescript's `customTransforms.ts` `host.writeFile`).
 #[test]
 fn a_type_read_through_the_import_takes_the_bound_declarations_chain_alone() {
     const BASE: &str = "export class Base {\n  run() { return 0; }\n}\n";
@@ -1229,6 +1243,31 @@ fn a_type_read_through_the_import_takes_the_bound_declarations_chain_alone() {
         .file(
             "a1/src/ns.ts",
             "import * as lib from './a';\nexport function spaced(w: lib.Widget) {\n  return w.run();\n}\n",
+        )
+        // Fields typed through an alias and a default import.
+        .file("a3/src/base.ts", BASE)
+        .file("a3/src/a.ts", DERIVED)
+        .file(
+            "a3/src/d.ts",
+            "import { Base } from './base';\nexport default class Widget extends Base {\n  other() { return 1; }\n}\n",
+        )
+        .file("a3/src/b.ts", DECOY)
+        .file(
+            "a3/src/holder.ts",
+            "import { Widget as W } from './a';\nimport D from './d';\nexport class Holder {\n  private w: W;\n  private d: D;\n  viaAlias() {\n    return this.w.run();\n  }\n  viaDefault() {\n    return this.d.run();\n  }\n}\n",
+        )
+        // Two ES5 constructor functions of the name with a prototype method.
+        .file(
+            "p1/src/one.js",
+            "function Params() {}\nParams.prototype.render = function render() { return 1; };\nmodule.exports = { Params };\n",
+        )
+        .file(
+            "p1/src/two.js",
+            "function Params() {}\nParams.prototype.render = function render() { return 2; };\nmodule.exports = { Params };\n",
+        )
+        .file(
+            "p1/src/use.js",
+            "const { Params } = require('./two');\nfunction use() { return new Params().render(); }\nmodule.exports = { use };\n",
         )
         // The alias's class has no `run` and nothing above it does.
         .file("a2/src/a.ts", "export class Widget {\n  other() { return 1; }\n}\n")
@@ -1298,6 +1337,20 @@ fn a_type_read_through_the_import_takes_the_bound_declarations_chain_alone() {
     assert_eq!(
         callees(graph, "a2/src/alias.ts", "aliased"),
         Vec::<String>::new(),
+        "{}",
+        graph.report()
+    );
+    for function in ["Holder::viaAlias", "Holder::viaDefault"] {
+        assert_eq!(
+            callees(graph, "a3/src/holder.ts", function),
+            labels(&["a3/src/base.ts::Base::run"]),
+            "{function}\n{}",
+            graph.report()
+        );
+    }
+    assert_eq!(
+        callees(graph, "p1/src/use.js", "use"),
+        labels(&["p1/src/two.js::render"]),
         "{}",
         graph.report()
     );
