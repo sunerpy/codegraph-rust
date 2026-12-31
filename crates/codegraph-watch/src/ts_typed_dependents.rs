@@ -29,13 +29,15 @@
 //! site; a dependent of the JavaScript family one of whose refreshed sites
 //! is on a line that writes such a binding (`* as lib`, `A as Named`,
 //! `import T from`) has its parked member calls retried at their sites,
-//! however many share a name.
+//! however many share a name. So do the parked calls of a method a changed
+//! file's class gained in the files that import, as a namespace, a barrel
+//! forwarding that file ([`namespace_importers_of`]).
 //!
 //! No rows: the dependent sites say which files hold an edge into a changed
 //! file. Each such file is read once, up to its last refreshed line, in
-//! steps linear in what is read ([`step!`]); the second hop reads one query
-//! of edges into each file it starts from; the parked member calls of an
-//! importer are one query over those files.
+//! steps linear in what is read ([`step!`]); the second hops read one query
+//! of edges into each file they start from, and each barrel's text once;
+//! the parked member calls are one query over the files they reach.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -186,15 +188,56 @@ pub(crate) fn indexed_readers(
     Ok(whole)
 }
 
-/// The sites of the parked member calls (`cache.get`) of `files`.
+/// The files of the JavaScript family that import one of `barrels` through
+/// a binding a type is read through: an import of theirs into it is on a
+/// line that writes one ([`writes_renamed_binding`]), or the barrel itself
+/// writes a namespace import or re-export (`export * as lru`), which a named
+/// import of it may bind.
+pub(crate) fn namespace_importers_of(
+    store: &Store,
+    project_root: &Path,
+    max_file_size: u64,
+    barrels: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let mut sites: BTreeMap<String, BTreeSet<ReferenceSite>> = BTreeMap::new();
+    let mut found = BTreeSet::new();
+    for barrel in barrels.iter().filter(|file| is_esm_family_path(file)) {
+        let forwards_namespace = matches!(
+            read_stored_source(project_root, barrel, max_file_size),
+            Ok((_, SourceText::Text(text))) if text.split('\n').any(writes_namespace_import)
+        );
+        for (importer, _) in store.import_binding_sites_into_file(barrel)? {
+            match importer.site {
+                Some(site) if !forwards_namespace => {
+                    sites.entry(importer.file_path).or_default().insert(site);
+                }
+                _ => {
+                    found.insert(importer.file_path);
+                }
+            }
+        }
+    }
+    let read = typed_dependents(project_root, max_file_size, &sites);
+    found.extend(read.whole);
+    found.extend(read.renamed_importers);
+    found.retain(|file| is_esm_family_path(file));
+    Ok(found)
+}
+
+/// The sites of the parked member calls (`cache.get`) of `files`, of a
+/// method named one of `tails` when given.
 pub(crate) fn parked_member_call_sites(
     store: &Store,
     files: &BTreeSet<String>,
+    tails: Option<&BTreeSet<String>>,
 ) -> Result<BTreeMap<String, BTreeSet<ReferenceSite>>> {
     let files: Vec<String> = files.iter().cloned().collect();
     let mut sites: BTreeMap<String, BTreeSet<ReferenceSite>> = BTreeMap::new();
     for reference in store.unresolved_refs_by_files(&files)? {
-        if reference.reference_kind == EdgeKind::Calls && reference.reference_name.contains('.') {
+        if reference.reference_kind == EdgeKind::Calls
+            && let Some((_, tail)) = reference.reference_name.rsplit_once('.')
+            && tails.is_none_or(|tails| tails.contains(tail))
+        {
             sites
                 .entry(reference.file_path)
                 .or_default()

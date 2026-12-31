@@ -1615,7 +1615,7 @@ fn sync_paths_with_store(
         dependent_fallbacks.insert(file);
     }
     for (file, sites) in
-        crate::ts_typed_dependents::parked_member_call_sites(store, &typed.renamed_importers)?
+        crate::ts_typed_dependents::parked_member_call_sites(store, &typed.renamed_importers, None)?
     {
         dependent_sites.entry(file).or_default().extend(sites);
     }
@@ -1883,7 +1883,9 @@ fn sync_paths_with_store(
         // B-TS3 — what a TS/JS typed call reads past the file it imports: an
         // indexed type's property class, which the type's file imports
         // through a barrel that moved, or from a file whose class gained a
-        // method.
+        // method; and a namespace's class, through a barrel that forwards a
+        // file whose class gained one, however many parked calls share the
+        // method's name.
         let gained: BTreeSet<String> = changed_names
             .ts_gained
             .values()
@@ -1903,6 +1905,33 @@ fn sync_paths_with_store(
             if !reindexed.contains(&file) {
                 dependent_sites.remove(&file);
                 dependent_fallbacks.insert(file);
+            }
+        }
+        if !gained.is_empty() {
+            let seeds: BTreeSet<String> = changed_names.ts_gained.keys().cloned().collect();
+            let mut barrels = surfaces.forwarding_closure(
+                store,
+                project_root,
+                scope.options.max_file_size,
+                &changed_names.js_surfaces,
+                &seeds,
+                !changed_names.added_files.is_empty() || !changed_names.removed_files.is_empty(),
+            )?;
+            barrels.retain(|file| !seeds.contains(file));
+            let importers = crate::ts_typed_dependents::namespace_importers_of(
+                store,
+                project_root,
+                scope.options.max_file_size,
+                &barrels,
+            )?;
+            for (file, sites) in crate::ts_typed_dependents::parked_member_call_sites(
+                store,
+                &importers,
+                Some(&gained),
+            )? {
+                if !reindexed.contains(&file) && !dependent_fallbacks.contains(&file) {
+                    dependent_sites.entry(file).or_default().extend(sites);
+                }
             }
         }
         // W7-31 (OD-B72) — a module re-extracted with its facts unchanged
