@@ -9463,6 +9463,26 @@ pub fn match_method_call(
                 }
                 return Some(typed);
             }
+            // A TS/JS type read through the import alone whose declaration
+            // and chain lack the method names no other class: the strategies
+            // below would take one of the receiver's name (`widget` for
+            // `Widget`). A value assigned an object literal keeps the
+            // literal's member (#1573, typescript's customTransforms).
+            if ts_bound_alone {
+                if is_object_literal_language(reference.language)
+                    && !object_or_class.contains('.')
+                    && let Some(Some(member)) = crate::object_owners::resolve_object_path_member(
+                        &object_or_class,
+                        &method_name,
+                        reference,
+                        context,
+                        None,
+                    )
+                {
+                    return Some(member);
+                }
+                return None;
+            }
             // A Go standard method name the declared type lacks is no other
             // type's: in kubernetes' `func …(err error)`, `err.Error()` is the
             // error interface's, not `notRegisteredErr::Error` by the shared
