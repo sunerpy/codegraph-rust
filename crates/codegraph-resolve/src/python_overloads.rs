@@ -189,8 +189,8 @@ fn read_runs(file: &str, facts: &SourceFacts, context: &dyn ResolutionContext) -
 
 /// [`read_runs`] over one file's `nodes` and source `facts`, its import
 /// table read only when the file has a run: one pass over the nodes, a sort
-/// of each run, and at most [`DECORATOR_REACH`] lines above each `def` of a
-/// run.
+/// of each run, and for each `def` of a run at most [`DECORATOR_REACH`]
+/// lines above it and one step.
 fn stub_implementations(
     nodes: &[Arc<Node>],
     facts: &SourceFacts,
@@ -210,19 +210,15 @@ fn stub_implementations(
         }
     };
     for run in runs {
-        let stub: Vec<bool> = run
-            .iter()
-            .map(|def| has_overload_decorator(def, facts, &marks))
-            .collect();
-        for (at, def) in run.iter().enumerate() {
-            if !stub[at] {
-                continue;
-            }
-            if let Some(below) = (at + 1..run.len()).find(|&below| {
-                step!(1);
-                !stub[below]
-            }) {
-                implementation.insert(def.id.clone(), run[below].id.clone());
+        // Upward from the run's last def, the nearest one below that is no
+        // stub: one step a def.
+        let mut below: Option<&Arc<Node>> = None;
+        for def in run.iter().rev() {
+            step!(1);
+            if !has_overload_decorator(def, facts, &marks) {
+                below = Some(def);
+            } else if let Some(implementation_def) = below {
+                implementation.insert(def.id.clone(), implementation_def.id.clone());
             }
         }
     }
