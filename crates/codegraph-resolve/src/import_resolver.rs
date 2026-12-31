@@ -4765,18 +4765,18 @@ fn python_offered_names(
 /// takes that, not the submodule `pkg.name`, as CPython's `_handle_fromlist`
 /// reads the package's attribute first (upstream `pythonPackageBinds`,
 /// `6fe9dc12`, where `findExportedSymbol` must find a node). A plain
-/// `import X`, a from-import of a module or a name no project file holds,
-/// and the package's import of its own submodule bind nothing here.
+/// `import X` (its mapping names `*`, no definition), a from-import of a
+/// module or a name no project file holds, and the package's import of its
+/// own submodule bind nothing here.
 fn python_package_binds(
     imp: &ImportMapping,
     from_file: &str,
     context: &dyn ResolutionContext,
 ) -> bool {
-    !imp.is_namespace
-        && python_import_target(&imp.source, from_file, context).is_some_and(|package| {
-            (package == "__init__.py" || package.ends_with("/__init__.py"))
-                && python_module_symbol(&package, &imp.exported_name, context).is_some()
-        })
+    python_import_target(&imp.source, from_file, context).is_some_and(|package| {
+        (package == "__init__.py" || package.ends_with("/__init__.py"))
+            && python_module_symbol(&package, &imp.exported_name, context).is_some()
+    })
 }
 
 /// Find a Python module file by its absolute dotted path (`a.b.c` →

@@ -136,12 +136,11 @@ pub(crate) fn gate_module_target(
     matches!(target.kind, NodeKind::File | NodeKind::Module).then_some(result)
 }
 
-/// `result`, unless `reference` is a name a Python from-import binds only
-/// under an alias (`h` of `from . import helpers as h`) and no import
+/// `result`, unless `reference` is a name a Python from-import of its file
+/// binds under an alias (`h` of `from . import helpers as h`) and no import
 /// answered it: the alias is what the module binds as the name it imports,
 /// or the submodule of that name, both the import resolver's to find, and
-/// never a namesake of the alias or of the name elsewhere (fail closed). A
-/// name the file also imports unaliased keeps what answered it.
+/// never a namesake of the alias or of the name elsewhere (fail closed).
 pub(crate) fn gate_aliased_name(
     result: Option<ResolvedRef>,
     reference: &RefView,
@@ -154,13 +153,12 @@ pub(crate) fn gate_aliased_name(
     {
         return Some(result);
     }
-    let mappings = context.get_import_mappings_shared(&reference.file_path, Language::Python);
-    let mut bound = mappings
+    let aliased = context
+        .get_import_mappings_shared(&reference.file_path, Language::Python)
         .iter()
-        .filter(|imp| imp.local_name == reference.reference_name)
-        .peekable();
-    let aliased = bound.peek().is_some()
-        && bound.all(|imp| !imp.is_namespace && imp.exported_name != imp.local_name);
+        .any(|imp| {
+            imp.local_name == reference.reference_name && imp.exported_name != imp.local_name
+        });
     (!aliased).then_some(result)
 }
 
