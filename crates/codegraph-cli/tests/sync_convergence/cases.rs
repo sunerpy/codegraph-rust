@@ -44849,3 +44849,92 @@ pub fn typescript_default_import_module_states_its_default_again() -> Case {
         .edge_after("method Items::go", "calls", "method WidgetImpl::render")
         .no_edge_after("method Items::go", "calls", "method Widget::render")
 }
+
+// ----- the module a Python import statement names (B-F13-MODREF) ----------
+
+const PY_LOADER: &str = "class Registry:\n    def get(self, k):\n        return k\n";
+const PY_PACKS: &str = "from loader import Registry\n\n\ndef use():\n    return Registry()\n";
+
+/// Upstream #2823: the module an unchanged from-import names appears, and
+/// the importing file links it, as a fresh index does.
+pub fn python_module_file_added_later() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Python])
+        .file("packs.py", PY_PACKS)
+        .write("loader.py", PY_LOADER)
+        .edge_after("file:packs.py", "imports", "file:loader.py")
+}
+
+/// Upstream #2823 the other way: the module goes, and with it the edge.
+pub fn python_module_file_removed() -> Case {
+    Case::new(Change::DeleteImportedModule, &[Language::Python])
+        .file("packs.py", PY_PACKS)
+        .file("loader.py", PY_LOADER)
+        .remove("loader.py")
+        .edge_before("file:packs.py", "imports", "file:loader.py")
+}
+
+/// A module becomes a package of its name: `pkg.py` goes and
+/// `pkg/__init__.py` comes, and an unchanged from-import of `pkg` follows.
+pub fn python_module_swapped_for_package() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Python])
+        .file("pkg.py", "def helper():\n    return 1\n")
+        .file(
+            "app.py",
+            "from pkg import helper\n\n\ndef run():\n    return helper()\n",
+        )
+        .remove("pkg.py")
+        .write("pkg/__init__.py", "def helper():\n    return 2\n")
+        .edge_before("file:app.py", "imports", "file:pkg.py")
+        .edge_after("file:app.py", "imports", "file:pkg/__init__.py")
+}
+
+/// G23: the module of an unchanged relative from-import appears beside it.
+pub fn python_relative_module_added() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Python])
+        .file("pkg/__init__.py", "from .models import User\n")
+        .write("pkg/models.py", "class User:\n    pass\n")
+        .edge_after("file:pkg/__init__.py", "imports", "file:pkg/models.py")
+}
+
+/// G23: the `__init__.py` an unchanged `from . import helpers as h` names
+/// appears, and the statement's module links it.
+pub fn python_relative_package_init_added() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Python])
+        .file("pkg/helpers.py", "def h1():\n    return 1\n")
+        .file(
+            "pkg/main.py",
+            "from . import helpers as h\n\n\ndef go():\n    return h.h1()\n",
+        )
+        .write("pkg/__init__.py", "")
+        .edge_before("file:pkg/main.py", "imports", "file:pkg/helpers.py")
+        .edge_after("file:pkg/main.py", "imports", "file:pkg/__init__.py")
+}
+
+/// G23: the package `...` names, two folders up, gains its `__init__.py`.
+pub fn python_grandparent_package_init_added() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Python])
+        .file("p/a/b/m.py", "from ... import shared\n")
+        .write("p/__init__.py", "def shared():\n    return 1\n")
+        .edge_after("file:p/a/b/m.py", "imports", "file:p/__init__.py")
+}
+
+/// More parked from-imports of one absent module than an import retry
+/// takes, in two files.
+static PARKED_LOADER_IMPORTS: LazyLock<String> = LazyLock::new(|| {
+    let mut text = String::new();
+    for index in 0..300 {
+        text.push_str(&format!("from loader import Missing{index}\n"));
+    }
+    text
+});
+
+/// The module appears however many parked imports share its key, as a
+/// fresh index links them.
+pub fn python_module_file_added_past_the_import_retry_ceiling() -> Case {
+    Case::new(Change::AddImportTarget, &[Language::Python])
+        .file("packs.py", PY_PACKS)
+        .file("noise_a.py", PARKED_LOADER_IMPORTS.as_str())
+        .file("noise_b.py", PARKED_LOADER_IMPORTS.as_str())
+        .write("loader.py", PY_LOADER)
+        .edge_after("file:packs.py", "imports", "file:loader.py")
+}

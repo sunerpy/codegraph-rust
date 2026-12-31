@@ -4832,6 +4832,14 @@ matrix! {
     jsx_wrapped_component_renamed,
     jsx_wrapped_component_file_appears,
     jsx_module_constant_renamed,
+    python_module_file_added_later,
+    python_module_file_removed,
+    python_module_swapped_for_package,
+    python_relative_module_added,
+    python_relative_package_init_added,
+    python_grandparent_package_init_added,
+    #[ignore = "B-F14-CEIL: a module key more than 500 parked imports share"]
+    python_module_file_added_past_the_import_retry_ceiling,
 }
 
 // X08 (OD-B15): Unix-only cases outside the matrix, since a directory named
