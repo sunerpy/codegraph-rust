@@ -88,6 +88,7 @@ pub mod pathutil;
 pub mod php_scope;
 mod python_base_list;
 pub mod python_globals;
+mod python_module_refs;
 mod python_values;
 pub mod r_scope;
 pub mod resolver;

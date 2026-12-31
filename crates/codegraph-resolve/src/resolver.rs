@@ -2402,6 +2402,9 @@ impl ReferenceResolver {
         }
         let (resolved, deferred) = self.resolve_one_pure_inner(reference, context);
         let resolved = self.gate_target_kind(resolved, reference, context);
+        // The module a Python import statement names is a module, never a
+        // symbol (upstream #2603, #3331).
+        let resolved = crate::python_module_refs::gate_module_target(resolved, reference, context);
         // A Java record's implicit accessor is no name-only answer from
         // outside the record (upstream `3a93f57a`).
         let resolved = crate::java_records::gate_record_accessor(resolved, reference, context);

@@ -205,6 +205,7 @@ pub struct SourceFacts {
     python_module_aliases: OnceLock<Arc<crate::python_globals::ModuleAliases>>,
     python_namespace_writes: OnceLock<Arc<crate::python_globals::NamespaceWrites>>,
     python_import_bindings: OnceLock<Arc<HashSet<String>>>,
+    python_import_spans: OnceLock<Arc<crate::python_module_refs::ImportSpans>>,
     python_base_lists: Mutex<HashMap<String, Arc<crate::python_base_list::BaseList>>>,
     python_plugged_modules: OnceLock<Vec<String>>,
     python_fixture_types: Mutex<HashMap<String, Option<String>>>,
@@ -284,6 +285,7 @@ impl SourceFacts {
             python_module_aliases: OnceLock::new(),
             python_namespace_writes: OnceLock::new(),
             python_import_bindings: OnceLock::new(),
+            python_import_spans: OnceLock::new(),
             python_base_lists: Mutex::new(HashMap::new()),
             python_plugged_modules: OnceLock::new(),
             python_fixture_types: Mutex::new(HashMap::new()),
@@ -779,6 +781,16 @@ impl SourceFacts {
             self.python_import_bindings
                 .get_or_init(|| Arc::new(read(self))),
         )
+    }
+
+    /// Where this Python file's import statements put their import nodes,
+    /// by the module each names ([`crate::python_module_refs`]); `read`
+    /// runs once.
+    pub(crate) fn python_import_spans(
+        &self,
+        read: impl FnOnce() -> crate::python_module_refs::ImportSpans,
+    ) -> Arc<crate::python_module_refs::ImportSpans> {
+        Arc::clone(self.python_import_spans.get_or_init(|| Arc::new(read())))
     }
 
     /// The base list of the Python class whose lines are `key`
