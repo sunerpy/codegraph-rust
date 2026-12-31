@@ -20,14 +20,16 @@
 //! into the declaring file are on a line writing an indexed type go whole
 //! too ([`indexed_readers`]).
 //!
-//! A namespace import (G24): a local typed as `lib.LRUCache`, or built as
-//! `new lib.LRUCache()`, after `import * as lib from './lru-cache'`, calls a
-//! method of the class that module declares, and while it declares none the
+//! A type read through the import (G24, B 29): a local typed as
+//! `lib.LRUCache`, or built as `new lib.LRUCache()`, after `import * as lib
+//! from './lru-cache'`, or typed through an alias or a default import, calls
+//! a method of the class the import binds, and while it declares none the
 //! call is parked under its method's name, which a sync retries only while
 //! few parked calls share it. An edit of the module refreshes the import's
 //! site; a dependent of the JavaScript family one of whose refreshed sites
-//! is on a line that writes a namespace import (`* as lib`) has its parked
-//! member calls retried at their sites, however many share a name.
+//! is on a line that writes such a binding (`* as lib`, `A as Named`,
+//! `import T from`) has its parked member calls retried at their sites,
+//! however many share a name.
 //!
 //! No rows: the dependent sites say which files hold an edge into a changed
 //! file. Each such file is read once, up to its last refreshed line, in
@@ -68,9 +70,9 @@ pub(crate) struct TypedDependents {
     /// line that writes an indexed type ([`writes_indexed_type`]).
     pub(crate) whole: BTreeSet<String>,
     /// The other files one of whose refreshed sites is on a line that writes
-    /// a namespace import ([`writes_namespace_import`]): their parked member
-    /// calls are retried at their sites.
-    pub(crate) namespace_importers: BTreeSet<String>,
+    /// a binding the type is read through ([`writes_renamed_binding`]): their
+    /// parked member calls are retried at their sites.
+    pub(crate) renamed_importers: BTreeSet<String>,
 }
 
 /// [`TypedDependents`] of the files of `dependent_sites` of the JavaScript
@@ -97,22 +99,22 @@ pub(crate) fn typed_dependents(
         else {
             continue;
         };
-        let (indexed, namespace) = reads_at(&text, &lines, last);
+        let (indexed, renamed) = reads_at(&text, &lines, last);
         if indexed {
             found.whole.insert(file.clone());
-        } else if namespace {
-            found.namespace_importers.insert(file.clone());
+        } else if renamed {
+            found.renamed_importers.insert(file.clone());
         }
     }
     found
 }
 
 /// Whether one of `text`'s `lines` (1-based, the last `last`) writes an
-/// indexed type, and whether one writes a namespace import: the text is read
-/// from its start to the first line that writes an indexed type, or to
-/// `last`.
+/// indexed type, and whether one writes a binding a type is read through:
+/// the text is read from its start to the first line that writes an indexed
+/// type, or to `last`.
 fn reads_at(text: &str, lines: &BTreeSet<usize>, last: usize) -> (bool, bool) {
-    let mut namespace = false;
+    let mut renamed = false;
     let mut indexed = false;
     for (index, line) in text.split('\n').take(last).enumerate() {
         step!(line.len() + 1);
@@ -120,12 +122,12 @@ fn reads_at(text: &str, lines: &BTreeSet<usize>, last: usize) -> (bool, bool) {
             continue;
         }
         indexed |= writes_indexed_type(line);
-        namespace |= writes_namespace_import(line);
+        renamed |= writes_renamed_binding(line);
         if indexed {
             break;
         }
     }
-    (indexed, namespace)
+    (indexed, renamed)
 }
 
 /// Note under `file` the names of the TS/JS methods `after` declares that
@@ -206,6 +208,52 @@ pub(crate) fn parked_member_call_sites(
     Ok(sites)
 }
 
+/// Whether `line` writes a binding a type is read through rather than by
+/// its declaration's name: a namespace import or re-export (`* as lib`), an
+/// alias (`{ A as Named }`, `{ default as X }`) or a default import (`import
+/// T from`, `import T, { a } from`).
+fn writes_renamed_binding(line: &str) -> bool {
+    writes_namespace_import(line) || writes_alias(line) || writes_default_import(line)
+}
+
+/// Whether `line` writes `name as name`: an identifier, `as` between
+/// whitespace, and an identifier's first character.
+fn writes_alias(line: &str) -> bool {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    line.match_indices(" as").any(|(at, _)| {
+        let before = line[..at].trim_end();
+        let after = &line[at + 3..];
+        let rest = after.trim_start();
+        step!(at - before.len() + after.len() - rest.len() + 1);
+        before.ends_with(is_name)
+            && after.starts_with(char::is_whitespace)
+            && rest.starts_with(|c: char| is_name(c) && !c.is_ascii_digit())
+    })
+}
+
+/// Whether `line` starts an import whose first binding is a default import:
+/// `import`, then, past `type`, an identifier that is not `from`.
+fn writes_default_import(line: &str) -> bool {
+    step!(line.len());
+    let Some(rest) = line.trim_start().strip_prefix("import") else {
+        return false;
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix("type ").map_or(rest, str::trim_start);
+    let word: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+        .collect();
+    let after = rest[word.len()..].trim_start();
+    !word.is_empty()
+        && word != "from"
+        && !word.starts_with(|c: char| c.is_ascii_digit())
+        && (after.starts_with(',') || after.starts_with("from"))
+}
+
 /// Whether `line` writes a namespace import or re-export, `* as name`.
 fn writes_namespace_import(line: &str) -> bool {
     step!(line.len());
@@ -261,7 +309,8 @@ mod tests {
     /// indexed type nor a namespace import, so every line is read whole.
     #[test]
     fn the_line_readers_take_steps_linear_in_the_text() {
-        let line = "let y = items        [        0 ] *        count * as1 [ i ];\n";
+        let line =
+            "let y = items        [        0 ] *        count * as1 [ i ]    9 as        ( ;\n";
         let measure = |n: usize| {
             let text = line.repeat(n);
             let lines: BTreeSet<usize> = (1..=n).collect();
@@ -310,6 +359,30 @@ mod tests {
         assert!(!writes_namespace_import("import { a as b } from './lib';"));
         assert!(!writes_namespace_import("const n = a * asNumber;"));
         assert!(!writes_namespace_import("/* asides */"));
+    }
+
+    #[test]
+    fn renamed_bindings_are_a_namespace_an_alias_or_a_default_import() {
+        for line in [
+            "import * as lib from './lib';",
+            "import { A as Named } from './x';",
+            "  default as X,",
+            "import T from './d';",
+            "import type T, { a } from './d';",
+        ] {
+            assert!(writes_renamed_binding(line), "{line}");
+        }
+        for line in [
+            "import { A } from './x';",
+            "import type { A } from './x';",
+            "import './side-effect';",
+            "import(x).then(go);",
+            "importer from;",
+            "const n = a * asNumber;",
+            "const r = 9 as (number);",
+        ] {
+            assert!(!writes_renamed_binding(line), "{line}");
+        }
     }
 
     #[test]

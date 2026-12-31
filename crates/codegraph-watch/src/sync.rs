@@ -1593,9 +1593,10 @@ fn sync_paths_with_store(
     // site is on such an annotation's line goes whole. One typed through a
     // namespace import of a changed module (`cache: lib.LRUCache`) may be
     // parked under a name many calls share: a dependent whose refreshed site
-    // is on a namespace import's line retries its parked member calls at
-    // their sites (B-TS3). The dependents whose import of a changed file was
-    // refreshed are kept for the indexed types read through them.
+    // is on the line of a namespace import, an alias or a default import
+    // retries its parked member calls at their sites (B-TS3). The
+    // dependents whose import of a changed file was refreshed are kept for
+    // the indexed types read through them.
     let typed = crate::ts_typed_dependents::typed_dependents(
         project_root,
         scope.options.max_file_size,
@@ -1614,7 +1615,7 @@ fn sync_paths_with_store(
         dependent_fallbacks.insert(file);
     }
     for (file, sites) in
-        crate::ts_typed_dependents::parked_member_call_sites(store, &typed.namespace_importers)?
+        crate::ts_typed_dependents::parked_member_call_sites(store, &typed.renamed_importers)?
     {
         dependent_sites.entry(file).or_default().extend(sites);
     }
