@@ -1,5 +1,41 @@
 [
   {
+    "col": 0,
+    "kind": "imports",
+    "line": 1,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:aliases.py",
+    "target": "file:pkg/__init__.py"
+  },
+  {
+    "col": 0,
+    "kind": "imports",
+    "line": 1,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:consumers.py",
+    "target": "file:imported_types.py"
+  },
+  {
+    "col": 0,
+    "kind": "imports",
+    "line": 3,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:aliases.py",
+    "target": "file:imported_types.py"
+  },
+  {
     "col": 11,
     "kind": "calls",
     "line": 11,
@@ -149,6 +185,18 @@
     "provenance": null,
     "source": "file:aliases.py",
     "target": "class:099ebd3f5c7b1a6ac5522e9fbfb00912"
+  },
+  {
+    "col": 7,
+    "kind": "imports",
+    "line": 2,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:aliases.py",
+    "target": "file:top_level.py"
   },
   {
     "col": null,
