@@ -2357,11 +2357,13 @@ fn sync_paths_with_store(
             )
             .with_max_file_size(scope.options.max_file_size);
             for (file, statement) in &changed_names.python_imports {
-                python_reexported.extend(
-                    codegraph_resolve::import_resolver::python_reexported_names(
-                        file, statement, &context,
-                    ),
+                let names = codegraph_resolve::import_resolver::python_reexported_names(
+                    file, statement, &context,
                 );
+                changed_names
+                    .python_package_submodules
+                    .extend(python_package_submodules(file, &names));
+                python_reexported.extend(names);
             }
         }
         // What a call through a class name reads of the heads its walk climbs
@@ -2858,6 +2860,44 @@ fn sync_paths_with_store(
         for importer in std::mem::take(&mut changed_names.binding_importers) {
             if !reindexed.contains(&importer) {
                 dependent_fallbacks.insert(importer);
+            }
+        }
+        // A package `__init__.py` re-resolved for a file it imports from can
+        // come to bind a name it re-exports, or stop (what it binds is what
+        // that file holds): the edges into the submodules of those names
+        // re-resolve where they are written.
+        let packages: BTreeSet<String> = dependent_sites
+            .keys()
+            .chain(&dependent_fallbacks)
+            .filter(|file| {
+                file.rsplit('/').next() == Some("__init__.py") && !reindexed.contains(*file)
+            })
+            .cloned()
+            .collect();
+        if !packages.is_empty() {
+            let context = codegraph_resolve::StoreResolutionContext::new(
+                store,
+                project_root.to_string_lossy(),
+            )
+            .with_max_file_size(scope.options.max_file_size);
+            for init in &packages {
+                let mut names = BTreeSet::new();
+                for statement in python_import_statements(&store.nodes_by_file_path(init)?) {
+                    names.extend(codegraph_resolve::import_resolver::python_reexported_names(
+                        init, &statement, &context,
+                    ));
+                }
+                for submodule in python_package_submodules(init, &names) {
+                    for affected in store.reference_sites_dependent_on_file(&submodule)? {
+                        if !reindexed.contains(&affected.file_path) {
+                            merge_dependent_site(
+                                &mut dependent_sites,
+                                &mut dependent_fallbacks,
+                                affected,
+                            );
+                        }
+                    }
+                }
             }
         }
         #[cfg(test)]
@@ -4629,29 +4669,56 @@ fn remove_tracked_file(
 
 /// The submodules whose importers a changed package `__init__.py` moves:
 /// `from pkg import name` takes what the package binds as `name` before
-/// `name.py` or `name/__init__.py` beside it, so for each name it binds
-/// before or after but not both, those two files' importers re-resolve.
+/// `name.py` or `name/__init__.py` beside it, so for each top-level def,
+/// class or value it defines before or after but not both, those two files'
+/// importers re-resolve. What its import statements bind is noted where the
+/// statements that came or went are read.
 fn note_python_package_bindings(
     changed_names: &mut ChangedNames,
     relative: &str,
     before: &[Node],
     after: &[Node],
 ) {
-    let Some(dir) = relative
+    let defined = |nodes: &[Node]| -> BTreeSet<String> {
+        nodes
+            .iter()
+            .filter(|node| {
+                matches!(
+                    node.kind,
+                    NodeKind::Class | NodeKind::Function | NodeKind::Variable | NodeKind::Constant
+                ) && !node.qualified_name.contains("::")
+            })
+            .map(|node| node.name.clone())
+            .collect()
+    };
+    let moved = defined(before)
+        .symmetric_difference(&defined(after))
+        .cloned()
+        .collect();
+    changed_names
+        .python_package_submodules
+        .extend(python_package_submodules(relative, &moved));
+}
+
+/// `name.py` and `name/__init__.py` beside the package `__init__.py` `init`
+/// for each of `names`: the submodules `from pkg import name` takes when
+/// the package binds no `name`. None when `init` is no `__init__.py`.
+fn python_package_submodules(init: &str, names: &BTreeSet<String>) -> Vec<String> {
+    let Some(dir) = init
         .strip_suffix("__init__.py")
         .filter(|dir| dir.is_empty() || dir.ends_with('/'))
     else {
-        return;
+        return Vec::new();
     };
-    let bindings = codegraph_resolve::import_resolver::python_package_bindings;
-    for name in bindings(before).symmetric_difference(&bindings(after)) {
-        for submodule in [
-            format!("{dir}{name}.py"),
-            format!("{dir}{name}/__init__.py"),
-        ] {
-            changed_names.python_package_submodules.insert(submodule);
-        }
-    }
+    names
+        .iter()
+        .flat_map(|name| {
+            [
+                format!("{dir}{name}.py"),
+                format!("{dir}{name}/__init__.py"),
+            ]
+        })
+        .collect()
 }
 
 /// The text of every Python import statement among `nodes`.
