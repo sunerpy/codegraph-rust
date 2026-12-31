@@ -4641,7 +4641,7 @@ fn python_module_symbol_uncached(
 }
 
 /// The file a Python import of `source` in `file` names, other than `file`.
-pub(crate) fn python_import_target(
+fn python_import_target(
     source: &str,
     file: &str,
     context: &dyn ResolutionContext,
@@ -4752,7 +4752,7 @@ fn python_offered_names(
 
 /// Find a Python module file by its absolute dotted path (`a.b.c` →
 /// `a/b/c.py` or `a/b/c/__init__.py`). Ports `findPythonModuleFile`.
-fn find_python_module_file(
+pub(crate) fn find_python_module_file(
     module: &str,
     context: &dyn ResolutionContext,
     exclude_file_path: &str,

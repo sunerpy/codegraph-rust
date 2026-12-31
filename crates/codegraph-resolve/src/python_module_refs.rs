@@ -138,10 +138,14 @@ pub(crate) fn gate_module_target(
 
 /// The file a Python statement's module `reference` names, linked as the
 /// import resolver links a module (upstream #2823): a relative module from
-/// the importer's package, an absolute one, dotted or not, by the lookup the
-/// statement's own names take ([`crate::import_resolver::python_import_target`]).
-/// `None` when no indexed file is the module: it stays unresolved, and no
-/// other strategy answers it.
+/// the importer's package, and a dotted absolute one by the lookup `import
+/// a.b.c` has always taken ([`crate::import_resolver::find_python_module_file`]).
+/// An undotted absolute module (`import json`, `from users import x`) links
+/// no file: only the package roots tell the standard library's `json` from
+/// a `tests/fixtures/json.py`, or the package `users` from a deeper
+/// `users/api/users.py`, where a path's suffix guesses wrong. `None` when no
+/// indexed file is the module: it stays unresolved, and no other strategy
+/// answers it.
 pub(crate) fn resolve_statement_module(
     reference: &RefView,
     context: &dyn ResolutionContext,
@@ -149,8 +153,10 @@ pub(crate) fn resolve_statement_module(
     let name = reference.reference_name.as_str();
     let file = if name.starts_with('.') {
         relative_module_file(name, &reference.file_path, context)
+    } else if name.contains('.') {
+        crate::import_resolver::find_python_module_file(name, context, &reference.file_path)
     } else {
-        crate::import_resolver::python_import_target(name, &reference.file_path, context)
+        None
     }?;
     let node = context
         .get_nodes_in_file_shared(&file)

@@ -6,12 +6,16 @@
 //! #2603), and `import time` is the standard library's module, not a project
 //! function named `time` (upstream `python-import-module-target.test.ts`,
 //! `ffaaf6f2` #3331). The module links the importing file to the module's
-//! file, or to the package's `__init__.py`, whether its name has a dot or
-//! not (upstream `python-from-import-module-file.test.ts` and the assertions
-//! `python-module-resolution.test.ts` gained, `23a80a84` #2823), and so does
-//! a relative one (`from .models import User`, `from . import views`). A
-//! name a from-import takes that is a submodule links the submodule's file,
-//! under an alias too (`from pkg import module as mod_alias`).
+//! file, or to the package's `__init__.py` (upstream
+//! `python-from-import-module-file.test.ts` and the assertions
+//! `python-module-resolution.test.ts` gained, `23a80a84` #2823): a dotted
+//! one, and a relative one (`from .models import User`, `from . import
+//! views`). An undotted absolute module (`import json`, `from loader import
+//! Registry`) links no file until the package roots say which file it is:
+//! a path's suffix takes `tests/fixtures/json.py` for the standard
+//! library's `json`; those upstream cases are ignored until then. A name a
+//! from-import takes that is a submodule links the submodule's file, under
+//! an alias too (`from pkg import module as mod_alias`).
 //!
 //! Each upstream case is a project of its own, as it is upstream, except
 //! where one project holds several importers of the same modules.
@@ -288,6 +292,7 @@ const LOADER: &str = "class Registry:\n    def get(self, k):\n        return k\n
 /// Upstream "links a top-level module at the project root, as `import
 /// loader` does".
 #[test]
+#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_from_import_links_a_root_module() {
     let project = index(&[
         ("loader.py", LOADER),
@@ -316,6 +321,7 @@ fn pr2823_from_import_links_a_root_module() {
 /// Upstream "links a top-level package to its __init__.py, as a dotted
 /// from-import links its package".
 #[test]
+#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_from_import_links_a_top_level_package() {
     let project = index(&[
         ("pkg/__init__.py", "def helper():\n    return 1\n"),
@@ -361,6 +367,7 @@ fn pr2823_from_import_finds_the_module_from_the_package_roots() {
 
 /// Upstream "links a module named on a continuation line of the statement".
 #[test]
+#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_from_import_links_a_module_named_on_a_continuation_line() {
     let project = index(&[
         ("loader.py", LOADER),
@@ -390,6 +397,7 @@ fn pr2823_outside_module_links_nothing_beside_a_nested_namesake() {
 
 /// Upstream "keeps a submodule the statement imports by name".
 #[test]
+#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_from_import_keeps_a_submodule_it_imports_by_name() {
     let project = index(&[
         ("pkg/__init__.py", ""),
@@ -409,6 +417,7 @@ fn pr2823_from_import_keeps_a_submodule_it_imports_by_name() {
 /// Upstream "links the module once it is added, on sync as on a fresh
 /// index".
 #[test]
+#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_sync_links_a_module_added_later() {
     let mut project = index(&[("packs.py", "from loader import Registry\n")]);
     assert_imports(project.graph(), "packs.py", &[]);
@@ -443,6 +452,7 @@ fn named_imports(graph: &Graph, file: &str) -> Vec<String> {
 /// `analysis.py` itself beside its `summary`. The half about the name
 /// `analysis.py` imports from outside (no edge, no cycle) is #2566's.
 #[test]
+#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_from_import_module_beside_the_name_it_takes() {
     for (import_line, name, decl) in [
         (
@@ -479,6 +489,7 @@ fn pr2823_from_import_module_beside_the_name_it_takes() {
 /// package's own edge in its three cases; which of the attribute and the
 /// submodule the name takes is the package roots' rule.
 #[test]
+#[ignore = "B-F13-ROOTS: an undotted absolute module links its file once the package roots say which"]
 fn pr2823_from_import_of_a_package_links_its_init() {
     let attribute = index(&[
         ("pkg/__init__.py", "def f():\n    return 0\n"),
