@@ -240,6 +240,11 @@ impl Scopes {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn has_binding_table(facts: &SourceFacts) -> bool {
+    file_scan(facts).scopes.get().is_some()
+}
+
 fn scopes(file: &str, facts: &SourceFacts, context: &dyn ResolutionContext) -> Arc<Scopes> {
     let scan = file_scan(facts);
     Arc::clone(

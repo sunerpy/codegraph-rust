@@ -7145,6 +7145,142 @@ mod tests {
         assert_eq!(resolved.target_node_id, member.id);
     }
 
+    /// Observe the same scope cache as the production lookup. A pass may
+    /// serve a simple base or own method without reading every assignment.
+    fn python_lookup(
+        source: &str,
+        name: &str,
+        line: i64,
+        kind: EdgeKind,
+        own_method: bool,
+    ) -> (Vec<String>, bool) {
+        let root = fresh_fixture_dir("python-binding-lookup");
+        let file = "src/client.py";
+        std::fs::write(root.join(file), source).unwrap();
+        let extracted = codegraph_extract::extract_file(&root, file).unwrap();
+        let mut store = Store::open(&root.join("index.db")).unwrap();
+        store.upsert_nodes(&extracted.nodes).unwrap();
+        let ctx = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let r = to_ref_view(
+            extracted
+                .unresolved_references
+                .iter()
+                .find(|r| r.reference_kind == kind && r.reference_name == name && r.line == line)
+                .expect("the reference must be emitted"),
+        );
+        let found = if own_method {
+            let target = extracted
+                .nodes
+                .iter()
+                .find(|n| n.kind == NodeKind::Method && n.name == name)
+                .unwrap();
+            let result =
+                ResolvedRef::new(r.clone(), target.id.clone(), 1.0, ResolvedBy::ExactMatch);
+            let kept = crate::python_globals::scope::attributes::self_call(Some(result), &r, &ctx)
+                .unwrap();
+            assert_eq!(kept.target_node_id, target.id);
+            vec![target.qualified_name.clone()]
+        } else {
+            crate::python_globals::scope::imports_for(&r, &ctx)
+                .iter()
+                .filter(|i| i.local_name == name)
+                .map(|i| i.source.clone())
+                .collect()
+        };
+        let scanned =
+            crate::python_globals::scope::has_binding_table(&ctx.source_facts(file).unwrap());
+        drop(ctx);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+        (found, scanned)
+    }
+
+    #[test]
+    fn python_direct_base_needs_no_assignment_scan() {
+        let src = "from parent import Base as Parent\nclass Child(Mixin, Parent):\n    pass\n";
+        let (targets, scanned) = python_lookup(src, "Parent", 2, EdgeKind::Extends, false);
+        assert_eq!(targets, ["parent"]);
+        assert!(!scanned);
+    }
+
+    #[test]
+    fn python_own_method_needs_no_assignment_scan() {
+        let src = "class Child:\n    def go(self): pass\n    def run(self): self.go()\n";
+        let (targets, scanned) = python_lookup(src, "go", 3, EdgeKind::Calls, true);
+        assert_eq!(targets, ["Child::go"]);
+        assert!(!scanned);
+    }
+
+    #[test]
+    fn python_import_in_a_function_name_is_no_inline_import() {
+        let src = "def test_import_items():\n    unknown()\n";
+        let (targets, scanned) = python_lookup(src, "unknown", 2, EdgeKind::Calls, false);
+        assert!(targets.is_empty());
+        assert!(!scanned);
+    }
+
+    #[test]
+    fn python_same_named_local_and_module_bases_still_require_binding_lookup() {
+        for suite in [
+            "def local(): from alternate import Parent; return Parent()\n",
+            "def local():\n    from alternate import Parent\n    return Parent()\n",
+        ] {
+            let src = format!(
+                "from parent import Base as Parent\nclass Child(Parent):\n    pass\n{suite}"
+            );
+            let (base, scanned) = python_lookup(&src, "Parent", 2, EdgeKind::Extends, false);
+            assert_eq!(base, ["parent"]);
+            assert!(scanned);
+            let line = src.lines().count() as i64;
+            let (call, scanned) = python_lookup(&src, "Parent", line, EdgeKind::Calls, false);
+            assert_eq!(call, ["alternate"]);
+            assert!(scanned);
+        }
+    }
+
+    #[test]
+    fn python_base_scan_bound_is_independent_of_query_order() {
+        for n in [4, 256] {
+            let root = fresh_fixture_dir("python-direct-bases");
+            let file = "src/client.py";
+            let mut source = String::new();
+            for i in 0..n {
+                source.push_str(&format!("from lib import Base_{i:03}\n"));
+            }
+            for i in 0..n {
+                source.push_str(&format!("class Child_{i:03}(Base_{i:03}):\n    pass\n"));
+            }
+            std::fs::write(root.join(file), source).unwrap();
+            let mut store = Store::open(&root.join("index.db")).unwrap();
+            let extracted = codegraph_extract::extract_file(&root, file).unwrap();
+            store.upsert_nodes(&extracted.nodes).unwrap();
+            let mut bases: Vec<_> = extracted
+                .unresolved_references
+                .iter()
+                .filter(|r| r.reference_kind == EdgeKind::Extends)
+                .map(to_ref_view)
+                .collect();
+            assert_eq!(bases.len(), n);
+            for _ in 0..2 {
+                let ctx =
+                    crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+                let facts = ctx.source_facts(file).unwrap();
+                for base in &bases {
+                    let found = crate::python_globals::scope::imports_for(base, &ctx);
+                    assert_eq!(found.len(), 1);
+                    assert_eq!(found[0].local_name, base.reference_name);
+                    assert_eq!(found[0].source, "lib");
+                    assert_eq!(
+                        crate::python_globals::scope::has_binding_table(&facts),
+                        n == 256
+                    );
+                }
+                bases.reverse();
+            }
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
     // Synthetic kind-gate coverage only: this test hand-sets `is_exported = true`
     // on Python class nodes, a state the extractor never produces because Python
     // inherits `LanguageSpec::is_exported`'s `false` (`spec.rs:106`). Real Python
