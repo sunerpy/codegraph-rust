@@ -765,3 +765,13 @@ class ConfigRevisionView:
         1
     );
 }
+
+#[test]
+fn pr3377_an_inline_function_keeps_its_import_without_lending_it() {
+    let p = Project::new()
+        .file("dep.py", "def trigger(): return 1\n")
+        .file("use.py", "def name(): return 42\ndef local(): from dep import trigger as name; name()\ndef outer(): name()\n")
+        .index();
+    assert_eq!(calls(p.graph(), "use.py", "local"), ["trigger@dep.py"]);
+    assert_eq!(calls(p.graph(), "use.py", "outer"), ["name@use.py"]);
+}
