@@ -2928,6 +2928,9 @@ impl ReferenceResolver {
         if let Some(result) = crate::js_super_calls::match_js_super_call(reference, context) {
             return (result, None);
         }
+        if crate::python_globals::builtins::unbound(reference, context) {
+            return (None, None);
+        }
         if self.is_built_in_or_external(reference)
             && !imports_its_own_built_in(reference, context)
             && !go_stdlib_named_ref_reaches_the_project(reference, context)
