@@ -604,6 +604,81 @@ pub fn typescript_emitter_manual_mock_deleted() -> Case {
         )
 }
 
+/// A parameter change selects a different base overload without changing the method ID.
+pub fn java_override_signature_changes_pairing() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Java])
+        .file(
+            "Base.java",
+            "interface Base {\n    void put(long x);\n    void put(char x);\n}\n",
+        )
+        .file(
+            "Child.java",
+            "class Child implements Base {\n    public void put(long x) {}\n}\n",
+        )
+        .write(
+            "Child.java",
+            "class Child implements Base {\n    public void put(char x) {}\n}\n",
+        )
+        .edge_before(
+            "method Base::put @Base.java:2",
+            "calls",
+            "method Child::put @Child.java:2",
+        )
+        .no_edge_before(
+            "method Base::put @Base.java:3",
+            "calls",
+            "method Child::put @Child.java:2",
+        )
+        .edge_after(
+            "method Base::put @Base.java:3",
+            "calls",
+            "method Child::put @Child.java:2",
+        )
+        .no_edge_after(
+            "method Base::put @Base.java:2",
+            "calls",
+            "method Child::put @Child.java:2",
+        )
+}
+
+/// Both spellings have the same byte length; the C# extractor stores no method
+/// signature. Reuse must notice the text the dispatch pass actually consulted.
+pub fn csharp_override_parameter_type_changes() -> Case {
+    Case::new(Change::BodyEdit, &[Language::CSharp])
+        .file(
+            "Store.cs",
+            "interface Store {\n    void Put(long x);\n    void Put(uint x);\n}\n",
+        )
+        .file(
+            "Db.cs",
+            "class Db : Store {\n    public void Put(long x) {}\n}\n",
+        )
+        .write(
+            "Db.cs",
+            "class Db : Store {\n    public void Put(uint x) {}\n}\n",
+        )
+        .edge_before(
+            "method Store::Put @Store.cs:2",
+            "calls",
+            "method Db::Put @Db.cs:2",
+        )
+        .no_edge_before(
+            "method Store::Put @Store.cs:3",
+            "calls",
+            "method Db::Put @Db.cs:2",
+        )
+        .edge_after(
+            "method Store::Put @Store.cs:3",
+            "calls",
+            "method Db::Put @Db.cs:2",
+        )
+        .no_edge_after(
+            "method Store::Put @Store.cs:2",
+            "calls",
+            "method Db::Put @Db.cs:2",
+        )
+}
+
 /// Upstream #2136: a `super` call inside an override is the parent's, never a
 /// self-call, before and after the override's body changes.
 pub fn java_super_call_in_an_override_body_edit() -> Case {

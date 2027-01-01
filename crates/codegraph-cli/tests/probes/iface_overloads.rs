@@ -1,0 +1,446 @@
+//! All 12 upstream `override-overload-pairing` cases (#2820), sharing one index.
+
+use super::support::{Graph, NodeRow, Project};
+
+fn pairs(graph: &Graph, owner: &str) -> Vec<String> {
+    let label = |n: &NodeRow| {
+        let mut parts = n.qualified_name.rsplit("::");
+        let name = parts.next().unwrap();
+        (
+            parts.next().unwrap_or_default().to_owned(),
+            format!("{name}:{}", n.start_line),
+        )
+    };
+    let mut edges = Vec::new();
+    for edge in &graph.edges {
+        if edge.kind != "calls" || edge.metadata["synthesizedBy"] != "interface-impl" {
+            continue;
+        }
+        let (s, t) = (
+            graph.node(&edge.source).unwrap(),
+            graph.node(&edge.target).unwrap(),
+        );
+        let (class, method) = label(s);
+        if class == owner && s.kind == "method" {
+            let (to, target) = label(t);
+            edges.push(format!("{class}::{method} -> {to}::{target}"));
+        }
+    }
+    edges.sort();
+    edges
+}
+
+fn upstream_project() -> Project {
+    Project::named("interface-overloads")
+        .file("src/main/java/com/example/ExampleService.java", r##"package com.example;
+
+import java.util.List;
+
+interface ExampleService {
+    Object putTairValue(String tairKey);
+
+    Object putTairValue(List<String> tairKey, double count);
+}
+"##)
+        .file("src/main/java/com/example/ExampleServiceImpl.java", r##"package com.example;
+
+import java.util.List;
+
+class ExampleServiceImpl implements ExampleService {
+    @Override
+    public Object putTairValue(String tairKey) {
+        return null;
+    }
+
+    @Override
+    public Object putTairValue(List<String> tairKey, double count) {
+        return null;
+    }
+}
+"##)
+        .file("src/main/java/com/example/Shapes.java", r##"package com.example;
+
+import java.util.List;
+
+// One parameter each, told apart by type; \`final\` and annotations aside.
+interface Slots {
+    void put(String key);
+    void put(int index);
+}
+
+class ArraySlots implements Slots {
+    public void put(@Deprecated final String key) {}
+    public void put(int index) {}
+}
+
+// A subclass overriding one overload of its base.
+class Base {
+    void draw(int x) {}
+    void draw(String label) {}
+}
+
+class Sub extends Base {
+    @Override
+    void draw(int x) {}
+}
+
+// An implementation with an overload of its own.
+interface Logger {
+    void log(String msg);
+}
+
+class FileLogger implements Logger {
+    public void log(String msg) {}
+    public void log(String msg, int level) {}
+}
+
+// Written another way but the same types: qualified, varargs as an array,
+// a C-style array, a raw type.
+interface Codec {
+    void write(java.util.List<String> lines);
+    void write(String... parts);
+    void write(int[] data, int length);
+    void write(List<Integer> codes, String sep);
+}
+
+class CodecImpl implements Codec {
+    public void write(List<String> lines) {}
+    public void write(String[] parts) {}
+    public void write(int data[], int length) {}
+    public void write(List codes, String sep) {}
+}
+
+// Generic methods: a type parameter can be any type.
+interface Mapper {
+    <T> T map(Class<T> type);
+    Object map(String name);
+}
+
+class ReflectMapper implements Mapper {
+    public <U> U map(Class<U> type) { return null; }
+    public Object map(String name) { return null; }
+}
+
+// One method on each side: linked as before, whatever its parameters.
+interface Single {
+    void only(int x);
+}
+
+class SingleImpl implements Single {
+    public void only(long x) {}
+}
+
+// A Java interface a Kotlin class implements: the count decides.
+interface Sink {
+    void accept(int x);
+    void accept(String s, int n);
+}
+
+// A method's own type parameter stands in for no concrete type of its base:
+// the generic appendTo overrides only the generic one.
+class Appender {
+    <A extends Appendable> A appendTo(A appendable, java.util.Iterator<?> parts) { return appendable; }
+    StringBuilder appendTo(StringBuilder builder, java.util.Iterator<?> parts) { return builder; }
+}
+
+class SkippingAppender extends Appender {
+    @Override
+    <A extends Appendable> A appendTo(A appendable, java.util.Iterator<?> parts) { return appendable; }
+}
+"##)
+        .file("src/main/kotlin/com/example/Repos.kt", r##"package com.example
+
+interface Repository<T> {
+    fun save(entity: T)
+    fun save(entities: List<T>, flush: Boolean)
+}
+
+class UserRepository : Repository<String> {
+    override fun save(entity: String) {}
+    fun save(entities: Map<String, Int>) {}
+    override fun save(entities: List<String>, flush: Boolean) {}
+}
+
+interface Cache {
+    fun put(key: String): Any?
+    fun put(keys: List<String>, count: Double = 1.0): Any?
+    fun put(key: String, value: Int): Any?
+}
+
+class MemoryCache : Cache {
+    override fun put(key: String): Any? = null
+    override fun put(keys: List<String>, count: Double): Any? = null
+    override fun put(key: kotlin.String, value: Int): Any? = null
+}
+
+open class Shape {
+    open fun draw(x: Int) {}
+    open fun draw(label: String) {}
+}
+
+class Circle : Shape() {
+    override fun draw(x: Int) {}
+}
+
+class KotlinSink : Sink {
+    override fun accept(x: Int) {}
+    override fun accept(s: String, n: Int) {}
+}
+"##)
+        .file("src/Store.cs", r##"using System;
+using System.Collections.Generic;
+
+namespace Example
+{
+    public interface IStore
+    {
+        object Put(string key);
+        object Put(List<string> keys, double count);
+        object Put(int index);
+    }
+
+    public class Store : IStore
+    {
+        public object Put(string key) { return null; }
+        public object Put(List<string> keys, double count) { return null; }
+        public object Put(int index) { return null; }
+    }
+
+    public class ExplicitStore : IStore
+    {
+        object IStore.Put(string key) => null;
+        object IStore.Put(List<string> keys, double count) => null;
+        object IStore.Put(int index) => null;
+    }
+
+    // BCL names for the keywords, a namespace, a default value, an
+    // attribute and a comment that mention the method.
+    public class SpelledStore : IStore
+    {
+        [Obsolete("Put(int) is the one to use")]
+        public object Put(String key) => null;
+        public object Put(System.Collections.Generic.List<String> keys, Double count = 1.0) => null;
+        // Put(string) and Put(List<string>, double) above.
+        public object Put(
+            Int32 index) => null;
+    }
+
+    public interface IRepo<T>
+    {
+        void Save(T entity);
+        void Save(IList<T> entities, bool flush);
+    }
+
+    public class UserRepo : IRepo<string>
+    {
+        public void Save(string entity) { }
+        public void Save(IList<string> entities, bool flush) { }
+    }
+
+    public abstract class Widget
+    {
+        public virtual void Draw(int x) { }
+        public virtual void Draw(string label) { }
+        public virtual void Move(ref int x) { }
+        public virtual void Move(int x) { }
+    }
+
+    public class Button : Widget
+    {
+        public override void Draw(int x) { }
+        public override void Move(ref int x) { }
+    }
+}
+"##)
+        .file("src/Repo.scala", r##"package example
+
+trait Repo {
+  def find(id: Long): Any
+  def find(ids: List[Long], limit: Int = 10): Any
+}
+
+class SqlRepo extends Repo {
+  def find(id: Long): Any = null
+  def find(ids: List[Long], limit: Int): Any = null
+}
+"##)
+}
+
+#[test]
+fn overrides_pair_with_the_parameters_of_each_base_overload() {
+    let (one, _) = upstream_project().index_with_env(&[("RAYON_NUM_THREADS", "1".as_ref())]);
+    let (sixteen, _) = upstream_project().index_with_env(&[("RAYON_NUM_THREADS", "16".as_ref())]);
+    let mut mismatches = Vec::new();
+    let required: &[(&str, &[&str])] = &[
+        (
+            "ExampleService",
+            &[
+                "ExampleService::putTairValue:6 -> ExampleServiceImpl::putTairValue:6",
+                "ExampleService::putTairValue:8 -> ExampleServiceImpl::putTairValue:11",
+            ],
+        ),
+        (
+            "Slots",
+            &[
+                "Slots::put:7 -> ArraySlots::put:12",
+                "Slots::put:8 -> ArraySlots::put:13",
+            ],
+        ),
+        ("Base", &["Base::draw:18 -> Sub::draw:23"]),
+        ("Logger", &["Logger::log:29 -> FileLogger::log:33"]),
+        (
+            "Codec",
+            &[
+                "Codec::write:40 -> CodecImpl::write:47",
+                "Codec::write:41 -> CodecImpl::write:48",
+                "Codec::write:42 -> CodecImpl::write:49",
+                "Codec::write:43 -> CodecImpl::write:50",
+            ],
+        ),
+        (
+            "Mapper",
+            &[
+                "Mapper::map:55 -> ReflectMapper::map:60",
+                "Mapper::map:56 -> ReflectMapper::map:61",
+            ],
+        ),
+        (
+            "Appender",
+            &["Appender::appendTo:82 -> SkippingAppender::appendTo:87"],
+        ),
+        ("Single", &["Single::only:66 -> SingleImpl::only:70"]),
+        (
+            "Repository",
+            &[
+                "Repository::save:4 -> UserRepository::save:10",
+                "Repository::save:4 -> UserRepository::save:9",
+                "Repository::save:5 -> UserRepository::save:11",
+            ],
+        ),
+        (
+            "Cache",
+            &[
+                "Cache::put:15 -> MemoryCache::put:21",
+                "Cache::put:16 -> MemoryCache::put:22",
+                "Cache::put:17 -> MemoryCache::put:23",
+            ],
+        ),
+        ("Shape", &["Shape::draw:27 -> Circle::draw:32"]),
+        (
+            "Sink",
+            &[
+                "Sink::accept:75 -> KotlinSink::accept:36",
+                "Sink::accept:76 -> KotlinSink::accept:37",
+            ],
+        ),
+        (
+            "IStore",
+            &[
+                "IStore::Put:10 -> ExplicitStore::Put:24",
+                "IStore::Put:10 -> SpelledStore::Put:35",
+                "IStore::Put:10 -> Store::Put:17",
+                "IStore::Put:8 -> ExplicitStore::Put:22",
+                "IStore::Put:8 -> SpelledStore::Put:31",
+                "IStore::Put:8 -> Store::Put:15",
+                "IStore::Put:9 -> ExplicitStore::Put:23",
+                "IStore::Put:9 -> SpelledStore::Put:33",
+                "IStore::Put:9 -> Store::Put:16",
+            ],
+        ),
+        (
+            "IRepo",
+            &[
+                "IRepo::Save:41 -> UserRepo::Save:47",
+                "IRepo::Save:42 -> UserRepo::Save:48",
+            ],
+        ),
+        (
+            "Widget",
+            &[
+                "Widget::Draw:53 -> Button::Draw:61",
+                "Widget::Move:55 -> Button::Move:62",
+            ],
+        ),
+        (
+            "Repo",
+            &[
+                "Repo::find:4 -> SqlRepo::find:9",
+                "Repo::find:5 -> SqlRepo::find:10",
+            ],
+        ),
+    ];
+    for (owner, expected) in required {
+        let actual = pairs(one.graph(), owner);
+        if actual != *expected {
+            mismatches.push(format!("{owner}: want {expected:?}; got {actual:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    use codegraph_bench::oracle::{canonicalize_db, diff_canonical};
+    diff_canonical(
+        &canonicalize_db(&one.db()).unwrap(),
+        &canonicalize_db(&sixteen.db()).unwrap(),
+        None,
+    )
+    .expect("one and sixteen workers produce identical canonical graphs");
+}
+
+#[test]
+fn csharp_aliases_and_nullable_candidates_use_the_most_specific_fit() {
+    let indexed = Project::named("override-aliases")
+        .file(
+            "Alias.cs",
+            r#"interface IAlias {
+    void Read(global::System.Int32 n);
+    void Read(string? s);
+    void Write(string? s);
+    void Write(int n);
+}
+class Alias : IAlias {
+    public void Read(int n) {}
+    public void Read(string s) {}
+    public void Write(string s) {}
+    public void Write(System.Int32 n) {}
+    public void Write(string? s) {}
+}
+"#,
+        )
+        .index();
+    assert_eq!(
+        pairs(indexed.graph(), "IAlias"),
+        [
+            "IAlias::Read:2 -> Alias::Read:8",
+            "IAlias::Read:3 -> Alias::Read:9",
+            "IAlias::Write:4 -> Alias::Write:12",
+            "IAlias::Write:5 -> Alias::Write:11"
+        ]
+    );
+}
+
+#[test]
+fn each_supertype_can_emit_forty_correct_pairs() {
+    let mut p = Project::named("override-cap");
+    let mut class = String::from("class Both implements Left, Right {\n");
+    for owner in ["Left", "Right"] {
+        let mut face = format!("interface {owner} {{\n");
+        for i in 0..42 {
+            face.push_str(&format!("    void {owner}{i}(int x);\n"));
+            class.push_str(&format!("    public void {owner}{i}(String x) {{}}\n    public void {owner}{i}(int x) {{}}\n"));
+        }
+        face.push_str("}\n");
+        p = p.file(&format!("{owner}.java"), &face);
+    }
+    class.push_str("}\n");
+    let indexed = p.file("Both.java", &class).index();
+    for owner in ["Left", "Right"] {
+        let list = pairs(indexed.graph(), owner);
+        assert_eq!(list.len(), 40, "{owner}: {list:?}");
+        let targets = list
+            .iter()
+            .map(|s| s.rsplit_once(':').unwrap().1.parse::<usize>().unwrap());
+        assert!(
+            targets.into_iter().all(|line| line % 2 == 1),
+            "{owner} must not spend its budget on String overloads: {list:?}"
+        );
+    }
+}

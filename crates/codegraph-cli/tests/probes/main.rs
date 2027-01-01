@@ -24,6 +24,7 @@ mod go_decls;
 mod go_imports;
 mod go_scope;
 mod grammar_upgrades;
+mod iface_overloads;
 mod java_records;
 mod jest_manual_mocks;
 mod js_call_scope;
