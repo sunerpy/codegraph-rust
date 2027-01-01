@@ -1218,10 +1218,11 @@ module, since the global's type is read from statements no node records; a packa
 `__init__.py` that comes to define a name, or stops (a top-level def, class or
 value), or whose import statement re-exporting it comes or goes, and a package
 re-resolved for a file it imports from, or holding a parked import of a touched
-name (what its from-imports and star imports re-export is what the files they
-reach hold), re-resolve the edges into the submodules of
-those names beside it (`name.py`, `name/__init__.py`), since `from pkg import name`
-takes the package's own binding, where one is found, before the submodule; a changed `conftest.py`, or a module one pulls in, refreshes
+name (what its from-imports re-export is what the files they reach hold),
+re-resolve the edges into the submodules of those names beside it (`name.py`,
+`name/__init__.py`), since `from pkg import name` takes the package's own
+binding, where one is found, before the submodule; a star import binds no name
+before a submodule, so the names it offers move no importer there; a changed `conftest.py`, or a module one pulls in, refreshes
 the functions under its reach that take a parameter named like one of its
 fixtures, since a fixture's return type types that parameter; a
 JavaScript-family file whose module surface moved (its re-exports, export

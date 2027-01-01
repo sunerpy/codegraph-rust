@@ -92,6 +92,24 @@ colby behaviors are intentionally NOT ported in v1:
   Python half of row 71 of the 2026-10-22 audit, left to the next round;
   `pr1935_python_owner_class_cases_pin_the_unported_class_name_strategy`
   (`crates/codegraph-cli/tests/probes/py_bases.rs`) pins today's edges.
+- **A Python package's star import before a submodule (#1921)** — colby's
+  `pythonPackageBinds` asks `findExportedSymbol`, whose wildcard branch
+  reads a star import in the package's `__init__.py` (`from .core import
+  *`) through `pythonStarAllows`: it binds the names `core.__all__` lists,
+  else every name not starting with `_`, as `from m import *` does, so
+  `from pkg import helpers` beside `pkg/helpers.py` takes what the star
+  binds, as CPython's `_handle_fromlist` reads the package's attribute
+  first. Here a star import of the package binds no name before a
+  submodule, and the submodule answers, as it did before #1921's port; the
+  package's own definitions and its named re-exports still bind first
+  (`python_package_binds`, `import_resolver.rs`). With no submodule of the
+  name, the generic import loop still follows the star to any name its
+  source holds, one `__all__` leaves out included, where colby applies
+  `pythonStarAllows` there too and leaves that name unresolved. Left to a
+  later round with the sync lanes a star binding needs;
+  `pr1921_a_package_star_import_binds_no_name_before_its_submodule` and
+  `a_package_star_import_still_reexports_through_the_import_loop`
+  (`crates/codegraph-cli/tests/probes/py_modules.rs`) pin today's edges.
 - **`candidates` on framework references** — colby's Astro endpoint and
   Next.js route-handler references carry `candidates: [method]`, which no
   resolution step reads. A framework reference here carries none (`RefView`
