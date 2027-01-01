@@ -31095,12 +31095,11 @@ mod synthesis {
         links
     }
 
-    /// Upstream's interface pass: each method of an interface links to
-    /// every method of its implementation with that name, overloads
-    /// included (a call may resolve to any of them), as a `calls` edge from
-    /// the base method's line.
+    /// Upstream's interface pass (#2820): the same two base overloads reach
+    /// only their matching implementations, with the original call and
+    /// registration metadata on each edge.
     #[test]
-    fn w714c_an_interface_method_reaches_each_overload_of_its_implementation() {
+    fn w714c_an_interface_overload_reaches_its_matching_implementation() {
         let project = Project::new()
             .file(
                 "src/app/Repo.java",
@@ -31108,12 +31107,9 @@ mod synthesis {
             )
             .index();
         let graph = graph_of(&project);
-        assert_eq!(
-            interface_links(graph),
-            vec!["app::Repo::save -> app::JpaRepo::save"; 4],
-            "{}",
-            graph.report()
-        );
+        let mut pairs = Vec::new();
+        assert_eq!(graph.nodes_matching("method app::Repo::save").len(), 2);
+        assert_eq!(graph.nodes_matching("method app::JpaRepo::save").len(), 2);
         for edge in graph
             .edges
             .iter()
@@ -31123,6 +31119,12 @@ mod synthesis {
                 graph.node(&edge.source).unwrap(),
                 graph.node(&edge.target).unwrap(),
             );
+            pairs.push((
+                source.qualified_name.as_str(),
+                source.start_line,
+                target.qualified_name.as_str(),
+                target.start_line,
+            ));
             assert_eq!(edge.kind, "calls", "{edge:?}");
             assert_eq!(
                 (edge.line, edge.col),
@@ -31137,6 +31139,16 @@ mod synthesis {
                 "{edge:?}"
             );
         }
+        pairs.sort_unstable();
+        assert_eq!(
+            pairs,
+            [
+                ("app::Repo::save", 4, "app::JpaRepo::save", 9),
+                ("app::Repo::save", 5, "app::JpaRepo::save", 10),
+            ],
+            "incorrect cross-pair in interface dispatch: {}",
+            graph.report()
+        );
     }
 
     /// Every language the pass reads links through its supertype edges: a
