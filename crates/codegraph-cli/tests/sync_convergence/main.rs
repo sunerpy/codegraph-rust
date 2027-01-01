@@ -2292,6 +2292,8 @@ matrix! {
     cpp_macro_method_invocation_removed,
     cpp_macro_method_return_type_changed,
     cpp_macro_method_arity_swapped,
+    cpp_macro_method_chain_overload_arity_swapped,
+    cpp_macro_method_lambda_parameter_becomes_generic,
     cpp_macro_method_namesake_added,
     cpp_macro_method_namesake_removed,
     cpp_macro_method_specialization_gained,

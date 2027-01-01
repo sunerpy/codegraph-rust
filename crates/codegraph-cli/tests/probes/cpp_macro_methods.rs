@@ -811,3 +811,194 @@ int owner_collision() {{ return Traits<int32_t>::get(); }}
     e.calls("proto::owner_collision", &[]);
     e.done();
 }
+
+/// The same cached class/member lookup supplies all calls in the file.
+/// Only the arguments after the terminal method tell its overload.
+#[test]
+fn a_generated_getter_leads_to_the_overload_taking_the_terminal_arguments() {
+    let indexed = index(&[&[(
+        "chain.cc",
+        r#"struct Pair { int a, b; };
+template<class T, class U> int mix(T, U) { return 0; }
+
+struct Child {
+  int DebugString() const { return 0; }
+  int DebugString(const char *) const { return 1; }
+  int DebugString(Pair, int) const { return 2; }
+  int DebugString(int, int, const char *, bool) const { return 4; }
+  int Locate(int, int) const { return 2; }
+  int Locate() const { return 0; }
+  int Print(int, int = 0) const { return 2; }
+  int Print(int, const char *) const { return -1; }
+  int Conflict(int) const { return 0; }
+  int Conflict(double) const { return 1; }
+  const Child* next() const { return this; }
+};
+struct Holder {
+  const Child* child(int) const;
+  const Child* DebugString(int) const;
+  const Child* plain(int) const { return nullptr; }
+  int repeat(int i) const {
+    return DebugString(i)->DebugString(2, 3, "x", true);
+  }
+};
+#define MAKE_GETTER(M) inline const Child* Holder::M(int) const { return nullptr; }
+MAKE_GETTER(child)
+MAKE_GETTER(DebugString)
+int run(const Holder &h, int i) {
+  h.child(i)->DebugString();
+  h.child(i)->DebugString("),(");
+  h.child(i)->DebugString(Pair{1, 2}, mix<int, int>(3, 4));
+  h.child(i)->DebugString(1, mix(2, 3), "/*,*/",
+                           /* say ), */ true);
+  h.child(i)->next()->DebugString(1, 2, "ok", true);
+  h.child(i)->Locate(1, 2);
+  h.child(i)->Locate();
+  h.child(i)->Print(1);
+  h.child(i)->Conflict(i);
+  h.child(i)->DebugString(1, 2, "again", true);
+  return h.child(i)->DebugString();
+}
+"#,
+    )]]);
+    let graph = indexed.graph();
+    let mut e = Expect::new(&indexed);
+    for (line, target) in [
+        (22, "DebugString:8"),
+        (29, "DebugString:5"),
+        (30, "DebugString:6"),
+        (31, "DebugString:7"),
+        (32, "DebugString:8"),
+        (34, "DebugString:8"),
+        (35, "Locate:9"),
+        (36, "Locate:10"),
+        (37, "Print:11"),
+        (38, ""),
+        (39, "DebugString:8"),
+        (40, "DebugString:5"),
+    ] {
+        let actual = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "calls" && edge.line == Some(line))
+            .filter_map(|edge| {
+                let node = graph.node(&edge.target)?;
+                (node.qualified_name.starts_with("Child::") && node.name != "next").then(|| {
+                    format!(
+                        "{}:{} @{}",
+                        node.name,
+                        node.start_line,
+                        edge.confidence().unwrap_or_default()
+                    )
+                })
+            })
+            .collect();
+        let expected = format!("{target} @0.85");
+        let wanted = [expected.as_str()];
+        e.same(
+            &format!("chain.cc:{line}"),
+            actual,
+            if target.is_empty() { &[] } else { &wanted },
+        );
+    }
+    e.done();
+}
+
+/// Declaration columns can differ even when the definitions share a line.
+#[test]
+fn the_chained_overloads_can_share_a_line() {
+    let indexed = index(&[&[(
+        "same.cc",
+        r#"struct Item {
+  int read() { return 0; } int read(int) { return 1; }
+};
+struct Store { Item item(); };
+#define VALUE(C) Item C::item() { return {}; }
+VALUE(Store)
+int one(Store& s) { return s.item().read(1); }
+int zero(Store& s) { return s.item().read(); }
+"#,
+    )]]);
+    let graph = indexed.graph();
+    let mut items = graph.nodes_matching("method Item::read");
+    // The second id carries the same-line column suffix.
+    items.sort_by_key(|n| n.id.len());
+    assert_eq!(items.len(), 2);
+    for (caller, wanted) in [("zero", 0), ("one", 1)] {
+        let targets = graph.edges_matching(caller, "calls", "method Item::read");
+        assert_eq!(targets.len(), 1, "{}", graph.report());
+        assert_eq!(targets[0].target, items[wanted].id, "{caller}");
+    }
+}
+
+/// A generic lambda may be instantiated for different classes. Inside
+/// its body neither a same-named outer parameter nor a receiver-word guess
+/// identifies a method. An explicit type and a capture still do.
+#[test]
+fn a_generic_lambda_hides_the_outer_receivers_type_only_in_its_scope() {
+    let indexed = index(&[&[(
+        "generic.cc",
+        r#"namespace api {
+struct Field {
+  int full_name() const;
+};
+struct Message {
+  int full_name() const;
+};
+#define NAME(C, tag) int C::full_name() const {return tag;}
+NAME(Field, 1)
+NAME(Message, 2)
+
+int probe(Field* field, Message* message) {
+  auto maybe = [](const auto* field) {return field->full_name();};
+  int a = maybe(field);
+  int b = maybe(message);
+  return a + b + field->full_name();
+}
+int known(const Message* msg) {
+  auto specific = [](const Message* field) {return field->full_name();};
+  return specific(msg);
+}
+int outer(const Field* field) {
+  auto capture = [field]() {return field->full_name();};
+  return capture();
+}
+}
+
+namespace api {
+int visit(Field& field) {
+  auto visitor = [&](const auto& field)
+      -> decltype(field.full_name()) {
+    return field.full_name();
+  };
+  return field.full_name();
+}
+}
+"#,
+    )]]);
+    let mut e = Expect::new(&indexed);
+    e.shaped("api::probe", Shape::LineAt(13), &[]);
+    e.shaped(
+        "api::probe",
+        Shape::LineAt(16),
+        &["api::Field::full_name:9 @0.9"],
+    );
+    e.shaped(
+        "api::known",
+        Shape::LineAt(19),
+        &["api::Message::full_name:10 @0.9"],
+    );
+    e.shaped(
+        "api::outer",
+        Shape::LineAt(23),
+        &["api::Field::full_name:9 @0.9"],
+    );
+    e.shaped("api::visit", Shape::LineAt(31), &[]);
+    e.shaped("api::visit", Shape::LineAt(32), &[]);
+    e.shaped(
+        "api::visit",
+        Shape::LineAt(34),
+        &["api::Field::full_name:9 @0.9"],
+    );
+    e.done();
+}
