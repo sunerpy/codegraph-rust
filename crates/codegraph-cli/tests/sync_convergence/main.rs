@@ -4858,6 +4858,8 @@ matrix! {
     python_package_reexport_source_removed,
     python_package_reexport_chain_end_gains_the_name,
     python_package_reexport_chain_end_loses_the_name,
+    python_package_star_alias_module_added,
+    python_package_star_alias_package_added,
     python_package_star_chain_end_gains_the_name,
     python_package_star_chain_end_loses_the_name,
     python_package_star_then_named_reexport_end_gains_the_name,

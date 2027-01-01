@@ -45457,6 +45457,32 @@ pub fn python_package_reexport_chain_end_loses_the_name() -> Case {
 
 const PY_DEFINES_NAME: &str = "Y = 1\n\n\ndef name():\n    return 0\n";
 
+/// Before the submodule appears, the package's star import answers both
+/// aliases. Neither alias is a path key of the new file.
+fn python_package_star_alias_before_submodule(path: &'static str, target: &'static str) -> Case {
+    let case = Case::new(Change::AddImportTarget, &[Language::Python])
+        .file("pkg/__init__.py", "from .core import *\n")
+        .file("pkg/core.py", PY_DEFINES_NAME)
+        .file("alias.py", "from pkg import name as nm\n")
+        .file("pkg/local.py", "from . import name as nm\n")
+        .write(path, "X = 1\n");
+    ["file:alias.py", "file:pkg/local.py"]
+        .into_iter()
+        .fold(case, |case, importer| {
+            case.edge_before(importer, "imports", "function name @pkg/core.py")
+                .edge_after(importer, "imports", target)
+                .no_edge_after(importer, "imports", "function name @pkg/core.py")
+        })
+}
+
+pub fn python_package_star_alias_module_added() -> Case {
+    python_package_star_alias_before_submodule("pkg/name.py", "file:pkg/name.py")
+}
+
+pub fn python_package_star_alias_package_added() -> Case {
+    python_package_star_alias_before_submodule("pkg/name/__init__.py", "file:pkg/name/__init__.py")
+}
+
 /// A package `pkg` whose `__init__.py` star-imports `.x`, which re-exports
 /// from `.y` as `x_source` writes it, beside the submodule `pkg/name.py` and
 /// two unchanged importers of `name`, as itself and under an alias;
