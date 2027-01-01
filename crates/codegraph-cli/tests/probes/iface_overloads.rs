@@ -514,3 +514,111 @@ fn multibyte_prefixes_preserve_the_same_overrides() {
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+fn modifier_pairs(graph: &Graph, owner: &str) -> Vec<String> {
+    let mut got: Vec<_> = graph
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            if edge.metadata["synthesizedBy"] != "interface-impl" || edge.kind != "calls" {
+                return None;
+            }
+            let source = graph.node(&edge.source)?;
+            let target = graph.node(&edge.target)?;
+            (source.qualified_name.rsplit_once("::")?.0 == owner)
+                .then(|| format!("{} -> {}", source.qualified_name, target.qualified_name))
+        })
+        .collect();
+    got.sort();
+    got
+}
+
+#[test]
+fn java_declared_static_methods_do_not_dispatch_at_either_end() {
+    let tree=Project::named("java-static-dispatch").file("Base.java", "class Base {\n public static void a(int v) {}\n public void b(int v) {}\n public static void hidden() {}\n public void normal() {}\n}\n").file("Child.java", "class Child extends Base {\n public void a() {}\n public static void b() {}\n public static void hidden() {}\n @Override public void normal() {}\n void call() { Child.hidden(); }\n}\n").index();
+    let g = tree.graph();
+    assert!(
+        g.edges.iter().any(|e| e.kind == "calls"
+            && e.metadata["synthesizedBy"].is_null()
+            && g.node(&e.source).unwrap().qualified_name == "Child::call"
+            && g.node(&e.target).unwrap().qualified_name == "Child::hidden"),
+        "{}",
+        g.report()
+    );
+    assert_eq!(
+        modifier_pairs(g, "Base"),
+        ["Base::normal -> Child::normal"],
+        "{}",
+        g.report()
+    );
+}
+
+#[test]
+fn java_declared_private_methods_do_not_dispatch_at_either_end() {
+    let tree=Project::named("java-private-dispatch").file("Base.java", "class Base {\n private void a() {}\n public void b(int v) {}\n private void local() {}\n void ordinary() {}\n}\n").file("Child.java", "class Child extends Base {\n public void a() {}\n private void b() {}\n private void local() {}\n @Override void ordinary() {}\n void call() { local(); }\n}\n").index();
+    let g = tree.graph();
+    assert!(
+        g.edges.iter().any(|e| e.kind == "calls"
+            && e.metadata["synthesizedBy"].is_null()
+            && g.node(&e.source).unwrap().qualified_name == "Child::call"
+            && g.node(&e.target).unwrap().qualified_name == "Child::local"),
+        "{}",
+        g.report()
+    );
+    assert_eq!(
+        modifier_pairs(g, "Base"),
+        ["Base::ordinary -> Child::ordinary"],
+        "{}",
+        g.report()
+    );
+}
+
+#[test]
+fn java_ineligible_methods_leave_the_cap_for_a_later_instance_override() {
+    let mut methods = String::new();
+    for n in 0..41 {
+        methods.push_str(&format!(" public static void skip{n:02}() {{}}\n"));
+    }
+    let tree = Project::named("java-dispatch-budget")
+        .file(
+            "Base.java",
+            &format!("class Base {{\n{methods} public void usable() {{}}\n}}\n"),
+        )
+        .file(
+            "Child.java",
+            &format!(
+                "class Child extends Base {{\n{methods} @Override public void usable() {{}}\n}}\n"
+            ),
+        )
+        .index();
+    assert_eq!(
+        modifier_pairs(tree.graph(), "Base"),
+        ["Base::usable -> Child::usable"],
+        "{}",
+        tree.graph().report()
+    );
+}
+
+#[test]
+fn only_the_java_endpoint_of_a_mixed_dispatch_pair_gets_the_java_rule() {
+    let tree=Project::named("mixed-java-dispatch").file("JBase.java","interface JBase {\n static void s(int v) {}\n private void p() {}\n void keep();\n}\n").file("KChild.kt","class KChild : JBase {\n fun s() {}\n fun p() {}\n override fun keep() {}\n}\n").file("KBase.kt","interface KBase {\n fun s(v: Int)\n fun p(v: Int)\n fun keep()\n}\n").file("JChild.java","abstract class JChild implements KBase {\n public static void s() {}\n private void p() {}\n public void keep() {}\n}\n").file("Untouched.kt","open class KPlain {\n private fun local() {}\n}\nclass KDerived : KPlain() {\n private fun local() {}\n}\n").index();
+    let g = tree.graph();
+    assert_eq!(
+        modifier_pairs(g, "KPlain"),
+        ["KPlain::local -> KDerived::local"],
+        "{}",
+        g.report()
+    );
+    assert_eq!(
+        modifier_pairs(g, "JBase"),
+        ["JBase::keep -> KChild::keep"],
+        "{}",
+        g.report()
+    );
+    assert_eq!(
+        modifier_pairs(g, "KBase"),
+        ["KBase::keep -> JChild::keep"],
+        "{}",
+        g.report()
+    );
+}

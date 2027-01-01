@@ -46312,3 +46312,44 @@ pub fn python_builtin_name_import_added() -> Case {
         .no_edge_before("function run", "instantiates", "class TimeoutError")
         .edge_after("function run", "instantiates", "class TimeoutError")
 }
+
+// The declaration line (and thus ID) stays fixed in both classes. The start
+// and end of this edit are legal Java: static hiding versus an override.
+fn java_override_modifiers(base: &str, child: &str, public_after: bool) -> Case {
+    let parent = |access: &str| format!("class Base {{\n {access} void ping() {{}}\n}}\n");
+    let derived =
+        |access: &str| format!("class Child extends Base {{\n {access} void ping() {{}}\n}}\n");
+    let ((old_base, old_child), (new_base, new_child)) = if public_after {
+        ((base, child), ("public", "public"))
+    } else {
+        (("public", "public"), (base, child))
+    };
+    let case = Case::new(Change::BodyEdit, &[Language::Java])
+        .file("Base.java", &parent(old_base))
+        .file("Child.java", &derived(old_child))
+        .write("Base.java", &parent(new_base))
+        .write("Child.java", &derived(new_child));
+    let (from, to) = (
+        "method Base::ping @Base.java:2",
+        "method Child::ping @Child.java:2",
+    );
+    if public_after {
+        case.no_edge_before(from, "calls", to)
+            .edge_after(from, "calls", to)
+    } else {
+        case.edge_before(from, "calls", to)
+            .no_edge_after(from, "calls", to)
+    }
+}
+pub fn java_private_method_becomes_an_override() -> Case {
+    java_override_modifiers("private", "public", true)
+}
+pub fn java_override_becomes_a_private_base_declaration() -> Case {
+    java_override_modifiers("private", "public", false)
+}
+pub fn java_static_hiding_becomes_an_override() -> Case {
+    java_override_modifiers("public static", "public static", true)
+}
+pub fn java_override_becomes_static_hiding() -> Case {
+    java_override_modifiers("public static", "public static", false)
+}
