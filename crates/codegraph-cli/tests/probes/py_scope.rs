@@ -704,3 +704,64 @@ fn pr3046_common_method_names_still_reach_a_visible_project_module() {
     assert_eq!(calls(p.graph(), "main.py", "real"), ["get@pkg/api.py"]);
     assert!(calls(p.graph(), "main.py", "fake").is_empty());
 }
+
+/// A class suite executes top to bottom. On the assignment's entire RHS,
+/// including continuation lines, the name still denotes the outer module.
+/// A later class-body expression reads the attribute, a method the module.
+#[test]
+fn pr3046_a_class_attribute_binds_after_its_whole_initializer() {
+    let p = Project::new()
+        .file("ui/__init__.py", "")
+        .file(
+            "ui/layout.py",
+            "class Layout: pass\nclass Row: pass\nclass Column: pass\nclass Hidden: pass\n",
+        )
+        .file(
+            "ui/actions.py",
+            "class AddObject: pass\nclass CopyContent: pass\n",
+        )
+        .file(
+            "views.py",
+            r#"from ui import layout, actions
+
+class ConfigRevisionView:
+    first = layout.Column()
+    layout = layout.Layout(
+        layout.Row(
+            layout.Column()
+        )
+    )
+    hidden = layout.Hidden()
+    actions = (actions.AddObject(), actions.CopyContent())
+    def build(self):
+        return layout.Hidden()
+"#,
+        )
+        .index();
+    let g = p.graph();
+    for (target, lines) in [
+        ("class Layout @ui/layout.py", &[5][..]),
+        ("class Row @ui/layout.py", &[6][..]),
+        ("class Column @ui/layout.py", &[4, 7][..]),
+        ("class AddObject @ui/actions.py", &[11][..]),
+        ("class CopyContent @ui/actions.py", &[11][..]),
+        ("class Hidden @ui/layout.py", &[][..]),
+    ] {
+        let mut got: Vec<_> = g
+            .edges_matching("class ConfigRevisionView", "instantiates", target)
+            .iter()
+            .map(|edge| edge.line.unwrap())
+            .collect();
+        got.sort();
+        assert_eq!(got, lines, "{target}\n{}", g.report());
+    }
+    assert_eq!(
+        g.edges_matching(
+            "method ConfigRevisionView::build",
+            "instantiates",
+            "class Hidden @ui/layout.py"
+        )
+        .len(),
+        1
+    );
+}
