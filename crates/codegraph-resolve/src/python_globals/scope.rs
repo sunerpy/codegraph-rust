@@ -2,6 +2,8 @@
 //! intervals come from the same index as global receiver calls. A guard at
 //! module scope (`try`, `if`) introduces no local scope.
 
+pub(crate) mod attributes;
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -24,6 +26,8 @@ struct Scope {
     assigned: HashMap<String, i64>,
     defined: HashMap<String, i64>,
     ordered: bool,
+    attributes: attributes::Attributes,
+    bases: OnceLock<Vec<Arc<codegraph_core::types::Node>>>,
 }
 
 impl Scope {
@@ -76,6 +80,7 @@ impl Scopes {
         }
         let lines = Lines::of(facts);
         let scan = file_scan(facts);
+        let mut writes = Vec::new();
         for i in 0..lines.len() {
             if !scan.statements[i] {
                 continue;
@@ -95,8 +100,10 @@ impl Scopes {
                     continue;
                 }
                 result.read_statement(statement, owner, end);
+                result.class_writes(statement, owner, line, &mut writes);
             }
         }
+        result.finish_writes(writes);
         result
     }
 

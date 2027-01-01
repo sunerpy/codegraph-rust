@@ -2410,6 +2410,8 @@ impl ReferenceResolver {
         let resolved = crate::python_module_refs::gate_aliased_name(resolved, reference, context);
         // A Python `@overload` stub stands for the def below it that runs
         // (upstream #3349).
+        let resolved =
+            crate::python_globals::scope::attributes::self_call(resolved, reference, context);
         let resolved = crate::python_overloads::past_overload_stub(resolved, reference, context);
         // A Java record's implicit accessor is no name-only answer from
         // outside the record (upstream `3a93f57a`).
