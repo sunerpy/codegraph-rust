@@ -5126,7 +5126,21 @@ pub(crate) fn es_method_on_declaration(
     confidence: f64,
     resolved_by: ResolvedBy,
 ) -> Option<ResolvedRef> {
-    let starts = es_declarations_in(type_name, file, context);
+    let mut starts = es_declarations_in(type_name, file, context);
+    // An imported default is a specific declaration. A namesake in a
+    // nested scope cannot supply a method ahead of the default's bases.
+    if file != reference.file_path
+        && (starts.len() > 1
+            || starts
+                .first()
+                .is_some_and(|n| n.qualified_name != type_name))
+        && let Some(default) =
+            crate::import_resolver::stated_default_of(file, reference.language, context)
+        && default.file_path == file
+        && default.name == type_name
+    {
+        starts.retain(|decl| decl.id == default.id);
+    }
     let want = format!("{type_name}::{method_name}");
     let own = nodes_named(context, method_name).into_iter().find(|m| {
         m.kind == NodeKind::Method

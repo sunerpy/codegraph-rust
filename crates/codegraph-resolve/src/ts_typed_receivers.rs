@@ -243,7 +243,7 @@ fn binding_of(
                     )
             })
         && crate::import_resolver::stated_default_of(&node.file_path, language, context)
-            .is_none_or(|stated| stated.id != node.id)
+            .is_none_or(|stated| stated.id != node.id || aliases_constructor(&stated, head))
     {
         return TsImportBinding::Declared {
             name: head.to_string(),
@@ -254,6 +254,17 @@ fn binding_of(
         name: node.name.clone(),
         file: node.file_path.clone(),
     }
+}
+
+/// A default `const Impl = Widget` constructs Widget. An interface or
+/// nested class named Impl is unrelated. Only a bare initializer qualifies.
+fn aliases_constructor(node: &Node, head: &str) -> bool {
+    matches!(node.kind, NodeKind::Constant | NodeKind::Variable)
+        && node
+            .signature
+            .as_deref()
+            .and_then(|signature| signature.strip_prefix('='))
+            .is_some_and(|value| value.trim() == head)
 }
 
 /// The methods an array has: `Array.prototype`'s and those every object
