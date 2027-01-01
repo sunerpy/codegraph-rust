@@ -7196,6 +7196,84 @@ mod tests {
     }
 
     #[test]
+    fn python_lookup_distinguishes_a_base_from_longer_identifiers() {
+        let src = "from parent import Base\nclass Child(Base):\n    pass\nOtherBase = BaseFlag\nBase_2 = OtherBase\n";
+        let (targets, scanned) = python_lookup(src, "Base", 2, EdgeKind::Extends, false);
+        assert_eq!(targets, ["parent"]);
+        assert!(!scanned);
+        // A separate use of the actual name still needs a scope check.
+        let (targets, scanned) = python_lookup(
+            &format!("{src}copy = Base\n"),
+            "Base",
+            2,
+            EdgeKind::Extends,
+            false,
+        );
+        assert_eq!(targets, ["parent"]);
+        assert!(scanned);
+    }
+
+    #[test]
+    fn python_lookup_checks_class_writes_before_collecting_all_locals() {
+        use crate::python_globals::scope::{attributes::self_call, has_binding_table};
+        let source = r#"def helper(): pass
+class Worker:
+    def send(self):
+        self.absent()
+        self.action()
+        self.other()
+        self.values()
+    def install(self, enabled):
+        if enabled:
+            self.action = helper
+        (self.other,
+         self.values) = pair()
+        report(absent=helper)
+"#;
+        let root = fresh_fixture_dir("python-attribute-write");
+        let file = "src/client.py";
+        std::fs::write(root.join(file), source).unwrap();
+        let extracted = codegraph_extract::extract_file(&root, file).unwrap();
+        let mut store = Store::open(&root.join("index.db")).unwrap();
+        store.upsert_nodes(&extracted.nodes).unwrap();
+        let helper = extracted
+            .nodes
+            .iter()
+            .find(|n| n.name == "helper" && n.kind == NodeKind::Function)
+            .unwrap();
+        let mut names = ["absent", "action", "other", "values"];
+        for _ in 0..2 {
+            let ctx = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+            let facts = ctx.source_facts(file).unwrap();
+            for (i, name) in names.iter().enumerate() {
+                let call = to_ref_view(
+                    extracted
+                        .unresolved_references
+                        .iter()
+                        .find(|r| r.reference_kind == EdgeKind::Calls && r.reference_name == *name)
+                        .expect("emitted self call"),
+                );
+                let prior = matches!(*name, "other" | "values").then(|| {
+                    ResolvedRef::new(call.clone(), helper.id.clone(), 1.0, ResolvedBy::ExactMatch)
+                });
+                let resolved = self_call(prior, &call, &ctx);
+                assert_eq!(
+                    resolved.as_ref().map(|v| &v.target_node_id),
+                    (*name == "action").then_some(&helper.id),
+                    "{name}"
+                );
+                if i == 0 && *name == "absent" {
+                    assert!(!has_binding_table(&facts));
+                }
+            }
+            assert!(has_binding_table(&facts));
+            names.reverse();
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn python_direct_base_needs_no_assignment_scan() {
         let src = "from parent import Base as Parent\nclass Child(Mixin, Parent):\n    pass\n";
         let (targets, scanned) = python_lookup(src, "Parent", 2, EdgeKind::Extends, false);

@@ -487,6 +487,11 @@ impl SourceFacts {
         (code, lines)
     }
 
+    #[cfg(test)]
+    pub(crate) fn python_comments_ready(&self) -> bool {
+        self.python_comment_free.get().is_some()
+    }
+
     /// The whole file through [`strip_comments_for_regex`] with the Python
     /// rules, plus its line index.
     pub fn python_comment_free(&self) -> (&str, &LineIndex) {

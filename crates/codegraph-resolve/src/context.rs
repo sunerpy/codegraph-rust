@@ -2052,6 +2052,53 @@ mod tests {
     }
 
     #[test]
+    fn python_lookup_reuses_the_same_masked_import_source() {
+        let root = temp_root("python-import-view");
+        let source = r##""""from fake import Ghost"""
+from real import (  # 日本語
+    Handler as Callback,
+)
+import other as outer
+"##;
+        std::fs::write(root.join("view.py"), source).unwrap();
+        let store = open_store(&root);
+        let ctx = StoreResolutionContext::new(&store, root.to_string_lossy());
+        let facts = ctx.source_facts("view.py").unwrap();
+        let found = ctx.get_import_mappings_shared("view.py", Language::Python);
+        assert_eq!(
+            *found,
+            import_resolver::extract_import_mappings(source, Language::Python)
+        );
+        assert_eq!(found.len(), 2);
+        assert!(facts.python_comments_ready());
+    }
+
+    #[test]
+    fn python_lookup_does_not_borrow_a_previous_source_after_eviction() {
+        let root = temp_root("python-import-move");
+        let store = open_store(&root);
+        let file = "view.py";
+        let old = "from stale import Callback\n";
+        let new = "from current import Callback\n";
+        std::fs::write(root.join(file), new).unwrap();
+        let ctx = StoreResolutionContext::new(&store, root.to_string_lossy());
+        // Force the state of the independent caches when the text entry
+        // was evicted first. The file on disk supplies the new text.
+        let stale = Arc::new(SourceFacts::new(Arc::from(old)));
+        let _ = stale.python_comment_free();
+        ctx.caches
+            .borrow_mut()
+            .source_facts_cache
+            .set(file.to_string(), Some(stale));
+        let imports = ctx.get_import_mappings_shared(file, Language::Python);
+        assert_eq!(
+            *imports,
+            import_resolver::extract_import_mappings(new, Language::Python)
+        );
+        assert_eq!(imports[0].source, "current");
+    }
+
+    #[test]
     fn is_js_family_path_matches_extensions() {
         for p in [
             "a.ts", "a.tsx", "a.d.ts", "a.cts", "a.mts", "a.js", "a.jsx", "a.cjs", "a.mjs",
