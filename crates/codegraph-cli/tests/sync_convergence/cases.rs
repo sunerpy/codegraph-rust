@@ -45490,14 +45490,34 @@ fn python_package_star_chain_in(
     }
 }
 
+/// The side of the edit on which the end of [`python_package_star_chain`],
+/// `pkg/y.py`, defines `name`.
+#[derive(Clone, Copy)]
+enum StarChainEnd {
+    Gains,
+    Loses,
+}
+
 /// The importers of `name` in [`python_package_star_chain`] take the
-/// submodule before and after the edit, never what `pkg/y.py` defines.
-fn takes_the_star_package_submodule(case: Case, importers: [&'static str; 2]) -> Case {
+/// submodule before and after the edit, never `pkg/y.py`'s `name` on the
+/// side that defines it.
+fn takes_the_star_package_submodule(
+    case: Case,
+    importers: [&'static str; 2],
+    end: StarChainEnd,
+) -> Case {
     importers.into_iter().fold(case, |case, importer| {
-        case.edge_before(importer, "imports", "file:pkg/name.py")
-            .edge_after(importer, "imports", "file:pkg/name.py")
-            .no_edge_before(importer, "imports", "function name @pkg/y.py")
-            .no_edge_after(importer, "imports", "function name @pkg/y.py")
+        let case = case
+            .edge_before(importer, "imports", "file:pkg/name.py")
+            .edge_after(importer, "imports", "file:pkg/name.py");
+        match end {
+            StarChainEnd::Gains => {
+                case.no_edge_after(importer, "imports", "function name @pkg/y.py")
+            }
+            StarChainEnd::Loses => {
+                case.no_edge_before(importer, "imports", "function name @pkg/y.py")
+            }
+        }
     })
 }
 
@@ -45508,6 +45528,7 @@ pub fn python_package_star_chain_end_gains_the_name() -> Case {
         python_package_star_chain(Change::ReexportEdit, "from .y import *\n", Some("Y = 1\n"))
             .write("pkg/y.py", PY_DEFINES_NAME),
         ["file:main.py", "file:alias.py"],
+        StarChainEnd::Gains,
     )
 }
 
@@ -45521,6 +45542,7 @@ pub fn python_package_star_chain_end_loses_the_name() -> Case {
         )
         .write("pkg/y.py", "Y = 1\n"),
         ["file:main.py", "file:alias.py"],
+        StarChainEnd::Loses,
     )
 }
 
@@ -45535,6 +45557,7 @@ pub fn python_package_star_then_named_reexport_end_gains_the_name() -> Case {
         )
         .write("pkg/y.py", PY_DEFINES_NAME),
         ["file:main.py", "file:alias.py"],
+        StarChainEnd::Gains,
     )
 }
 
@@ -45548,6 +45571,7 @@ pub fn python_package_star_then_named_reexport_end_loses_the_name() -> Case {
         )
         .write("pkg/y.py", "Y = 1\n"),
         ["file:main.py", "file:alias.py"],
+        StarChainEnd::Loses,
     )
 }
 
@@ -45557,6 +45581,7 @@ pub fn python_package_star_chain_end_added() -> Case {
         python_package_star_chain(Change::AddImportTarget, "from .y import *\n", None)
             .write("pkg/y.py", PY_DEFINES_NAME),
         ["file:main.py", "file:alias.py"],
+        StarChainEnd::Gains,
     )
 }
 
@@ -45570,6 +45595,7 @@ pub fn python_package_star_chain_end_removed() -> Case {
         )
         .remove("pkg/y.py"),
         ["file:main.py", "file:alias.py"],
+        StarChainEnd::Loses,
     )
 }
 
@@ -45599,6 +45625,7 @@ pub fn python_package_star_chain_end_gains_the_name_for_many_importers() -> Case
         python_package_star_chain_crowd(Change::ReexportEdit, "Y = 1\n")
             .write("pkg/y.py", PY_DEFINES_NAME),
         ["file:m299.py", "file:a299.py"],
+        StarChainEnd::Gains,
     )
 }
 
@@ -45608,6 +45635,7 @@ pub fn python_package_star_chain_end_loses_the_name_for_many_importers() -> Case
         python_package_star_chain_crowd(Change::ReexportEdit, PY_DEFINES_NAME)
             .write("pkg/y.py", "Y = 1\n"),
         ["file:m299.py", "file:a299.py"],
+        StarChainEnd::Loses,
     )
 }
 
@@ -45622,6 +45650,7 @@ pub fn python_package_star_chain_end_gains_the_name_as_the_package_gains_an_impo
             .write("pkg/__init__.py", PY_STAR_INIT_WITH_AN_IMPORT)
             .write("pkg/y.py", PY_DEFINES_NAME),
         ["file:main.py", "file:alias.py"],
+        StarChainEnd::Gains,
     )
 }
 
@@ -45639,6 +45668,7 @@ pub fn python_package_star_chain_end_loses_the_name_as_the_package_drops_an_impo
         .write("pkg/__init__.py", "from .x import *\n")
         .write("pkg/y.py", "Y = 1\n"),
         ["file:main.py", "file:alias.py"],
+        StarChainEnd::Loses,
     )
 }
 
