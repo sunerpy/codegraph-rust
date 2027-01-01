@@ -2573,6 +2573,13 @@ to match.
 
 ### Synthesis
 
+- **Java static and private dispatch endpoints (#2820, KEEP-RUST).** The
+  `interface-impl` pass excludes Java static and private method declarations
+  at either end. Fixed upstream `461a5d87` can link them by name and
+  parameters. For example, a subclass's static `builder()` hides the base
+  class's static `builder()`; one does not override the other. Direct calls
+  and the eligibility of non-Java declarations are unchanged.
+
 - **When a sync recomputes synthesis (W7-14).** A sync recomputes every
   synthesized edge whenever it changes the index, bootstraps a lane or runs
   the orphan sweep, and when the `synthesis_version` marker is missing or at
