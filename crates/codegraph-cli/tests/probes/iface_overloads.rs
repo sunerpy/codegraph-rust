@@ -462,10 +462,14 @@ fn multibyte_prefixes_preserve_the_same_overrides() {
     let prefix = "文🧪".repeat(16);
     let multi = project(&prefix);
     let line = format!("    /*{prefix}*/ void Pick(global::System.Int32[,] input);");
-    let columns:(usize,usize)=rusqlite::Connection::open(multi.db()).unwrap().query_row(
-        "SELECT start_column,end_column FROM nodes WHERE qualified_name='CShape::Pick' AND start_line=3",[],|row|Ok((row.get(0)?,row.get(1)?))).unwrap();
-    assert_eq!(columns, (line.find("void").unwrap(), line.len()));
-    assert_ne!(columns.0, line[..columns.0].encode_utf16().count());
+    let db = rusqlite::Connection::open(multi.db()).unwrap();
+    let columns: (i64, i64) = db.query_row(
+        "SELECT start_column,end_column FROM nodes WHERE qualified_name='CShape::Pick' AND start_line=3",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    let start = line.find("void").unwrap();
+    assert_eq!(columns, (start as i64, line.len() as i64));
+    assert_ne!(start, line[..start].encode_utf16().count());
     let expected: &[(&str, &[&str])] = &[
         (
             "CShape",
