@@ -114,17 +114,9 @@ impl Scopes {
             }
             return;
         }
-        let Some(id) = owner else {
-            return;
-        };
-        if !self.table.spans[id].function {
-            return;
-        }
         statement_bindings(statement, |name| {
-            self.scopes[id]
-                .assigned
-                .entry(name.to_string())
-                .or_insert(line);
+            let at = owner.filter(|&id| !self.scopes[id].globals.contains(name));
+            self.at(at).assigned.entry(name.to_string()).or_insert(line);
         });
     }
 
@@ -196,6 +188,12 @@ pub(crate) fn imports_for(
     let here = match index.local(head, reference.line) {
         Some(local) if local.owns(head) => return Arc::default(),
         Some(local) => local,
+        // A module assignment, including one through a global declaration,
+        // or its own class/def can replace a module receiver. A bare
+        // from-import under a guard keeps its binding as before.
+        None if reference.reference_name.contains('.') && index.module.owns(head) => {
+            return Arc::default();
+        }
         None => &index.module,
     };
     here.imports.get(head).cloned().unwrap_or_default()
