@@ -208,3 +208,79 @@ DEFINE_SCOPE(inner::X)
 "#;
     assert_eq!(methods(source), ["outer::inner::X::read"]);
 }
+
+#[test]
+fn attributes_on_a_macro_method_preserve_the_expanded_head_and_its_type() {
+    let src = r#"#define FIRST(C) inline int C::get() PROTOBUF_ALWAYS_INLINE { return 5; }
+#define SECOND(C) PROTOBUF_EXPORT int C::next() const { return 5; }
+#define THIRD(C) PROTOBUF_ATTRIBUTE_ALWAYS_INLINE const Value* C::value() const volatile noexcept { return nullptr; }
+#define FREE(C) PROTOBUF_EXPORT void run() { C::other(); }
+#define DECLARE(C) PROTOBUF_EXPORT const Value* C::declared() const;
+#define BLOCK(C) if (C::test()) { C::other(); }
+FIRST(A)
+SECOND(A)
+THIRD(A)
+FREE(A)
+DECLARE(A)
+BLOCK(A)
+"#;
+    let out = extract(src);
+    let methods: Vec<_> = out
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Method)
+        .map(|n| {
+            (
+                n.qualified_name.as_str(),
+                n.signature.as_deref(),
+                n.return_type.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            (
+                "A::get",
+                Some("inline int A::get() PROTOBUF_ALWAYS_INLINE"),
+                None
+            ),
+            ("A::next", Some("PROTOBUF_EXPORT int A::next() const"), None),
+            (
+                "A::value",
+                Some(
+                    "PROTOBUF_ATTRIBUTE_ALWAYS_INLINE const Value* A::value() const volatile noexcept"
+                ),
+                Some("Value")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn one_empty_argument_is_distinct_from_an_empty_parameter_list() {
+    let src = r#"#define MAKE(prefix) prefix int Service::run() { return 1; }
+#define PING() void Service::ping() {}
+#define MANY(C, NAME) void C::NAME() {}
+MAKE()
+MAKE(/* no attribute */)
+PING()
+PING(bad)
+MANY()
+"#;
+    let out = extract(src);
+    let actual: Vec<_> = out
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Method)
+        .map(|n| (n.start_line, n.signature.as_deref()))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (4, Some("int Service::run()")),
+            (5, Some("int Service::run()")),
+            (6, Some("void Service::ping()")),
+        ]
+    );
+}
