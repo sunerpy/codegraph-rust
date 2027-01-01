@@ -8530,6 +8530,18 @@ pub fn cpp_macro_method_return_type_changed() -> Case {
         .no_edge_after("function f", "calls", "method a::Item::value")
 }
 
+/// Both method nodes keep their identities when only their parameters
+/// change places. The call through the data member must follow the list.
+pub fn cpp_macro_method_arity_swapped() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("store.h", "class Table {};\n#define SINGLE(C) void C::put(int key) {}\n#define PAIR(C) void C::put(int key, int value) {}\nSINGLE(Table)\nPAIR(Table)\n")
+        .file("store.cc", "#include \"store.h\"\nstruct State {\n Table table;\n};\nvoid two(State& s) { s.table.put(1, 2); }\n")
+        .write("store.h", "class Table {};\n#define SINGLE(C) void C::put(int key) {}\n#define PAIR(C) void C::put(int key, int value) {}\nPAIR(Table)\nSINGLE(Table)\n")
+        .edge_before("function two", "calls", "method Table::put @store.h:5")
+        .edge_after("function two", "calls", "method Table::put @store.h:4")
+        .no_edge_after("function two", "calls", "method Table::put @store.h:5")
+}
+
 /// Upstream #2176 (W4-CPP-07): the namespace an opener macro opens moves, so
 /// the unchanged caller's `lib::run()` names nothing the header declares.
 pub fn cpp_macro_opener_opens_another_namespace() -> Case {

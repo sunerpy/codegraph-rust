@@ -420,3 +420,83 @@ fn a_header_cannot_supply_a_different_files_macro() {
     assert!(methods(indexed.graph(), "src/a.cc").is_empty());
     assert!(methods(indexed.graph(), "src/a.h").is_empty());
 }
+
+#[test]
+fn a_member_call_chooses_the_macro_overload_of_the_right_arity() {
+    let indexed = index(&[&[
+        (
+            "src/store.h",
+            r#"class Table {
+ public:
+  void put(int);
+  void put(int,int);
+};
+#define SINGLE(C) void C::put(int key) {}
+#define PAIR(C) void C::put(int key, int value) {}
+SINGLE(Table)
+PAIR(Table)
+"#,
+        ),
+        (
+            "src/store.cc",
+            r#"#include "store.h"
+struct State {
+  Table table;
+};
+void one(State& s) { s.table.put(1); }
+void two(State& s) { s.table.put(1, 2); }
+"#,
+        ),
+    ]]);
+    for (caller, line, other) in [("one", 8, 9), ("two", 9, 8)] {
+        indexed.graph().assert_edge(
+            caller,
+            "calls",
+            &format!("Table::put @src/store.h:{line}"),
+            None,
+        );
+        indexed.graph().assert_no_edge(
+            caller,
+            "calls",
+            &format!("Table::put @src/store.h:{other}"),
+        );
+    }
+}
+
+#[test]
+fn a_namespace_alias_keeps_the_macro_overloads_parameter_lists() {
+    let indexed = index(&[&[
+        (
+            "src/store.h",
+            r#"namespace store {
+class Table {};
+#define SINGLE(C) void C::write(int key) {}
+#define PAIR(C) void C::write(int key, int value) {}
+SINGLE(Table)
+PAIR(Table)
+}
+"#,
+        ),
+        (
+            "src/store.cc",
+            r#"#include "store.h"
+namespace s = store;
+void one() { s::Table::write(1); }
+void two() { s::Table::write(1, 2); }
+"#,
+        ),
+    ]]);
+    for (caller, line, other) in [("one", 5, 6), ("two", 6, 5)] {
+        indexed.graph().assert_edge(
+            caller,
+            "calls",
+            &format!("store::Table::write @src/store.h:{line}"),
+            None,
+        );
+        indexed.graph().assert_no_edge(
+            caller,
+            "calls",
+            &format!("store::Table::write @src/store.h:{other}"),
+        );
+    }
+}

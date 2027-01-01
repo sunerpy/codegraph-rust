@@ -2291,6 +2291,7 @@ matrix! {
     cpp_macro_method_invocation_added,
     cpp_macro_method_invocation_removed,
     cpp_macro_method_return_type_changed,
+    cpp_macro_method_arity_swapped,
     cpp_macro_opener_opens_another_namespace,
     cpp_macro_alias_moves_an_opener_it_feeds,
     cpp_macro_closer_moves_a_declaration_out_of_the_namespace,

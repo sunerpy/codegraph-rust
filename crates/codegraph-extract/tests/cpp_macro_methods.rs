@@ -185,3 +185,26 @@ namespace { READ(Unnamed) }
     }
     assert!(out.nodes.iter().any(|n| n.qualified_name == "Unnamed::get"));
 }
+
+#[test]
+fn bom_and_line_comments_leave_the_next_directive_at_line_start() {
+    let src = "\u{feff}#define FIRST() int Service::start() { return 0; }\r\nFIRST()\r\n// #undef FIRST\r\n#define SECOND(C) void C::stop() {}\r\nSECOND(Service)\r\n";
+    assert_eq!(methods(src), ["Service::start", "Service::stop"]);
+}
+
+#[test]
+fn definitions_in_class_or_block_scope_do_not_affect_membership() {
+    let source = r#"#define DEFINE_SCOPE(C) int C::read() const { return 1; }
+namespace outer::inner {
+class X {};
+class Container {
+DEFINE_SCOPE(X)
+};
+inline void body() {
+DEFINE_SCOPE(X)
+}
+DEFINE_SCOPE(inner::X)
+}
+"#;
+    assert_eq!(methods(source), ["outer::inner::X::read"]);
+}
