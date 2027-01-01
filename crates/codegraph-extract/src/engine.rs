@@ -599,6 +599,15 @@ fn extract_source_with_settings(
         .iter()
         .any(|node| node.kind == codegraph_core::types::NodeKind::File)
     {
+        if language == Language::Cpp {
+            crate::lang::cpp_macro_methods::append(
+                file_path,
+                source,
+                &parsed_source,
+                &mut parser,
+                &mut result,
+            );
+        }
         result
             .unresolved_references
             .extend(crate::commonjs_requires::require_refs(

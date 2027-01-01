@@ -14,6 +14,7 @@ mod c_statement_macros;
 mod cfml;
 mod cpp;
 pub(crate) mod cpp_brace_scopes;
+pub(crate) mod cpp_macro_methods;
 mod cpp_preparse;
 mod csharp;
 mod dart;

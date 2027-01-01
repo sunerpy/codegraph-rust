@@ -79,7 +79,7 @@ impl<T> NestedIntervals<T> {
 
     /// The innermost interval holding `offset`: the last interval opening
     /// before `offset`, or one of the intervals around that one.
-    fn innermost(&self, offset: usize) -> Option<usize> {
+    pub(super) fn innermost(&self, offset: usize) -> Option<usize> {
         let mut k = self
             .opens
             .partition_point(|&open| open < offset)
@@ -111,7 +111,30 @@ impl CppBraceScopes {
     /// The named namespaces whose braces hold `offset`, outermost first, as
     /// written (`a::b`).
     pub fn namespaces_at(&self, offset: usize) -> Vec<String> {
-        self.namespaces.at(offset).into_iter().cloned().collect()
+        self.namespaces
+            .at(offset)
+            .into_iter()
+            .filter(|n| !n.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    /// A macro invocation can define a method inside any namespace,
+    /// including an unnamed one, but inside no other pair of braces.
+    /// Build the index only for files with a method-defining macro.
+    pub(super) fn non_namespace_scopes(&self) -> NestedIntervals<()> {
+        let mut blocked: Vec<_> = self
+            .closes
+            .iter()
+            .filter(|(open, _)| self.namespaces.opens.binary_search(open).is_err())
+            .map(|(&open, &close)| (open, close))
+            .collect();
+        blocked.sort_unstable();
+        let mut scopes = NestedIntervals::default();
+        for (open, close) in blocked {
+            scopes.add(open, close, ());
+        }
+        scopes
     }
 
     /// The 1-based line and the 0-based byte column of `offset`, as the
@@ -165,7 +188,7 @@ fn find(source: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
 
 /// The end of a `//` comment starting at `at`: its newline (a `\` before it
 /// continues the comment).
-fn line_comment_end(source: &[u8], mut at: usize) -> usize {
+pub(super) fn line_comment_end(source: &[u8], mut at: usize) -> usize {
     loop {
         let Some(newline) = find(source, at, b"\n") else {
             return source.len();
@@ -182,7 +205,7 @@ fn line_comment_end(source: &[u8], mut at: usize) -> usize {
 }
 
 /// The end of a `/* */` comment opened at `at` (its `/*`).
-fn block_comment_end(source: &[u8], at: usize) -> usize {
+pub(super) fn block_comment_end(source: &[u8], at: usize) -> usize {
     find(source, at + 2, b"*/").map_or(source.len(), |end| end + 2)
 }
 
@@ -204,7 +227,7 @@ fn skip_blank(source: &[u8], mut at: usize) -> usize {
 }
 
 /// The end of the identifier at `at`, or `None` when none starts there.
-fn word_end(source: &[u8], at: usize) -> Option<usize> {
+pub(super) fn word_end(source: &[u8], at: usize) -> Option<usize> {
     if !is_word_start(byte(source, at)) {
         return None;
     }
@@ -217,7 +240,7 @@ fn word_end(source: &[u8], at: usize) -> Option<usize> {
 
 /// Past the string or character literal whose quote is at `at` (it stops at
 /// a newline).
-fn quoted_end(source: &[u8], at: usize) -> usize {
+pub(super) fn quoted_end(source: &[u8], at: usize) -> usize {
     let quote = source[at];
     let mut k = at + 1;
     while k < source.len() {
@@ -323,7 +346,7 @@ pub fn scan_cpp_brace_scopes(text: &str) -> Option<CppBraceScopes> {
     let mut closes: HashMap<usize, usize> = HashMap::new();
     let mut open: Vec<usize> = Vec::new();
     let mut branches: Vec<Branch> = Vec::new();
-    // `{` offset -> name, for named namespaces.
+    // `{` offset -> name, empty for an unnamed namespace.
     let mut namespace_at: BTreeMap<usize, String> = BTreeMap::new();
     let mut pending_namespace: Option<(String, usize)> = None;
     let mut balanced = true;
@@ -472,9 +495,7 @@ pub fn scan_cpp_brace_scopes(text: &str) -> Option<CppBraceScopes> {
             open.push(i);
             if let Some((name, brace)) = pending_namespace.take() {
                 if brace == i {
-                    if !name.is_empty() {
-                        namespace_at.insert(i, name);
-                    }
+                    namespace_at.insert(i, name);
                 } else {
                     pending_namespace = Some((name, brace));
                 }

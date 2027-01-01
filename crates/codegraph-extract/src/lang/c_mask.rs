@@ -93,7 +93,7 @@ fn char_literal_quote(src: &[u8], at: usize) -> Option<usize> {
 /// The raw string opening at `at` (upstream's
 /// `\b(?:u8|[LuU])?R"([^ \t\v\f\r\n()\\]{0,16})\(`): its end, past its
 /// `)delim"` closer or at the text's end.
-fn raw_string_end(src: &[u8], at: usize) -> Option<usize> {
+pub(super) fn raw_string_end(src: &[u8], at: usize) -> Option<usize> {
     if !word_boundary_before(src, at) {
         return None;
     }
