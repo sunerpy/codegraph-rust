@@ -223,9 +223,10 @@ fn binding_of(
         };
     }
     // A default import binds the file; the type is the class, interface or
-    // type alias of the written name there, whatever export the import's
-    // answer names (redash's `import Sorter from "./Sorter"` answers a first
-    // export before `export default class Sorter`; upstream `newReceiverClass`).
+    // type alias of the written name there when the import's answer is a
+    // guess at the first export, not the default the file states (redash's
+    // `import Sorter from "./Sorter"` answers `compile` or another class
+    // before `export default class Sorter`; upstream `newReceiverClass`).
     if name == head
         && context
             .get_import_mappings(file_path, language)
@@ -241,6 +242,8 @@ fn binding_of(
                         NodeKind::Class | NodeKind::Interface | NodeKind::TypeAlias
                     )
             })
+        && crate::import_resolver::stated_default_of(&node.file_path, language, context)
+            .is_none_or(|stated| stated.id != node.id)
     {
         return TsImportBinding::Declared {
             name: head.to_string(),

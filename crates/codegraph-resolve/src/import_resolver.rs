@@ -3407,6 +3407,23 @@ fn stated_default_export(
     })
 }
 
+/// The default `file_path` states, as a walk through an export clause reads
+/// it ([`Want::stated_default`]): never the guess at its first export.
+pub(crate) fn stated_default_of(
+    file_path: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+) -> Option<Node> {
+    let want = Want {
+        is_default: true,
+        is_namespace: false,
+        exported_name: "default".to_string(),
+        member_name: None,
+        stated_default: true,
+    };
+    find_exported_symbol(file_path, &want, language, context, &mut BTreeSet::new(), 0)
+}
+
 /// Recursive depth cap for re-export chains (`REEXPORT_MAX_DEPTH`,
 /// `import-resolver.ts:1798`).
 const REEXPORT_MAX_DEPTH: u32 = 8;
