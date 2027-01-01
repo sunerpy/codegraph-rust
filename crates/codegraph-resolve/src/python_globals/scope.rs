@@ -100,6 +100,19 @@ impl Scopes {
             let end = line + text.matches('\n').count() as i64;
             for statement in text.split(';') {
                 let statement = statement.trim();
+                // A simple suite can import on its def line. The last
+                // colon after the parameters separates that import from
+                // the header, even when a parameter has an annotation.
+                let statement = if keyword(keyword(statement, "async").unwrap_or(statement), "def")
+                    .is_some()
+                    && let Some((_, suite)) = statement.rsplit_once(':')
+                    && (keyword(suite.trim_start(), "from").is_some()
+                        || keyword(suite.trim_start(), "import").is_some())
+                {
+                    suite.trim_start()
+                } else {
+                    statement
+                };
                 if statement.is_empty() {
                     continue;
                 }
@@ -196,12 +209,19 @@ pub(crate) fn imports_for(
         .split('.')
         .next()
         .unwrap_or_default();
-    if !imports.iter().any(|imp| imp.local_name == head) {
-        return imports;
-    }
     let Some(facts) = context.source_facts(&reference.file_path) else {
         return imports;
     };
+    if !imports.iter().any(|imp| imp.local_name == head)
+        && !facts.node_decision("python_inline_import", "", |facts| {
+            facts
+                .source()
+                .lines()
+                .any(|line| line.contains("import") && (line.contains(':') || line.contains(';')))
+        })
+    {
+        return imports;
+    }
     let index = scopes(&reference.file_path, &facts, context);
     if index.in_expression(head, reference, &facts) {
         return Arc::default();
@@ -443,6 +463,8 @@ fn expression_bindings(text: &str, start: usize, out: &mut HashMap<String, Vec<R
     let word = WORD.get_or_init(|| {
         Regex::new(r"\blambda\b|\bfor\b|[()\[\]{},:]").expect("expression boundaries")
     });
+    let pattern =
+        FOR.get_or_init(|| Regex::new(r"^\s+([\w\s,*()\[\]]+?)\s+in\b").expect("comprehension"));
     for part in word.find_iter(text) {
         let at = part.start();
         let in_brackets = frames.len() > 1;
@@ -457,9 +479,6 @@ fn expression_bindings(text: &str, start: usize, out: &mut HashMap<String, Vec<R
                 frames.pop();
             }
             "for" if in_brackets => {
-                let pattern = FOR.get_or_init(|| {
-                    Regex::new(r"^\s+([\w\s,*()\[\]]+?)\s+in\b").expect("comprehension")
-                });
                 if let Some(caps) = pattern.captures(&text[part.end()..]) {
                     targets(&caps[1], |name| frame.targets.push(name.to_string()));
                 }
