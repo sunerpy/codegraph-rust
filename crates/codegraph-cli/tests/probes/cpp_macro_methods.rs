@@ -679,3 +679,114 @@ template<typename T> int bare(T t) { return read(t); }
     );
     e.done();
 }
+
+/// A method and its owner can both be specialized. Neither a template
+/// parameter nor an unmatched argument selects the first specialization.
+const SPECIALIZATIONS: &str = r#"#include <cstdint>
+namespace proto {
+struct Reflection {
+  template<class Value> int read() const;
+};
+#define HANDLE_TYPE(T, VALUE) template<> int Reflection::read<T>() const { return VALUE; }
+HANDLE_TYPE(int32_t, 32)
+HANDLE_TYPE(int64_t, 64)
+HANDLE_TYPE(double, 100)
+int explicit_int32(Reflection& reflection) { return reflection.read<int32_t>(); }
+int explicit_int64(const Reflection* reflection) { return reflection->read<int64_t>(); }
+int explicit_double(Reflection reflection) { return reflection.read<double>(); }
+int explicit_unsupported(Reflection reflection) { return reflection.read<float>(); }
+template<class T>
+int not_deduced(Reflection* reflection) {
+  return reflection->read<T>();
+}
+template<class Other>
+int unknown_class(Other* reflection) {
+  return reflection->template read<int64_t>();
+}
+}
+namespace proto {
+template<class FieldT> int multiline(Reflection* reflection) {
+  return reflection
+      ->read<FieldT>();
+}
+template<class T> struct Traits { static int get(); };
+#define SPECIALIZE(T) template <> int Traits<T>::get() { return 0; }
+SPECIALIZE(int32_t)
+SPECIALIZE(int64_t)
+int by_owner32() { return Traits<int32_t>::get(); }
+int by_owner64() { return Traits<int64_t>::get(); }
+template<class Value> int dependent_owner() { return Traits<Value>::get(); }
+struct Reader {
+  template<class T> int value() const;
+  template<class T> int inside() const { return value<T>(); }
+};
+#define DECLARE(T) template <> int Reader::value<T>() const { return 1; }
+DECLARE(int32_t)
+DECLARE(int64_t)
+struct Descriptor { const char* name() const; };
+#define READ_NAME(C) const char* C::name() const { return ""; }
+READ_NAME(Descriptor)
+template<typename Descriptor>
+const char* name_of(const Descriptor* descriptor) {
+  return descriptor->name();
+}
+const char* ordinary(const Descriptor* descriptor) {
+  return descriptor->name();
+}
+}
+"#;
+
+#[test]
+fn explicit_template_arguments_select_the_matching_expanded_method() {
+    let indexed = index(&[&[("template.cpp", SPECIALIZATIONS)]]);
+    let graph = indexed.graph();
+    let mut e = Expect::new(&indexed);
+    for (caller, line) in [
+        ("explicit_int32", 7),
+        ("explicit_int64", 8),
+        ("explicit_double", 9),
+    ] {
+        graph.assert_edge(
+            &format!("proto::{caller}"),
+            "calls",
+            &format!("proto::Reflection::read @template.cpp:{line}"),
+            None,
+        );
+        e.calls(&format!("proto::{caller}"), &["proto::Reflection::read"]);
+    }
+    for caller in [
+        "explicit_unsupported",
+        "not_deduced",
+        "multiline",
+        "unknown_class",
+        "Reader::inside",
+    ] {
+        e.calls(&format!("proto::{caller}"), &[]);
+    }
+    e.done();
+}
+
+#[test]
+fn a_specialized_owner_keeps_its_own_template_arguments() {
+    let indexed = index(&[&[("template.cpp", SPECIALIZATIONS)]]);
+    for (caller, line) in [("by_owner32", 30), ("by_owner64", 31)] {
+        indexed.graph().assert_edge(
+            &format!("proto::{caller}"),
+            "calls",
+            &format!("proto::Traits::get @template.cpp:{line}"),
+            None,
+        );
+    }
+    let mut e = Expect::new(&indexed);
+    e.calls("proto::dependent_owner", &[]);
+    e.done();
+}
+
+#[test]
+fn a_template_parameter_cannot_supply_the_owner_of_a_generated_method() {
+    let indexed = index(&[&[("template.cpp", SPECIALIZATIONS)]]);
+    let mut e = Expect::new(&indexed);
+    e.calls("proto::name_of", &[]);
+    e.calls("proto::ordinary", &["proto::Descriptor::name"]);
+    e.done();
+}

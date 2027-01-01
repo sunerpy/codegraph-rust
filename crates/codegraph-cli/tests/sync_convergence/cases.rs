@@ -8574,6 +8574,33 @@ pub fn cpp_macro_method_namesake_removed() -> Case {
         )
 }
 
+const READ_64: &str = "struct Reader { template<class T> int read() const; };\n#define SPECIAL(T) template<> int Reader::read<T>() const { return 1; }\nSPECIAL(int32_t)\nSPECIAL(int64_t)\n";
+const READ_UNSIGNED: &str = "struct Reader { template<class T> int read() const; };\n#define SPECIAL(T) template<> int Reader::read<T>() const { return 1; }\nSPECIAL(int32_t)\nSPECIAL(uint64_t)\n";
+
+/// The specialization changes in a header and keeps its id and arity.
+/// Only the spelling of the template argument distinguishes the methods.
+fn cpp_macro_method_specialization(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("reader.h", before)
+        .file(
+            "read.cc",
+            "#include \"reader.h\"\nint get(const Reader& r) { return r.read<int64_t>(); }\n",
+        )
+        .write("reader.h", after)
+}
+
+pub fn cpp_macro_method_specialization_gained() -> Case {
+    cpp_macro_method_specialization(READ_UNSIGNED, READ_64)
+        .no_edge_before("function get", "calls", "method Reader::read")
+        .edge_after("function get", "calls", "method Reader::read @reader.h:4")
+}
+
+pub fn cpp_macro_method_specialization_lost() -> Case {
+    cpp_macro_method_specialization(READ_64, READ_UNSIGNED)
+        .edge_before("function get", "calls", "method Reader::read @reader.h:4")
+        .no_edge_after("function get", "calls", "method Reader::read")
+}
+
 /// Upstream #2176 (W4-CPP-07): the namespace an opener macro opens moves, so
 /// the unchanged caller's `lib::run()` names nothing the header declares.
 pub fn cpp_macro_opener_opens_another_namespace() -> Case {
