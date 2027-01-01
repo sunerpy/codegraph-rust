@@ -87,7 +87,11 @@ pub(crate) fn unbound(reference: &RefView, context: &dyn ResolutionContext) -> b
             .is_match(facts.python_comment_free().0);
         Bindings { names, star }
     });
-    !bindings.star && !bindings.names.contains(&reference.reference_name)
+    !bindings.star
+        && !bindings.names.contains(&reference.reference_name)
+        && !super::scope::imports_for(reference, context)
+            .iter()
+            .any(|imp| imp.local_name == reference.reference_name)
 }
 
 #[cfg(test)]

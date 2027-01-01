@@ -367,6 +367,8 @@ pub(crate) fn python_bases(
     let list = crate::python_base_list::base_list(&facts, class);
     let mut at_class = reference.clone();
     at_class.file_path = class.file_path.clone();
+    at_class.line = class.start_line;
+    at_class.column = class.start_column;
     list.bases
         .iter()
         .filter_map(|base| python_ref_class(&base.written, &at_class, context))

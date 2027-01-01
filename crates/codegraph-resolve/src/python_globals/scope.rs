@@ -20,6 +20,9 @@ use crate::types::{ImportMapping, RefView, ResolutionContext};
 struct Scope {
     imports: HashMap<String, Arc<Vec<ImportMapping>>>,
     globals: HashSet<String>,
+    /// Class imports execute with the suite, so an earlier read must
+    /// fall through to its enclosing scope.
+    import_lines: HashMap<String, Vec<i64>>,
     /// First statement to assign each name. Python treats an assigned
     /// name as local throughout a function. A function passed as a value,
     /// though, can be the RHS of its own rebinding.
@@ -31,16 +34,44 @@ struct Scope {
 }
 
 impl Scope {
-    fn add(&mut self, mapping: ImportMapping) {
+    fn add(&mut self, mapping: ImportMapping, line: i64) {
+        if self.ordered {
+            self.import_lines
+                .entry(mapping.local_name.clone())
+                .or_default()
+                .push(line);
+        }
         let bindings = self.imports.entry(mapping.local_name.clone()).or_default();
         Arc::make_mut(bindings).push(mapping);
+    }
+
+    fn imports_at(&self, name: &str, line: i64) -> Option<Arc<Vec<ImportMapping>>> {
+        let all = self.imports.get(name)?;
+        if let Some(positions) = self.import_lines.get(name) {
+            let count = positions.partition_point(|&at| at < line);
+            if count == 0 {
+                return None;
+            }
+            if count < all.len() {
+                return Some(Arc::new(all[..count].to_vec()));
+            }
+        }
+        Some(Arc::clone(all))
+    }
+
+    fn wrote_before(&self, name: &str, line: i64) -> bool {
+        self.assigned.get(name).is_some_and(|&at| at < line)
+            || self.defined.get(name).is_some_and(|&at| at < line)
     }
 
     fn owns(&self, name: &str, line: i64) -> bool {
         // A class looks up a name in its own namespace only after the
         // statement creating that binding has finished executing.
-        let visible = |end: &i64| !self.ordered || *end < line;
-        self.assigned.get(name).is_some_and(visible) || self.defined.get(name).is_some_and(visible)
+        if self.ordered {
+            self.wrote_before(name, line)
+        } else {
+            self.assigned.contains_key(name) || self.defined.contains_key(name)
+        }
     }
 }
 
@@ -90,7 +121,15 @@ impl Scopes {
                 continue;
             }
             let line = i as i64 + 1;
-            let owner = table.owner(line);
+            // An import beginning at column zero is a module statement,
+            // even if an incomplete declaration range overlaps it. An
+            // inline suite starts with def and still belongs to its def.
+            let first = lines.get(i);
+            let owner = if keyword(first, "from").is_some() || keyword(first, "import").is_some() {
+                None
+            } else {
+                table.owner(line)
+            };
             let text = statement_at(&lines, &scan, i);
             let text = blank_literals(&text);
             if text.contains("lambda") || text.contains("for") {
@@ -144,7 +183,7 @@ impl Scopes {
             for mapping in extract_import_mappings(statement, Language::Python) {
                 let slot =
                     owner.filter(|&id| !self.scopes[id].globals.contains(&mapping.local_name));
-                self.at(slot).add(mapping);
+                self.at(slot).add(mapping, line);
             }
             return;
         }
@@ -152,6 +191,19 @@ impl Scopes {
             let at = owner.filter(|&id| !self.scopes[id].globals.contains(name));
             self.at(at).assigned.entry(name.to_string()).or_insert(line);
         });
+    }
+
+    /// A module initializer is evaluated before its assignment. A
+    /// function may run after any of the module's writes.
+    fn module_rebound(&self, name: &str, line: i64) -> bool {
+        let mut owner = self.table.owner(line);
+        while let Some(id) = owner {
+            if self.table.spans[id].function {
+                return self.module.owns(name, line);
+            }
+            owner = self.table.spans[id].parent;
+        }
+        self.module.wrote_before(name, line)
     }
 
     fn local(&self, name: &str, line: i64) -> Option<&Scope> {
@@ -164,7 +216,7 @@ impl Scopes {
             }
             // Methods close over functions, not the class dictionary.
             if (self.table.spans[id].function || inner == scope)
-                && (here.owns(name, line) || here.imports.contains_key(name))
+                && (here.owns(name, line) || here.imports_at(name, line).is_some())
             {
                 return Some(here);
             }
@@ -233,13 +285,13 @@ pub(crate) fn imports_for(
         // or its own class/def can replace a module receiver. A bare
         // from-import under a guard keeps its binding as before.
         None if reference.reference_name.contains('.')
-            && index.module.owns(head, reference.line) =>
+            && index.module_rebound(head, reference.line) =>
         {
             return Arc::default();
         }
         None => &index.module,
     };
-    here.imports.get(head).cloned().unwrap_or_default()
+    here.imports_at(head, reference.line).unwrap_or_default()
 }
 
 /// A bare call cannot pick a module-level symbol if a nearer scope or

@@ -149,7 +149,8 @@ impl Scopes {
                 name: head.to_owned(),
             });
         }
-        let [imp] = scope.imports.get(head)?.as_slice() else {
+        let imports = scope.imports_at(head, line)?;
+        let [imp] = imports.as_slice() else {
             return None;
         };
         let name = match member {

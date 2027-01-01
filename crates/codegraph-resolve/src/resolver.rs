@@ -4577,7 +4577,7 @@ impl ReferenceResolver {
     /// Does `reference.reference_name` match an import in its file?
     /// (`matchesAnyImport`, `index.ts:635-647`).
     fn matches_any_import(&self, reference: &RefView, context: &dyn ResolutionContext) -> bool {
-        let imports = context.get_import_mappings(&reference.file_path, reference.language);
+        let imports = crate::python_globals::scope::imports_for(reference, context);
         imports.iter().any(|imp| {
             imp.local_name == reference.reference_name
                 || reference

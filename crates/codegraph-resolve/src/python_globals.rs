@@ -42,6 +42,7 @@ pub(crate) enum Binding {
     Global,
     /// `name = value`, `name: T = value` or `name: T`.
     Assign {
+        line: i64,
         annotation: Option<String>,
         value: String,
     },
@@ -99,6 +100,8 @@ pub(crate) struct GlobalMemo {
 /// A class a write assigns to a global, as spelled in the file that wrote it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GlobalWrite {
+    /// The constructor reads names in the scope of this write.
+    line: i64,
     type_name: String,
     file: String,
 }
@@ -877,6 +880,7 @@ fn line_bindings(
             let annotated = patterns.annotated_target(target);
             if target == name || annotated.is_some() {
                 out.push(Binding::Assign {
+                    line: index as i64 + 1,
                     annotation: annotated
                         .and_then(|found| found.get(1))
                         .map(|found| found.as_str().to_string()),
@@ -890,6 +894,7 @@ fn line_bindings(
             .and_then(|found| found.get(1))
         {
             out.push(Binding::Assign {
+                line: index as i64 + 1,
                 annotation: Some(annotation.as_str().to_string()),
                 value: String::new(),
             });
@@ -1490,7 +1495,12 @@ fn own_writes(global: &Node, context: &dyn ResolutionContext) -> Option<Vec<Glob
             }
             let mut writes = Vec::new();
             for binding in global_bindings(&global.name, file, context) {
-                let Binding::Assign { annotation, value } = binding else {
+                let Binding::Assign {
+                    line,
+                    annotation,
+                    value,
+                } = binding
+                else {
                     return None;
                 };
                 let constructor = (!value.is_empty() && value != "None")
@@ -1505,6 +1515,7 @@ fn own_writes(global: &Node, context: &dyn ResolutionContext) -> Option<Vec<Glob
                         return None;
                     }
                     writes.push(GlobalWrite {
+                        line,
                         type_name: annotation,
                         file: file.clone(),
                     });
@@ -1514,6 +1525,7 @@ fn own_writes(global: &Node, context: &dyn ResolutionContext) -> Option<Vec<Glob
                     continue;
                 }
                 writes.push(GlobalWrite {
+                    line,
                     type_name: constructor?,
                     file: file.clone(),
                 });
@@ -1761,6 +1773,7 @@ fn scan_external_writes(
                     return out;
                 };
                 out.writes.push(GlobalWrite {
+                    line: line as i64 + 1,
                     type_name: constructor,
                     file: file.clone(),
                 });
@@ -1802,6 +1815,8 @@ fn global_classes(
             for write in external.writes.iter().chain(&own) {
                 let mut at_writer = reference.clone();
                 at_writer.file_path = write.file.clone();
+                at_writer.line = write.line;
+                at_writer.column = 0;
                 let class = python_ref_class(&write.type_name, &at_writer, context)?;
                 if !classes.iter().any(|seen| seen.id == class.id) {
                     classes.push(Arc::new(class));
@@ -2250,9 +2265,11 @@ fn constructed_class(
             at_module.file_path = global.file_path.clone();
             let mut own: Option<Node> = None;
             for binding in &bindings {
-                let Binding::Assign { value, .. } = binding else {
+                let Binding::Assign { line, value, .. } = binding else {
                     return None;
                 };
+                at_module.line = *line;
+                at_module.column = 0;
                 let class = python_ref_class(&constructor_call(value)?, &at_module, context)?;
                 if own.as_ref().is_some_and(|own| own.id != class.id) {
                     return None;
@@ -2267,6 +2284,8 @@ fn constructed_class(
             for write in &outside.writes {
                 let mut at_writer = reference.clone();
                 at_writer.file_path = write.file.clone();
+                at_writer.line = write.line;
+                at_writer.column = 0;
                 if python_ref_class(&write.type_name, &at_writer, context)?.id != own.id {
                     return None;
                 }
@@ -2426,6 +2445,8 @@ fn scoped_supertypes(
 ) -> Option<Vec<Arc<Node>>> {
     let mut at_class = reference.clone();
     at_class.file_path = class.file_path.clone();
+    at_class.line = class.start_line;
+    at_class.column = class.start_column;
     let imports = context.get_import_mappings(&class.file_path, Language::Python);
     let facts = context.source_facts(&class.file_path);
     let any_import_binds = |name: &str| {
