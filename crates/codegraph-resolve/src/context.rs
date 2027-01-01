@@ -1061,11 +1061,25 @@ impl ResolutionContext for StoreResolutionContext<'_> {
             return cached;
         }
         drop(c);
-        let content = self.read_file(file_path);
-        let mappings = Arc::new(match content {
-            Some(text) => import_resolver::extract_import_mappings(&text, language),
-            None => Vec::new(),
-        });
+        let mappings = if language == Language::Python {
+            // Both readers use the Python comment stripper. Share the
+            // masked text only for the same source. Independent LRU
+            // eviction may otherwise have left an older view in memory.
+            self.read_file_shared(file_path).map(|text| {
+                if let Some(facts) = self.source_facts(file_path)
+                    && facts.source() == text.as_ref()
+                {
+                    import_resolver::python_imports_in_code(facts.python_comment_free().0)
+                } else {
+                    import_resolver::extract_import_mappings(&text, language)
+                }
+            })
+        } else {
+            self.read_file(file_path)
+                .map(|text| import_resolver::extract_import_mappings(&text, language))
+        }
+        .unwrap_or_default();
+        let mappings = Arc::new(mappings);
         self.caches
             .borrow_mut()
             .import_mapping_cache

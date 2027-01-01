@@ -85,6 +85,40 @@ pub(crate) struct Scopes {
     expressions: HashMap<String, Vec<Range<usize>>>,
 }
 
+impl CallGlobals {
+    fn statement_owner(&self, first: &str, line: i64) -> Option<usize> {
+        // An import beginning at column zero is a module statement,
+        // even if an incomplete declaration range overlaps it. An
+        // inline suite starts with def and still belongs to its def.
+
+        if keyword(first, "from").is_some() || keyword(first, "import").is_some() {
+            None
+        } else {
+            self.owner(line)
+        }
+    }
+}
+
+fn simple_statements(text: &str) -> impl Iterator<Item = &str> {
+    text.split(';')
+        .map(|statement| {
+            let statement = statement.trim();
+            // A simple suite can import on its def line. The last
+            // colon after the parameters separates that import from
+            // the header, even when a parameter has an annotation.
+            if keyword(keyword(statement, "async").unwrap_or(statement), "def").is_some()
+                && let Some((_, suite)) = statement.rsplit_once(':')
+                && (keyword(suite.trim_start(), "from").is_some()
+                    || keyword(suite.trim_start(), "import").is_some())
+            {
+                suite.trim_start()
+            } else {
+                statement
+            }
+        })
+        .filter(|s| !s.is_empty())
+}
+
 impl Scopes {
     fn build(file: &str, facts: &SourceFacts, context: &dyn ResolutionContext) -> Self {
         let table = facts.python_call_globals(|| CallGlobals::build(file, facts, context));
@@ -120,15 +154,7 @@ impl Scopes {
                 continue;
             }
             let line = i as i64 + 1;
-            // An import beginning at column zero is a module statement,
-            // even if an incomplete declaration range overlaps it. An
-            // inline suite starts with def and still belongs to its def.
-            let first = lines.get(i);
-            let owner = if keyword(first, "from").is_some() || keyword(first, "import").is_some() {
-                None
-            } else {
-                table.owner(line)
-            };
+            let owner = table.statement_owner(lines.get(i), line);
             let text = statement_at(&lines, &scan, i);
             let text = blank_literals(&text);
             if text.contains("lambda") || text.contains("for") {
@@ -136,26 +162,9 @@ impl Scopes {
                 expression_bindings(&text, start, &mut result.expressions);
             }
             let end = line + text.matches('\n').count() as i64;
-            for statement in text.split(';') {
-                let statement = statement.trim();
-                // A simple suite can import on its def line. The last
-                // colon after the parameters separates that import from
-                // the header, even when a parameter has an annotation.
-                let statement = if keyword(keyword(statement, "async").unwrap_or(statement), "def")
-                    .is_some()
-                    && let Some((_, suite)) = statement.rsplit_once(':')
-                    && (keyword(suite.trim_start(), "from").is_some()
-                        || keyword(suite.trim_start(), "import").is_some())
-                {
-                    suite.trim_start()
-                } else {
-                    statement
-                };
-                if statement.is_empty() {
-                    continue;
-                }
+            for statement in simple_statements(&text) {
                 result.read_statement(statement, owner, end);
-                result.class_writes(statement, owner, line, &mut writes);
+                table.class_writes(statement, owner, line, &mut writes);
             }
         }
         result.finish_writes(writes);
@@ -252,8 +261,28 @@ fn scopes(file: &str, facts: &SourceFacts, context: &dyn ResolutionContext) -> A
     )
 }
 
+/// Walk only physical lines that contain the whole identifier. With a
+/// common suffix like TestCase, many class names have it as a substring.
+fn mentions<'a>(mut text: &'a str, name: &'a str) -> impl Iterator<Item = &'a str> {
+    std::iter::from_fn(move || {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        loop {
+            let i = text.find(name)?;
+            let start = text[..i].rfind('\n').map_or(0, |n| n + 1);
+            let end = text[i..].find('\n').map_or(text.len(), |n| i + n);
+            let line = &text[start..end];
+            text = text.get(end + 1..).unwrap_or_default();
+            if line.match_indices(name).any(|(at, _)| {
+                !line[..at].ends_with(word) && !line[at + name.len()..].starts_with(word)
+            }) {
+                return Some(line);
+            }
+        }
+    })
+}
+
 /// On a plain top-level class header a bare base is read in the module.
-/// If the only other occurrence of the name is one direct module import,
+/// If the only other use of the identifier is one direct module import,
 /// no other scope can compete. Leave complex headers and imports to the
 /// full statement scanner.
 fn simple_base(
@@ -299,12 +328,7 @@ fn simple_base(
     facts
         .node_decision("python_base_import", name, |facts| {
             let mut seen = false;
-            for line in facts
-                .python_comment_free()
-                .0
-                .lines()
-                .filter(|l| l.contains(name.as_str()))
-            {
+            for line in mentions(facts.python_comment_free().0, name) {
                 if header(line) {
                     continue;
                 }

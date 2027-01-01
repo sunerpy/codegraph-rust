@@ -40,9 +40,7 @@ impl super::CallGlobals {
         }
         None
     }
-}
 
-impl Scopes {
     pub(super) fn class_writes(
         &self,
         statement: &str,
@@ -53,7 +51,7 @@ impl Scopes {
         if !statement.contains('=') || keyword(statement, "def").is_some() {
             return;
         }
-        let Some(class) = self.table.class_at(owner) else {
+        let Some(class) = self.class_at(owner) else {
             return;
         };
         if owner != Some(class) && !statement.contains("self") && !statement.contains("cls") {
@@ -103,6 +101,40 @@ impl Scopes {
         }
     }
 
+    /// Read the same logical statements as Scopes, collecting targets
+    /// without constructing local scopes, resolving imports or binding
+    /// values. A write in any class of the file is enough to require the
+    /// full lookup. Multiline and tuple assignments follow the same path.
+    fn attribute_targets(&self, facts: &crate::source_facts::SourceFacts) -> HashSet<String> {
+        let lines = super::Lines::of(facts);
+        let scan = super::file_scan(facts);
+        let mut writes = Vec::new();
+        for i in 0..lines.len() {
+            if !scan.statements[i] {
+                continue;
+            }
+            let first = lines.get(i);
+            if !first.contains('=') && scan.statements.get(i + 1).copied().unwrap_or(true) {
+                continue;
+            }
+            let line = i as i64 + 1;
+            let owner = self.statement_owner(first, line);
+            if owner.is_none() {
+                continue;
+            }
+            let text = super::statement_at(&lines, &scan, i);
+            if !text.contains('=') {
+                continue;
+            }
+            for statement in super::simple_statements(&super::blank_literals(&text)) {
+                self.class_writes(statement, owner, line, &mut writes);
+            }
+        }
+        writes.into_iter().map(|w| w.member).collect()
+    }
+}
+
+impl Scopes {
     pub(super) fn finish_writes(&mut self, writes: Vec<Write>) {
         for Write {
             class,
@@ -309,6 +341,20 @@ pub(crate) fn self_call(
         let Some(body) = ctx.source_facts(&candidate.file_path) else {
             continue;
         };
+        let scan = super::file_scan(&body);
+        if scan.scopes.get().is_none()
+            && !scan
+                .attribute_targets
+                .get_or_init(|| {
+                    let table = body.python_call_globals(|| {
+                        super::CallGlobals::build(&candidate.file_path, &body, ctx)
+                    });
+                    table.attribute_targets(&body)
+                })
+                .contains(&r.reference_name)
+        {
+            continue;
+        }
         let index = scopes(&candidate.file_path, &body, ctx);
         let Some(id) = index
             .table

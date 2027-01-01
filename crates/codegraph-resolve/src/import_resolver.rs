@@ -1052,6 +1052,17 @@ fn extract_js_imports(content: &str) -> Vec<ImportMapping> {
 /// list (`from x import (\n    A,\n    B,\n)`, upstream #2291) binds every
 /// name in it, whatever its comments hold.
 fn extract_python_imports(content: &str) -> Vec<ImportMapping> {
+    let content = crate::strip_comments::strip_comments_for_regex(
+        content,
+        crate::strip_comments::CommentLang::Python,
+    );
+
+    python_imports_in_code(&content)
+}
+
+/// Read Python imports from the same comment-free text as the lexical
+/// scanner. The store shares this text with the scope scanner.
+pub(crate) fn python_imports_in_code(content: &str) -> Vec<ImportMapping> {
     static FROM_RE: OnceLock<Regex> = OnceLock::new();
     static IMP_RE: OnceLock<Regex> = OnceLock::new();
     let from_re = FROM_RE.get_or_init(|| {
@@ -1060,14 +1071,9 @@ fn extract_python_imports(content: &str) -> Vec<ImportMapping> {
     let imp_re = IMP_RE.get_or_init(|| {
         Regex::new(r"(?m)^[ \t]*import\s+([\w.]+)(?:\s+as\s+(\w+))?").expect("py import")
     });
-    let content = crate::strip_comments::strip_comments_for_regex(
-        content,
-        crate::strip_comments::CommentLang::Python,
-    );
-
     let mut mappings = Vec::new();
 
-    for caps in from_re.captures_iter(&content) {
+    for caps in from_re.captures_iter(content) {
         let source = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
         let imports = caps.get(2).map(|m| m.as_str()).unwrap_or_default().trim();
         let imports = imports.strip_prefix('(').unwrap_or(imports);
@@ -1094,7 +1100,7 @@ fn extract_python_imports(content: &str) -> Vec<ImportMapping> {
         }
     }
 
-    for caps in imp_re.captures_iter(&content) {
+    for caps in imp_re.captures_iter(content) {
         let source = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
         let alias = caps.get(2).map(|m| m.as_str());
         // An unaliased dotted import binds its root, not the last path

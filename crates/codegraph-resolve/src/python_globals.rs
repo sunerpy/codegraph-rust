@@ -60,6 +60,9 @@ pub(crate) struct PythonFileScan {
     /// continuation)?
     statements: Vec<bool>,
     scopes: OnceLock<Arc<scope::Scopes>>,
+    /// A negative filter only. A possible binding still needs the full
+    /// scopes to determine the value at its assignment.
+    attribute_targets: OnceLock<HashSet<String>>,
     builtins: OnceLock<builtins::Bindings>,
     /// Per line: inside a top-level `if __name__ == "__main__":` block, which
     /// is script code, not module state.
@@ -464,6 +467,7 @@ fn file_scan(facts: &SourceFacts) -> Arc<PythonFileScan> {
         PythonFileScan {
             statements: statement_starts(&lines),
             scopes: OnceLock::new(),
+            attribute_targets: OnceLock::new(),
             builtins: OnceLock::new(),
             script: main_block_lines(&lines),
         }
