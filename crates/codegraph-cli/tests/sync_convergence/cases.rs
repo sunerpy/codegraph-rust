@@ -46143,3 +46143,97 @@ pub fn python_module_level_rebinding_removed() -> Case {
         .edge_before("function caller", "calls", "method Subprocess::run")
         .no_edge_after("function caller", "calls", "method Subprocess::run")
 }
+
+const PY_FREE_CLASS: &str = "class Base:\n    def setup(self):\n        pass\n";
+const PY_BOUND_CLASS: &str = "class Base:\n    def setup(self):\n        self.callback = None\n";
+const PY_CHILD_CLASS: &str = "from base import Base as B\nclass Child(B):\n    def deliver(self):\n        self.callback()\n";
+const PY_ALIAS_CLASS: &str =
+    "from tools import helper\nclass Base:\n    def setup(self):\n        self.callback = helper\n";
+const PY_ALIAS_OTHER_CLASS: &str =
+    "from tools import second\nclass Base:\n    def setup(self):\n        self.callback = second\n";
+const PY_ALIAS_SHADOW_CLASS: &str = "from tools import helper\nclass Base:\n    def setup(self, helper):\n        self.callback = helper\n";
+const PY_HELPER_DEFS: &str = "def helper(): pass\ndef second(): pass\n";
+
+fn python_callback_base(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file("other.py", "class Other:\n    def callback(self): pass\n")
+        .file("base.py", before)
+        .file("child.py", PY_CHILD_CLASS)
+        .write("base.py", after)
+}
+
+pub fn python_base_binds_attribute_added() -> Case {
+    python_callback_base(PY_FREE_CLASS, PY_BOUND_CLASS)
+        .edge_before("method Child::deliver", "calls", "method Other::callback")
+        .no_edge_after("method Child::deliver", "calls", "method Other::callback")
+}
+pub fn python_base_binds_attribute_removed() -> Case {
+    python_callback_base(PY_BOUND_CLASS, PY_FREE_CLASS)
+        .no_edge_before("method Child::deliver", "calls", "method Other::callback")
+        .edge_after("method Child::deliver", "calls", "method Other::callback")
+}
+pub fn python_base_binds_attribute_value_changes() -> Case {
+    python_callback_base(PY_ALIAS_CLASS, PY_ALIAS_OTHER_CLASS)
+        .file("tools.py", PY_HELPER_DEFS)
+        .edge_before("method Child::deliver", "calls", "function helper")
+        .edge_after("method Child::deliver", "calls", "function second")
+}
+pub fn python_base_binds_attribute_parameter_shadows_value() -> Case {
+    python_callback_base(PY_ALIAS_CLASS, PY_ALIAS_SHADOW_CLASS)
+        .file("tools.py", PY_HELPER_DEFS)
+        .edge_before("method Child::deliver", "calls", "function helper")
+        .no_edge_after("method Child::deliver", "calls", "function helper")
+}
+pub fn python_base_binds_attribute_imported_value_added() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file("base.py", PY_ALIAS_CLASS)
+        .file("child.py", PY_CHILD_CLASS)
+        .file("tools.py", "def other(): pass\n")
+        .write("tools.py", PY_HELPER_DEFS)
+        .edge_after("method Child::deliver", "calls", "function helper")
+}
+pub fn python_base_binds_attribute_import_moves() -> Case {
+    python_callback_base(PY_ALIAS_CLASS,"from other_tool import helper\nclass Base:\n    def setup(self):\n        self.callback = helper\n")
+        .file("tools.py",PY_HELPER_DEFS)
+        .file("other_tool.py","def helper(): pass\n")
+        .edge_before("method Child::deliver","calls","function helper @tools.py")
+        .edge_after("method Child::deliver","calls","function helper @other_tool.py")
+}
+pub fn python_base_binds_attribute_removed_past_the_ceiling() -> Case {
+    static MANY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let mut text = String::from("from base import Base as B\nclass Child(B):\n");
+        for i in 0..510 {
+            text.push_str(&format!(
+                "    def deliver{i}(self):\n        self.callback()\n"
+            ));
+        }
+        text
+    });
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file("other.py", "class Other:\n    def callback(self): pass\n")
+        .file("base.py", PY_BOUND_CLASS)
+        .file("child.py", MANY.as_str())
+        .write("base.py", PY_FREE_CLASS)
+        .no_edge_before(
+            "method Child::deliver509",
+            "calls",
+            "method Other::callback",
+        )
+        .edge_after(
+            "method Child::deliver509",
+            "calls",
+            "method Other::callback",
+        )
+}
+pub fn python_builtin_name_import_added() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file("pkg/__init__.py", "")
+        .file("pkg/errors.py", "class TimeoutError(Exception): pass\n")
+        .file("pkg/caller.py", "def run():\n    raise TimeoutError('x')\n")
+        .write(
+            "pkg/caller.py",
+            "from .errors import TimeoutError\ndef run():\n    raise TimeoutError('x')\n",
+        )
+        .no_edge_before("function run", "instantiates", "class TimeoutError")
+        .edge_after("function run", "instantiates", "class TimeoutError")
+}
