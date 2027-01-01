@@ -775,3 +775,100 @@ fn pr3377_an_inline_function_keeps_its_import_without_lending_it() {
     assert_eq!(calls(p.graph(), "use.py", "local"), ["trigger@dep.py"]);
     assert_eq!(calls(p.graph(), "use.py", "outer"), ["name@use.py"]);
 }
+
+#[test]
+fn pr3357_inline_exception_imports_count_as_bindings() {
+    for (decl, import) in [
+        ("TimeoutError", "TimeoutError"),
+        ("MyError", "MyError as TimeoutError"),
+    ] {
+        let p = Project::new()
+            .file("models.py", &format!("class {decl}(Exception): pass\n"))
+            .file(
+                "use.py",
+                &format!("def run(): from models import {import}; raise TimeoutError()\n"),
+            )
+            .index();
+        let g = p.graph();
+        assert_eq!(
+            g.edges_matching(
+                "function run",
+                "instantiates",
+                &format!("class {decl} @models.py")
+            )
+            .len(),
+            1,
+            "{}",
+            g.report()
+        );
+    }
+}
+
+#[test]
+fn pr3377_a_class_import_binds_only_from_its_statement_on() {
+    let p = Project::new()
+        .file("dep.py", "def trigger(): return 1\n")
+        .file("other.py", "def trigger(): return 2\n")
+        .file("use.py", "from dep import trigger\nclass C:\n    value = trigger()\n    from other import trigger\n    after = trigger()\n")
+        .index();
+    let g = p.graph();
+    for (line, target) in [
+        (3, "function trigger @dep.py"),
+        (5, "function trigger @other.py"),
+    ] {
+        assert_eq!(
+            g.edges_matching("class C", "calls", target)
+                .iter()
+                .map(|e| e.line.unwrap())
+                .collect::<Vec<_>>(),
+            [line],
+            "{}",
+            g.report()
+        );
+    }
+}
+
+#[test]
+fn pr2606_module_rebinding_keeps_the_rhs_then_hides_the_import() {
+    let p = Project::new()
+        .file("dep.py", "def trigger(): return 1\n")
+        .file(
+            "use.py",
+            "import dep as trigger\ntrigger = trigger.trigger()\nafter = trigger.trigger()\n",
+        )
+        .index();
+    let g = p.graph();
+    let lines: Vec<_> = g
+        .edges
+        .iter()
+        .filter(|e| {
+            e.kind == "calls"
+                && g.node(&e.target)
+                    .is_some_and(|t| t.file_path == "dep.py" && t.name == "trigger")
+        })
+        .map(|e| e.line.unwrap())
+        .collect();
+    assert_eq!(lines, [2], "{}", g.report());
+}
+
+#[test]
+fn pr2291_global_constructor_uses_the_assigning_functions_import() {
+    let p = Project::new()
+        .file("a.py", "class Store:\n    def fetch(self): pass\n")
+        .file("b.py", "class Store:\n    def fetch(self): pass\n")
+        .file("settings.py", "conn = None\n\ndef setup():\n    global conn\n    from a import Store\n    conn = Store()\n\ndef other():\n    from b import Store\n    return Store()\n")
+        .file("consumer.py", "from settings import conn\n\ndef read(pool):\n    pool.submit(conn.fetch)\n")
+        .index();
+    let g = p.graph();
+    assert_eq!(
+        g.edges_matching("function read", "references", "method Store::fetch @a.py")
+            .len(),
+        1,
+        "{}",
+        g.report()
+    );
+    assert!(
+        g.edges_matching("function read", "references", "method Store::fetch @b.py")
+            .is_empty()
+    );
+}
