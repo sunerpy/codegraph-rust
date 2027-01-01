@@ -2,7 +2,7 @@
 //! `cpp-macro-defined-methods` at v1.6.4). Each group keeps the upstream
 //! fixture lines so a call can be checked against the invocation itself.
 
-use super::cpp_receivers::{Expect, Files, index};
+use super::cpp_receivers::{Expect, Files, Shape, index};
 use super::support::Graph;
 
 fn methods(graph: &Graph, file: &str) -> Vec<String> {
@@ -499,4 +499,183 @@ void two() { s::Table::write(1, 2); }
             &format!("store::Table::write @src/store.h:{other}"),
         );
     }
+}
+
+#[test]
+fn an_untyped_call_keeps_its_existing_target_and_confidence() {
+    let indexed = index(&[&[
+        (
+            "google/protobuf/use.cc",
+            r#"#include "descriptor.h"
+#include "unknown_field_set.h"
+namespace google::protobuf {
+template<class Message>
+int unknown_size(const Message& message) {
+  return message.unknown_fields().field_count();
+}
+int read_existing(const FieldDescriptor** value_field) {
+  return (*value_field)->type();
+}
+template<class ServiceList>
+const char* pending_service(const ServiceList& services) {
+  for (const auto& service : services) {
+    return service.name();
+  }
+  return nullptr;
+}
+int measured(const Descriptor& descriptor) {
+  return descriptor.field_count();
+}
+const char* direct(const ServiceDescriptor& service) {
+  return service.name();
+}
+}
+"#,
+        ),
+        (
+            "google/protobuf/unknown_field_set.h",
+            r#"#pragma once
+namespace google::protobuf {
+struct UnknownFieldSet {
+  int field_count() const { return 7; }
+};
+struct FieldDescriptor {
+  int type() const { return 5; }
+};
+}
+"#,
+        ),
+        (
+            "google/protobuf/descriptor.h",
+            r#"#pragma once
+namespace google::protobuf {
+struct Descriptor { int field_count() const; };
+struct EnumValueDescriptor { int type() const; };
+struct ServiceDescriptor { const char *name() const; };
+#define ACCESS(C, T, M) inline T C::M() const { return {}; }
+ACCESS(Descriptor, int, field_count)
+ACCESS(EnumValueDescriptor, int, type)
+ACCESS(ServiceDescriptor, const char *, name)
+}
+"#,
+        ),
+    ]]);
+    let mut e = Expect::new(&indexed);
+    for (caller, target) in [
+        (
+            "google::protobuf::unknown_size",
+            "google::protobuf::UnknownFieldSet::field_count exact-match@0.9",
+        ),
+        (
+            "google::protobuf::read_existing",
+            "google::protobuf::FieldDescriptor::type exact-match@0.9",
+        ),
+        (
+            "google::protobuf::measured",
+            "google::protobuf::Descriptor::field_count instance-method@0.9",
+        ),
+        (
+            "google::protobuf::direct",
+            "google::protobuf::ServiceDescriptor::name instance-method@0.9",
+        ),
+    ] {
+        e.shaped(caller, Shape::ResolvedAt, &[target]);
+    }
+    e.calls("google::protobuf::pending_service", &[]);
+    e.done();
+}
+
+#[test]
+fn receiver_words_and_capitalization_are_no_macro_owner() {
+    let indexed = index(&[&[(
+        "words.cc",
+        r#"#define NAME(C) const char* C::name() const { return "ok"; }
+class OneofDescriptor { public: const char* name() const; };
+class ServiceDescriptor { public: const char* name() const; };
+class Meter { public: int read() const; };
+NAME(OneofDescriptor)
+NAME(ServiceDescriptor)
+#define GET(C) int C::read() const { return 1; }
+GET(Meter)
+template<typename DescriptorProto>
+void parse(const DescriptorProto* message) {
+  for (const auto& oneof : message->oneof_decl()) {
+    oneof.name();
+  }
+}
+template<typename FileProto>
+void database(const FileProto& file) {
+  for (const auto& service : file.service()) {
+    service.name();
+  }
+}
+template<class List>
+void guess(const List& list) {
+  for (const auto& meter : list) {
+    meter.read();
+  }
+  for (const auto& current_meter : list) {
+    current_meter.read();
+  }
+}
+int real(const Meter& meter) { return meter.read(); }
+"#,
+    )]]);
+    let mut e = Expect::new(&indexed);
+    for caller in ["parse", "database", "guess"] {
+        e.calls(caller, &[]);
+    }
+    e.shaped(
+        "real",
+        Shape::ResolvedAt,
+        &["Meter::read instance-method@0.9"],
+    );
+    e.done();
+}
+
+#[test]
+fn only_calls_with_an_owner_reach_a_macro_method() {
+    let indexed = index(&[&[(
+        "owner.cc",
+        r#"#define GET(C) int C::read() const { return 7; }
+struct Meter {
+  int read() const;
+  int direct() { return read(); }
+  int explicit_this() { return this->read(); }
+  template<typename T> int other(T** untyped) { return (*untyped)->read(); }
+};
+GET(Meter)
+struct Child : public Meter {
+  int inherited() { return read(); }
+};
+struct Fixed { static int size(); };
+#define FIXED(C) int C::size() { return 0; }
+FIXED(Fixed)
+int qualified() { return Fixed::size(); }
+int through(const Child& child) { return child.read(); }
+template<typename T>
+int without_type(T* x) { return (*x)->read(); }
+template<typename T>
+int unknown_chain(T& x) { return x.meter().read(); }
+template<typename T> int bare(T t) { return read(t); }
+"#,
+    )]]);
+    let mut e = Expect::new(&indexed);
+    for caller in ["bare", "Meter::other", "without_type", "unknown_chain"] {
+        e.calls(caller, &[]);
+    }
+    for caller in [
+        "Meter::direct",
+        "Meter::explicit_this",
+        "Child::inherited",
+        "through",
+    ] {
+        e.calls(caller, &["Meter::read"]);
+    }
+    e.shaped(
+        "qualified",
+        Shape::ResolvedAt,
+        &["Fixed::size qualified-name@0.95"],
+    );
+    e.done();
 }

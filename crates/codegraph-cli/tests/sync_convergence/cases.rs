@@ -8542,6 +8542,38 @@ pub fn cpp_macro_method_arity_swapped() -> Case {
         .no_edge_after("function two", "calls", "method Table::put @store.h:5")
 }
 
+const MACRO_GUESS: &str = "class ServiceDescriptor { public: int name() const; };\n#define GET(C) int C::name() const { return 1; }\n";
+const MACRO_GUESS_DEFINED: &str = "class ServiceDescriptor { public: int name() const; };\n#define GET(C) int C::name() const { return 1; }\nGET(ServiceDescriptor)\n";
+
+/// Adding a method must only affect the caller with a known receiver. The
+/// dependent name in the template has no proven link to ServiceDescriptor.
+fn cpp_macro_method_guess(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("api.h", before)
+        .file("use.cc", "#include \"api.h\"\ntemplate<class List>\nvoid inspect(const List& list) {\n  for (const auto& service : list) {\n    service.name();\n  }\n}\nint known(const ServiceDescriptor& s) { return s.name(); }\n")
+        .write("api.h", after)
+}
+
+pub fn cpp_macro_method_namesake_added() -> Case {
+    cpp_macro_method_guess(MACRO_GUESS, MACRO_GUESS_DEFINED)
+        .edge_after("function known", "calls", "method ServiceDescriptor::name")
+        .no_edge_after(
+            "function inspect",
+            "calls",
+            "method ServiceDescriptor::name",
+        )
+}
+
+pub fn cpp_macro_method_namesake_removed() -> Case {
+    cpp_macro_method_guess(MACRO_GUESS_DEFINED, MACRO_GUESS)
+        .edge_before("function known", "calls", "method ServiceDescriptor::name")
+        .no_edge_before(
+            "function inspect",
+            "calls",
+            "method ServiceDescriptor::name",
+        )
+}
+
 /// Upstream #2176 (W4-CPP-07): the namespace an opener macro opens moves, so
 /// the unchanged caller's `lib::run()` names nothing the header declares.
 pub fn cpp_macro_opener_opens_another_namespace() -> Case {
