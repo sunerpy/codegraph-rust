@@ -857,18 +857,22 @@ fn pr2291_global_constructor_uses_the_assigning_functions_import() {
         .file("a.py", "class Store:\n    def fetch(self): pass\n")
         .file("b.py", "class Store:\n    def fetch(self): pass\n")
         .file("settings.py", "conn = None\n\ndef setup():\n    global conn\n    from a import Store\n    conn = Store()\n\ndef other():\n    from b import Store\n    return Store()\n")
-        .file("consumer.py", "from settings import conn\n\ndef read(pool):\n    pool.submit(conn.fetch)\n")
+        .file("consumer.py", "from settings import conn\n\ndef read(pool):\n    pool.submit(conn.fetch)\n\ndef other_consumer(pool):\n    pool.submit(conn.fetch)\n\ndef late(pool):\n    pool.submit(conn.fetch)\n")
         .index();
     let g = p.graph();
-    assert_eq!(
-        g.edges_matching("function read", "references", "method Store::fetch @a.py")
-            .len(),
-        1,
-        "{}",
-        g.report()
-    );
-    assert!(
-        g.edges_matching("function read", "references", "method Store::fetch @b.py")
-            .is_empty()
-    );
+    // In settings.py these lines coincide with setup, a blank line
+    // and other. All three callers must see the constructor in setup.
+    for name in ["function read", "function other_consumer", "function late"] {
+        assert_eq!(
+            g.edges_matching(name, "references", "method Store::fetch @a.py")
+                .len(),
+            1,
+            "{}",
+            g.report()
+        );
+        assert!(
+            g.edges_matching(name, "references", "method Store::fetch @b.py")
+                .is_empty()
+        );
+    }
 }
