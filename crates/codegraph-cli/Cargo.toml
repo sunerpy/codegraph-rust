@@ -69,6 +69,8 @@ codegraph-bench = { path = "../codegraph-bench" }
 codegraph-store = { path = "../codegraph-store", features = ["test-hooks"] }
 # Same for the daemon's hello-version and control-frame seams (daemon_handover.rs).
 codegraph-daemon = { path = "../codegraph-daemon", features = ["test-hooks"] }
+# Same for the C/C++ lanes' memory watermark seams (sync_convergence/cpp_budget.rs).
+codegraph-watch = { path = "../codegraph-watch", features = ["test-hooks"] }
 rstest = { workspace = true }
 assert_fs = { workspace = true }
 assert_cmd = { workspace = true }

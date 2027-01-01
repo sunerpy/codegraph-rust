@@ -176,16 +176,11 @@ pub(crate) fn vue_template_calls(source: &str) -> Vec<VueTemplateCall> {
 }
 
 /// `source` with its `<script>` / `<style>` blocks and HTML comments blanked,
-/// every byte but a line break a space, so every offset survives.
+/// every byte but a line break a space, so every offset survives. A
+/// self-closing `<script … />` has no body to blank: its attributes are
+/// markup.
 fn mask_blocks_and_comments(source: &str) -> String {
-    static OPEN: OnceLock<Regex> = OnceLock::new();
-    static SCRIPT_CLOSE: OnceLock<Regex> = OnceLock::new();
-    static STYLE_CLOSE: OnceLock<Regex> = OnceLock::new();
     static COMMENT: OnceLock<Regex> = OnceLock::new();
-    let open = OPEN.get_or_init(|| Regex::new(r"<(script|style)(\s[^>]*)?>").expect("block open"));
-    let script_close =
-        SCRIPT_CLOSE.get_or_init(|| Regex::new(r"</script\s*>").expect("script close"));
-    let style_close = STYLE_CLOSE.get_or_init(|| Regex::new(r"</style\s*>").expect("style close"));
     let mut bytes = source.as_bytes().to_vec();
     let blank = |from: usize, to: usize, bytes: &mut Vec<u8>| {
         for byte in &mut bytes[from..to] {
@@ -194,23 +189,8 @@ fn mask_blocks_and_comments(source: &str) -> String {
             }
         }
     };
-    // One pass, leftmost first: a block runs to the first closing tag of its
-    // own kind, as `<(script|style)…>…</\1\s*>` reads it.
-    let mut at = 0;
-    while let Some(found) = open.captures_at(source, at) {
-        let whole = found.get(0).expect("match");
-        let close = if &found[1] == "script" {
-            script_close
-        } else {
-            style_close
-        };
-        match close.find_at(source, whole.end()) {
-            Some(end) => {
-                blank(whole.start(), end.end(), &mut bytes);
-                at = end.end();
-            }
-            None => at = whole.start() + 1,
-        }
+    for (start, end) in crate::embedded::shared::sfc_script_or_style_bodies(source) {
+        blank(start, end, &mut bytes);
     }
     let masked = String::from_utf8(bytes).expect("blanking keeps UTF-8");
     let mut bytes = masked.as_bytes().to_vec();

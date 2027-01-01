@@ -10,7 +10,9 @@
 //! rows are stored and before resolution.
 //!
 //! A sync compares each changed file's row with its new surface. A file whose
-//! digest moved, and every file added or removed, seeds an upward closure
+//! digest moved, or whose default export's names gained or lost a node that
+//! can be the default (an interface `X` becoming a class `X` under the same
+//! `export default X`), and every file added or removed, seeds an upward closure
 //! over the barrels that forward it (by the targets their rows recorded, or by
 //! what their sources resolve to now); every direct dependent of the closure
 //! re-resolves whole, and the names the moved files declare are touched for
@@ -55,8 +57,10 @@ pub fn write_index_rows(
     max_file_size: u64,
     surfaces: &[(String, ModuleSurface)],
 ) -> Result<()> {
+    // No file row changes while the rows' sources resolve.
     let context = StoreResolutionContext::new(store, project_root.to_string_lossy())
-        .with_max_file_size(max_file_size);
+        .with_max_file_size(max_file_size)
+        .with_indexed_files_read_once();
     for (path, surface) in surfaces {
         let row = SurfaceRow::resolved(path, surface, &context);
         store.set_project_metadata(&module_surface::row_key(path), &row.encode())?;
@@ -129,6 +133,12 @@ pub(crate) struct SurfaceChange {
     pub(crate) importers: BTreeSet<String>,
     /// The names of its nodes before and after the change.
     pub(crate) names: BTreeSet<String>,
+    /// Whether a name its new surface binds its default export to
+    /// ([`ModuleSurface::defaults`]) gained or lost a node that can be it,
+    /// or one whose container name came or went: the digest records the
+    /// names, not the kinds of what they name, nor what extraction names
+    /// them by.
+    pub(crate) defaults_moved: bool,
 }
 
 impl SurfaceChange {
@@ -138,10 +148,23 @@ impl SurfaceChange {
             .extend(nodes.into_iter().map(|node| node.name.clone()));
     }
 
+    /// Note what its default export's names could be before the change
+    /// (`before`, its nodes as the store held them) and after it (`after`,
+    /// the nodes it was extracted to). A digest that held says the names
+    /// are the same, so the new surface's serve for both.
+    pub(crate) fn note_default_answers(&mut self, before: &[Node], after: &[Node]) {
+        if let Some(surface) = &self.new {
+            self.defaults_moved |= surface.default_answers(before)
+                != surface.default_answers(after)
+                || surface.binding_qualifications(before) != surface.binding_qualifications(after);
+        }
+    }
+
     /// Whether its surface moved, or it came or went.
     fn seeds(&self) -> bool {
         self.added
             || self.removed
+            || self.defaults_moved
             || self.old == OldRow::Unreadable
             || self.old.digest() != self.new.as_ref().map(|surface| surface.digest.as_str())
     }
@@ -249,8 +272,10 @@ pub(crate) fn note_surface_changes(
     file_set_changed: bool,
     bootstrap: bool,
 ) -> Result<SurfaceRefresh> {
+    // No file row changes while the rows' sources resolve.
     let context = StoreResolutionContext::new(store, project_root.to_string_lossy())
-        .with_max_file_size(max_file_size);
+        .with_max_file_size(max_file_size)
+        .with_indexed_files_read_once();
     let mut refresh = SurfaceRefresh::default();
     if bootstrap {
         refresh.rebuilt = true;
@@ -419,8 +444,10 @@ fn collect_barrels(
     changes: &BTreeMap<String, SurfaceChange>,
     file_set_changed: bool,
 ) -> Result<Vec<Barrel>> {
+    // No file row changes while the rows' sources resolve.
     let context = StoreResolutionContext::new(store, project_root.to_string_lossy())
-        .with_max_file_size(max_file_size);
+        .with_max_file_size(max_file_size)
+        .with_indexed_files_read_once();
     let mut barrels = Vec::new();
     for (path, change) in changes {
         let now = change

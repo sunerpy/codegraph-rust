@@ -1,7 +1,7 @@
 //! A Dart annotation's name (upstream #2390): a dotted one (`@meta.immutable`,
 //! `@Riverpod.scoped`, `@p.Foo.named(…)`) is recorded by its last name,
 //! `@Foo<int>.named(…)` by the name its type arguments follow. KEEP-RUST:
-//! this grammar writes a dotted name as a `qualified` node. An annotation
+//! this grammar writes a dotted name as a `qualified_name` node. An annotation
 //! belongs to the declaration that follows it, whatever comments come
 //! between them (upstream's comment fixture): ALREADY-HAVE, as this grammar
 //! writes a declaration's annotations and comments inside it.

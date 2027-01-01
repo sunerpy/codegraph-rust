@@ -60,7 +60,7 @@ fn is_type_ref_kind(kind: EdgeKind) -> bool {
     )
 }
 
-fn is_declaration_kind(kind: NodeKind) -> bool {
+pub(crate) fn is_declaration_kind(kind: NodeKind) -> bool {
     matches!(
         kind,
         NodeKind::Class
@@ -317,30 +317,7 @@ fn declared_type_parameters(
     }
     let mut names = HashSet::new();
     if let Some(head) = declaration_head(node, context) {
-        if let Some(at) = name_index(&head, &node.name) {
-            // After the declared name: `Foo<T>`, `f[A]`.
-            let bytes = head.as_bytes();
-            let mut open = at + node.name.len();
-            while open < bytes.len() && (bytes[open] == b' ' || bytes[open] == b'\t') {
-                open += 1;
-            }
-            if matches!(bytes.get(open), Some(b'<' | b'[')) {
-                collect(&head, open, &mut names);
-            }
-            // Before it, detached from any type name: `static <T> T max(`,
-            // `fun <T> f(`.
-            let before = &head[..at];
-            let before_bytes = before.as_bytes();
-            for (i, &b) in before_bytes.iter().enumerate() {
-                if b == b'<'
-                    && (i == 0
-                        || before_bytes[i - 1].is_ascii_whitespace()
-                        || matches!(before_bytes[i - 1], b'(' | b','))
-                {
-                    collect(before, i, &mut names);
-                }
-            }
-        }
+        collect_declared_parameters(&head, &node.name, &mut names);
         // Go: a method of a generic type declares the type's parameters again
         // in its receiver (`func (p *Pool[T]) Get() T`).
         if node.language == Language::Go && node.kind == NodeKind::Method {
@@ -380,6 +357,35 @@ fn declared_type_parameters(
         .types
         .insert(node.id.clone(), Arc::clone(&names));
     names
+}
+
+/// The generic parameters before/after the declaration name. Synthesis reads
+/// its source through its own tracked view, then applies these same rules.
+pub(crate) fn collect_declared_parameters(head: &str, name: &str, names: &mut HashSet<String>) {
+    if let Some(at) = name_index(head, name) {
+        // After the declared name: `Foo<T>`, `f[A]`.
+        let bytes = head.as_bytes();
+        let mut open = at + name.len();
+        while open < bytes.len() && (bytes[open] == b' ' || bytes[open] == b'\t') {
+            open += 1;
+        }
+        if matches!(bytes.get(open), Some(b'<' | b'[')) {
+            collect(head, open, names);
+        }
+        // Before it, detached from any type name: `static <T> T max(`,
+        // `fun <T> f(`.
+        let before = &head[..at];
+        let before_bytes = before.as_bytes();
+        for (i, &b) in before_bytes.iter().enumerate() {
+            if b == b'<'
+                && (i == 0
+                    || before_bytes[i - 1].is_ascii_whitespace()
+                    || matches!(before_bytes[i - 1], b'(' | b','))
+            {
+                collect(before, i, names);
+            }
+        }
+    }
 }
 
 /// A Scala def's value parameters, every curried list: `def f[A](fa: F[A])(f:

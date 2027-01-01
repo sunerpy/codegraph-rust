@@ -37,6 +37,14 @@ pub struct WatchPolicy {
     /// not a `.gitignore` negation, not `include` — exactly as `scan_dir`
     /// `continue`s on them before it evaluates any pattern set.
     ignore_dirs: BTreeSet<String>,
+    /// Whether `ignore_dirs` prunes `build`, so that a `build` folder below
+    /// `src/` it walks keeps only hand-written source, as the scan reads it
+    /// (`codegraph_extract::engine::is_build_output_below_src`).
+    build_output: bool,
+    /// Whether `ignore_dirs` is the default list, whose `addons` is skipped
+    /// only in a Godot project and whose directory globs apply, as the scan
+    /// reads them (`codegraph_core::config::is_default_ignore_dirs`).
+    default_readings: bool,
     /// The project's configured `ignore_paths` — the FIRST set of the NEGOTIABLE
     /// last-match-wins stream, ahead of `exclude` and `.gitignore`, mirroring the
     /// scan's `pattern_sets`. Matched with the SHARED whole-path matcher the scan
@@ -88,10 +96,13 @@ impl WatchPolicy {
         // two tiers: the structural prune nothing can undo, then the negotiable
         // `.gitignore` stream whose negations can opt an excluded path back in.
         let root = root.as_ref().to_path_buf();
+        let default_readings = codegraph_core::config::is_default_ignore_dirs(ignore_dirs);
         let ignore_dirs = ignore_dirs.iter().cloned().collect::<BTreeSet<_>>();
         let gitignore = RootGitignore::load(&root);
         Self {
             root,
+            build_output: ignore_dirs.contains("build"),
+            default_readings,
             ignore_dirs,
             ignore_paths: ignore_paths.to_vec(),
             gitignore,
@@ -163,6 +174,32 @@ impl WatchPolicy {
             )
     }
 
+    /// Whether the directory `relative`, which this policy does not watch, is
+    /// still watched (not below it) for its `.git` file: a linked worktree
+    /// nested in the project (`codegraph_core::config::is_linked_worktree_dir`),
+    /// whose pointer's going brings it back into scope with no event of its
+    /// files.
+    pub fn watches_for_git_pointer(&self, relative: &str) -> bool {
+        !self.is_always_ignored(relative)
+            && codegraph_core::config::is_linked_worktree_dir(&self.root.join(relative), relative)
+    }
+
+    /// The directory holding `relative` when it names a `.git` below the
+    /// project root, in a directory whose parent is watched: one that is in
+    /// scope unless its `.git` makes it a linked worktree
+    /// (`codegraph_core::config::is_linked_worktree_dir`). A `.git` file that
+    /// comes, goes or changes there moves the directory's files in or out of
+    /// scope, though none of them changed.
+    pub fn git_pointer_dir(&self, relative: &str) -> Option<String> {
+        let (dir, name) = relative.rsplit_once('/')?;
+        if name != ".git" || self.is_always_ignored(dir) {
+            return None;
+        }
+        dir.rsplit_once('/')
+            .is_none_or(|(parent, _)| self.should_watch_dir(parent))
+            .then(|| dir.to_string())
+    }
+
     pub fn should_watch_dir(&self, relative: &str) -> bool {
         !self.is_always_ignored(relative) && !self.is_ignored(relative, true)
     }
@@ -219,7 +256,16 @@ impl WatchPolicy {
     /// watch-only defaults, or a file whose own name is in `ignore_dirs`. A
     /// `build` directory that is a JVM package under a conventional source
     /// root is source, not output, so it is kept (#1642, mirroring
-    /// `scan_dir`); a file named `build` is not, as in the scan.
+    /// `scan_dir`), and so is one below `src/` (upstream #2681), whose files
+    /// the negotiable stream holds to hand-written source; a file named
+    /// `build` is not, as in the scan. The default list's `addons` is
+    /// skipped only beside a `project.godot`, read from the disk when asked
+    /// (`codegraph_core::config::is_godot_addons_dir`), and the default list
+    /// prunes the directories its globs match
+    /// (`codegraph_core::config::is_default_ignore_dir_glob`), as the scan
+    /// reads them. A linked worktree nested in the project is pruned whole
+    /// (`codegraph_core::config::is_linked_worktree_dir`), its `.git` read
+    /// from the disk when asked, as the scan reads it.
     fn matches_structural(&self, relative: &str, is_dir: bool) -> bool {
         let segments = relative
             .split('/')
@@ -232,17 +278,59 @@ impl WatchPolicy {
         };
         let directory_pruned = (0..directories).any(|index| {
             let name = segments[index];
-            (self.ignore_dirs.contains(name) || WATCH_ONLY_DEFAULT_IGNORE_DIRS.contains(&name))
-                && !(name == "build"
-                    && codegraph_core::config::is_jvm_source_build_dir(
-                        &segments[..=index].join("/"),
-                    ))
+            let named = (self.ignore_dirs.contains(name)
+                || WATCH_ONLY_DEFAULT_IGNORE_DIRS.contains(&name))
+                && !(name == "build" && {
+                    let dir = segments[..=index].join("/");
+                    codegraph_core::config::is_jvm_source_build_dir(&dir)
+                        || codegraph_core::config::is_build_dir_below_src(&dir)
+                })
+                && !self.is_first_party_addons(&segments, index);
+            named
+                || (self.default_readings
+                    && codegraph_core::config::is_default_ignore_dir_glob(name))
+                || {
+                    let dir = segments[..=index].join("/");
+                    codegraph_core::config::is_linked_worktree_dir(&self.root.join(&dir), &dir)
+                }
         });
         directory_pruned
             || (!is_dir
-                && segments
-                    .last()
-                    .is_some_and(|name| self.ignore_dirs.contains(*name)))
+                && segments.last().is_some_and(|name| {
+                    self.ignore_dirs.contains(*name)
+                        && !self.is_first_party_addons(&segments, segments.len() - 1)
+                }))
+    }
+
+    /// Whether `segments[index]` is the default list's `addons` outside a
+    /// Godot project: no `project.godot` in the directory holding it.
+    fn is_first_party_addons(&self, segments: &[&str], index: usize) -> bool {
+        self.default_readings
+            && segments[index] == codegraph_core::config::GODOT_ADDONS_DIR
+            && !codegraph_core::config::is_godot_addons_dir(
+                &self.root.join(segments[..index].join("/")),
+            )
+    }
+
+    /// The `addons` folder beside `relative` when it names a
+    /// `project.godot` and the default list reads `addons` by it: the folder
+    /// whose files move in or out of scope as the file comes or goes.
+    pub fn godot_addons_beside(&self, relative: &str) -> Option<String> {
+        if !self.default_readings
+            || !self
+                .ignore_dirs
+                .contains(codegraph_core::config::GODOT_ADDONS_DIR)
+        {
+            return None;
+        }
+        let (dir, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+        (name == codegraph_core::config::GODOT_PROJECT_FILE).then(|| {
+            if dir.is_empty() {
+                codegraph_core::config::GODOT_ADDONS_DIR.to_string()
+            } else {
+                format!("{dir}/{}", codegraph_core::config::GODOT_ADDONS_DIR)
+            }
+        })
     }
 
     /// The watcher's port of the scan's `is_path_ignored` fold over its ordered
@@ -262,7 +350,9 @@ impl WatchPolicy {
     /// `pattern_matches`. The config sets are also matched WITHOUT `is_dir`,
     /// exactly as the scan feeds a bare `relative` to `is_path_ignored`; only
     /// the `.gitignore` verdict is `is_dir`-aware, and it walks the directories
-    /// above `relative` the way the scan carries them down its walk.
+    /// above `relative` the way the scan carries them down its walk. A file a
+    /// build may have written into a `build` folder below `src/` is ignored
+    /// after the stream, as the scan reads it.
     fn matches_negotiable(&self, relative: &str, is_dir: bool) -> bool {
         let mut ignored = false;
         for set in [&self.ignore_paths, &self.exclude] {
@@ -277,6 +367,9 @@ impl WatchPolicy {
             }
         }
         self.gitignore.verdict(relative, is_dir).unwrap_or(ignored)
+            || (!is_dir
+                && self.build_output
+                && codegraph_extract::engine::is_build_output_below_src(relative, &self.gitignore))
     }
 
     /// The scan's `IncludeSet::forces`/`wants_descend` knockout check, which is a
@@ -676,9 +769,11 @@ mod tests {
 
     #[test]
     fn default_godot_dirs_are_ignored_without_gitignore() {
-        // Given: a project with no `.gitignore`, so only the default policy applies.
+        // Given: a Godot project (its `project.godot` beside `addons/`) with no
+        // `.gitignore`, so only the default policy applies.
         let dir = crate::sync::tests::TestDir::new("watch-policy-godot-defaults");
         assert!(!dir.path().join(".gitignore").exists());
+        std::fs::write(dir.path().join("project.godot"), "config_version=5\n").unwrap();
 
         // When: the watcher evaluates Godot noise and normal business paths.
         let policy = WatchPolicy::new(dir.path());
@@ -692,12 +787,42 @@ mod tests {
         assert!(policy.should_handle_file("src/gameplay/player.gd"));
     }
 
+    /// A `.git` below the root names the directory holding it, unless that
+    /// directory's parent is pruned or it is the index's own; a nested
+    /// linked worktree, pruned, is still watched for its `.git`.
+    #[test]
+    fn a_nested_git_pointer_names_its_directory() {
+        let dir = crate::sync::tests::TestDir::new("watch-policy-git-pointer");
+        std::fs::create_dir_all(dir.path().join("wt")).unwrap();
+        std::fs::write(
+            dir.path().join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", dir.path().display()),
+        )
+        .unwrap();
+        let policy = WatchPolicy::new(dir.path());
+        assert_eq!(policy.git_pointer_dir("wt/.git").as_deref(), Some("wt"));
+        assert_eq!(policy.git_pointer_dir("a/b/.git").as_deref(), Some("a/b"));
+        for relative in [
+            ".git",
+            "wt/.gitignore",
+            "wt/src/.git",
+            "node_modules/pkg/.git",
+            ".codegraph/x/.git",
+        ] {
+            assert_eq!(policy.git_pointer_dir(relative), None, "{relative}");
+        }
+        assert!(!policy.should_watch_dir("wt"));
+        assert!(policy.watches_for_git_pointer("wt"));
+        assert!(!policy.watches_for_git_pointer("node_modules"));
+    }
+
     #[test]
     fn with_config_include_does_not_reinclude_configured_ignore_dir() {
-        // Given: no `.gitignore`, the default ignored dirs, and a first-party addon
-        // explicitly included by config.
+        // Given: a Godot project with no `.gitignore`, the default ignored dirs,
+        // and a first-party addon explicitly included by config.
         let dir = crate::sync::tests::TestDir::new("watch-policy-addons-include");
         assert!(!dir.path().join(".gitignore").exists());
+        std::fs::write(dir.path().join("project.godot"), "config_version=5\n").unwrap();
         let indexing = codegraph_core::config::IndexingConfig::default();
         let include = ["addons/first_party/**".to_string()];
         let included = WatchPolicy::with_config(

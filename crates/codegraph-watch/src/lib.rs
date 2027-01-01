@@ -4,6 +4,7 @@ pub mod cfml_heads;
 pub mod class_heads;
 pub mod control_inputs;
 pub mod cpp_dependents;
+pub mod cpp_member_rows;
 pub mod cpp_namespace_rows;
 pub mod csharp_surfaces;
 mod dart_chains;
@@ -13,7 +14,9 @@ pub mod drupal_refs;
 mod git;
 pub mod git_pending;
 pub mod go_heads;
+mod godot_addons;
 pub mod java_heads;
+mod js_module_retry;
 pub mod kotlin_surfaces;
 pub mod laravel_routes;
 mod link_state;
@@ -35,6 +38,7 @@ pub mod rn_bridges;
 mod route_modules;
 pub mod ruby_heads;
 pub mod rust_crate_roots;
+pub mod rust_modules;
 pub mod rust_receivers;
 pub mod scala_surfaces;
 pub mod shopify_themes;
@@ -45,10 +49,13 @@ pub mod terraform_wiring;
 #[cfg(all(test, unix, feature = "test-hooks"))]
 #[path = "../../codegraph-core/src/test_fifo.rs"]
 mod test_fifo;
+mod ts_typed_dependents;
 pub mod vapor_routes;
 mod watcher;
 mod worktree;
 
+#[cfg(feature = "test-hooks")]
+pub use cpp_dependents::budget::test_hooks as cpp_lane_hooks;
 pub use git::{
     DEFAULT_SYNC_HOOKS, GitHookName, GitHookResult, GitTracking, git_command, git_tracks,
     hide_console_window, install_git_sync_hooks, is_git_repo, is_sync_hook_installed,

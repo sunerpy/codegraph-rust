@@ -12,11 +12,13 @@ use crate::name_matcher::{
 };
 use crate::path_aliases::apply_aliases;
 use crate::pathutil;
+use crate::rust_modules::USE_TREE_MAX_DEPTH;
 use crate::source_facts::SourceFacts;
 use crate::types::{ImportMapping, ReExport, RefView, ResolutionContext, ResolvedBy, ResolvedRef};
 use crate::workspace_packages::resolve_workspace_import;
 use codegraph_core::types::{Language, Node, NodeKind};
 use regex::Regex;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
@@ -35,6 +37,10 @@ pub(crate) enum PhpImportedStaticCallResolution {
 /// `import-resolver.ts:17-37`).
 fn extension_resolution(language: Language) -> &'static [&'static str] {
     match language {
+        // `/index.jsx` last, as tsc probes a directory: a route table
+        // resolves the module its `lazy(() => import('views/x'))` loads as
+        // TypeScript, whatever the file is written in, and admin templates
+        // keep their pages in `views/x/index.jsx` (upstream #2649).
         Language::TypeScript => &[
             ".ts",
             ".tsx",
@@ -44,7 +50,14 @@ fn extension_resolution(language: Language) -> &'static [&'static str] {
             "/index.ts",
             "/index.tsx",
             "/index.js",
+            "/index.jsx",
         ],
+        // A JavaScript file imports TypeScript modules too, as the bundler
+        // and tsc's `allowJs` read it: mastodon's `modal_root.jsx` imports
+        // `./audio_modal`, which is `audio_modal.tsx`. JavaScript comes
+        // first, so a `helpers.ts` beside `helpers.js` doesn't take its
+        // importers. Never `.d.ts`: a declaration file is not the module a
+        // JavaScript file runs (upstream #2674).
         Language::JavaScript => &[
             ".js",
             ".jsx",
@@ -52,8 +65,12 @@ fn extension_resolution(language: Language) -> &'static [&'static str] {
             ".cjs",
             ".xsjs",
             ".xsjslib",
+            ".ts",
+            ".tsx",
             "/index.js",
             "/index.jsx",
+            "/index.ts",
+            "/index.tsx",
         ],
         Language::Tsx => &[
             ".tsx",
@@ -64,8 +81,18 @@ fn extension_resolution(language: Language) -> &'static [&'static str] {
             "/index.tsx",
             "/index.ts",
             "/index.js",
+            "/index.jsx",
         ],
-        Language::Jsx => &[".jsx", ".js", "/index.jsx", "/index.js"],
+        Language::Jsx => &[
+            ".jsx",
+            ".js",
+            ".tsx",
+            ".ts",
+            "/index.jsx",
+            "/index.js",
+            "/index.tsx",
+            "/index.ts",
+        ],
         // ArkTS imports `.ets` components and plain `.ts` logic modules;
         // `/Index.ets` is ohpm's module entry (upstream #1186,
         // `import-resolver.ts`, `b635dd46` line 35).
@@ -98,6 +125,18 @@ fn extension_resolution(language: Language) -> &'static [&'static str] {
             "/index.ts",
             "/index.js",
             "/index.vue",
+        ],
+        // An Astro component's frontmatter imports as a Svelte or Vue
+        // script does (upstream `EXTENSION_RESOLUTION.astro`, #815).
+        Language::Astro => &[
+            ".ts",
+            ".js",
+            ".astro",
+            ".tsx",
+            ".jsx",
+            "/index.ts",
+            "/index.js",
+            "/index.astro",
         ],
         Language::Python => &[".py", "/__init__.py"],
         Language::Go => &[".go"],
@@ -153,7 +192,7 @@ fn resolve_source_candidate(
 
     if let Some((stem, extensions)) = substitution {
         for extension in extensions {
-            let candidate = format!("{stem}{extension}");
+            let candidate = indexed_spelling(format!("{stem}{extension}"), language);
             if context.is_indexed_file(&candidate) {
                 return Some(candidate);
             }
@@ -161,15 +200,37 @@ fn resolve_source_candidate(
     }
 
     for extension in extension_resolution(language) {
-        let candidate = format!("{base_path}{extension}");
+        let candidate = indexed_spelling(format!("{base_path}{extension}"), language);
         if context.is_indexed_file(&candidate) {
             return Some(candidate);
         }
     }
 
-    context
-        .is_indexed_file(base_path)
-        .then(|| base_path.to_string())
+    let as_is = indexed_spelling(base_path.to_string(), language);
+    context.is_indexed_file(&as_is).then_some(as_is)
+}
+
+/// A candidate path as the index keys its files (upstream `indexedSpelling`,
+/// #2792). The alias, workspace and direct-path branches join a specifier as
+/// written, so `@/widgets/Chart/` made `src/widgets/Chart//index.tsx` and
+/// `src/widgets/./Chart` made `src/widgets/./Chart/index.tsx`, which no file
+/// is keyed by. An ES module specifier is read lexically (by Node, tsc and
+/// the bundlers alike), so `.` and empty segments drop out and `..` folds.
+/// A trailing slash still names a folder: `Chart/` gives `Chart/index.tsx`
+/// and never `Chart.tsx`, whose candidate `Chart/.tsx` has no such segment.
+/// Other languages keep the path as found: a C include's `a/../b.h` follows
+/// the folder `a` on disk.
+fn indexed_spelling(path: String, language: Language) -> String {
+    if is_js_specifier_language(language)
+        && (path.contains("//")
+            || path
+                .split('/')
+                .any(|segment| segment == "." || segment == ".."))
+    {
+        pathutil::normalize(&path)
+    } else {
+        path
+    }
 }
 
 /// Resolve an import path to an actual file (`resolveImportPath`,
@@ -188,8 +249,10 @@ pub fn resolve_import_path(
     language: Language,
     context: &dyn ResolutionContext,
 ) -> Option<String> {
+    // What still looks like a package may name a file through the importing
+    // app's own config (upstream #2649).
     if is_external_import(import_path, language, context) {
-        return None;
+        return resolve_from_own_config(import_path, from_file, language, context);
     }
 
     let project_root = context.get_project_root().to_string();
@@ -370,9 +433,7 @@ fn c_cpp_stdlib_headers() -> &'static BTreeSet<&'static str> {
 /// an npm package rather than a project path.
 ///
 /// Wider than [`crate::types::ESM_LANGUAGES`] on purpose: that set is about
-/// VISIBILITY (which needs an import-mapping channel), this one is about
-/// SPECIFIER SHAPE, which Astro shares even though it has no mapping channel
-/// yet (ArkTS has had one since W7-24a1).
+/// VISIBILITY, this one is about SPECIFIER SHAPE, which Astro shares.
 fn is_js_specifier_language(language: Language) -> bool {
     matches!(
         language,
@@ -429,12 +490,11 @@ fn is_external_import_with(
     }
 
     // The whole JS specifier family, not just the four bare-TS/JS languages
-    // (#1537/#1536). `extract_import_mappings` already routes Svelte and Vue
-    // through `extract_js_imports`, so an npm specifier in an SFC reached here and
-    // was answered "not external" — which let an out-of-repo supertype bind an
-    // in-repo class. Astro and ArkTS carry the same specifier grammar; Astro has
-    // no import-mapping channel yet, so for it only import PATH resolution
-    // changes, in the same correct direction.
+    // (#1537/#1536). `extract_import_mappings` routes Svelte, Vue and Astro
+    // through `extract_js_imports`, so an npm specifier in an SFC or a
+    // frontmatter reached here and was answered "not external" — which let
+    // an out-of-repo supertype bind an in-repo class. ArkTS carries the same
+    // specifier grammar.
     if is_js_specifier_language(language) {
         const NODE_BUILTINS: [&str; 12] = [
             "fs",
@@ -454,9 +514,12 @@ fn is_external_import_with(
             return true;
         }
         // Project-defined alias prefix → local (import-resolver.ts:149-154).
+        // A catch-all `"*"` has no prefix and matches `react` too: what it
+        // names is left to `resolve_from_own_config`, which keeps the app's
+        // packages out (upstream #2649).
         if let Some(aliases) = context.get_project_aliases().filter(|_| alias_prefixes) {
             for pat in &aliases.patterns {
-                if import_path.starts_with(&pat.prefix) {
+                if !pat.prefix.is_empty() && import_path.starts_with(&pat.prefix) {
                     return false;
                 }
             }
@@ -533,6 +596,16 @@ fn resolve_relative_import(
         let rest = import_path[dots..].replace('.', "/");
         let py_base = pathutil::resolve(from_dir, &format!("{up}{rest}"));
         let py_rel = pathutil::relative(project_root, &py_base);
+        // `.` and `..` alone are packages, never a module named like the
+        // package's folder beside it.
+        if rest.is_empty() {
+            let package = if py_rel.is_empty() {
+                "__init__.py".to_string()
+            } else {
+                format!("{py_rel}/__init__.py")
+            };
+            return context.is_indexed_file(&package).then_some(package);
+        }
         for ext in extensions {
             let candidate = format!("{py_rel}{ext}");
             if context.is_indexed_file(&candidate) {
@@ -615,6 +688,90 @@ fn resolve_aliased_import(
     try_with_ext(import_path)
 }
 
+/// A bare specifier [`is_external_import`] takes for a package, resolved
+/// through the importing app's own tsconfig or jsconfig, the one nearest the
+/// file, else the root's, as tsc and a paths-aware bundler resolve it
+/// (upstream `resolveFromOwnConfig`, #2649, #2740): the most specific `paths`
+/// pattern it matches (a catch-all `"*": ["./src/*"]`, an alias only a nested
+/// app declares, a rooted `"/*": ["*"]`), then `baseUrl` (`"baseUrl": "src"`
+/// makes `layout/MainLayout` read `src/layout/MainLayout`).
+///
+/// Only an indexed file binds. A package the file's package.json or an
+/// enclosing one declares, a Node built-in or a runtime's virtual module
+/// never binds to a project module (`lodash` stays lodash beside a
+/// `src/lodash/`), only to a declaration file the project keeps for it, the
+/// package as tsc reads it: `legacy-widgets` under `"*": ["./typings/*"]` is
+/// `typings/legacy-widgets.d.ts`.
+fn resolve_from_own_config(
+    import_path: &str,
+    from_file: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    let candidates = own_config_candidates(import_path, from_file, language, context)?;
+    if crate::package_manifests::is_declared_outside_package(import_path, from_file, context) {
+        if !extension_resolution(language).contains(&".d.ts") {
+            return None;
+        }
+        return candidates
+            .iter()
+            .map(|candidate| format!("{candidate}.d.ts"))
+            .find(|declarations| context.is_indexed_file(declarations));
+    }
+    candidates
+        .iter()
+        .filter_map(|candidate| resolve_source_candidate(candidate, language, context))
+        .find(|hit| context.is_indexed_file(hit))
+}
+
+/// Where the importing app's own config reads a bare specifier from (see
+/// [`resolve_from_own_config`]), or `None` when it reads none. A rooted one,
+/// `/imports/ui/components/icon/component`, is a path: tsc maps it through
+/// `paths` (bigbluebutton's `"/*": ["*"]`) and never reads it from `baseUrl`;
+/// a protocol-relative `//host/x` and a scheme (`virtual:pwa-register`) name
+/// no project file.
+fn own_config_candidates(
+    import_path: &str,
+    from_file: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+) -> Option<Vec<String>> {
+    if !is_js_specifier_language(language)
+        || import_path.is_empty()
+        || import_path.starts_with("//")
+        || has_url_scheme(import_path)
+    {
+        return None;
+    }
+    let config = context
+        .get_nearest_aliases(from_file)
+        .or_else(|| context.get_project_aliases())?;
+    let project_root = context.get_project_root();
+    let candidates = if import_path.starts_with('/') {
+        apply_aliases(import_path, &config, project_root)
+    } else {
+        crate::path_aliases::alias_and_base_url_candidates(import_path, &config, project_root)
+    };
+    (!candidates.is_empty()).then_some(candidates)
+}
+
+/// Whether `specifier` starts with a URL scheme (`virtual:`, `node:`,
+/// `https:`): a letter, then letters, digits, `_`, `+`, `.` or `-`, then
+/// `:`.
+fn has_url_scheme(specifier: &str) -> bool {
+    let Some(colon) = specifier.find(':') else {
+        return false;
+    };
+    let scheme = &specifier[..colon];
+    scheme
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '.' | '-'))
+}
+
 /// Resolve a C/C++ include path by searching include directories
 /// (`resolveCppIncludePath`, `import-resolver.ts:510-530`).
 fn resolve_cpp_include_path(
@@ -642,47 +799,53 @@ fn resolve_cpp_include_path(
 }
 
 /// A JS/TS module specifier written as a path (upstream `isJsPathSpecifier`,
-/// #2263): relative (`./x`, `../x`, `.`, `..`), rooted, or an alias with a
-/// folder in it (`@/lib/x`, `~/x`, `$lib/x`), rather than an imported
-/// binding's name or a bare or scoped package (`react`, `@scope/pkg`).
+/// #2263, #2528): relative (`./x`, `../x`, `.`, `..`), rooted, an alias with
+/// a folder in it (`@/lib/x`, `~/x`, `$lib/x`), or a scoped package
+/// (`@acme/common`), which no binding can be named and which a `tsconfig`
+/// path or a workspace member can map to a project file; rather than an
+/// imported binding's name or a bare package (`react`, `lodash`).
 fn is_js_path_specifier(name: &str) -> bool {
     if name.starts_with("./") || name.starts_with("../") || name == "." || name == ".." {
         return true;
     }
-    if !name.contains('/') || name.chars().any(char::is_whitespace) {
-        return false;
-    }
-    // `@scope/pkg`: exactly one `/`, after an `@`-prefixed segment.
-    let scoped_package = name.strip_prefix('@').is_some_and(|rest| {
-        let mut parts = rest.split('/');
-        let (Some(scope), Some(pkg), None) = (parts.next(), parts.next(), parts.next()) else {
-            return false;
-        };
-        let word = |part: &str| {
-            !part.is_empty()
-                && part
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
-        };
-        word(scope) && word(pkg)
-    });
-    !scoped_package
+    name.contains('/') && !name.chars().any(char::is_whitespace)
 }
 
 /// A JS/TS `imports` reference that names a module by path (upstream
-/// `isJsPathImportRef`, #2263). It names a FILE, not a symbol, so it skips the
+/// `isJsPathImportRef`, #2263): from a script, or from a Vue, Svelte or Astro
+/// component's (#2528). It names a FILE, not a symbol, so it skips the
 /// name-exists pre-filter.
 pub fn is_js_path_import_ref(reference: &RefView) -> bool {
     reference.reference_kind == codegraph_core::types::EdgeKind::Imports
-        && matches!(
-            reference.language,
-            Language::JavaScript
-                | Language::Jsx
-                | Language::TypeScript
-                | Language::Tsx
-                | Language::ArkTs
-        )
+        && is_js_specifier_language(reference.language)
         && is_js_path_specifier(&reference.reference_name)
+}
+
+/// A JS/TS `imports` reference to the module of an import named by a bare
+/// specifier (upstream `isJsBareModuleRef`, #2649): `'config'` in `import {
+/// DEFAULT_THEME_MODE } from 'config'` under `"baseUrl": "src"`. Shaped like
+/// a package, it names a file only when [`resolve_import_path`] finds one
+/// (the app's `baseUrl` or catch-all `paths`, a workspace member); a real
+/// package stays unresolved. A name some import binds locally is that
+/// binding, not the module, and resolves as one.
+fn is_js_bare_module_ref(reference: &RefView, context: &dyn ResolutionContext) -> bool {
+    if reference.reference_kind != codegraph_core::types::EdgeKind::Imports
+        || !is_js_specifier_language(reference.language)
+        || is_js_path_specifier(&reference.reference_name)
+    {
+        return false;
+    }
+    let imports = context.get_import_mappings_shared(&reference.file_path, reference.language);
+    let name = reference.reference_name.as_str();
+    imports.iter().any(|m| m.source == name) && !imports.iter().any(|m| m.local_name == name)
+}
+
+/// A JS/TS `imports` reference whose name is a module the import resolver
+/// reads as a file (upstream `jsModuleFile`'s test): a module path
+/// ([`is_js_path_import_ref`]) or a bare module an import names
+/// ([`is_js_bare_module_ref`]).
+pub(crate) fn is_js_module_ref(reference: &RefView, context: &dyn ResolutionContext) -> bool {
+    is_js_path_import_ref(reference) || is_js_bare_module_ref(reference, context)
 }
 
 /// A Nix import of a static relative path (upstream `isNixPathImportRef`,
@@ -753,22 +916,6 @@ fn resolve_php_include_path(
     None
 }
 
-fn js_import_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        // `import type { X }` / `import type * as ns` is TypeScript's type-only
-        // form, not a default import named `type` (upstream #2134); the
-        // optional `type` group takes it, and `import type from './x'`, which
-        // leaves nothing else, still binds `type` (see `extract_js_imports`).
-        // A binding is any JS identifier, `$` included (upstream #2378): `\w`
-        // stops at the `$` of `import $store from './store'`.
-        Regex::new(
-            r#"import\s+(?:(type)\s+)?(?:([A-Za-z_$][0-9A-Za-z_$]*)\s*,?\s*)?(?:\{([^}]+)\})?\s*(?:(\*)\s+as\s+([A-Za-z_$][0-9A-Za-z_$]*))?\s*from\s*['"]([^'"]+)['"]"#,
-        )
-        .expect("valid JS import regex")
-    })
-}
-
 /// A `require` binding: each declarator of a list too (`var express =
 /// require('../'), request = require('supertest')`), and a member of the
 /// module (`require('./utils').methods`, upstream #2189).
@@ -787,13 +934,18 @@ fn js_require_regex() -> &'static Regex {
 pub fn extract_import_mappings(content: &str, language: Language) -> Vec<ImportMapping> {
     match language {
         // ArkTS imports as TypeScript does (upstream #1186, `b635dd46` 983).
+        // A Svelte or Vue component imports in its `<script>` block, and an
+        // Astro component in its `---` frontmatter, with the same syntax; the
+        // import scan reads only `import … from '…'`, so the whole file is
+        // read (upstream `extractImportMappings`, #815 for Astro).
         Language::TypeScript
         | Language::JavaScript
         | Language::Tsx
         | Language::Jsx
         | Language::ArkTs
         | Language::Svelte
-        | Language::Vue => extract_js_imports(content),
+        | Language::Vue
+        | Language::Astro => extract_js_imports(content),
         Language::Python => extract_python_imports(content),
         Language::Go => extract_go_imports(content),
         Language::Java | Language::Kotlin => extract_java_imports(content),
@@ -807,28 +959,12 @@ pub fn extract_import_mappings(content: &str, language: Language) -> Vec<ImportM
 fn extract_js_imports(content: &str) -> Vec<ImportMapping> {
     let mut mappings = Vec::new();
 
-    for caps in js_import_regex().captures_iter(content) {
-        // A default binding is never followed by `{`: the `${` of a code
-        // generator's `` `import ${name} from '${src}'` `` is no binding
-        // (upstream #2378's `(?![\w${])`).
-        if caps
-            .get(2)
-            .is_some_and(|binding| content[binding.end()..].starts_with('{'))
-        {
-            continue;
-        }
-        let type_only = caps.get(1).is_some();
-        let named_imports = caps.get(3).map(|m| m.as_str());
-        let star = caps.get(4).is_some();
-        let namespace_alias = caps.get(5).map(|m| m.as_str());
-        let source = caps.get(6).map(|m| m.as_str()).unwrap_or_default();
-        // `import type from './x'`: the `type` group took the binding's name.
-        let default_import = caps
-            .get(2)
-            .map(|m| m.as_str())
-            .or((type_only && named_imports.is_none() && !star).then_some("type"));
-
-        if let Some(default_import) = default_import {
+    // ES imports, read the way upstream's `ES_IMPORT_RE` reads them
+    // (`js_specifiers`): TypeScript's `type`, Flow's `typeof` and `defer`
+    // modifiers, comments and string names in a list, a JSDoc `@import`.
+    for import in crate::js_specifiers::es_imports(content) {
+        let source = import.source;
+        if let Some(default_import) = import.default {
             mappings.push(ImportMapping {
                 local_name: default_import.to_string(),
                 exported_name: "default".to_string(),
@@ -837,43 +973,32 @@ fn extract_js_imports(content: &str) -> Vec<ImportMapping> {
                 is_namespace: false,
             });
         }
-
-        if let Some(named) = named_imports {
-            for raw in named.split(',') {
-                let name = strip_inline_type_modifier(raw.trim());
-                if let Some((orig, alias)) = parse_as_alias(name) {
-                    // `{ default as X }` is the default import spelled as a
-                    // named one (upstream #2412).
-                    let is_default = orig == "default";
-                    mappings.push(ImportMapping {
-                        local_name: alias,
-                        exported_name: orig,
-                        source: source.to_string(),
-                        is_default,
-                        is_namespace: false,
-                    });
-                } else if !name.is_empty() {
-                    mappings.push(ImportMapping {
-                        local_name: name.to_string(),
-                        exported_name: name.to_string(),
-                        source: source.to_string(),
-                        is_default: false,
-                        is_namespace: false,
-                    });
-                }
-            }
-        }
-
-        if star {
-            if let Some(alias) = namespace_alias {
+        if let Some(named) = import.named {
+            let list = crate::js_specifiers::specifier_list(named, import.jsdoc);
+            for raw in crate::js_specifiers::split_specifier_list(&list) {
+                let Some((imported, local)) = crate::js_specifiers::parse_specifier(raw) else {
+                    continue;
+                };
+                // `{ default as X }` is the default import spelled as a
+                // named one (upstream #2412).
+                let is_default = imported == "default";
                 mappings.push(ImportMapping {
-                    local_name: alias.to_string(),
-                    exported_name: "*".to_string(),
+                    local_name: local,
+                    exported_name: imported,
                     source: source.to_string(),
-                    is_default: false,
-                    is_namespace: true,
+                    is_default,
+                    is_namespace: false,
                 });
             }
+        }
+        if let Some(alias) = import.namespace {
+            mappings.push(ImportMapping {
+                local_name: alias.to_string(),
+                exported_name: "*".to_string(),
+                source: source.to_string(),
+                is_default: false,
+                is_namespace: true,
+            });
         }
     }
 
@@ -927,22 +1052,28 @@ fn extract_js_imports(content: &str) -> Vec<ImportMapping> {
 /// list (`from x import (\n    A,\n    B,\n)`, upstream #2291) binds every
 /// name in it, whatever its comments hold.
 fn extract_python_imports(content: &str) -> Vec<ImportMapping> {
-    static FROM_RE: OnceLock<Regex> = OnceLock::new();
-    static IMP_RE: OnceLock<Regex> = OnceLock::new();
-    let from_re = FROM_RE.get_or_init(|| {
-        Regex::new(r"from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^#\n]+)").expect("py from")
-    });
-    let imp_re = IMP_RE.get_or_init(|| {
-        Regex::new(r"(?m)^import\s+([\w.]+)(?:\s+as\s+(\w+))?").expect("py import")
-    });
     let content = crate::strip_comments::strip_comments_for_regex(
         content,
         crate::strip_comments::CommentLang::Python,
     );
 
+    python_imports_in_code(&content)
+}
+
+/// Read Python imports from the same comment-free text as the lexical
+/// scanner. The store shares this text with the scope scanner.
+pub(crate) fn python_imports_in_code(content: &str) -> Vec<ImportMapping> {
+    static FROM_RE: OnceLock<Regex> = OnceLock::new();
+    static IMP_RE: OnceLock<Regex> = OnceLock::new();
+    let from_re = FROM_RE.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]*from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^#\n]+)").expect("py from")
+    });
+    let imp_re = IMP_RE.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]*import\s+([\w.]+)(?:\s+as\s+(\w+))?").expect("py import")
+    });
     let mut mappings = Vec::new();
 
-    for caps in from_re.captures_iter(&content) {
+    for caps in from_re.captures_iter(content) {
         let source = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
         let imports = caps.get(2).map(|m| m.as_str()).unwrap_or_default().trim();
         let imports = imports.strip_prefix('(').unwrap_or(imports);
@@ -969,9 +1100,20 @@ fn extract_python_imports(content: &str) -> Vec<ImportMapping> {
         }
     }
 
-    for caps in imp_re.captures_iter(&content) {
+    for caps in imp_re.captures_iter(content) {
         let source = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
         let alias = caps.get(2).map(|m| m.as_str());
+        // An unaliased dotted import binds its root, not the last path
+        // component. Keep the legacy top-level mapping for type lookups,
+        // but do not make an indented one a new file-wide type alias.
+        if alias.is_none()
+            && source.contains('.')
+            && caps
+                .get(0)
+                .is_some_and(|m| m.as_str().starts_with([' ', '\t']))
+        {
+            continue;
+        }
         let local_name = alias
             .map(str::to_string)
             .unwrap_or_else(|| source.rsplit('.').next().unwrap_or(source).to_string());
@@ -992,11 +1134,13 @@ fn extract_python_imports(content: &str) -> Vec<ImportMapping> {
 /// which the path alone doesn't settle: `k8s.io/api/core/v1` is package `v1`,
 /// while `go.yaml.in/yaml/v3` and `gopkg.in/yaml.v3` are `yaml` and
 /// `github.com/mattn/go-sqlite3` is `sqlite3`. So an unaliased import keeps its
-/// last path element and also takes the name goimports assumes for the path,
-/// unless another of the file's imports is bound to that name or a second one
-/// assumes it too. Only the import section is read, without its comments: a
-/// word in one is no name (`"fmt" // for printing` named the next import
-/// `printing`), and an import spelled in a comment or a later string is none.
+/// last path element, unless another of the file's imports is given that
+/// name explicitly (upstream #2660), and also takes the name goimports
+/// assumes for the path, unless another of the file's imports is bound to
+/// that name or a second one assumes it too. Only the import section is read,
+/// without its comments: a word in one is no name (`"fmt" // for printing`
+/// named the next import `printing`), and an import spelled in a comment or a
+/// later string is none.
 fn extract_go_imports(content: &str) -> Vec<ImportMapping> {
     static SINGLE_RE: OnceLock<Regex> = OnceLock::new();
     static BLOCK_RE: OnceLock<Regex> = OnceLock::new();
@@ -1034,13 +1178,25 @@ fn extract_go_imports(content: &str) -> Vec<ImportMapping> {
         is_default: false,
         is_namespace: true,
     };
+    // Go binds a name to one import of a file, so a name another import is
+    // given explicitly is not an unaliased import's: etcd's benchmark tool
+    // has `"github.com/cheggaaa/pb/v3"` (package pb) beside `v3
+    // "go.etcd.io/etcd/client/v3"`, and listed first, pb took every `v3.`
+    // (upstream #2660).
+    let explicit: BTreeSet<&str> = specs
+        .iter()
+        .filter_map(|&(name, _)| name.filter(|name| !matches!(*name, "." | "_")))
+        .collect();
     // A dot import (`. "pkg"`) binds no name of its own; it stays listed under
     // its last path element.
     let mut mappings: Vec<ImportMapping> = specs
         .iter()
-        .map(|&(name, source)| match name {
-            Some(name) if name != "." => mapping(name, source),
-            _ => mapping(source.rsplit('/').next().unwrap_or(source), source),
+        .filter_map(|&(name, source)| match name {
+            Some(name) if name != "." => Some(mapping(name, source)),
+            _ => {
+                let last = source.rsplit('/').next().unwrap_or(source);
+                (!explicit.contains(last)).then(|| mapping(last, source))
+            }
         })
         .collect();
     let bound: BTreeSet<String> = mappings.iter().map(|m| m.local_name.clone()).collect();
@@ -1198,27 +1354,6 @@ fn extract_cpp_imports(content: &str) -> Vec<ImportMapping> {
     mappings
 }
 
-/// `{ util, type objectUtil }`: an inline `type` modifier is not part of the
-/// binding's name (upstream #2134, `^type\s+(?=\w)`).
-fn strip_inline_type_modifier(name: &str) -> &str {
-    let Some(rest) = name.strip_prefix("type") else {
-        return name;
-    };
-    if !rest.starts_with(char::is_whitespace) {
-        return name;
-    }
-    let rest = rest.trim_start();
-    if rest
-        .bytes()
-        .next()
-        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$')
-    {
-        rest
-    } else {
-        name
-    }
-}
-
 fn parse_as_alias(name: &str) -> Option<(String, String)> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -1249,7 +1384,7 @@ fn parse_js_colon_alias(name: &str) -> Option<(String, String)> {
 /// so each removed comment starts and ends on a character boundary and the
 /// result is the character-by-character scan's, without first copying the text
 /// into a `Vec<char>` (W10-08).
-fn strip_js_comments(content: &str) -> String {
+pub(crate) fn strip_js_comments(content: &str) -> String {
     let bytes = content.as_bytes();
     let n = bytes.len();
     let mut out: Vec<u8> = Vec::with_capacity(n);
@@ -1288,6 +1423,9 @@ fn strip_js_comments(content: &str) -> String {
                 i += 1;
             }
             i += 2;
+            // A space, not nothing: `A/**/as B` stays two words (upstream
+            // `stripJsComments`).
+            out.push(b' ');
             continue;
         }
         out.push(ch);
@@ -1303,45 +1441,106 @@ fn strip_js_comments(content: &str) -> String {
 /// groups (`use a::{b, c::d}`), `as` aliases, and `self`; a glob (`use a::*`)
 /// binds no nameable symbol and is skipped rather than guessed at.
 ///
+/// A line that starts with `use` or `pub use` is read declaration by
+/// declaration, as Rust reads them: each tree ends at its own `;`, the first
+/// outside its braces, and a `use` right after that `;` is read on its own;
+/// anything else after it ends the line's reading. A tree whose braces don't
+/// pair, or whose groups nest deeper than `USE_TREE_MAX_DEPTH` (64), binds
+/// nothing, and nothing after it on its line is read.
+///
 /// Paths are returned verbatim so the caller decides locality — this function has
 /// no notion of in-repo.
 pub fn extract_rust_use_bindings(content: &str) -> Vec<(String, String)> {
+    #[cfg(test)]
+    crate::rust_modules::tests::GATE_READS.with(|reads| reads.set(reads.get() + 1));
     let mut out = Vec::new();
     for raw in content.lines() {
-        let line = raw.trim();
-        let Some(rest) = line
+        let mut line = raw.trim();
+        while let Some(rest) = line
             .strip_prefix("pub use ")
             .or_else(|| line.strip_prefix("use "))
-        else {
-            continue;
-        };
-        let body = rest.trim().trim_end_matches(';').trim();
-        if body.is_empty() {
-            continue;
+        {
+            let Some((tree, after)) = split_rust_use_tree(rest) else {
+                break;
+            };
+            let body = tree.trim();
+            if !body.is_empty() {
+                expand_rust_use_tree(&mut String::new(), body, &mut out);
+            }
+            let Some(after) = after else {
+                break;
+            };
+            line = after.trim_start();
         }
-        expand_rust_use_tree("", body, &mut out);
     }
     out
 }
 
-/// Expand one `use` tree body under `prefix`, appending each `(local_name, path)`.
-fn expand_rust_use_tree(prefix: &str, body: &str, out: &mut Vec<(String, String)>) {
+/// The `use` tree `text` starts with, up to the `;` that ends it (the first
+/// outside its braces), and what follows that `;`; the whole of `text` when
+/// no `;` ends the tree. `None` when its braces don't pair: a `}` that closes
+/// nothing, or a `{` left open; and when its groups nest deeper than
+/// [`USE_TREE_MAX_DEPTH`], which [`expand_rust_use_tree`] would enter one
+/// call deeper each.
+fn split_rust_use_tree(text: &str) -> Option<(&str, Option<&str>)> {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate() {
+        match byte {
+            b'{' if depth == USE_TREE_MAX_DEPTH => return None,
+            b'{' => depth += 1,
+            b'}' => depth = depth.checked_sub(1)?,
+            b';' if depth == 0 => return Some((&text[..at], Some(&text[at + 1..]))),
+            _ => {}
+        }
+    }
+    (depth == 0).then_some((text, None))
+}
+
+/// The offset of the `}` that closes the `{` at `open` in `text`.
+fn rust_use_group_close(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (at, byte) in text.bytes().enumerate().skip(open) {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Expand one `use` tree body under `prefix`, appending each `(local_name, path)`,
+/// and leave `prefix` as it was. Each group is one call deeper, so a tree
+/// [`split_rust_use_tree`] gives takes at most [`USE_TREE_MAX_DEPTH`].
+fn expand_rust_use_tree(prefix: &mut String, body: &str, out: &mut Vec<(String, String)>) {
     let body = body.trim();
     if body.is_empty() {
         return;
     }
     // A brace group splits into its members, each re-expanded under the prefix
-    // that precedes the brace.
+    // that precedes the brace. The group is the tree's last part: one that
+    // never closes, or a brace after its `}`, makes no tree, and binds
+    // nothing.
     if let Some(open) = body.find('{') {
         let head = body[..open].trim().trim_end_matches("::").trim();
-        let Some(close) = body.rfind('}') else {
+        let Some(close) = rust_use_group_close(body, open) else {
             return;
         };
-        let inner = &body[open + 1..close];
-        let nested_prefix = join_rust_path(prefix, head);
-        for member in split_top_level_commas(inner) {
-            expand_rust_use_tree(&nested_prefix, &member, out);
+        if body[close + 1..].contains(['{', '}']) {
+            return;
         }
+        let inner = &body[open + 1..close];
+        let outer = prefix.len();
+        push_rust_path(prefix, head);
+        for member in split_top_level_commas(inner) {
+            expand_rust_use_tree(prefix, &member, out);
+        }
+        prefix.truncate(outer);
         return;
     }
     if body.ends_with('*') {
@@ -1374,6 +1573,17 @@ fn join_rust_path(prefix: &str, segment: &str) -> String {
         (true, _) => segment.to_string(),
         (false, true) => prefix.to_string(),
         (false, false) => format!("{prefix}::{segment}"),
+    }
+}
+
+/// [`join_rust_path`] in place: `path` becomes the join of itself and
+/// `segment`.
+fn push_rust_path(path: &mut String, segment: &str) {
+    if path.is_empty() {
+        path.push_str(segment);
+    } else if !segment.is_empty() {
+        path.push_str("::");
+        path.push_str(segment);
     }
 }
 
@@ -1437,7 +1647,7 @@ pub fn is_bound_to_out_of_repo_module(
     }
 
     if is_js_specifier_language(reference.language) {
-        return context
+        let bound = context
             .get_import_mappings(&reference.file_path, reference.language)
             .into_iter()
             .filter(|m| m.local_name == head)
@@ -1449,9 +1659,29 @@ pub fn is_bound_to_out_of_repo_module(
                     context,
                 )
             });
+        // So does a barrel's `export { name } from 'pkg'`: its `imports`
+        // reference names the package's export (upstream #2685).
+        return bound
+            || (reference.reference_kind == codegraph_core::types::EdgeKind::Imports
+                && re_export_source(head, reference, context).is_some_and(|source| {
+                    is_out_of_repo_js_import(
+                        &source,
+                        &reference.file_path,
+                        reference.language,
+                        context,
+                    )
+                }));
     }
 
     if reference.language == Language::Rust {
+        // The file's bindings, read once for it: each distinct path that
+        // binds the head, as a read of its `use` lines per reference finds.
+        if let Some(facts) = context.source_facts(&reference.file_path) {
+            return facts
+                .rust_use_paths(head)
+                .iter()
+                .any(|path| rust_use_path_is_out_of_repo(path, reference, context));
+        }
         let Some(content) = context.read_file(&reference.file_path) else {
             return false;
         };
@@ -1550,22 +1780,9 @@ pub fn extract_re_exports(content: &str, language: Language) -> Vec<ReExport> {
     let cleaned = strip_js_comments(content);
     let mut out = Vec::new();
 
-    static WILDCARD_RE: OnceLock<Regex> = OnceLock::new();
-    static NAMED_RE: OnceLock<Regex> = OnceLock::new();
     static LOCAL_CONST_RE: OnceLock<Regex> = OnceLock::new();
     static LOCAL_NAMED_RE: OnceLock<Regex> = OnceLock::new();
     static LOCAL_DEFAULT_RE: OnceLock<Regex> = OnceLock::new();
-    // `export * from '…'`; `export * as ns from '…'` exports `ns` alone
-    // (upstream #2192).
-    let wildcard_re = WILDCARD_RE.get_or_init(|| {
-        Regex::new(
-            r#"export\s*\*(?:\s+as\s+([A-Za-z_$][0-9A-Za-z_$]*))?\s*from\s*['"]([^'"]+)['"]"#,
-        )
-        .expect("reexport wildcard")
-    });
-    let named_re = NAMED_RE.get_or_init(|| {
-        Regex::new(r#"export\s*\{([^}]+)\}\s*from\s*['"]([^'"]+)['"]"#).expect("reexport named")
-    });
     let local_const_re = LOCAL_CONST_RE.get_or_init(|| {
         Regex::new(&format!(
             r"(?m)\bexport[ \t]+const[ \t]+({JS_IDENTIFIER})[ \t]*=[ \t]*({JS_IDENTIFIER})[ \t]*(?:;[ \t]*)?$"
@@ -1583,37 +1800,37 @@ pub fn extract_re_exports(content: &str, language: Language) -> Vec<ReExport> {
         .expect("local default export alias")
     });
 
-    for caps in wildcard_re.captures_iter(&cleaned) {
-        let source = caps[2].to_string();
-        out.push(match caps.get(1) {
-            Some(namespace) => ReExport::Namespace {
-                exported_name: namespace.as_str().to_string(),
+    // `export [type] * from '…'`; `export * as ns from '…'` (or `as "ns"`)
+    // exports `ns` alone (upstream #2192); then `export [type] { … } from
+    // '…'`, each specifier read as an import's is, its list's comments
+    // stripped again where the file-wide pass lost its place (a JSX
+    // `Don't`). Read by `js_specifiers`, as upstream's two regexes read them.
+    for re_export in crate::js_specifiers::es_re_exports(&cleaned) {
+        match re_export {
+            crate::js_specifiers::EsReExport::Star {
+                namespace: Some(namespace),
                 source,
-            },
-            None => ReExport::Wildcard { source },
-        });
-    }
-
-    for caps in named_re.captures_iter(&cleaned) {
-        let inner = &caps[1];
-        let source = caps[2].to_string();
-        for raw in inner.split(',') {
-            let item = raw.trim();
-            if item.is_empty() {
-                continue;
-            }
-            if let Some((orig, alias)) = parse_as_alias(item) {
-                out.push(ReExport::Named {
-                    exported_name: alias,
-                    original_name: orig,
-                    source: source.clone(),
-                });
-            } else if is_word(item) {
-                out.push(ReExport::Named {
-                    exported_name: item.to_string(),
-                    original_name: item.to_string(),
-                    source: source.clone(),
-                });
+            } => out.push(ReExport::Namespace {
+                exported_name: namespace,
+                source: source.to_string(),
+            }),
+            crate::js_specifiers::EsReExport::Star {
+                namespace: None,
+                source,
+            } => out.push(ReExport::Wildcard {
+                source: source.to_string(),
+            }),
+            crate::js_specifiers::EsReExport::Named { list, source } => {
+                let list = crate::js_specifiers::specifier_list(list, false);
+                for raw in crate::js_specifiers::split_specifier_list(&list) {
+                    if let Some((imported, local)) = crate::js_specifiers::parse_specifier(raw) {
+                        out.push(ReExport::Named {
+                            exported_name: local,
+                            original_name: imported,
+                            source: source.to_string(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -1650,14 +1867,15 @@ pub fn extract_re_exports(content: &str, language: Language) -> Vec<ReExport> {
     }
 
     // CommonJS (upstream #2189): `exports.setCharset = function setCharset(…)`,
-    // `module.exports.x = impl`, and `module.exports = { parse, format:
-    // formatDate }`.
+    // `module.exports.x = impl`, a named class expression, `exports.Router =
+    // class Router {…}` (upstream #2499), and `module.exports = { parse,
+    // format: formatDate }`.
     static CJS_MEMBER_RE: OnceLock<Regex> = OnceLock::new();
     static CJS_OBJECT_RE: OnceLock<Regex> = OnceLock::new();
     static CJS_ENTRY_RE: OnceLock<Regex> = OnceLock::new();
     let cjs_member_re = CJS_MEMBER_RE.get_or_init(|| {
         Regex::new(
-            r"(?m)^[ \t]*(?:module\.)?exports\.([A-Za-z_$][0-9A-Za-z_$]*)\s*=\s*(?:(?:async\s+)?function\s*\*?\s*([A-Za-z_$][0-9A-Za-z_$]*)\s*\(|([A-Za-z_$][0-9A-Za-z_$]*)\s*;?[ \t]*$)",
+            r"(?m)^[ \t]*(?:module\.)?exports\.([A-Za-z_$][0-9A-Za-z_$]*)\s*=\s*(?:(?:async\s+)?function\s*\*?\s*([A-Za-z_$][0-9A-Za-z_$]*)\s*\(|class\s+([A-Za-z_$][0-9A-Za-z_$]*)|([A-Za-z_$][0-9A-Za-z_$]*)\s*;?[ \t]*$)",
         )
         .expect("commonjs member export")
     });
@@ -1670,7 +1888,11 @@ pub fn extract_re_exports(content: &str, language: Language) -> Vec<ReExport> {
             .expect("commonjs object entry")
     });
     for caps in cjs_member_re.captures_iter(content) {
-        let local = caps.get(2).or_else(|| caps.get(3));
+        // `class extends Base` names no class.
+        if caps.get(3).is_some_and(|name| name.as_str() == "extends") {
+            continue;
+        }
+        let local = caps.get(2).or_else(|| caps.get(3)).or_else(|| caps.get(4));
         if let Some(local) = local {
             out.push(ReExport::CommonJsAlias {
                 exported_name: caps[1].to_string(),
@@ -2019,7 +2241,7 @@ pub fn resolve_via_import(
     // #2263 — a JS/TS module path (`import './polyfills'`, the module of
     // `import x from '../lib/a'`) names a FILE, found the way the runtime finds
     // it: extensions, `index` files, path aliases.
-    if is_js_path_import_ref(reference)
+    if is_js_module_ref(reference, context)
         && let Some(file) = resolve_import_path(
             &reference.reference_name,
             &reference.file_path,
@@ -2027,10 +2249,14 @@ pub fn resolve_via_import(
             context,
         )
         && file != reference.file_path
+        // The file's own node, read by its path: an import that names a
+        // manual mock's path (`import x from './__mocks__/uuid'` in a setup
+        // file) links the mock, which the mockless view's lookups by name
+        // leave out (upstream #2790).
         && let Some(file_node) = context
-            .get_nodes_by_name_shared(pathutil::basename(&file))
+            .get_nodes_in_file_shared(&file)
             .into_iter()
-            .find(|n| n.kind == NodeKind::File && n.file_path == file)
+            .find(|n| n.kind == NodeKind::File)
     {
         return Some(ResolvedRef::new(
             reference.clone(),
@@ -2152,7 +2378,7 @@ pub fn resolve_via_import(
         ));
     }
 
-    let imports = context.get_import_mappings(&reference.file_path, reference.language);
+    let imports = crate::python_globals::scope::imports_for(reference, context);
     if imports.is_empty() && !context.is_file_readable(&reference.file_path) {
         return None;
     }
@@ -2177,6 +2403,12 @@ pub fn resolve_via_import(
     // `from . import certs`), and absolute dotted module import
     // (`import pkg.mod`) (import-resolver.ts:1226-1238).
     if reference.language == Language::Python {
+        // The module a statement names is the file it names, or nothing
+        // (upstream #2823): never the generic loop's guess through another
+        // binding of its name.
+        if crate::python_module_refs::is_statement_module_ref(reference, context) {
+            return crate::python_module_refs::resolve_statement_module(reference, context);
+        }
         let py_module = lookup_python_module_member(reference, &imports, context);
         if let Some(py_result) = py_module.resolved {
             return Some(py_result);
@@ -2239,7 +2471,7 @@ pub fn resolve_via_import(
     }
 
     // Generic: reference name matches an import (import-resolver.ts:1272-1306).
-    for imp in &imports {
+    for imp in imports.iter() {
         if imp.local_name == reference.reference_name
             || reference
                 .reference_name
@@ -2284,13 +2516,14 @@ pub fn resolve_via_import(
                 };
                 let wanted_python_name =
                     member_name.clone().unwrap_or_else(|| exported_name.clone());
-                if let Some(target_node) = find_exported_symbol(
+                let found = find_exported_symbol(
                     &resolved_path,
                     &Want {
                         is_default: imp.is_default,
                         is_namespace: imp.is_namespace,
                         exported_name,
                         member_name,
+                        stated_default: false,
                     },
                     reference.language,
                     context,
@@ -2301,7 +2534,69 @@ pub fn resolve_via_import(
                     (reference.language == Language::Python)
                         .then(|| python_symbol(&wanted_python_name))
                         .flatten()
-                }) {
+                });
+                // A name the module exports as a module namespace, `export *
+                // as ns from './m'` or zod's `import * as z from
+                // './external.js'; export { z }`, is that module, as `import *
+                // as` of it is (upstream #2951, #3353): `z.ipv4()` is what the
+                // module exports as `ipv4` and nothing else, and the import
+                // itself links the module's file.
+                if found.is_none()
+                    && !imp.is_namespace
+                    && !imp.is_default
+                    && is_js_specifier_language(reference.language)
+                    && let Some(namespace) = namespace_export_module(
+                        &resolved_path,
+                        &imp.exported_name,
+                        reference.language,
+                        context,
+                        0,
+                        &mut BTreeSet::new(),
+                    )
+                {
+                    let prefix = format!("{}.", imp.local_name);
+                    if let Some(member) = reference.reference_name.strip_prefix(&prefix) {
+                        if let Some(target) = find_exported_symbol(
+                            &namespace,
+                            &Want {
+                                is_default: false,
+                                is_namespace: true,
+                                exported_name: member
+                                    .split('.')
+                                    .next()
+                                    .unwrap_or(member)
+                                    .to_string(),
+                                member_name: Some(member.to_string()),
+                                stated_default: false,
+                            },
+                            reference.language,
+                            context,
+                            &mut BTreeSet::new(),
+                            0,
+                        ) {
+                            return Some(ResolvedRef::new(
+                                reference.clone(),
+                                target.id,
+                                0.9,
+                                ResolvedBy::Import,
+                            ));
+                        }
+                    } else if reference.reference_kind == codegraph_core::types::EdgeKind::Imports
+                        && let Some(file_node) = context
+                            .get_nodes_in_file_shared(&namespace)
+                            .into_iter()
+                            .find(|n| n.kind == NodeKind::File)
+                    {
+                        return Some(ResolvedRef::new(
+                            reference.clone(),
+                            file_node.id.clone(),
+                            0.9,
+                            ResolvedBy::Import,
+                        ));
+                    }
+                    continue;
+                }
+                if let Some(target_node) = found {
                     // `Foo.bar()` on a NAMED class import resolves the receiver to the
                     // class container; descend to the static member so the edge stays a
                     // `calls`/etc. to `method:bar` rather than mislinking to the class
@@ -2360,6 +2655,33 @@ pub fn resolve_via_import(
                             return Some(instance_member);
                         }
                     }
+                    // Nor is a member of a FUNCTION imported by name a call
+                    // of the function: `stream.onAbort()` after `import {
+                    // stream } from './streaming'` reads a property of the
+                    // function object (upstream #3345), which a namespace
+                    // merged with the function may declare. `fn.call(…)` and
+                    // `fn.apply(…)` run it, and `fn.bind(…)` hands it on.
+                    if !imp.is_namespace
+                        && !imp.is_default
+                        && target_node.kind == NodeKind::Function
+                        && is_esm_import_language(reference.language)
+                        && let Some(member) = reference
+                            .reference_name
+                            .strip_prefix(imp.local_name.as_str())
+                            .and_then(|rest| rest.strip_prefix('.'))
+                        && !matches!(member, "call" | "apply" | "bind")
+                    {
+                        if let Some(merged) = merged_namespace_member(&target_node, member, context)
+                        {
+                            return Some(ResolvedRef::new(
+                                reference.clone(),
+                                merged.id.clone(),
+                                0.9,
+                                ResolvedBy::Import,
+                            ));
+                        }
+                        continue;
+                    }
                     let member_access = !imp.is_namespace
                         && reference
                             .reference_name
@@ -2395,7 +2717,138 @@ pub fn resolve_via_import(
         }
     }
 
+    // A barrel's own `export { A, B as C } from './x'` names `A` and `B` the
+    // way the module calls them, and binds neither, so no import above holds
+    // them. Each resolves through the module the statement names, as an
+    // import does (upstream #2685): looked up by its name alone, it reached
+    // a namesake elsewhere in the project.
+    if reference.reference_kind == codegraph_core::types::EdgeKind::Imports
+        && is_js_specifier_language(reference.language)
+        && let Some(source) = re_export_source(&reference.reference_name, reference, context)
+        && let Some(path) =
+            resolve_import_path(&source, &reference.file_path, reference.language, context)
+        && let Some(target) = find_exported_symbol(
+            &path,
+            &Want {
+                is_default: false,
+                is_namespace: false,
+                exported_name: reference.reference_name.clone(),
+                member_name: None,
+                stated_default: false,
+            },
+            reference.language,
+            context,
+            &mut BTreeSet::new(),
+            0,
+        )
+    {
+        return Some(ResolvedRef::new(
+            reference.clone(),
+            target.id,
+            0.9,
+            ResolvedBy::Import,
+        ));
+    }
+
     None
+}
+
+/// The member `member` of a namespace merged with `function`, declared in
+/// the function's file: `function f() {}` beside `namespace f { export
+/// function a() {} }` (upstream #3345's `typeMemberIn`). A namespace's
+/// members are indexed under their own names, so they are found by the
+/// file's top-level namespace blocks, a member being a declaration written
+/// directly in one ([`crate::js_call_scope::namespace_members`]); the
+/// first by line wins. A deeper path (`f.a.b`) names none. Sync follows the
+/// namespaces through lane B's digest of the file (`codegraph-watch`
+/// `binding_facts.rs`, [`top_level_namespace_members`]).
+fn merged_namespace_member(
+    function: &Node,
+    member: &str,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    if member.contains('.') {
+        return None;
+    }
+    let file = crate::js_call_scope::scope_file(&function.file_path, context)?;
+    if !file
+        .top_level_namespaces()
+        .iter()
+        .any(|(name, _)| *name == function.name)
+    {
+        return None;
+    }
+    let facts = context.source_facts(&function.file_path)?;
+    let nodes = context.get_nodes_in_file_shared(&function.file_path);
+    let mut members: Vec<&Arc<Node>> =
+        crate::js_call_scope::namespace_members(&file, facts.lines(), &nodes)
+            .into_iter()
+            .filter(|(name, _)| *name == function.name)
+            .flat_map(|(_, members)| members)
+            .filter(|node| node.name == member && node.id != function.id)
+            .collect();
+    members.sort_by(|a, b| {
+        a.start_line
+            .cmp(&b.start_line)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    members.first().map(|node| Arc::clone(node))
+}
+
+/// The declarations among `nodes` written directly in each `namespace`
+/// block at the top level of `file_path`'s `source`, with the namespace's
+/// name, in the blocks' order and the nodes': what
+/// [`merged_namespace_member`] reads of an imported function's file, for
+/// the sync lane that follows it (`codegraph-watch` `binding_facts.rs`).
+/// Empty for a file with no such block, or one past the scope readers'
+/// 1,000,000 bytes.
+pub fn top_level_namespace_members<'n>(
+    file_path: &str,
+    source: &str,
+    nodes: &'n [Node],
+) -> Vec<(String, Vec<&'n Node>)> {
+    if !source.contains("namespace") {
+        return Vec::new();
+    }
+    let Some(file) = crate::js_call_scope::JsScopeFile::read(file_path, source) else {
+        return Vec::new();
+    };
+    let lines = crate::source_facts::LineIndex::new(source);
+    crate::js_call_scope::namespace_members(&file, &lines, nodes)
+        .into_iter()
+        .map(|(name, members)| (name.to_string(), members))
+        .collect()
+}
+
+/// The module the file passes `name` on from with `export { name } from
+/// './x'` (or `export { name as alias } from './x'`), `name` being what that
+/// module calls it, when exactly one module of the file's re-exports does
+/// (upstream `reExportSource`, #2685). A re-export binds no local name, so
+/// the file's import bindings never hold it.
+pub(crate) fn re_export_source(
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    let mut found: Option<String> = None;
+    for rex in context.get_re_exports(&reference.file_path, reference.language) {
+        let ReExport::Named {
+            original_name,
+            source,
+            ..
+        } = rex
+        else {
+            continue;
+        };
+        if original_name != name {
+            continue;
+        }
+        match &found {
+            Some(seen) if *seen != source => return None,
+            _ => found = Some(source),
+        }
+    }
+    found
 }
 
 /// Resolve a whole-MODULE import to its file (`resolveModuleImportToFile`,
@@ -2421,15 +2874,25 @@ fn resolve_module_import_to_file(
         let module_path = if imp.is_namespace || imp.is_default {
             imp.source.clone()
         } else if reference.language == Language::Python {
+            // The submodule is the name the statement imports, whatever it
+            // binds it as: `from pkg import module as mod_alias` is
+            // `pkg.module`.
             if imp.source.ends_with('.') {
-                format!("{}{}", imp.source, imp.local_name)
+                format!("{}{}", imp.source, imp.exported_name)
             } else {
-                format!("{}.{}", imp.source, imp.local_name)
+                format!("{}.{}", imp.source, imp.exported_name)
             }
         } else {
             continue;
         };
 
+        // A name the package binds itself is that, not the submodule: the
+        // generic import loop links it.
+        if reference.language == Language::Python
+            && python_package_binds(imp, &reference.file_path, context)
+        {
+            continue;
+        }
         if let Some(resolved_path) = resolve_import_path(
             &module_path,
             &reference.file_path,
@@ -2607,15 +3070,16 @@ pub(crate) enum CommonJsDefault {
 fn commonjs_default_export(
     file_path: &str,
     context: &dyn ResolutionContext,
-) -> Option<CommonJsDefault> {
+) -> Option<(CommonJsDefault, usize)> {
     if !is_js_family_file(file_path) {
         return None;
     }
     commonjs_default_of(&context.read_file_shared(file_path)?)
 }
 
-/// [`commonjs_default_export`] read from a JS-family file's text.
-pub(crate) fn commonjs_default_of(source: &str) -> Option<CommonJsDefault> {
+/// [`commonjs_default_export`] read from a JS-family file's text, with the
+/// offset of the line its `module.exports =` statement starts.
+pub(crate) fn commonjs_default_of(source: &str) -> Option<(CommonJsDefault, usize)> {
     static COMMONJS_DEFAULT_EXPORT: OnceLock<Regex> = OnceLock::new();
     if !source.contains("module.exports") {
         return None;
@@ -2627,14 +3091,15 @@ pub(crate) fn commonjs_default_of(source: &str) -> Option<CommonJsDefault> {
         .expect("commonjs default export")
     });
     let captures = pattern.captures(source)?;
+    let at = captures.get(0)?.start();
     if let Some(forward) = captures.get(1) {
-        return Some(CommonJsDefault::Forward(forward.as_str().to_string()));
+        return Some((CommonJsDefault::Forward(forward.as_str().to_string()), at));
     }
     captures
         .get(2)
         .or_else(|| captures.get(3))
         .or_else(|| captures.get(4))
-        .map(|name| CommonJsDefault::Binding(name.as_str().to_string()))
+        .map(|name| (CommonJsDefault::Binding(name.as_str().to_string()), at))
 }
 
 /// `[cm]?[jt]sx?`: a JS-family file (upstream `JS_FAMILY_FILE`).
@@ -2644,6 +3109,17 @@ pub(crate) fn is_js_family_file(file_path: &str) -> bool {
     };
     let extension = extension.strip_prefix(['c', 'm']).unwrap_or(extension);
     matches!(extension, "js" | "jsx" | "ts" | "tsx")
+}
+
+/// Whether `file_path` is a single-file component, a Vue, Svelte or Astro
+/// file, whatever the case of its extension (as
+/// [`crate::context::re_export_language`] reads them): what it exports as
+/// its default is its component.
+fn is_component_file(file_path: &str) -> bool {
+    let lower = file_path.to_ascii_lowercase();
+    [".vue", ".svelte", ".astro"]
+        .iter()
+        .any(|extension| lower.ends_with(extension))
 }
 
 /// Languages with ES import semantics (upstream `ESM_IMPORT_LANGUAGES`).
@@ -2750,15 +3226,385 @@ fn esm_default_export(
         .map(|n| n.as_ref().clone())
 }
 
+/// One `export default` statement of a JS-family file, as upstream's
+/// `readDefaultExport` reads it (#2432 at `461a5d87`) off the file's
+/// comment-free text: the name its value gives the default export, the
+/// 1-based lines of the statement and of that name, and whether the
+/// statement writes the declaration (`export default function Vans`,
+/// `export default class Store`) or names a binding (`export default
+/// Home`). A value that names nothing (an anonymous function, class or arrow
+/// function, an object literal, any other expression) has no statement here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultStatement {
+    pub name: String,
+    pub statement_line: i64,
+    pub name_line: i64,
+    pub declared: bool,
+}
+
+/// Whether a node of `kind` can be the default export an `export default`
+/// statement declares (`export default function X`, `export default class
+/// X`): a function, class or component.
+pub(crate) fn may_be_declared_default(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Function | NodeKind::Class | NodeKind::Component
+    )
+}
+
+/// Whether a node of `kind` can be the default export a module names by a
+/// binding (`export default X`, `export { X as default }`, `module.exports
+/// = X`): a function, class, component, constant or variable. An
+/// interface, a type alias or an enum is none.
+pub(crate) fn may_be_named_default(kind: NodeKind) -> bool {
+    may_be_declared_default(kind) || matches!(kind, NodeKind::Constant | NodeKind::Variable)
+}
+
+/// Whether `node` is a declaration that binds its name for the module,
+/// `declarations` being what each declaration of the name in the module's
+/// text is ([`crate::js_call_scope::module_declarations`]): a node that
+/// extraction names by no container (`qualified_name == name`) and that
+/// starts where one that binds it starts. Each test stands where the other
+/// can't: a declaration in an anonymous function, in a statement block, in
+/// a namespace or module block, and a function expression's own name bind
+/// none though extraction names them as a top-level declaration is named
+/// (and makes no node for a block), and one in a named function
+/// (`App::useToken`) binds none where the module's braces mislead the
+/// reader (an apostrophe in JSX text or a division read as a regular
+/// expression hides a brace from it). An object's method starts at no
+/// declaration. With no `declarations` (a file the readers don't read)
+/// none does.
+pub(crate) fn is_module_binding(
+    node: &Node,
+    declarations: Option<&[crate::js_call_scope::ModuleDeclaration]>,
+) -> bool {
+    let start = (node.start_line, node.start_column);
+    node.qualified_name == node.name
+        && declarations.is_some_and(|declarations| {
+            declarations
+                .iter()
+                .any(|declaration| declaration.binds && declaration.starts.contains(&start))
+        })
+}
+
+/// The node a module states as its default by naming the binding `name`
+/// (`export default X`; in the walk through an export clause also `export {
+/// X as default }` and `module.exports = X`): of the kinds
+/// [`may_be_named_default`] accepts, the module's own binding of the name
+/// ([`is_module_binding`], `declarations` being what the module's
+/// declarations of the name are), the first in source order of the nodes
+/// of that one declaration, the node id deciding between two of one start.
+/// Where two declarations bind the name (two functions, two `var`s), no
+/// place in the file decides which one the default is, and it is none. A
+/// function declared in another function or in a block, a function
+/// expression's own name, an object's method or a member of a namespace or
+/// module block of the name is none, nor an import binding, an interface,
+/// a type alias or a destructured binding with no node (no node of an
+/// accepted kind), and the module states no default by it. A function
+/// declared with overload signatures, or a function or class merged with a
+/// namespace or an interface of its name, is one binding. Upstream's
+/// `moduleBindingsFirst` (#2945) takes a member when no binding of the
+/// module has the name (KNOWN_DIFFS).
+fn stated_default_binding<'a>(
+    nodes_in_file: &'a [Arc<Node>],
+    name: &str,
+    declarations: Option<&[crate::js_call_scope::ModuleDeclaration]>,
+) -> Option<&'a Arc<Node>> {
+    let binding = |n: &Node| {
+        let start = (n.start_line, n.start_column);
+        declarations?
+            .iter()
+            .position(|declaration| declaration.binds && declaration.starts.contains(&start))
+    };
+    let mut candidates = nodes_in_file.iter().filter(|n| {
+        n.name == name && may_be_named_default(n.kind) && is_module_binding(n, declarations)
+    });
+    let first = candidates.clone().min_by(|a, b| {
+        (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
+    })?;
+    candidates
+        .all(|n| binding(n) == binding(first))
+        .then_some(first)
+}
+
+/// What each declaration of `name` in `file_path` is for the module, read
+/// at its top level or, given `commonjs_at`, where its `module.exports =`
+/// statement is ([`crate::js_call_scope::module_declarations`]): `None` for
+/// a file that can't be read, as for one the readers don't read.
+fn module_declarations_of(
+    file_path: &str,
+    name: &str,
+    commonjs_at: Option<usize>,
+    context: &dyn ResolutionContext,
+) -> Option<Vec<crate::js_call_scope::ModuleDeclaration>> {
+    let facts = context.source_facts(file_path)?;
+    crate::js_call_scope::module_declarations(file_path, &facts, name, commonjs_at)
+}
+
+/// The [`DefaultStatement`]s of `code`, a JS-family file's comment-free
+/// text, in source order. A statement starts a line (`export default` with
+/// only spaces or tabs before it). Its value is read where it starts:
+/// `[async] function[*] NAME` or `[abstract] class NAME` declares `NAME`,
+/// across a line break too (`export default\nfunction* stream()`); `class
+/// extends Base` and `class implements Shape` declare none; a name alone on
+/// its line, `;` or not, names a binding.
+pub fn default_statements(code: &str) -> Vec<DefaultStatement> {
+    static HEAD: OnceLock<Regex> = OnceLock::new();
+    static FUNCTION: OnceLock<Regex> = OnceLock::new();
+    static CLASS: OnceLock<Regex> = OnceLock::new();
+    static BINDING: OnceLock<Regex> = OnceLock::new();
+    let head = HEAD.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]*export\s+default\s+").expect("export default head")
+    });
+    let function = FUNCTION.get_or_init(|| {
+        Regex::new(&format!(
+            r"\A(?:async\s+)?function\b\s*(?:\*\s*)?({JS_IDENTIFIER})?"
+        ))
+        .expect("default function declaration")
+    });
+    let class = CLASS.get_or_init(|| {
+        Regex::new(&format!(
+            r"\A(?:abstract\s+)?class\b(?:\s+({JS_IDENTIFIER}))?"
+        ))
+        .expect("default class declaration")
+    });
+    let binding = BINDING.get_or_init(|| {
+        Regex::new(&format!(r"\A({JS_IDENTIFIER})\s*;?[ \t]*(?:\r?\n|\z)"))
+            .expect("default binding")
+    });
+    let line_at = |offset: usize| {
+        1 + code.as_bytes()[..offset]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count() as i64
+    };
+    let mut statements = Vec::new();
+    for statement in head.find_iter(code) {
+        let at = statement.end();
+        let rest = &code[at..];
+        let (name, declared) = if let Some(caps) = function.captures(rest) {
+            (caps.get(1), true)
+        } else if let Some(caps) = class.captures(rest) {
+            (
+                caps.get(1)
+                    .filter(|name| !matches!(name.as_str(), "extends" | "implements")),
+                true,
+            )
+        } else {
+            (binding.captures(rest).and_then(|caps| caps.get(1)), false)
+        };
+        let Some(name) = name else {
+            continue;
+        };
+        statements.push(DefaultStatement {
+            name: name.as_str().to_string(),
+            statement_line: line_at(statement.start()),
+            name_line: line_at(at + name.start()),
+            declared,
+        });
+    }
+    statements
+}
+
+/// The node a JS-family file's own `export default` statement exports
+/// (upstream `statedDefaultExport`, #2432 at `461a5d87`), where the first
+/// exported function or class is a guess: of the file's
+/// [`default_statements`], the first that names a node of the file. A
+/// declaration is the function, class or component of that name starting
+/// between the statement's line and its name's (`export default\nfunction
+/// X`); a binding is the module's own function, class, component, constant
+/// or variable of that name at module scope ([`stated_default_binding`]),
+/// first in source order, exported at its declaration or not (`const Home = () =>
+/// …; export default Home`). `None` for a file that is no JS-family file, or
+/// that states no default a node answers.
+fn stated_default_export(
+    file_path: &str,
+    nodes_in_file: &[Arc<Node>],
+    context: &dyn ResolutionContext,
+) -> Option<Node> {
+    if !is_js_family_file(file_path) {
+        return None;
+    }
+    let facts = context.source_facts(file_path)?;
+    if !facts.source().contains("default") {
+        return None;
+    }
+    let statements =
+        facts.js_default_statements(|facts| default_statements(facts.ts_comment_free().0));
+    statements.iter().find_map(|statement| {
+        let node = if statement.declared {
+            nodes_in_file
+                .iter()
+                .filter(|n| {
+                    n.name == statement.name
+                        && may_be_declared_default(n.kind)
+                        && (statement.statement_line..=statement.name_line).contains(&n.start_line)
+                })
+                .min_by_key(|n| (n.start_line, n.start_column))
+        } else {
+            let declarations =
+                crate::js_call_scope::module_declarations(file_path, &facts, &statement.name, None);
+            stated_default_binding(nodes_in_file, &statement.name, declarations.as_deref())
+        };
+        node.map(|n| n.as_ref().clone())
+    })
+}
+
+/// The default `file_path` states, as a walk through an export clause reads
+/// it ([`Want::stated_default`]): never the guess at its first export.
+pub(crate) fn stated_default_of(
+    file_path: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+) -> Option<Node> {
+    let want = Want {
+        is_default: true,
+        is_namespace: false,
+        exported_name: "default".to_string(),
+        member_name: None,
+        stated_default: true,
+    };
+    find_exported_symbol(file_path, &want, language, context, &mut BTreeSet::new(), 0)
+}
+
 /// Recursive depth cap for re-export chains (`REEXPORT_MAX_DEPTH`,
 /// `import-resolver.ts:1798`).
 const REEXPORT_MAX_DEPTH: u32 = 8;
+
+/// What `file`'s named or default import binding `local` resolves to in its
+/// module: the export the binding takes from it, found as an importer of it
+/// finds it, one barrel deeper (G24).
+fn through_imported_binding(
+    file: &str,
+    local: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+    visited: &mut BTreeSet<String>,
+    depth: u32,
+    members: MemberAnswers,
+) -> Option<Node> {
+    if !is_js_specifier_language(language) {
+        return None;
+    }
+    let mappings = context.get_import_mappings_shared(file, language);
+    let binding = mappings
+        .iter()
+        .find(|m| m.local_name == local && !m.is_namespace)?;
+    let next = resolve_import_path(&binding.source, file, language, context)?;
+    find_exported_symbol_with(
+        &next,
+        &Want {
+            is_default: binding.is_default,
+            is_namespace: false,
+            exported_name: if binding.is_default {
+                "default".to_string()
+            } else {
+                binding.exported_name.clone()
+            },
+            member_name: None,
+            stated_default: true,
+        },
+        language,
+        context,
+        visited,
+        depth + 1,
+        members,
+    )
+}
+
+/// The module whose namespace object `file` exports as `name`, when that
+/// export is one (upstream `namespaceExportModule`, #2951): `export * as
+/// name from './m'`, or a namespace import the file exports by clause, zod's
+/// `import * as z from './external.js'; export { z }`, through named
+/// re-exports and `export *` lines, as the barrels that pass the name on
+/// write them. `None` when the file declares the name itself, or exports no
+/// namespace by it. Each file is read once per walk (`seen`), at most
+/// [`REEXPORT_MAX_DEPTH`] barrels deep.
+fn namespace_export_module(
+    file: &str,
+    name: &str,
+    language: Language,
+    context: &dyn ResolutionContext,
+    depth: u32,
+    seen: &mut BTreeSet<String>,
+) -> Option<String> {
+    if depth > REEXPORT_MAX_DEPTH || !seen.insert(file.to_string()) {
+        return None;
+    }
+    let nodes = context.get_nodes_in_file_shared(file);
+    let declares = |local: &str| {
+        nodes
+            .iter()
+            .any(|n| n.name == local && n.kind != NodeKind::Import && n.qualified_name == n.name)
+    };
+    if nodes
+        .iter()
+        .any(|n| n.name == name && n.is_exported && n.qualified_name == n.name)
+    {
+        return None;
+    }
+    let re_exports = context.get_re_exports(file, language);
+    for rex in &re_exports {
+        if let ReExport::Namespace {
+            exported_name,
+            source,
+        } = rex
+            && exported_name == name
+        {
+            return resolve_import_path(source, file, language, context);
+        }
+    }
+    for rex in &re_exports {
+        if let ReExport::LocalAlias {
+            exported_name,
+            original_name,
+        } = rex
+            && exported_name == name
+        {
+            if declares(original_name) {
+                return None;
+            }
+            if let Some(imported) = context
+                .get_import_mappings_shared(file, language)
+                .iter()
+                .find(|m| m.is_namespace && m.local_name == *original_name)
+            {
+                return resolve_import_path(&imported.source, file, language, context);
+            }
+        }
+    }
+    for rex in &re_exports {
+        let (source, next_name) = match rex {
+            ReExport::Wildcard { source } => (source, name),
+            ReExport::Named {
+                exported_name,
+                original_name,
+                source,
+            } if exported_name == name => (source, original_name.as_str()),
+            _ => continue,
+        };
+        if let Some(next) = resolve_import_path(source, file, language, context)
+            && let Some(found) =
+                namespace_export_module(&next, next_name, language, context, depth + 1, seen)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
 
 struct Want {
     is_default: bool,
     is_namespace: bool,
     exported_name: String,
     member_name: Option<String>,
+    /// A walk through a binding a file hands on by its export clause (G24,
+    /// [`through_imported_binding`]): a default it reaches is only what the
+    /// module states ([`stated_default_export`], or the local its export
+    /// clause exports as `default`), never the first-exported guess a
+    /// default import of the module itself takes, nor a default an `export
+    /// *` of the module reaches.
+    stated_default: bool,
 }
 
 /// Find an exported symbol through explicit local aliases and re-export chains
@@ -2770,6 +3616,45 @@ fn find_exported_symbol(
     context: &dyn ResolutionContext,
     visited: &mut BTreeSet<String>,
     depth: u32,
+) -> Option<Node> {
+    find_exported_symbol_with(
+        file_path,
+        want,
+        language,
+        context,
+        visited,
+        depth,
+        MemberAnswers::After,
+    )
+}
+
+/// When a member of something else in a JS/TS file (an object's method,
+/// `DEAF::mark`, which extraction marks exported) may answer a lookup by
+/// name (upstream `MemberAnswers`, #3233): `Yes` where the walk finds one,
+/// `No` never, and `After` only once no module an `export *` reaches exports
+/// the name itself: a walk over the wildcard sources with no members, then
+/// one with them, whichever order the `export *` lines come in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemberAnswers {
+    After,
+    No,
+    Yes,
+}
+
+/// A node of a JS-family file that is a member of something else in it: its
+/// qualified name is not its name (upstream's `idx.members`).
+fn is_js_member(node: &Node) -> bool {
+    node.qualified_name != node.name && is_js_family_file(&node.file_path)
+}
+
+fn find_exported_symbol_with(
+    file_path: &str,
+    want: &Want,
+    language: Language,
+    context: &dyn ResolutionContext,
+    visited: &mut BTreeSet<String>,
+    depth: u32,
+    members: MemberAnswers,
 ) -> Option<Node> {
     if depth > REEXPORT_MAX_DEPTH {
         return None;
@@ -2805,6 +3690,34 @@ fn find_exported_symbol(
                     {
                         return Some(target.as_ref().clone());
                     }
+                    // `import { Card } from './card'; export { Card as AppCard }`
+                    // hands an imported binding on under another name: the
+                    // alias is what that import binds, so the walk follows
+                    // the import (G24). A namespace import handed on so is
+                    // the module (`namespace_export_module`). A value alias,
+                    // `import { shared } from './one'; export const aliasName
+                    // = shared;`, declares the name itself: that constant is
+                    // the answer (the direct hit below), as upstream's
+                    // `alias-binding-resolution` test keeps it ("does not
+                    // hop when the aliased name is ambiguous across files").
+                    let declared_here = nodes_in_file.iter().any(|node| {
+                        node.name == *exported_name
+                            && node.kind != NodeKind::Import
+                            && node.qualified_name == node.name
+                    });
+                    if !declared_here
+                        && let Some(found) = through_imported_binding(
+                            file_path,
+                            original_name,
+                            language,
+                            context,
+                            visited,
+                            depth,
+                            members,
+                        )
+                    {
+                        return Some(found);
+                    }
                 }
             }
         }
@@ -2812,15 +3725,25 @@ fn find_exported_symbol(
 
     // Direct hit (import-resolver.ts:1829-1853).
     if want.is_default {
-        // The binding an `export default NAME` statement names — a function,
-        // class, component, or a namespace object such as `const Api = { upload
-        // }` that is not exported at its declaration — is the default export
-        // (upstream F13 / `defaultExportBindingNode`). Without one, a component
-        // file IS its default export, and otherwise the first exported function
-        // or class is the guess. Upstream tries the component first, but the
-        // React resolver mints component nodes inside ordinary modules too, and
-        // one of those is not the module's default export when a statement says
-        // which binding is.
+        // A single-file component (a Vue, Svelte or Astro file, whatever the
+        // case of its extension) IS its default export, whatever binding its
+        // script names as the default (upstream `esmDefaultExport`: its stated
+        // default is "unstated"). In any other file, the binding an `export
+        // default NAME` statement names — a function, class, component, or a
+        // namespace object such as `const Api = { upload }` that is not
+        // exported at its declaration — is the default export (upstream F13 /
+        // `defaultExportBindingNode`), and otherwise the first exported
+        // function or class is the guess. Upstream tries the component first
+        // there too, but the React resolver mints component nodes inside
+        // ordinary modules, and one of those is not the module's default
+        // export when a statement says which binding is.
+        if is_component_file(file_path)
+            && let Some(component) = nodes_in_file
+                .iter()
+                .find(|n| n.is_exported && n.kind == NodeKind::Component)
+        {
+            return Some(component.as_ref().clone());
+        }
         let bound_name = re_exports.iter().find_map(|rex| match rex {
             ReExport::LocalAlias {
                 exported_name,
@@ -2832,20 +3755,34 @@ fn find_exported_symbol(
             let name = bound_name?;
             nodes_in_file
                 .iter()
-                .filter(|n| {
-                    n.name == name
-                        && matches!(
-                            n.kind,
-                            NodeKind::Function
-                                | NodeKind::Class
-                                | NodeKind::Component
-                                | NodeKind::Constant
-                                | NodeKind::Variable
-                        )
-                })
+                .filter(|n| n.name == name && may_be_named_default(n.kind))
                 .min_by_key(|n| (n.start_line, n.start_column))
         };
-        if let Some(direct) = bound()
+        if want.stated_default {
+            // A default an export clause hands on is what the module states
+            // and nothing else (a component file's component answered
+            // above): the declaration or binding its `export default`
+            // statement writes or names, or the binding its own export clause
+            // exports as `default` (`export { useToken as default }`, read as
+            // the statement's binding is: the module's own binding of the
+            // name at module scope). A default the statement leaves
+            // unnamed (an anonymous function, an expression), a binding no
+            // declaration at module scope answers, or no statement binds none of the
+            // module's exports: the name through the clause is no guess at its
+            // first export.
+            if let Some(stated) = stated_default_export(file_path, &nodes_in_file, context) {
+                return Some(stated);
+            }
+            if let Some(clause) = bound_name.and_then(|name| {
+                stated_default_binding(
+                    &nodes_in_file,
+                    name,
+                    module_declarations_of(file_path, name, None, context).as_deref(),
+                )
+            }) {
+                return Some(clause.as_ref().clone());
+            }
+        } else if let Some(direct) = bound()
             .or_else(|| {
                 nodes_in_file
                     .iter()
@@ -2862,34 +3799,38 @@ fn find_exported_symbol(
         // CommonJS: `module.exports = createApplication`, or `=
         // require('./lib/express')` (upstream #2189).
         match commonjs_default_export(file_path, context) {
-            Some(CommonJsDefault::Forward(source)) => {
+            Some((CommonJsDefault::Forward(source), _)) => {
                 if let Some(next) = resolve_import_path(&source, file_path, language, context) {
-                    return find_exported_symbol(
+                    return find_exported_symbol_with(
                         &next,
                         want,
                         language,
                         context,
                         visited,
                         depth + 1,
+                        members,
                     );
                 }
             }
-            Some(CommonJsDefault::Binding(name)) => {
-                if let Some(bound) = nodes_in_file
-                    .iter()
-                    .filter(|n| {
-                        n.name == name
-                            && matches!(
-                                n.kind,
-                                NodeKind::Function
-                                    | NodeKind::Class
-                                    | NodeKind::Component
-                                    | NodeKind::Constant
-                                    | NodeKind::Variable
-                            )
-                    })
-                    .min_by_key(|n| (n.start_line, n.start_column))
-                {
+            Some((CommonJsDefault::Binding(name), at)) => {
+                // Through an export clause, the binding is a declaration that
+                // binds the name where the `module.exports =` statement is
+                // written (read as sloppy code: a function in a block is
+                // hoisted); a default import of the module keeps the first
+                // node of the name.
+                let bound = if want.stated_default {
+                    stated_default_binding(
+                        &nodes_in_file,
+                        &name,
+                        module_declarations_of(file_path, &name, Some(at), context).as_deref(),
+                    )
+                } else {
+                    nodes_in_file
+                        .iter()
+                        .filter(|n| n.name == name && may_be_named_default(n.kind))
+                        .min_by_key(|n| (n.start_line, n.start_column))
+                };
+                if let Some(bound) = bound {
                     return Some(bound.as_ref().clone());
                 }
             }
@@ -2899,7 +3840,7 @@ fn find_exported_symbol(
         if let Some(member) = &want.member_name {
             if let Some(direct) = nodes_in_file
                 .iter()
-                .find(|n| &n.name == member && n.is_exported)
+                .find(|n| &n.name == member && n.is_exported && member_answers(members, n))
             {
                 return Some(direct.as_ref().clone());
             }
@@ -2909,7 +3850,7 @@ fn find_exported_symbol(
         }
     } else if let Some(direct) = nodes_in_file
         .iter()
-        .find(|n| n.name == want.exported_name && n.is_exported)
+        .find(|n| n.name == want.exported_name && n.is_exported && member_answers(members, n))
     {
         return Some(direct.as_ref().clone());
     } else if let Some(aliased) =
@@ -2956,18 +3897,20 @@ fn find_exported_symbol(
             } => {
                 if exported_name == target_name {
                     if let Some(next) = resolve_import_path(source, file_path, language, context) {
-                        let chained = find_exported_symbol(
+                        let chained = find_exported_symbol_with(
                             &next,
                             &Want {
                                 is_default: original_name == "default",
                                 is_namespace: false,
                                 exported_name: original_name.clone(),
                                 member_name: None,
+                                stated_default: want.stated_default,
                             },
                             language,
                             context,
                             visited,
                             depth + 1,
+                            members,
                         );
                         if chained.is_some() {
                             return chained;
@@ -2996,40 +3939,108 @@ fn find_exported_symbol(
         })
     {
         let next = resolve_import_path(source, file_path, language, context)?;
-        return find_exported_symbol(
+        return find_exported_symbol_with(
             &next,
             &Want {
                 is_default: want.is_default,
                 is_namespace: want.is_namespace,
                 exported_name: rest.split('.').next().unwrap_or(rest).to_string(),
                 member_name: Some(rest.to_string()),
+                stated_default: want.stated_default,
             },
             language,
             context,
             visited,
             depth + 1,
+            members,
         );
     }
 
-    for rex in &re_exports {
-        match rex {
-            ReExport::Wildcard { source } => {
-                if let Some(next) = resolve_import_path(source, file_path, language, context) {
-                    let chained =
-                        find_exported_symbol(&next, want, language, context, visited, depth + 1);
-                    if chained.is_some() {
-                        return chained;
-                    }
-                }
-            }
-            ReExport::Named { .. }
-            | ReExport::Namespace { .. }
-            | ReExport::LocalAlias { .. }
-            | ReExport::CommonJsAlias { .. } => {}
-        }
+    // An `export *` forwards every name but `default` (ES modules): a default
+    // an export clause hands on is never read through one, so a module that
+    // states no default of its own hands on none. A default import of the
+    // module itself still reads through it (KNOWN_DIFFS).
+    if want.is_default && want.stated_default {
+        return None;
     }
 
-    None
+    // `export * from './other'`: every forwarding source, the barrel-of-
+    // barrels case. A source's own export of the name answers before any
+    // source's member of an object, whichever `export *` line comes first
+    // (upstream #3233): the members are a second pass, over the same sources
+    // afresh. At most two passes, and only at the top of a walk.
+    let wildcards: Vec<&String> = re_exports
+        .iter()
+        .filter_map(|rex| match rex {
+            ReExport::Wildcard { source } => Some(source),
+            _ => None,
+        })
+        .collect();
+    let passes: &[MemberAnswers] = if members == MemberAnswers::After && !wildcards.is_empty() {
+        &[MemberAnswers::No, MemberAnswers::Yes]
+    } else {
+        std::slice::from_ref(&members)
+    };
+    let before = (passes.len() > 1).then(|| visited.clone());
+    // What a walk around this one noted, kept while this one notes its own.
+    let outer = (passes.len() > 1).then(|| MEMBER_PASSED_OVER.with(|noted| noted.replace(false)));
+    let mut found = None;
+    for (index, &pass) in passes.iter().enumerate() {
+        if index > 0 {
+            // The second pass decides differently from the first only where
+            // the first passed over a member that matched the name: without
+            // one it walks the same files the same way, to no answer.
+            if !MEMBER_PASSED_OVER.with(Cell::get) {
+                break;
+            }
+            if let Some(before) = &before {
+                visited.clone_from(before);
+            }
+        }
+        for source in &wildcards {
+            if let Some(next) = resolve_import_path(source, file_path, language, context) {
+                let chained = find_exported_symbol_with(
+                    &next,
+                    want,
+                    language,
+                    context,
+                    visited,
+                    depth + 1,
+                    pass,
+                );
+                if chained.is_some() {
+                    found = chained;
+                    break;
+                }
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    if let Some(outer) = outer {
+        MEMBER_PASSED_OVER.with(|noted| noted.set(outer));
+    }
+    found
+}
+
+thread_local! {
+    /// Whether a walk that takes no member ([`MemberAnswers::No`]) has passed
+    /// over a member of something else that has the name it wants, since the
+    /// walk at the top of it set it aside ([`member_answers`]).
+    static MEMBER_PASSED_OVER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether `node`, which has the name a walk wants, may answer it under
+/// `members`: anything but a member of something else in a JS-family file
+/// when members are left out, and then the walk notes that it passed over
+/// one, which only the second pass of an `export *` walk can take.
+fn member_answers(members: MemberAnswers, node: &Node) -> bool {
+    if members == MemberAnswers::No && is_js_member(node) {
+        MEMBER_PASSED_OVER.with(|noted| noted.set(true));
+        return false;
+    }
+    true
 }
 
 /// Resolve a CALL through an imported VALUE to the method on the value's own
@@ -3041,8 +4052,10 @@ fn find_exported_symbol(
 /// recovered ONLY from the value's OWN declaration lines in the exporting file
 /// (the shared #1108 pattern table), so a same-named local elsewhere in that
 /// file cannot donate a type. The member is then resolved AND VALIDATED on that
-/// type by [`resolve_method_on_type`], so a failed inference or a type that does
-/// not declare the member returns `None` and the caller keeps its existing
+/// type by [`resolve_method_on_type`] (an ES module's value by
+/// [`crate::name_matcher::resolve_method_on_imported_value`], which walks no
+/// supertype where the edges are read), so a failed inference or a type that
+/// does not declare the member returns `None` and the caller keeps its existing
 /// constant edge — never a fabricated one. Calls only: a plain member READ still
 /// references the value.
 fn resolve_imported_instance_member(
@@ -3066,32 +4079,60 @@ fn resolve_imported_instance_member(
     // call through the value neither re-reads its file nor compiles the
     // patterns for its name again (W7-24 cost, OD-B73).
     let facts = context.source_facts(&value.file_path)?;
-    let declared = facts.value_declared_types(&value.id, |facts| declared_types_of(value, facts));
+    // A namespace's type (`winston.Logger`) is read only where the value's
+    // file binds it to a project declaration: a package's names no project
+    // class, and the strategies by name would take any `Logger`.
+    let binds = |written: &str| {
+        matches!(
+            crate::ts_typed_receivers::ts_import_binding(
+                written,
+                &value.file_path,
+                value.language,
+                reference,
+                context,
+            ),
+            crate::ts_typed_receivers::TsImportBinding::Declared { .. }
+        )
+    };
+    let declared =
+        facts.value_declared_types(&value.id, |facts| declared_types_of(value, facts, &binds));
+    let es_value = is_esm_import_language(value.language);
     for (written, type_name) in declared.iter() {
-        // Several classes may share the name. The value's file says which
-        // one: the class it imports under that name, or else the one it
-        // declares (upstream #2644, OD-B57).
-        let declaring = is_esm_import_language(value.language).then(|| {
-            ts_imported_type_file(
+        let resolved = if es_value {
+            // Several classes may share the name. The value's file says which
+            // one: the class it imports under that name, or else the one it
+            // declares (upstream #2644, OD-B57).
+            let declaring = ts_imported_type_file(
                 written,
                 &value.file_path,
                 value.language,
                 reference,
                 context,
             )
-            .unwrap_or_else(|| value.file_path.clone())
-        });
-        if let Some(resolved) = resolve_method_on_type(
-            type_name,
-            member,
-            reference,
-            context,
-            0.85,
-            ResolvedBy::InstanceMethod,
-            declaring.as_deref(),
-            0,
-        ) {
-            return Some(resolved);
+            .unwrap_or_else(|| value.file_path.clone());
+            crate::name_matcher::resolve_method_on_imported_value(
+                type_name,
+                member,
+                reference,
+                context,
+                0.85,
+                ResolvedBy::InstanceMethod,
+                Some(&declaring),
+            )
+        } else {
+            resolve_method_on_type(
+                type_name,
+                member,
+                reference,
+                context,
+                0.85,
+                ResolvedBy::InstanceMethod,
+                None,
+                0,
+            )
+        };
+        if resolved.is_some() {
+            return resolved;
         }
     }
     None
@@ -3099,8 +4140,14 @@ fn resolve_imported_instance_member(
 
 /// The `(written, normalized)` types the receiver-type patterns read, in
 /// their order, off the declaration lines of `value` in its file (`facts`):
-/// [`resolve_imported_instance_member`]'s candidates, each tried in turn.
-fn declared_types_of(value: &Node, facts: &SourceFacts) -> Vec<(String, String)> {
+/// [`resolve_imported_instance_member`]'s candidates, each tried in turn. A
+/// TS/JS namespace member annotation counts only when `binds` says the
+/// value's file binds it to a project declaration.
+fn declared_types_of(
+    value: &Node,
+    facts: &SourceFacts,
+    binds: &dyn Fn(&str) -> bool,
+) -> Vec<(String, String)> {
     let lines: Vec<&str> = facts
         .source()
         .split('\n')
@@ -3123,6 +4170,15 @@ fn declared_types_of(value: &Node, facts: &SourceFacts) -> Vec<(String, String)>
             continue;
         };
         if !check.passes(&decl_slice, whole, captured) {
+            continue;
+        }
+        if crate::ts_typed_receivers::is_esm_family(value.language)
+            && crate::name_matcher::is_namespace_member_annotation(
+                whole.as_str(),
+                captured.as_str(),
+            )
+            && !binds(captured.as_str())
+        {
             continue;
         }
         let Some(type_name) = normalize_inferred_type_name(captured.as_str()) else {
@@ -3240,8 +4296,12 @@ fn find_go_package_member(
         .get_nodes_by_name_shared(member)
         .into_iter()
         .find(|node| {
+            // A method is no member of its package: `pkg.Infof` is the
+            // package's function, never a method `(*Logger).Infof` declared
+            // beside it (upstream `90c5dc6f`).
             node.language == Language::Go
                 && node.is_exported
+                && node.kind != NodeKind::Method
                 && crate::go_packages::package_dir_of(&node.file_path) == pkg_dir
         })
         .map(|node| ResolvedRef::new(reference.clone(), node.id.clone(), 0.9, ResolvedBy::Import))
@@ -3309,7 +4369,15 @@ fn lookup_python_module_member(
             reference.language,
             context,
         )
-        .or_else(|| find_python_module_file(&module_path, context, &reference.file_path));
+        .or_else(|| {
+            if imp.is_namespace
+                && !module_path.contains('.')
+                && crate::python_globals::scope::local_import(receiver, reference, context)
+            {
+                return None;
+            }
+            find_python_module_file(&module_path, context, &reference.file_path)
+        });
         if let Some(resolved_path) = resolved_path {
             module_bindings.push(resolved_path);
         }
@@ -3369,6 +4437,17 @@ fn lookup_python_module_member(
     }
 }
 
+/// A call such as `other.get(k)` can use a project module even though the
+/// builtin-method filter normally rejects `get`. Only the module lookup
+/// can answer it, never a project method picked by its name.
+pub(crate) fn python_builtin_named_module_call(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<ResolvedRef> {
+    let imports = crate::python_globals::scope::imports_for(reference, context);
+    lookup_python_module_member(reference, &imports, context).resolved
+}
+
 /// Whether a Python qualified reference is bound to an imported module alias.
 ///
 /// Used by the strategy orchestrator to prevent a claimed-but-unresolved module
@@ -3380,7 +4459,7 @@ pub(crate) fn python_module_member_is_claimed(
     if reference.language != Language::Python {
         return false;
     }
-    let imports = context.get_import_mappings(&reference.file_path, reference.language);
+    let imports = crate::python_globals::scope::imports_for(reference, context);
     lookup_python_module_member(reference, &imports, context).claimed
 }
 
@@ -3543,18 +4622,22 @@ pub(crate) fn python_module_symbol(
     name: &str,
     context: &dyn ResolutionContext,
 ) -> Option<Arc<Node>> {
-    python_module_symbol_at(file, name, context, 0)
+    python_module_symbol_at(file, name, context, 0, true)
 }
 
+/// [`python_module_symbol`] `depth` modules into the walk; with `stars`
+/// false, `file`'s own star imports offer nothing (the modules it reaches
+/// still follow theirs).
 fn python_module_symbol_at(
     file: &str,
     name: &str,
     context: &dyn ResolutionContext,
     depth: usize,
+    stars: bool,
 ) -> Option<Arc<Node>> {
-    let compute = || python_module_symbol_uncached(file, name, context, depth);
+    let compute = || python_module_symbol_uncached(file, name, context, depth, stars);
     let id = match context.source_facts(file) {
-        Some(facts) => facts.python_module_symbol(name, depth, compute),
+        Some(facts) => facts.python_module_symbol(name, depth, stars, compute),
         None => compute(),
     }?;
     context.get_node_by_id_shared(&id)
@@ -3565,6 +4648,7 @@ fn python_module_symbol_uncached(
     name: &str,
     context: &dyn ResolutionContext,
     depth: usize,
+    stars: bool,
 ) -> Option<String> {
     if let Some(own) = python_top_level_symbols(file, name, context).first() {
         return Some(own.id.clone());
@@ -3574,11 +4658,11 @@ fn python_module_symbol_uncached(
     }
     let follow = |source: &str, exported: &str| {
         let target = python_import_target(source, file, context)?;
-        python_module_symbol_at(&target, exported, context, depth + 1)
+        python_module_symbol_at(&target, exported, context, depth + 1, true)
     };
-    let named: Vec<ImportMapping> = context
-        .get_import_mappings(file, Language::Python)
-        .into_iter()
+    let imports = crate::python_globals::scope::module_imports(file, name, context);
+    let named: Vec<_> = imports
+        .iter()
         .filter(|imp| !imp.is_namespace && imp.local_name == name)
         .collect();
     match named.as_slice() {
@@ -3589,6 +4673,9 @@ fn python_module_symbol_uncached(
             }
         }
         _ => return None,
+    }
+    if !stars {
+        return None;
     }
     // A star import is not among the import mappings: read it here.
     let mut found: Option<Arc<Node>> = None;
@@ -3649,11 +4736,7 @@ pub fn python_reexported_names(
     statement: &str,
     context: &dyn ResolutionContext,
 ) -> BTreeSet<String> {
-    let mut names: BTreeSet<String> = extract_import_mappings(statement, Language::Python)
-        .into_iter()
-        .filter(|mapping| !mapping.is_namespace)
-        .map(|mapping| mapping.local_name)
-        .collect();
+    let mut names = python_named_reexports(statement);
     let code = crate::strip_comments::strip_comments_for_regex(
         statement,
         crate::strip_comments::CommentLang::Python,
@@ -3665,6 +4748,17 @@ pub fn python_reexported_names(
         }
     }
     names
+}
+
+/// The names a Python import statement binds by name (`from … import a, b
+/// as c`), none of a star import's: all a package's statement can bind
+/// before a submodule ([`python_package_binds`]).
+pub fn python_named_reexports(statement: &str) -> BTreeSet<String> {
+    extract_import_mappings(statement, Language::Python)
+        .into_iter()
+        .filter(|mapping| !mapping.is_namespace)
+        .map(|mapping| mapping.local_name)
+        .collect()
 }
 
 /// Every name the walk can find in the Python module `file` when it arrives
@@ -3714,9 +4808,32 @@ fn python_offered_names(
     }
 }
 
+/// Whether the package a Python from-import names binds the name it
+/// imports itself, as the generic import loop finds it
+/// ([`python_module_symbol`]): a top-level def, class or value of the
+/// package's `__init__.py`, or what a from-import there re-exports from a
+/// project file holding it; a star import there binds nothing (upstream
+/// reads one with `pythonStarAllows`). `from pkg import name` then
+/// takes that, not the submodule `pkg.name`, as CPython's `_handle_fromlist`
+/// reads the package's attribute first (upstream `pythonPackageBinds`,
+/// `6fe9dc12`, where `findExportedSymbol` must find a node). A plain
+/// `import X` (its mapping names `*`, no definition), a from-import of a
+/// module or a name no project file holds, and the package's import of its
+/// own submodule bind nothing here.
+fn python_package_binds(
+    imp: &ImportMapping,
+    from_file: &str,
+    context: &dyn ResolutionContext,
+) -> bool {
+    python_import_target(&imp.source, from_file, context).is_some_and(|package| {
+        (package == "__init__.py" || package.ends_with("/__init__.py"))
+            && python_module_symbol_at(&package, &imp.exported_name, context, 0, false).is_some()
+    })
+}
+
 /// Find a Python module file by its absolute dotted path (`a.b.c` →
 /// `a/b/c.py` or `a/b/c/__init__.py`). Ports `findPythonModuleFile`.
-fn find_python_module_file(
+pub fn find_python_module_file(
     module: &str,
     context: &dyn ResolutionContext,
     exclude_file_path: &str,
@@ -3750,46 +4867,17 @@ fn find_python_module_file(
         .map(|n| n.file_path.clone())
 }
 
-/// Rust qualified path `A::B::C` → leaf `C` in the file the module prefix
-/// `A::B` resolves to. Ports `resolveRustPathReference`.
+/// Rust qualified path `A::B::C` → the item module `A::B` holds by the name
+/// `C`, walking the crate's modules as Rust does from the one the path is
+/// written in (upstream #3014 `resolveRustPathReference`,
+/// [`crate::rust_modules::path_target`]). `None` when the prefix is no module
+/// path the project holds (`Widget::new`: `Widget` is a struct), so
+/// associated-function calls and variant paths fall through untouched.
 fn resolve_rust_path_reference(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> Option<ResolvedRef> {
-    let segments: Vec<&str> = reference
-        .reference_name
-        .split("::")
-        .filter(|s| !s.is_empty())
-        .collect();
-    if segments.len() < 2 {
-        return None;
-    }
-    let leaf = *segments.last()?;
-    let mod_segs = &segments[..segments.len() - 1];
-
-    let file = resolve_rust_module_file(mod_segs, &reference.file_path, context)?;
-    if file == reference.file_path {
-        return None;
-    }
-    let target = context
-        .get_nodes_in_file_shared(&file)
-        .into_iter()
-        .find(|n| {
-            n.name == leaf
-                && matches!(
-                    n.kind,
-                    NodeKind::Function
-                        | NodeKind::Struct
-                        | NodeKind::Union
-                        | NodeKind::Enum
-                        | NodeKind::Trait
-                        | NodeKind::TypeAlias
-                        | NodeKind::Constant
-                        | NodeKind::Method
-                        | NodeKind::Class
-                        | NodeKind::Interface
-                )
-        })?;
+    let target = crate::rust_modules::path_target(reference, context)?;
     Some(ResolvedRef::new(
         reference.clone(),
         target.id.clone(),
@@ -4232,6 +5320,145 @@ mod tests {
         );
     }
 
+    fn owned_bindings(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(local, path)| ((*local).to_string(), (*path).to_string()))
+            .collect()
+    }
+
+    /// A `use` ends at its own `;`, as Rust reads one: what follows on its
+    /// line is no part of its tree, and a `use` after it is read on its own.
+    /// The second and third lines are two of this repository's test-source
+    /// lines, whose strings write `\n` between a `use` and more text.
+    #[test]
+    fn rust_use_bindings_end_each_use_at_its_semicolon() {
+        let cases: [(&str, &[(&str, &str)]); 7] = [
+            (
+                "use m::{b, c}; fn f() { b(); c(); }",
+                &[("b", "m::b"), ("c", "m::c")],
+            ),
+            (
+                "     use prelude::{take as consume, Guard};\\npub fn work() {\\n    consume();\\n}\\n\\",
+                &[("consume", "prelude::take"), ("Guard", "prelude::Guard")],
+            ),
+            (
+                "                 use std::io::x;\\npub use crate::{first}::*;\\npub use crate::{second}::*;\\n\\",
+                &[("x", "std::io::x")],
+            ),
+            ("use a::{b}; struct S {}", &[("b", "a::b")]),
+            ("use a::b; use c::d;", &[("b", "a::b"), ("d", "c::d")]),
+            (
+                "pub use a::b; use c::{d, e as f}; fn g() {}",
+                &[("b", "a::b"), ("d", "c::d"), ("f", "c::e")],
+            ),
+            ("use a::{b} /* x */; // }", &[("b", "a::b")]),
+        ];
+        for (line, want) in cases {
+            assert_eq!(
+                extract_rust_use_bindings(line),
+                owned_bindings(want),
+                "{line:?}"
+            );
+        }
+        // Code after the `;` that is no `use` ends the line's reading.
+        assert_eq!(
+            extract_rust_use_bindings("use a::b; fn f() {} use c::d;"),
+            owned_bindings(&[("b", "a::b")])
+        );
+    }
+
+    /// A tree whose braces don't pair binds nothing: a `}` before its `{`, a
+    /// `{` that never closes, a `}` that closes nothing before the `;`, even
+    /// one in a comment.
+    #[test]
+    fn rust_use_bindings_bind_nothing_from_braces_that_dont_pair() {
+        for line in [
+            "use a::{b, c;",
+            "use a::b};",
+            "use {",
+            "use }",
+            "use a::}b{;",
+            "use a::{b, {c};",
+            "pub use a::{b}}; use c::d;",
+            "use {a}{b};",
+            "use a::{b} /* } */;",
+        ] {
+            assert_eq!(extract_rust_use_bindings(line), Vec::new(), "{line:?}");
+        }
+    }
+
+    /// No line of `use` tree pieces makes the reader panic, whatever their
+    /// order: names (one non-ASCII), `::`, braces, commas, `;`, globs, `as`,
+    /// `self`, whitespace and quotes.
+    #[test]
+    fn rust_use_bindings_never_panic_on_generated_use_lines() {
+        let pieces = [
+            "use ", "pub use ", "use", "a", "b2", "_c", "\u{e9}", "\u{540d}", "::", "{", "}", ",",
+            ";", "*", " as ", "as", "self", "super", " ", "\t", "\"", "'", "r#", "$crate",
+        ];
+        let mut seed: u64 = 0x5eed_1340;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize
+        };
+        for _ in 0..100_000 {
+            let mut line = ["use ", "pub use ", ""][next() % 3].to_string();
+            for _ in 0..next() % 16 {
+                line.push_str(pieces[next() % pieces.len()]);
+            }
+            let read = std::panic::catch_unwind(|| extract_rust_use_bindings(&line));
+            assert!(read.is_ok(), "{line:?}");
+        }
+    }
+
+    /// A `use` line whose tree nests `depth` groups: `use a::{a::{…x}…};`.
+    fn nested_use_line(depth: usize) -> String {
+        format!("use {}x{};", "a::{".repeat(depth), "}".repeat(depth))
+    }
+
+    /// A `use` tree 30,000 groups deep, as deep as the extractor's own
+    /// deep-nesting contract (codegraph-extract/tests/deep_nesting.rs), is
+    /// read on a 1 MiB stack, in code and on a line of a string, which this
+    /// reader reads as written. It binds nothing; the file's other `use`
+    /// binds.
+    #[test]
+    fn rust_use_bindings_read_a_tree_30000_groups_deep_on_a_small_stack() {
+        let deep = nested_use_line(30_000);
+        let files = [
+            format!("use crate::m::b;\n{deep}\npub fn g() {{}}\n"),
+            format!("use crate::m::b;\npub const T: &str = r#\"\n{deep}\n\"#;\npub fn g() {{}}\n"),
+        ];
+        let read = std::thread::Builder::new()
+            .name("deep-use-tree".to_string())
+            .stack_size(1024 * 1024)
+            .spawn(move || files.map(|file| extract_rust_use_bindings(&file)))
+            .expect("spawn a 1 MiB thread")
+            .join()
+            .expect("a deep use tree is read without overflowing the stack");
+        for bindings in read {
+            assert_eq!(bindings, owned_bindings(&[("b", "crate::m::b")]));
+        }
+    }
+
+    /// A tree 64 groups deep binds; one 65 deep binds nothing, as one whose
+    /// braces don't pair, and nothing after it on its line is read.
+    #[test]
+    fn rust_use_bindings_read_a_tree_to_64_groups_deep() {
+        let path = format!("{}x", "a::".repeat(64));
+        assert_eq!(
+            extract_rust_use_bindings(&nested_use_line(64)),
+            owned_bindings(&[("x", &path)])
+        );
+        assert_eq!(extract_rust_use_bindings(&nested_use_line(65)), Vec::new());
+        assert_eq!(
+            extract_rust_use_bindings(&format!("{} use c::d;", nested_use_line(65))),
+            Vec::new()
+        );
+    }
+
     #[test]
     fn stdlib_rooted_use_is_out_of_repo_but_crate_rooted_is_not() {
         let mut ctx = TestContext {
@@ -4415,6 +5642,7 @@ mod tests {
             project_root: "/proj".to_string(),
             project_aliases: Some(AliasMap {
                 base_url: "/proj".to_string(),
+                declares_base_url: false,
                 // In the loader's specificity order: longest prefix first.
                 patterns: vec![
                     alias("@lib/", true, "lib/*"),
@@ -4446,8 +5674,15 @@ mod tests {
             !is_bound_to_out_of_repo_module(&aliased, &ctx),
             "an alias that maps the import to an indexed file keeps it local"
         );
-        // Resolving an import still honors the catch-all's empty prefix.
-        assert!(!is_external_import("@mui/material", Language::Tsx, &ctx));
+        // Rewritten for upstream #2649: the catch-all's empty prefix no
+        // longer makes every package local; what it names is the app's own
+        // config's to read (`resolve_from_own_config`), and here it names no
+        // indexed file.
+        assert!(is_external_import("@mui/material", Language::Tsx, &ctx));
+        assert_eq!(
+            resolve_import_path("@mui/material", "src/App.tsx", Language::Tsx, &ctx),
+            None
+        );
     }
 
     /// Upstream #2437: an alias that lands on a file outside the index, such as
@@ -4458,6 +5693,7 @@ mod tests {
             project_root: "/proj".to_string(),
             project_aliases: Some(AliasMap {
                 base_url: "/proj".to_string(),
+                declares_base_url: false,
                 patterns: vec![alias("lit/format", false, "./node_modules/lit/format.js")],
             }),
             ..Default::default()
@@ -4752,6 +5988,24 @@ import * as ns from './baz';
         assert_eq!(find("el").exported_name, "$el");
     }
 
+    /// Upstream #2499: `exports.Store = class StoreImpl {…}` re-exports the
+    /// class under the member's name; `class extends Base` names none.
+    #[test]
+    fn extract_re_exports_reads_a_commonjs_member_export_of_a_class_expression() {
+        let content = "exports.Store = class StoreImpl {\n  static open() {}\n};\nmodule.exports.Plain = class extends Base {};\n";
+        let aliases: Vec<(String, String)> = extract_re_exports(content, Language::JavaScript)
+            .into_iter()
+            .filter_map(|rex| match rex {
+                ReExport::CommonJsAlias {
+                    exported_name,
+                    original_name,
+                } => Some((exported_name, original_name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(aliases, [("Store".to_string(), "StoreImpl".to_string())]);
+    }
+
     #[test]
     fn extract_re_exports_reads_commonjs_export_aliases() {
         let content = "exports.setCharset = function setCharset(type) { return type; };\nmodule.exports.alias = impl;\nexports.default = formatDate;\nmodule.exports = { parse, format: formatDate };\n";
@@ -4934,6 +6188,42 @@ const { x, y: z } = require('./other');
         );
     }
 
+    /// Upstream #2660: an import named explicitly owns its name, so an
+    /// unaliased import whose last element is that name, or a dot import's,
+    /// is listed only under the name goimports assumes for it, whichever
+    /// import comes first; a blank import owns no name.
+    #[test]
+    fn a_go_import_named_explicitly_owns_its_name() {
+        let etcd = [
+            "pb <- github.com/cheggaaa/pb/v3",
+            "v3 <- go.etcd.io/etcd/client/v3",
+        ];
+        assert_eq!(
+            go_import_names(
+                "package cmd\n\nimport (\n\t\"github.com/cheggaaa/pb/v3\"\n\n\tv3 \"go.etcd.io/etcd/client/v3\"\n)\n"
+            ),
+            etcd
+        );
+        assert_eq!(
+            go_import_names(
+                "package cmd\n\nimport (\n\tv3 \"go.etcd.io/etcd/client/v3\"\n\t\"github.com/cheggaaa/pb/v3\"\n)\n"
+            ),
+            etcd
+        );
+        assert_eq!(
+            go_import_names(
+                "package watch\n\nimport (\n\t\"math/rand/v2\"\n\n\tv2 \"example.com/app/site/v2\"\n)\n"
+            ),
+            ["rand <- math/rand/v2", "v2 <- example.com/app/site/v2"]
+        );
+        assert_eq!(
+            go_import_names(
+                "package p\n\nimport (\n\t. \"github.com/onsi/ginkgo/v2\"\n\tv2 \"example.com/app/site/v2\"\n\t_ \"example.com/app/v2\"\n)\n"
+            ),
+            ["_ <- example.com/app/v2", "v2 <- example.com/app/site/v2"]
+        );
+    }
+
     /// Upstream #2410: only the import declarations, wherever a comment or a
     /// later string spells one.
     #[test]
@@ -5063,6 +6353,7 @@ const { x, y: z } = require('./other');
                     i += 1;
                 }
                 i += 2;
+                out.push(' ');
                 continue;
             }
             out.push(ch);
@@ -5113,6 +6404,65 @@ const { x, y: z } = require('./other');
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn default_statements_read_the_name_each_statement_gives_its_value() {
+        let read = |code: &str| -> Vec<(String, i64, i64, bool)> {
+            default_statements(code)
+                .into_iter()
+                .map(|s| (s.name, s.statement_line, s.name_line, s.declared))
+                .collect()
+        };
+        let own = |name: &str, statement: i64, at: i64, declared: bool| {
+            (name.to_string(), statement, at, declared)
+        };
+        assert_eq!(
+            read("export default function Vans() {}\n"),
+            [own("Vans", 1, 1, true)]
+        );
+        assert_eq!(
+            read("export default async function handler() {}\n"),
+            [own("handler", 1, 1, true)]
+        );
+        assert_eq!(
+            read("export function emit() {}\n\nexport default\nfunction* stream() {}\n"),
+            [own("stream", 3, 4, true)]
+        );
+        assert_eq!(
+            read("  export default abstract class Repository {}\n"),
+            [own("Repository", 1, 1, true)]
+        );
+        assert_eq!(
+            read("export default Banner;\nexport default items$\n"),
+            [own("Banner", 1, 1, false), own("items$", 2, 2, false)]
+        );
+        // Anonymous declarations, arrow functions, objects and expressions
+        // name nothing, and a statement starts its line.
+        for nameless in [
+            "export default function () {}\n",
+            "export default function* () {}\n",
+            "export default class {}\n",
+            "export default class extends Base {}\n",
+            "export default class implements Shape {}\n",
+            "export default () => 1;\n",
+            "export default async (a) => a;\n",
+            "export default { get() { return 1; } };\n",
+            "export default memo(Card);\n",
+            "export default new Service();\n",
+            "export default Banner.inner;\n",
+            "const s = 1; export default Banner;\n",
+        ] {
+            assert_eq!(read(nameless), [], "{nameless:?}");
+        }
+        // Binding-shaped words that start a declaration are no binding.
+        assert_eq!(
+            read("export default functionTable;\nexport default classes\n"),
+            [
+                own("functionTable", 1, 1, false),
+                own("classes", 2, 2, false)
+            ]
+        );
     }
 
     #[test]
@@ -5324,6 +6674,7 @@ export default defaultTarget;
         let ctx = TestContext {
             project_aliases: Some(AliasMap {
                 base_url: String::new(),
+                declares_base_url: false,
                 patterns: vec![AliasPattern {
                     prefix: "@app/".to_string(),
                     suffix: String::new(),
@@ -5344,6 +6695,7 @@ export default defaultTarget;
             workspace_packages: Some(WorkspacePackages {
                 by_name,
                 entry_by_name: BTreeMap::new(),
+                refused_by_name: BTreeMap::new(),
             }),
             ..Default::default()
         };
@@ -5578,6 +6930,7 @@ export default defaultTarget;
                 existing_files: BTreeSet::from(["src/foo.ts".to_string()]),
                 project_aliases: Some(AliasMap {
                     base_url: "/proj".to_string(),
+                    declares_base_url: false,
                     patterns: vec![AliasPattern {
                         prefix: "@/".to_string(),
                         suffix: String::new(),
@@ -5734,6 +7087,7 @@ export default defaultTarget;
             existing_files: existing,
             project_aliases: Some(AliasMap {
                 base_url: "/proj".to_string(),
+                declares_base_url: false,
                 patterns: vec![AliasPattern {
                     prefix: "@lib/".to_string(),
                     suffix: String::new(),
@@ -5762,6 +7116,7 @@ export default defaultTarget;
                 .collect();
         let map = |base: &str, replacement: &str| AliasMap {
             base_url: base.to_string(),
+            declares_base_url: false,
             patterns: vec![alias("@/", true, replacement)],
         };
         let ctx = TestContext {
@@ -5802,6 +7157,7 @@ export default defaultTarget;
             workspace_packages: Some(WorkspacePackages {
                 by_name,
                 entry_by_name: BTreeMap::new(),
+                refused_by_name: BTreeMap::new(),
             }),
             ..Default::default()
         };
@@ -6999,6 +8355,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "a".to_string(),
             member_name: None,
+            stated_default: false,
         };
 
         let found = find_exported_symbol(
@@ -7041,6 +8398,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "a".to_string(),
             member_name: None,
+            stated_default: false,
         };
 
         let found = find_exported_symbol(
@@ -7083,6 +8441,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "default".to_string(),
             member_name: None,
+            stated_default: false,
         };
 
         let found = find_exported_symbol(
@@ -7132,6 +8491,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "default".to_string(),
             member_name: None,
+            stated_default: false,
         };
 
         let found = find_exported_symbol(
@@ -7180,6 +8540,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "Widget".to_string(),
             member_name: None,
+            stated_default: false,
         };
         let found = find_exported_symbol(
             "src/index.ts",
@@ -7224,6 +8585,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "go".to_string(),
             member_name: None,
+            stated_default: false,
         };
         let found = find_exported_symbol(
             "src/index.ts",
@@ -7248,6 +8610,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "x".to_string(),
             member_name: None,
+            stated_default: false,
         };
         assert!(
             find_exported_symbol(
@@ -7295,6 +8658,7 @@ export default defaultTarget;
             is_namespace: false,
             exported_name: "default".to_string(),
             member_name: None,
+            stated_default: false,
         };
         let found = find_exported_symbol(
             "src/c.tsx",
@@ -7324,6 +8688,7 @@ export default defaultTarget;
             is_namespace: true,
             exported_name: "*".to_string(),
             member_name: Some("m".to_string()),
+            stated_default: false,
         };
         let found2 = find_exported_symbol(
             "src/ns.ts",
@@ -8043,5 +9408,463 @@ export default defaultTarget;
             EdgeKind::Imports,
             Language::Python
         )));
+    }
+
+    /// Every ordering of `items`, by Heap's algorithm.
+    fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+        fn heap<T: Clone>(k: usize, items: &mut Vec<T>, out: &mut Vec<Vec<T>>) {
+            if k <= 1 {
+                out.push(items.clone());
+                return;
+            }
+            heap(k - 1, items, out);
+            for i in 0..k - 1 {
+                if k.is_multiple_of(2) {
+                    items.swap(i, k - 1);
+                } else {
+                    items.swap(0, k - 1);
+                }
+                heap(k - 1, items, out);
+            }
+        }
+        let mut items = items.to_vec();
+        let mut out = Vec::new();
+        heap(items.len(), &mut items, &mut out);
+        out
+    }
+
+    /// A module whose default names `useToken` and whose nodes of the name
+    /// are, as extraction makes them, a TypeScript namespace member (named
+    /// `useToken`, as a top-level declaration is: extraction makes no node
+    /// for the namespace), an object's method, a nested function, its own
+    /// top-level function and an interface.
+    const TOP_LEVEL_DEFAULT_MODULE: &str = "namespace api { export function useToken() { return 0; } }\nexport const api2 = { useToken: function () { return 0; } };\nexport function outer() {\n  function useToken() { return 0; }\n  return useToken();\n}\nfunction useToken() {\n  return 1;\n}\ninterface useToken { x: number }\n";
+
+    /// The binding a module names as its default (`export default useToken`,
+    /// `export { useToken as default }`), reached through an export clause
+    /// that hands it on, is its own top-level declaration of the name,
+    /// whatever order the file's nodes come in: never the member of a
+    /// TypeScript namespace, an object's method or a nested function, which
+    /// come first in the file, nor an interface of the name. The nodes are
+    /// what extraction makes of the module; the candidates of the name are
+    /// tried in every order, before and after the rest.
+    #[test]
+    fn stated_default_binding_is_the_top_level_declaration_whatever_the_node_order() {
+        const FILE: &str = "src/theme/useToken.ts";
+        for (form, tail, re_exports) in [
+            ("statement", "export default useToken;\n", Vec::new()),
+            (
+                "clause",
+                "export { useToken as default };\n",
+                vec![ReExport::LocalAlias {
+                    exported_name: "default".to_string(),
+                    original_name: "useToken".to_string(),
+                }],
+            ),
+        ] {
+            let source = format!("{TOP_LEVEL_DEFAULT_MODULE}{tail}");
+            let extracted =
+                codegraph_extract::extract_source(FILE, &source, Some(Language::TypeScript)).nodes;
+            let (named, rest): (Vec<Node>, Vec<Node>) =
+                extracted.into_iter().partition(|n| n.name == "useToken");
+            let own = named
+                .iter()
+                .find(|n| n.kind == NodeKind::Function && n.start_line == 7)
+                .map(|n| n.id.clone());
+            assert!(
+                own.is_some(),
+                "{form}: extraction keeps the top-level function: {named:#?}"
+            );
+            assert!(
+                named
+                    .iter()
+                    .any(|n| n.start_line == 1 && n.qualified_name == "useToken"),
+                "{form}: the namespace member is bare-named: {named:#?}"
+            );
+            assert!(
+                !rest.iter().any(|n| n.kind == NodeKind::Namespace),
+                "{form}: extraction makes no node for the namespace: {rest:#?}"
+            );
+            let mut answers = BTreeSet::new();
+            for order in permutations(&named) {
+                for first in [true, false] {
+                    let nodes = if first {
+                        order.iter().chain(&rest).cloned().collect()
+                    } else {
+                        rest.iter().chain(&order).cloned().collect()
+                    };
+                    let ctx = TestContext {
+                        project_root: "/proj".to_string(),
+                        existing_files: std::iter::once(FILE.to_string()).collect(),
+                        file_contents: std::iter::once((FILE.to_string(), source.clone()))
+                            .collect(),
+                        re_exports: std::iter::once((FILE.to_string(), re_exports.clone()))
+                            .collect(),
+                        nodes,
+                        ..Default::default()
+                    };
+                    let want = Want {
+                        is_default: true,
+                        is_namespace: false,
+                        exported_name: "default".to_string(),
+                        member_name: None,
+                        stated_default: true,
+                    };
+                    let found = find_exported_symbol(
+                        FILE,
+                        &want,
+                        Language::TypeScript,
+                        &ctx,
+                        &mut BTreeSet::new(),
+                        0,
+                    );
+                    answers.insert(found.map(|n| n.id));
+                }
+            }
+            assert_eq!(
+                answers,
+                BTreeSet::from([own]),
+                "{form}: the top-level declaration, for every order"
+            );
+        }
+    }
+
+    /// A default an export clause hands on (`import d from './m'; export {
+    /// d as given }`) is never read through the module's `export *`: ES
+    /// modules forward every name but `default`, so a module that states no
+    /// default of its own answers nothing, though the module it forwards
+    /// states one.
+    #[test]
+    fn a_default_handed_on_by_clause_is_never_read_through_export_star() {
+        let other = node(
+            "function:other",
+            "other",
+            NodeKind::Function,
+            "src/other.ts",
+            Language::TypeScript,
+        );
+        let ctx = TestContext {
+            project_root: "/proj".to_string(),
+            existing_files: ["src/m.ts", "src/other.ts"]
+                .map(String::from)
+                .into_iter()
+                .collect(),
+            file_contents: [
+                ("src/m.ts", "export * from './other';\n"),
+                (
+                    "src/other.ts",
+                    "function other() { return 3; }\nexport default other;\n",
+                ),
+            ]
+            .map(|(path, text)| (path.to_string(), text.to_string()))
+            .into_iter()
+            .collect(),
+            re_exports: [(
+                "src/m.ts".to_string(),
+                vec![ReExport::Wildcard {
+                    source: "./other".to_string(),
+                }],
+            )]
+            .into_iter()
+            .collect(),
+            nodes: vec![other],
+            ..Default::default()
+        };
+        let want = Want {
+            is_default: true,
+            is_namespace: false,
+            exported_name: "default".to_string(),
+            member_name: None,
+            stated_default: true,
+        };
+        let found = find_exported_symbol(
+            "src/m.ts",
+            &want,
+            Language::TypeScript,
+            &ctx,
+            &mut BTreeSet::new(),
+            0,
+        );
+        assert_eq!(found.map(|n| n.id), None);
+    }
+
+    /// [`is_module_binding`] reads a node by where it starts alone: of 400
+    /// nodes, 40 of the name, the binding is the one that starts where the
+    /// declaration that binds the name starts, and none when two bind it
+    /// (no place in the file decides between them), when none binds or when
+    /// the file is not read. Two nodes at two starts of one declaration (a
+    /// constant's keyword and its value) are one binding, the first.
+    #[test]
+    fn a_module_binding_is_the_node_that_starts_where_a_binding_declaration_starts() {
+        let nodes: Vec<Arc<Node>> = (0..400)
+            .map(|i| {
+                let name = if i % 10 == 0 { "useToken" } else { "other" };
+                let mut n = node(
+                    &format!("function:{i}"),
+                    name,
+                    NodeKind::Function,
+                    "src/m.ts",
+                    Language::TypeScript,
+                );
+                (n.start_line, n.start_column, n.end_line, n.end_column) = (i + 1, 0, i + 1, 20);
+                Arc::new(n)
+            })
+            .collect();
+        let declared = |binds: [bool; 2]| {
+            [1, 11]
+                .into_iter()
+                .zip(binds)
+                .map(|(line, binds)| crate::js_call_scope::ModuleDeclaration {
+                    binds,
+                    starts: vec![(line, 0), (line, 9)],
+                })
+                .collect::<Vec<_>>()
+        };
+        for (binds, answer) in [
+            ([true, true], None),
+            ([true, false], Some("function:0")),
+            ([false, true], Some("function:10")),
+            ([false, false], None),
+        ] {
+            assert_eq!(
+                stated_default_binding(&nodes, "useToken", Some(&declared(binds)))
+                    .map(|n| n.id.as_str()),
+                answer,
+                "{binds:?}"
+            );
+        }
+        // A file the readers don't read tells no declaration that binds.
+        assert_eq!(stated_default_binding(&nodes, "useToken", None), None);
+        let mut value = node(
+            "function:value",
+            "useToken",
+            NodeKind::Function,
+            "src/m.ts",
+            Language::TypeScript,
+        );
+        (value.start_line, value.start_column) = (1, 9);
+        let both: Vec<Arc<Node>> = vec![Arc::new(value), Arc::clone(&nodes[0])];
+        assert_eq!(
+            stated_default_binding(&both, "useToken", Some(&declared([true, false])))
+                .map(|n| n.id.as_str()),
+            Some("function:0")
+        );
+    }
+
+    /// Two module bindings of a default's name that start at one place, a
+    /// function and the component the React resolver mints over it, are
+    /// one answer whichever comes first among the file's nodes: the node id
+    /// decides.
+    #[test]
+    fn a_default_named_by_two_nodes_of_one_start_is_one_answer_in_either_order() {
+        let spanning = |id: &str, kind: NodeKind| {
+            let mut n = node(id, "useToken", kind, "src/m.tsx", Language::Tsx);
+            (n.start_line, n.start_column, n.end_line, n.end_column) = (7, 0, 9, 1);
+            Arc::new(n)
+        };
+        let function = spanning("function:own", NodeKind::Function);
+        let component = spanning("component:own", NodeKind::Component);
+        let declared = [crate::js_call_scope::ModuleDeclaration {
+            binds: true,
+            starts: vec![(7, 0)],
+        }];
+        let answers: BTreeSet<Option<String>> = [
+            vec![Arc::clone(&function), Arc::clone(&component)],
+            vec![component, function],
+        ]
+        .iter()
+        .map(|nodes| {
+            stated_default_binding(nodes, "useToken", Some(&declared)).map(|n| n.id.clone())
+        })
+        .collect();
+        assert_eq!(answers, BTreeSet::from([Some("component:own".to_string())]));
+    }
+
+    /// A default an export clause hands on, named by statement or by
+    /// clause, is no declaration that binds the name only inside a function
+    /// or a block, nor a function expression's own name: the walk answers
+    /// nothing for those, and the module-scope declaration where one
+    /// follows them (a `var` in a block binds the name for the module). The
+    /// nodes are what extraction makes of each module.
+    #[test]
+    fn a_default_bound_only_inside_a_function_or_a_block_states_nothing() {
+        const FILE: &str = "src/theme/useToken.ts";
+        let modules = [
+            (
+                "(function () {\n  function useToken() { return 0; }\n})();\n",
+                None,
+            ),
+            (
+                "describe('x', () => {\n  function useToken() { return 0; }\n});\n",
+                None,
+            ),
+            (
+                "if (ready) {\n  function useToken() { return 0; }\n}\n",
+                None,
+            ),
+            (
+                "export const x = function useToken() { return 0; };\n",
+                None,
+            ),
+            ("{\n  const useToken = () => 0;\n}\n", None),
+            (
+                "(function () {\n  function useToken() { return 0; }\n})();\nfunction useToken() { return 1; }\n",
+                Some(4),
+            ),
+            ("if (ready) {\n  var useToken = () => 0;\n}\n", Some(2)),
+        ];
+        for (module, line) in modules {
+            for (tail, re_exports) in [
+                ("export default useToken;\n", Vec::new()),
+                (
+                    "export { useToken as default };\n",
+                    vec![ReExport::LocalAlias {
+                        exported_name: "default".to_string(),
+                        original_name: "useToken".to_string(),
+                    }],
+                ),
+            ] {
+                let source = format!("{module}{tail}");
+                let nodes =
+                    codegraph_extract::extract_source(FILE, &source, Some(Language::TypeScript))
+                        .nodes;
+                let ctx = TestContext {
+                    project_root: "/proj".to_string(),
+                    existing_files: std::iter::once(FILE.to_string()).collect(),
+                    file_contents: std::iter::once((FILE.to_string(), source.clone())).collect(),
+                    re_exports: std::iter::once((FILE.to_string(), re_exports)).collect(),
+                    nodes,
+                    ..Default::default()
+                };
+                let want = Want {
+                    is_default: true,
+                    is_namespace: false,
+                    exported_name: "default".to_string(),
+                    member_name: None,
+                    stated_default: true,
+                };
+                let found = find_exported_symbol(
+                    FILE,
+                    &want,
+                    Language::TypeScript,
+                    &ctx,
+                    &mut BTreeSet::new(),
+                    0,
+                );
+                assert_eq!(found.map(|n| n.start_line), line, "{source}");
+            }
+        }
+    }
+
+    /// A function or `var` declared in another function that extraction
+    /// names by it (`App::useToken`, `outer::useToken`, `f::useToken`) is no
+    /// binding of the module, wherever the module's braces place it for the
+    /// declaration reader (an apostrophe in a component's JSX text or a
+    /// division read as a regular expression hides a brace from it): a
+    /// default handed on, named by statement or by clause, states nothing,
+    /// or the module-scope declaration that follows where the braces the
+    /// reader reads balance; where they don't, nothing either. The nodes are
+    /// what extraction makes of each module.
+    #[test]
+    fn a_default_nested_in_a_named_function_states_nothing() {
+        let jsx = "export function App(props: any) {\n  const el = <p>Don't go <a onClick={() => {\n    props.go();\n  }}>here</a></p>;\n  function useToken() { return 1; }\n  return el;\n}\n";
+        let modules = [
+            ("src/theme/useToken.tsx", Language::Tsx, jsx.to_string(), None),
+            (
+                "src/theme/useToken.tsx",
+                Language::Tsx,
+                format!("{jsx}export function useToken() {{ return 0; }}\n"),
+                None,
+            ),
+            (
+                "src/theme/useToken.ts",
+                Language::TypeScript,
+                "export function outer(lo: number, hi: number, x: number) {\n  const mid = (lo + hi) / 2; if (mid > 0) { return x / 2 }\n  function useToken() { return 0 }\n  return useToken()\n}\n".to_string(),
+                None,
+            ),
+            (
+                "src/theme/useToken.ts",
+                Language::TypeScript,
+                "function f(): { a: number } {\n  var useToken = () => 1;\n  return { a: useToken() };\n}\nfunction useToken() { return 0; }\n".to_string(),
+                Some(5),
+            ),
+        ];
+        for (file, language, module, line) in modules {
+            for (tail, re_exports) in [
+                ("export default useToken;\n", Vec::new()),
+                (
+                    "export { useToken as default };\n",
+                    vec![ReExport::LocalAlias {
+                        exported_name: "default".to_string(),
+                        original_name: "useToken".to_string(),
+                    }],
+                ),
+            ] {
+                let source = format!("{module}{tail}");
+                let nodes = codegraph_extract::extract_source(file, &source, Some(language)).nodes;
+                let ctx = TestContext {
+                    project_root: "/proj".to_string(),
+                    existing_files: std::iter::once(file.to_string()).collect(),
+                    file_contents: std::iter::once((file.to_string(), source.clone())).collect(),
+                    re_exports: std::iter::once((file.to_string(), re_exports)).collect(),
+                    nodes,
+                    ..Default::default()
+                };
+                let want = Want {
+                    is_default: true,
+                    is_namespace: false,
+                    exported_name: "default".to_string(),
+                    member_name: None,
+                    stated_default: true,
+                };
+                let found =
+                    find_exported_symbol(file, &want, language, &ctx, &mut BTreeSet::new(), 0);
+                assert_eq!(found.map(|n| n.start_line), line, "{source}");
+            }
+        }
+    }
+
+    /// A member of a namespace named by any identifier (`工具`, `café`, a
+    /// dotted `a.工具`, an escape) is no binding of the module: a default an
+    /// export clause hands on, named by statement, states nothing.
+    #[test]
+    fn a_default_inside_a_namespace_of_any_name_states_nothing() {
+        const FILE: &str = "src/theme/useToken.ts";
+        for name in ["工具", "café", "a.工具", "\\u0061pi"] {
+            let source = format!(
+                "namespace {name} {{\n  export function useToken() {{ return 0; }}\n}}\nexport default useToken;\n"
+            );
+            let nodes =
+                codegraph_extract::extract_source(FILE, &source, Some(Language::TypeScript)).nodes;
+            assert!(
+                nodes
+                    .iter()
+                    .any(|n| n.name == "useToken" && n.qualified_name == "useToken"),
+                "{name}: the member is bare-named: {nodes:#?}"
+            );
+            let ctx = TestContext {
+                project_root: "/proj".to_string(),
+                existing_files: std::iter::once(FILE.to_string()).collect(),
+                file_contents: std::iter::once((FILE.to_string(), source.clone())).collect(),
+                nodes,
+                ..Default::default()
+            };
+            let want = Want {
+                is_default: true,
+                is_namespace: false,
+                exported_name: "default".to_string(),
+                member_name: None,
+                stated_default: true,
+            };
+            let found = find_exported_symbol(
+                FILE,
+                &want,
+                Language::TypeScript,
+                &ctx,
+                &mut BTreeSet::new(),
+                0,
+            );
+            assert_eq!(found.map(|n| n.id), None, "{name}");
+        }
     }
 }

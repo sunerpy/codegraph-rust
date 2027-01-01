@@ -533,7 +533,7 @@ pub struct FrameworkExtractionCollection {
 }
 
 /// JS/TS built-in identifiers (`JS_BUILT_INS`, `index.ts:67-73`).
-fn js_built_ins() -> &'static BTreeSet<&'static str> {
+pub(crate) fn js_built_ins() -> &'static BTreeSet<&'static str> {
     static SET: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
     SET.get_or_init(|| {
         [
@@ -598,6 +598,60 @@ fn imports_its_own_built_in(reference: &RefView, context: &dyn ResolutionContext
             .get_import_mappings(&reference.file_path, reference.language)
             .iter()
             .any(|mapping| mapping.local_name == reference.reference_name)
+}
+
+/// Whether a dotted Go reference whose first segment is named like a
+/// standard-library package (`go_stdlib_packages`) is no reference into that
+/// package where it is written: an import of a project package of the name
+/// (harbor's `errors.New(…)` through its `lib/errors`, upstream `16f2d357`),
+/// or a local bound from a type assertion of a type the project can tell,
+/// named like one (grpc-go's `parser.ParseConfig(…)` after `parser, ok :=
+/// b.(balancer.ConfigParser)`; upstream #2478).
+fn go_stdlib_named_ref_reaches_the_project(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    if reference.language != Language::Go {
+        return false;
+    }
+    let Some((pkg, _)) = reference.reference_name.split_once('.') else {
+        return false;
+    };
+    if pkg.is_empty() || !go_stdlib_packages().contains(pkg) {
+        return false;
+    }
+    // What the file imports decides before the name does: a project package
+    // may be called `errors`, `log` or `types` too. A qualifier the file
+    // imports, by its last path segment, the name goimports assumes for an
+    // unaliased import, or an alias, from a package of one of the project's
+    // own modules is a project package (upstream `16f2d357`).
+    if context
+        .get_import_mappings(&reference.file_path, Language::Go)
+        .iter()
+        .any(|import| {
+            import.local_name == pkg
+                && crate::go_packages::go_import_package_dir(
+                    &import.source,
+                    Some(&reference.file_path),
+                    context,
+                )
+                .is_some()
+        })
+    {
+        return true;
+    }
+    // Nor a call on any other parameter or local of the name that can hold
+    // one of the project's values: gin's `context.AbortWithError(…)` in
+    // `func(context *Context)` (upstream #2489).
+    crate::go_packages::is_go_asserted_local(pkg, reference, context)
+        || crate::go_packages::is_go_project_local_call(reference, context)
+}
+
+/// Whether `name` is one of [`go_stdlib_packages`]: a dotted Go reference
+/// through it is taken for a call into that package unless the name is a
+/// parameter or local where the call is written.
+pub(crate) fn is_go_stdlib_package(name: &str) -> bool {
+    go_stdlib_packages().contains(name)
 }
 
 /// React hooks from React itself (`REACT_HOOKS`, `index.ts:75-78`).
@@ -1427,6 +1481,17 @@ pub(crate) fn target_is_visible_across_files(
     {
         return false;
     }
+    // A Dart `_name` is private to its library, the library file and the
+    // files its `part` directives name: another file of the library names
+    // it, a file of another library never does (upstream #2832).
+    if crate::dart_libraries::is_dart_library_private(target) {
+        return reference.language == Language::Dart
+            && crate::dart_libraries::dart_private_visible(
+                &reference.file_path,
+                &target.file_path,
+                context,
+            );
+    }
     if matches!(
         target.language,
         Language::Kotlin
@@ -1521,6 +1586,9 @@ pub struct ReferenceResolver {
     /// The files whose bridge-facts rows the contexts must not read, when
     /// the rows are trusted ([`Self::trust_recorded_bridge_rows`]).
     recorded_bridge_stale: Option<Arc<std::collections::HashSet<String>>>,
+    /// The C/C++ namespace tables a sync built from its namespace rows
+    /// ([`Self::trust_recorded_namespace_tables`]).
+    recorded_namespace_tables: Option<Arc<crate::cpp_namespaces::CppNamespaceTables>>,
     /// Detected `FrameworkResolver` implementations (`frameworks` field,
     /// `index.ts:264`). Empty until [`Self::initialize`] detects react/vue/nestjs.
     framework_resolver_extensions: Vec<Box<dyn FrameworkResolver>>,
@@ -1587,6 +1655,7 @@ impl ReferenceResolver {
             max_file_size: codegraph_core::config::DEFAULT_MAX_FILE_SIZE,
             recorded_heads_stale: None,
             recorded_bridge_stale: None,
+            recorded_namespace_tables: None,
             framework_resolver_extensions: Vec::new(),
             app_gating: std::sync::Mutex::default(),
             framework_gating: None,
@@ -1652,6 +1721,7 @@ impl ReferenceResolver {
             .with_max_file_size(self.max_file_size)
             .with_recorded_class_heads(self.recorded_heads_stale.clone())
             .with_recorded_bridge_rows(self.recorded_bridge_stale.clone())
+            .with_recorded_namespace_tables(self.recorded_namespace_tables.clone())
             .with_lua_loaders(Arc::clone(&self.lua_loaders))
     }
 
@@ -1668,6 +1738,17 @@ impl ReferenceResolver {
     /// began passes the files it changed.
     pub fn trust_recorded_bridge_rows(&mut self, stale: std::collections::HashSet<String>) {
         self.recorded_bridge_stale = Some(Arc::new(stale));
+    }
+
+    /// Answer the C/C++ namespace tables with `tables` in the contexts this
+    /// resolver builds: a sync whose namespace rows were current when it
+    /// began builds them from the rows ([`crate::cpp_namespaces::CppNamespaceTables::from_facts`]),
+    /// instead of each pass reading every file's text for them.
+    pub fn trust_recorded_namespace_tables(
+        &mut self,
+        tables: crate::cpp_namespaces::CppNamespaceTables,
+    ) {
+        self.recorded_namespace_tables = Some(Arc::new(tables));
     }
 
     /// Detect the project's frameworks and populate the resolver's
@@ -2262,6 +2343,31 @@ impl ReferenceResolver {
         resolved
     }
 
+    /// The nodes the stored `reference` would link to over `context` now:
+    /// the target [`Self::resolve_one`] finds and any other its resolution
+    /// names, none when it stays unresolved. Records no deferred intent: a
+    /// sync asks it what a changed file's reference will mean, to compare
+    /// with the edges the reference held before the change.
+    pub fn targets_of(
+        &self,
+        reference: &UnresolvedRef,
+        context: &dyn ResolutionContext,
+    ) -> Vec<String> {
+        let (resolved, _) = self.resolve_one_pure(&to_ref_view(reference), context);
+        resolved.map_or_else(Vec::new, |resolved| {
+            let mut targets = vec![resolved.target_node_id];
+            if let Some(shape) = resolved.edge {
+                targets.extend(
+                    shape
+                        .also_targets
+                        .into_iter()
+                        .map(|also| also.target_node_id),
+                );
+            }
+            targets
+        })
+    }
+
     /// Read-only twin of [`Self::resolve_one`] for the parallel resolve path.
     ///
     /// Identical resolution logic, but instead of pushing to the resolver's
@@ -2275,6 +2381,19 @@ impl ReferenceResolver {
         reference: &RefView,
         context: &dyn ResolutionContext,
     ) -> (Option<ResolvedRef>, Option<DeferredIntent>) {
+        // Code that is no test resolves as if the project's manual mocks
+        // were not indexed (upstream #2790 `resolveOne`): every strategy
+        // below reads the graph through the view. A view answers `None`
+        // itself, so this recurses once at most.
+        if let Some(view) = context.mockless_view(&reference.file_path) {
+            return self.resolve_one_pure(reference, view);
+        }
+        // Code outside the named class expressions resolves as if their
+        // classes were not indexed (upstream #2499): their names are bound
+        // inside the expressions alone. A mockless view's twin hides both.
+        if let Some(view) = context.class_expression_free_view(reference) {
+            return self.resolve_one_pure(reference, view);
+        }
         // A PHP function called from the global namespace (`\helper()`) is
         // `helper` (upstream #2103's form). KEEP-RUST: the extractor keeps
         // the `\` in the name, upstream's records the name without it.
@@ -2283,6 +2402,20 @@ impl ReferenceResolver {
         }
         let (resolved, deferred) = self.resolve_one_pure_inner(reference, context);
         let resolved = self.gate_target_kind(resolved, reference, context);
+        // The module a Python import statement names is a module, never a
+        // symbol (upstream #2603, #3331).
+        let resolved = crate::python_module_refs::gate_module_target(resolved, reference, context);
+        // A name a Python from-import binds under an alias is what an import
+        // finds, never a namesake.
+        let resolved = crate::python_module_refs::gate_aliased_name(resolved, reference, context);
+        // A Python `@overload` stub stands for the def below it that runs
+        // (upstream #3349).
+        let resolved =
+            crate::python_globals::scope::attributes::self_call(resolved, reference, context);
+        let resolved = crate::python_overloads::past_overload_stub(resolved, reference, context);
+        // A Java record's implicit accessor is no name-only answer from
+        // outside the record (upstream `3a93f57a`).
+        let resolved = crate::java_records::gate_record_accessor(resolved, reference, context);
         // A Swift type reference never lands on an `extension X {}` node, nor
         // on a nested type it cannot name bare (upstream #2107).
         let resolved =
@@ -2315,6 +2448,13 @@ impl ReferenceResolver {
             _ => self.gate_language(resolved, reference, context),
         };
         let resolved = self.gate_super_self_call(resolved, reference, context);
+        // A name the calling JS/TS function binds itself (a parameter, a
+        // local) where the reference is written is that binding, even when
+        // the file imports the name, which the import resolver answers
+        // before the name matcher's own check (upstream #2732).
+        let resolved = resolved.filter(|result| {
+            !crate::name_matcher::is_import_shadowed_by_js_binding(result, reference, context)
+        });
         // A Dart class whose field holds its own type (`class Node { Node?
         // next; }`) names itself: a self-edge that says nothing (upstream
         // #2327).
@@ -2349,6 +2489,12 @@ impl ReferenceResolver {
             || result.target_node_id != reference.from_node_id
         {
             return Some(result);
+        }
+        // A TS/JS call is read where it starts, so a `this.run()` that shares
+        // its line with a `super.run()` keeps its edge (upstream #2497).
+        if crate::js_super_calls::is_js_super_call_language(reference.language) {
+            return (!crate::js_super_calls::is_js_super_call_site(reference, context))
+                .then_some(result);
         }
         let name = &reference.reference_name;
         let name = &name[name.rfind(['.', ':']).map_or(0, |cut| cut + 1)..];
@@ -2490,15 +2636,18 @@ impl ReferenceResolver {
         reference: &RefView,
         context: &dyn ResolutionContext,
     ) -> Option<ResolvedRef> {
-        let result = result?;
+        let mut result = result?;
         if reference.reference_kind != EdgeKind::Calls {
             return Some(result);
         }
-        if context
-            .get_node_by_id_shared(&result.target_node_id)
-            .is_some_and(|target| crate::c_macro_visibility::is_define_constant(&target))
-        {
-            return None;
+        if let Some(target) = context.get_node_by_id_shared(&result.target_node_id) {
+            if crate::c_macro_visibility::is_define_constant(&target) {
+                return None;
+            }
+            if crate::cpp_receivers::macro_method_head(&target).is_some() {
+                result.target_node_id =
+                    crate::cpp_receivers::specialized_macro_target(&target, reference, context)?;
+            }
         }
         if crate::c_macro_visibility::is_visible_macro(&self.macro_visibility, reference, context) {
             return None;
@@ -2552,6 +2701,16 @@ impl ReferenceResolver {
         Some(result)
     }
 
+    /// A JS/TS name target its module keeps from other files is no other
+    /// file's (`isVisibleAcrossFiles`, upstream v1.6.1). Upstream checks the
+    /// name match's pick alone (`index.ts` at `461a5d87`); this gate runs
+    /// after every strategy, so a file the import resolver gives passes
+    /// whatever the module exports, as upstream's import answer returns
+    /// before the check: a module path (`import './setup'`, `export * from
+    /// './fixA'`) and a namespace or default import's binding (`import * as
+    /// ns from './fixA'`, upstream `resolveModuleImportToFile`) name a module
+    /// that imports and exports nothing all the same. A name in that module
+    /// stays out of reach.
     fn gate_js_visibility(
         &self,
         result: Option<ResolvedRef>,
@@ -2562,6 +2721,9 @@ impl ReferenceResolver {
         let Some(target) = context.get_node_by_id_shared(&result.target_node_id) else {
             return Some(result);
         };
+        if target.kind == NodeKind::File && result.resolved_by == ResolvedBy::Import {
+            return Some(result);
+        }
         is_js_name_target_visible(&target, reference, context).then_some(result)
     }
 
@@ -2636,16 +2798,18 @@ impl ReferenceResolver {
             return None;
         }
         // A Go type embedded through a package (`yaml.Node`) is that
-        // package's, and so is the type a Go alias names: when the package is
-        // none of the file's imports as indexed, the type found by its bare
-        // name is another package's namesake, or the alias itself (upstream
-        // #2397, #2417).
+        // package's, and so is the type a Go type declaration names — an
+        // alias, a defined type, a struct's fields: when the package is none
+        // of the file's imports as indexed, the type found by its bare name
+        // is another package's namesake, or the declaration itself (`op
+        // clientv3.Op` beside the file's own `Op`; upstream #2397, #2417,
+        // #2655).
         if reference.language == Language::Go
             && (crate::types::is_inheritance_ref(reference.reference_kind)
                 || (reference.reference_kind == EdgeKind::References
                     && context
                         .get_node_by_id_shared(&reference.from_node_id)
-                        .is_some_and(|from| from.kind == NodeKind::TypeAlias)))
+                        .is_some_and(|from| crate::go_packages::is_go_type_kind(from.kind))))
             && crate::go_packages::is_go_unknown_qualified(reference, context)
         {
             return None;
@@ -2758,8 +2922,29 @@ impl ReferenceResolver {
         if let Some(asserted) = crate::go_packages::match_go_asserted_call(reference, context) {
             return (asserted, None);
         }
-        if self.is_built_in_or_external(reference) && !imports_its_own_built_in(reference, context)
+        // A TS/JS `super.run(…)` runs the method of the class's parent or a
+        // nearer ancestor, or one outside the project: never a method found
+        // by its name alone (upstream #2497).
+        if let Some(result) = crate::js_super_calls::match_js_super_call(reference, context) {
+            return (result, None);
+        }
+        if crate::python_globals::builtins::unbound(reference, context) {
+            return (None, None);
+        }
+        if self.is_built_in_or_external(reference)
+            && !imports_its_own_built_in(reference, context)
+            && !go_stdlib_named_ref_reaches_the_project(reference, context)
         {
+            if reference.language == Language::Python
+                && reference.reference_kind == EdgeKind::Calls
+                && let Some((receiver, member)) = reference.reference_name.split_once('.')
+                && !python_built_in_types().contains(receiver)
+                && python_built_in_methods().contains(member)
+            {
+                let found =
+                    crate::import_resolver::python_builtin_named_module_call(reference, context);
+                return (self.gate_language(found, reference, context), None);
+            }
             return (None, None);
         }
         // A CFML supertype written as a component path (upstream #1152,
@@ -2781,6 +2966,15 @@ impl ReferenceResolver {
             crate::import_resolver::resolve_php_qualified_class_ref(reference, context)
         {
             return (self.gate_language(claimed, reference, context), None);
+        }
+        // A bare Rust name a `use` renames (`use crate::util::take as consume;
+        // consume()`) is the item its path names, which no declaration carries
+        // by that name — the pre-filter below would drop it — and a call to a
+        // name a local binds where it is written (a parameter, a `let`, a
+        // closure's) is to that local, whatever the file imports (upstream
+        // #3014 `matchRustUseBoundName`).
+        if let Some(bound) = crate::rust_modules::match_use_bound_name(reference, context) {
+            return (self.gate_language(bound, reference, context), None);
         }
 
         // Fast pre-filter (index.ts:664-670). The `FrameworkResolver`
@@ -2811,7 +3005,11 @@ impl ReferenceResolver {
         // does a Nix path import (upstream #1190).
         if !is_js_path_import_ref(reference)
             && !is_nix_path_import_ref(reference)
-            && !self.has_any_possible_match_for(existence_name, reference.language)
+            && !self.has_any_possible_match_for_hiding(
+                existence_name,
+                reference.language,
+                context.hidden_class_expressions().as_deref(),
+            )
             // PHP, Pascal and CFML names ignore case: `formatprice()` calls
             // `FormatPrice`, which the exact-name set never lists (upstream
             // #2141).
@@ -2851,18 +3049,27 @@ impl ReferenceResolver {
                 let (resolved, deferred) = self.resolve_this_member_fn_ref_pure(reference, context);
                 return (self.gate_language(resolved, reference, context), deferred);
             }
-            // Python/Go member values are scoped by their receiver; import
-            // lookups happen inside that scoping (#1820).
-            if matches!(reference.language, Language::Python | Language::Go)
-                && reference.reference_name.contains('.')
+            // Python, Go and C# member values are scoped by their receiver;
+            // import lookups happen inside that scoping (#1820, #3391).
+            if matches!(
+                reference.language,
+                Language::Python | Language::Go | Language::CSharp
+            ) && reference.reference_name.contains('.')
             {
                 return (
                     self.gate_language(match_function_ref(reference, context), reference, context),
                     None,
                 );
             }
+            // A local of the name in scope is the value handed on, which
+            // `match_function_ref` finds (upstream #3345).
             if let Some(via_import) =
                 self.gate_language(resolve_via_import(reference, context), reference, context)
+                && !crate::name_matcher::is_import_shadowed_by_js_binding(
+                    &via_import,
+                    reference,
+                    context,
+                )
             {
                 if let Some(target) = context.get_node_by_id_shared(&via_import.target_node_id) {
                     if matches!(target.kind, NodeKind::Function | NodeKind::Method)
@@ -2943,6 +3150,20 @@ impl ReferenceResolver {
         // untyped member chain is the same kind of evidence: importing its
         // root does not make the root its call target (#1862).
         if call_result_chain {
+            // A constructed receiver, `new Runner().run`, is an instance of the
+            // class written at the call (upstream `0d46dba0`).
+            if crate::ts_typed_receivers::parse_new_receiver_call(&reference.reference_name)
+                .is_some()
+            {
+                if let Some(method) = self.gate_language(
+                    crate::ts_typed_receivers::match_new_receiver_call(reference, context),
+                    reference,
+                    context,
+                ) {
+                    candidates.push(method);
+                }
+                return (best_candidate(candidates, reference, context), None);
+            }
             // The one call-result receiver with an identified target is a store
             // accessor (`useStore.getState().reset`, #1862).
             if let Some(action) = self.gate_language(
@@ -3030,17 +3251,29 @@ impl ReferenceResolver {
         // Strategy 2: import-based resolution (index.ts:704-708).
         // `self.get_ip()` is a method call on the instance even when the file
         // also imports a function named `get_ip`: the import never names it
-        // (upstream #2290).
-        let python_self_call = reference.language == Language::Python
-            && reference.reference_kind == EdgeKind::Calls
+        // (upstream #2290). Nor does TS/JS's `this.findAll()` name the file's
+        // `import { findAll }` (upstream #3345).
+        let self_call = reference.reference_kind == EdgeKind::Calls
+            && (reference.language == Language::Python
+                || crate::name_matcher::is_js_family(reference.language))
             && context
-                .get_import_mappings(&reference.file_path, reference.language)
+                .get_import_mappings_shared(&reference.file_path, reference.language)
                 .iter()
                 .any(|mapping| mapping.local_name == reference.reference_name)
-            && crate::python_values::is_python_self_call(reference, context);
-        if !python_self_call
+            && (crate::python_values::is_python_self_call(reference, context)
+                || crate::name_matcher::is_js_this_call(reference, context));
+        // A name the calling code binds where the reference is written (a
+        // parameter, a local, a nested function, in the calling function or
+        // one around it) is that binding, which the name match below finds,
+        // and so is the receiver of `stream.onAbort()` (upstream #3345).
+        if !self_call
             && let Some(import_result) =
                 self.gate_language(resolve_via_import(reference, context), reference, context)
+            && !crate::name_matcher::is_import_shadowed_by_js_binding(
+                &import_result,
+                reference,
+                context,
+            )
         {
             if import_result.confidence >= 0.9 {
                 return (Some(import_result), None);
@@ -3474,6 +3707,20 @@ impl ReferenceResolver {
 
     /// Create edges from resolved references (`createEdges`, `index.ts:1546-1614`).
     pub fn create_edges(&self, resolved: &[ResolvedRef], store: &Store) -> Vec<Edge> {
+        // The kind of each node a promotion below asks about, read once: the
+        // store does not change while the edges are made.
+        let mut kinds: HashMap<String, Option<NodeKind>> = HashMap::new();
+        let mut kind_of = |id: &str| -> Option<NodeKind> {
+            if let Some(kind) = kinds.get(id) {
+                return *kind;
+            }
+            let kind = match store.node_by_id(id) {
+                Ok(Some(node)) => Some(node.kind),
+                _ => None,
+            };
+            kinds.insert(id.to_string(), kind);
+            kind
+        };
         resolved
             .iter()
             .flat_map(|reference| {
@@ -3493,33 +3740,26 @@ impl ReferenceResolver {
                 };
 
                 // Promote extends → implements (index.ts:756-764).
-                if kind == EdgeKind::Extends {
-                    if let Ok(Some(target_node)) = store.node_by_id(&reference.target_node_id) {
-                        if matches!(target_node.kind, NodeKind::Interface | NodeKind::Protocol) {
-                            if let Ok(Some(source_node)) =
-                                store.node_by_id(&reference.original.from_node_id)
-                            {
-                                if !matches!(
-                                    source_node.kind,
-                                    NodeKind::Interface | NodeKind::Protocol
-                                ) {
-                                    kind = EdgeKind::Implements;
-                                }
-                            }
-                        }
-                    }
+                if kind == EdgeKind::Extends
+                    && matches!(
+                        kind_of(&reference.target_node_id),
+                        Some(NodeKind::Interface | NodeKind::Protocol)
+                    )
+                    && kind_of(&reference.original.from_node_id).is_some_and(|source| {
+                        !matches!(source, NodeKind::Interface | NodeKind::Protocol)
+                    })
+                {
+                    kind = EdgeKind::Implements;
                 }
 
                 // Promote calls → instantiates (index.ts:771-776).
-                if kind == EdgeKind::Calls {
-                    if let Ok(Some(target_node)) = store.node_by_id(&reference.target_node_id) {
-                        if matches!(
-                            target_node.kind,
-                            NodeKind::Class | NodeKind::Struct | NodeKind::Union
-                        ) {
-                            kind = EdgeKind::Instantiates;
-                        }
-                    }
+                if kind == EdgeKind::Calls
+                    && matches!(
+                        kind_of(&reference.target_node_id),
+                        Some(NodeKind::Class | NodeKind::Struct | NodeKind::Union)
+                    )
+                {
+                    kind = EdgeKind::Instantiates;
                 }
 
                 // One reference can name several targets — a navigation whose
@@ -3569,8 +3809,11 @@ impl ReferenceResolver {
             if phase.is_empty() {
                 continue;
             }
+            // The store is only read while the phase resolves: its edges and
+            // rows are written once the context is gone, and no file row
+            // moves, so the indexed paths are read once.
             let phase_result = {
-                let context = self.store_context(store);
+                let context = self.store_context(store).with_indexed_files_read_once();
                 self.resolve_all(&phase, &context)
             };
             let edges = self.create_edges(&phase_result.resolved, store);
@@ -3740,7 +3983,8 @@ impl ReferenceResolver {
         // 0..N-1 here is byte-identical to a fresh per-chunk store rebuild — but
         // without that rebuild's per-chunk query storm. Holds only Implements/
         // Extends, so it stays small (inheritance edges, not Calls/References).
-        let mut base_adjacency: HashMap<String, Vec<(String, EdgeKind)>> = HashMap::new();
+        let mut base_adjacency: HashMap<String, Vec<crate::snapshot_context::AdjacentEdge>> =
+            HashMap::new();
 
         let mut aggregate = ResolutionResult {
             stats: ResolutionStats {
@@ -3840,7 +4084,7 @@ impl ReferenceResolver {
                         base_adjacency
                             .entry(edge.source.clone())
                             .or_default()
-                            .push((edge.target.clone(), edge.kind));
+                            .push(crate::snapshot_context::AdjacentEdge::of(edge));
                     }
                 }
                 timings.create_edges += started.elapsed();
@@ -3918,7 +4162,7 @@ impl ReferenceResolver {
         &self,
         store: &Store,
         node_snapshot: &mut Option<SnapshotResolutionContext>,
-        base_adjacency: &mut HashMap<String, Vec<(String, EdgeKind)>>,
+        base_adjacency: &mut HashMap<String, Vec<crate::snapshot_context::AdjacentEdge>>,
         timings: &mut ResolutionTimings,
     ) -> anyhow::Result<SnapshotResolutionContext> {
         let started = Instant::now();
@@ -3929,6 +4173,7 @@ impl ReferenceResolver {
                 node_snapshot.insert(
                     SnapshotResolutionContext::from_store(store, &self.project_root)?
                         .with_max_file_size(self.max_file_size)
+                        .with_recorded_namespace_tables(self.recorded_namespace_tables.clone())
                         .with_lua_loaders(Arc::clone(&self.lua_loaders)),
                 )
             }
@@ -4069,8 +4314,11 @@ impl ReferenceResolver {
             if phase.is_empty() {
                 continue;
             }
+            // The store is only read while the phase resolves: its edges and
+            // rows are written once the context is gone, and no file row
+            // moves, so the indexed paths are read once.
             let phase_result = {
-                let context = self.store_context(store);
+                let context = self.store_context(store).with_indexed_files_read_once();
                 self.resolve_all(&phase, &context)
             };
             let edges = self.create_edges(&phase_result.resolved, store);
@@ -4190,9 +4438,22 @@ impl ReferenceResolver {
 
     /// Fast pre-filter (`hasAnyPossibleMatch`, `index.ts:579-628`).
     fn has_any_possible_match(&self, name: &str) -> bool {
-        let Some(known) = &self.known_names else {
+        self.has_any_possible_match_hiding(name, None)
+    }
+
+    /// [`Self::has_any_possible_match`] in a view that hides `hidden`'s class
+    /// expressions: the names only their classes and members carry name
+    /// nothing there (upstream #2499).
+    fn has_any_possible_match_hiding(
+        &self,
+        name: &str,
+        hidden: Option<&crate::js_class_expressions::ClassExpressions>,
+    ) -> bool {
+        let Some(names) = &self.known_names else {
             return true;
         };
+        let only = hidden.map(crate::js_class_expressions::ClassExpressions::only_names);
+        let known = Known { names, only };
         if known.contains(name) {
             return true;
         }
@@ -4274,8 +4535,20 @@ impl ReferenceResolver {
                 .any(|part| !part.is_empty() && lower_known.contains(part))
     }
 
+    #[cfg(test)]
     fn has_any_possible_match_for(&self, name: &str, language: Language) -> bool {
-        if self.has_any_possible_match(name) {
+        self.has_any_possible_match_for_hiding(name, language, None)
+    }
+
+    /// [`Self::has_any_possible_match_for`] in a view that hides `hidden`'s
+    /// class expressions.
+    fn has_any_possible_match_for_hiding(
+        &self,
+        name: &str,
+        language: Language,
+        hidden: Option<&crate::js_class_expressions::ClassExpressions>,
+    ) -> bool {
+        if self.has_any_possible_match_hiding(name, hidden) {
             return true;
         }
         let Some(known) = &self.known_names else {
@@ -4304,7 +4577,7 @@ impl ReferenceResolver {
     /// Does `reference.reference_name` match an import in its file?
     /// (`matchesAnyImport`, `index.ts:635-647`).
     fn matches_any_import(&self, reference: &RefView, context: &dyn ResolutionContext) -> bool {
-        let imports = context.get_import_mappings(&reference.file_path, reference.language);
+        let imports = crate::python_globals::scope::imports_for(reference, context);
         imports.iter().any(|imp| {
             imp.local_name == reference.reference_name
                 || reference
@@ -4652,6 +4925,19 @@ fn union_persisted_refs(
         }
     }
     Ok(by_id.into_values().collect())
+}
+
+/// The project's node names the pre-filter reads, less `only`: the names
+/// only hidden class expressions carry (upstream #2499).
+struct Known<'k> {
+    names: &'k BTreeSet<String>,
+    only: Option<&'k std::collections::HashSet<String>>,
+}
+
+impl Known<'_> {
+    fn contains(&self, name: &str) -> bool {
+        self.names.contains(name) && !self.only.is_some_and(|only| only.contains(name))
+    }
 }
 
 fn capitalize(s: &str) -> String {
@@ -5135,6 +5421,33 @@ mod tests {
         // (empty) known-set makes has_any_possible_match false, so printf is external.
         r.known_names = Some(BTreeSet::new());
         assert!(r.is_built_in_or_external(&mk_ref("printf", EdgeKind::Calls, Language::C)));
+    }
+
+    /// Upstream #2499: where the class expressions are hidden, a name only
+    /// they carry is no possible match, alone or as a part of a dotted or
+    /// scoped name; every other known name still is.
+    #[test]
+    fn a_name_only_hidden_class_expressions_carry_is_no_possible_match() {
+        let names: BTreeSet<String> = ["HTMLElement", "appendChild", "Formatter"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let only: std::collections::HashSet<String> = ["HTMLElement", "appendChild"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let hidden = Known {
+            names: &names,
+            only: Some(&only),
+        };
+        assert!(!hidden.contains("HTMLElement"));
+        assert!(!hidden.contains("appendChild"));
+        assert!(hidden.contains("Formatter"));
+        let whole = Known {
+            names: &names,
+            only: None,
+        };
+        assert!(whole.contains("HTMLElement"));
     }
 
     #[test]
@@ -6832,6 +7145,220 @@ mod tests {
         assert_eq!(resolved.target_node_id, member.id);
     }
 
+    /// Observe the same scope cache as the production lookup. A pass may
+    /// serve a simple base or own method without reading every assignment.
+    fn python_lookup(
+        source: &str,
+        name: &str,
+        line: i64,
+        kind: EdgeKind,
+        own_method: bool,
+    ) -> (Vec<String>, bool) {
+        let root = fresh_fixture_dir("python-binding-lookup");
+        let file = "src/client.py";
+        std::fs::write(root.join(file), source).unwrap();
+        let extracted = codegraph_extract::extract_file(&root, file).unwrap();
+        let mut store = Store::open(&root.join("index.db")).unwrap();
+        store.upsert_nodes(&extracted.nodes).unwrap();
+        let ctx = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let r = to_ref_view(
+            extracted
+                .unresolved_references
+                .iter()
+                .find(|r| r.reference_kind == kind && r.reference_name == name && r.line == line)
+                .expect("the reference must be emitted"),
+        );
+        let found = if own_method {
+            let target = extracted
+                .nodes
+                .iter()
+                .find(|n| n.kind == NodeKind::Method && n.name == name)
+                .unwrap();
+            let result =
+                ResolvedRef::new(r.clone(), target.id.clone(), 1.0, ResolvedBy::ExactMatch);
+            let kept = crate::python_globals::scope::attributes::self_call(Some(result), &r, &ctx)
+                .unwrap();
+            assert_eq!(kept.target_node_id, target.id);
+            vec![target.qualified_name.clone()]
+        } else {
+            crate::python_globals::scope::imports_for(&r, &ctx)
+                .iter()
+                .filter(|i| i.local_name == name)
+                .map(|i| i.source.clone())
+                .collect()
+        };
+        let scanned =
+            crate::python_globals::scope::has_binding_table(&ctx.source_facts(file).unwrap());
+        drop(ctx);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+        (found, scanned)
+    }
+
+    #[test]
+    fn python_lookup_distinguishes_a_base_from_longer_identifiers() {
+        let src = "from parent import Base\nclass Child(Base):\n    pass\nOtherBase = BaseFlag\nBase_2 = OtherBase\n";
+        let (targets, scanned) = python_lookup(src, "Base", 2, EdgeKind::Extends, false);
+        assert_eq!(targets, ["parent"]);
+        assert!(!scanned);
+        // A separate use of the actual name still needs a scope check.
+        let (targets, scanned) = python_lookup(
+            &format!("{src}copy = Base\n"),
+            "Base",
+            2,
+            EdgeKind::Extends,
+            false,
+        );
+        assert_eq!(targets, ["parent"]);
+        assert!(scanned);
+    }
+
+    #[test]
+    fn python_lookup_checks_class_writes_before_collecting_all_locals() {
+        use crate::python_globals::scope::{attributes::self_call, has_binding_table};
+        let source = r#"def helper(): pass
+class Worker:
+    def send(self):
+        self.absent()
+        self.action()
+        self.other()
+        self.values()
+    def install(self, enabled):
+        if enabled:
+            self.action = helper
+        (self.other,
+         self.values) = pair()
+        report(absent=helper)
+"#;
+        let root = fresh_fixture_dir("python-attribute-write");
+        let file = "src/client.py";
+        std::fs::write(root.join(file), source).unwrap();
+        let extracted = codegraph_extract::extract_file(&root, file).unwrap();
+        let mut store = Store::open(&root.join("index.db")).unwrap();
+        store.upsert_nodes(&extracted.nodes).unwrap();
+        let helper = extracted
+            .nodes
+            .iter()
+            .find(|n| n.name == "helper" && n.kind == NodeKind::Function)
+            .unwrap();
+        let mut names = ["absent", "action", "other", "values"];
+        for _ in 0..2 {
+            let ctx = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+            let facts = ctx.source_facts(file).unwrap();
+            for (i, name) in names.iter().enumerate() {
+                let call = to_ref_view(
+                    extracted
+                        .unresolved_references
+                        .iter()
+                        .find(|r| r.reference_kind == EdgeKind::Calls && r.reference_name == *name)
+                        .expect("emitted self call"),
+                );
+                let prior = matches!(*name, "other" | "values").then(|| {
+                    ResolvedRef::new(call.clone(), helper.id.clone(), 1.0, ResolvedBy::ExactMatch)
+                });
+                let resolved = self_call(prior, &call, &ctx);
+                assert_eq!(
+                    resolved.as_ref().map(|v| &v.target_node_id),
+                    (*name == "action").then_some(&helper.id),
+                    "{name}"
+                );
+                if i == 0 && *name == "absent" {
+                    assert!(!has_binding_table(&facts));
+                }
+            }
+            assert!(has_binding_table(&facts));
+            names.reverse();
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn python_direct_base_needs_no_assignment_scan() {
+        let src = "from parent import Base as Parent\nclass Child(Mixin, Parent):\n    pass\n";
+        let (targets, scanned) = python_lookup(src, "Parent", 2, EdgeKind::Extends, false);
+        assert_eq!(targets, ["parent"]);
+        assert!(!scanned);
+    }
+
+    #[test]
+    fn python_own_method_needs_no_assignment_scan() {
+        let src = "class Child:\n    def go(self): pass\n    def run(self): self.go()\n";
+        let (targets, scanned) = python_lookup(src, "go", 3, EdgeKind::Calls, true);
+        assert_eq!(targets, ["Child::go"]);
+        assert!(!scanned);
+    }
+
+    #[test]
+    fn python_import_in_a_function_name_is_no_inline_import() {
+        let src = "def test_import_items():\n    unknown()\n";
+        let (targets, scanned) = python_lookup(src, "unknown", 2, EdgeKind::Calls, false);
+        assert!(targets.is_empty());
+        assert!(!scanned);
+    }
+
+    #[test]
+    fn python_same_named_local_and_module_bases_still_require_binding_lookup() {
+        for suite in [
+            "def local(): from alternate import Parent; return Parent()\n",
+            "def local():\n    from alternate import Parent\n    return Parent()\n",
+        ] {
+            let src = format!(
+                "from parent import Base as Parent\nclass Child(Parent):\n    pass\n{suite}"
+            );
+            let (base, scanned) = python_lookup(&src, "Parent", 2, EdgeKind::Extends, false);
+            assert_eq!(base, ["parent"]);
+            assert!(scanned);
+            let line = src.lines().count() as i64;
+            let (call, scanned) = python_lookup(&src, "Parent", line, EdgeKind::Calls, false);
+            assert_eq!(call, ["alternate"]);
+            assert!(scanned);
+        }
+    }
+
+    #[test]
+    fn python_base_scan_bound_is_independent_of_query_order() {
+        for n in [4, 256] {
+            let root = fresh_fixture_dir("python-direct-bases");
+            let file = "src/client.py";
+            let mut source = String::new();
+            for i in 0..n {
+                source.push_str(&format!("from lib import Base_{i:03}\n"));
+            }
+            for i in 0..n {
+                source.push_str(&format!("class Child_{i:03}(Base_{i:03}):\n    pass\n"));
+            }
+            std::fs::write(root.join(file), source).unwrap();
+            let mut store = Store::open(&root.join("index.db")).unwrap();
+            let extracted = codegraph_extract::extract_file(&root, file).unwrap();
+            store.upsert_nodes(&extracted.nodes).unwrap();
+            let mut bases: Vec<_> = extracted
+                .unresolved_references
+                .iter()
+                .filter(|r| r.reference_kind == EdgeKind::Extends)
+                .map(to_ref_view)
+                .collect();
+            assert_eq!(bases.len(), n);
+            for _ in 0..2 {
+                let ctx =
+                    crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+                let facts = ctx.source_facts(file).unwrap();
+                for base in &bases {
+                    let found = crate::python_globals::scope::imports_for(base, &ctx);
+                    assert_eq!(found.len(), 1);
+                    assert_eq!(found[0].local_name, base.reference_name);
+                    assert_eq!(found[0].source, "lib");
+                    assert_eq!(
+                        crate::python_globals::scope::has_binding_table(&facts),
+                        n == 256
+                    );
+                }
+                bases.reverse();
+            }
+            drop(store);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
     // Synthetic kind-gate coverage only: this test hand-sets `is_exported = true`
     // on Python class nodes, a state the extractor never produces because Python
     // inherits `LanguageSpec::is_exported`'s `false` (`spec.rs:106`). Real Python

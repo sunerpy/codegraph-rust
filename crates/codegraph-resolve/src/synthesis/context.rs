@@ -43,7 +43,7 @@ use codegraph_core::types::{Language, Node, NodeKind};
 use super::footprint::keys;
 use super::shared_store::SharedStoreContext;
 use super::stage::View;
-use crate::context::reads_re_exports_as_typescript;
+use crate::context::re_export_language;
 use crate::frameworks::route_href::RouteTables;
 use crate::import_resolver::{extract_import_mappings, extract_re_exports};
 use crate::name_matcher::{FileCallables, FileMethods, NameMatcherTables, PatternCheck};
@@ -145,14 +145,11 @@ impl ResolutionContext for ViewContext<'_, '_> {
     }
 
     /// Read as [`StoreResolutionContext`](crate::context::StoreResolutionContext)
-    /// reads it: in the barrel file's own
-    /// language, TypeScript for every file of the JavaScript family and every
-    /// ArkTS `.ets` one.
-    fn get_re_exports(&self, file_path: &str, language: Language) -> Vec<ReExport> {
-        let language = if reads_re_exports_as_typescript(file_path) {
-            Language::TypeScript
-        } else {
-            language
+    /// reads it: in the barrel file's own language, by its path alone
+    /// ([`re_export_language`]), so every importer reads the same list.
+    fn get_re_exports(&self, file_path: &str, _language: Language) -> Vec<ReExport> {
+        let Some(language) = re_export_language(file_path) else {
+            return Vec::new();
         };
         let key = (file_path.to_string(), language);
         if let Some(re_exports) = self.re_exports.borrow().get(&key) {
@@ -412,6 +409,10 @@ impl ResolutionContext for ViewContext<'_, '_> {
         self.store.call(|store| store.compiled_patterns(key, build))
     }
 
+    fn compiled_regex(&self, pattern: &str) -> Option<regex::Regex> {
+        self.store.call(|store| store.compiled_regex(pattern))
+    }
+
     fn cfml_tables(&self) -> Arc<crate::cfml_scope::CfmlTables> {
         self.untracked("cfml_tables");
         self.store.call(|store| store.cfml_tables())
@@ -599,6 +600,49 @@ mod tests {
         }
         drop(context);
         drop(view);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    const SFC_RE_EXPORTS: &str = "<script lang=\"ts\">\nfunction helper() { return 1; }\nexport { helper as util };\nexport * from './y';\n</script>\n";
+
+    /// A component file's re-exports are read by its path, whichever language
+    /// asks first: a Vue `<script>`'s `export { helper as util }` and `export
+    /// *` are the same list for a component importer and a TypeScript one,
+    /// read before or after the other (the first reader once fixed it for
+    /// the run). A file of no JavaScript-family or component language has
+    /// none, whoever asks.
+    #[test]
+    fn a_component_files_re_exports_read_the_same_whichever_language_asks_first() {
+        let dir = temp_dir("sfc-re-exports");
+        let mut store = Store::open(&dir.join("index.db")).unwrap();
+        index_file(&store, &dir, "src/Tok.vue", SFC_RE_EXPORTS, SFC_RE_EXPORTS);
+        let notes = "export * from './y';\n";
+        index_file(&store, &dir, "src/notes.md", notes, notes);
+        let expected =
+            crate::import_resolver::extract_re_exports(SFC_RE_EXPORTS, Language::TypeScript);
+        assert_eq!(expected.len(), 2, "{expected:?}");
+        test_stage!(stage, &mut store, &dir, 1 << 20);
+        for order in [
+            [Language::Vue, Language::TypeScript],
+            [Language::TypeScript, Language::Vue],
+        ] {
+            let view = View::new(&stage);
+            let context = view.context();
+            for language in order {
+                assert_eq!(
+                    context.get_re_exports("src/Tok.vue", language),
+                    expected,
+                    "{order:?}: {language:?}"
+                );
+            }
+            assert!(
+                context
+                    .get_re_exports("src/notes.md", Language::TypeScript)
+                    .is_empty()
+            );
+        }
+        drop(stage);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

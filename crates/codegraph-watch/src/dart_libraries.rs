@@ -17,6 +17,20 @@
 //!   of those, or a Dart file that gives a package its first Dart file or
 //!   takes its last, re-resolves every Dart file: an importer of any library
 //!   on an export chain through it can see other names;
+//! - a library whose files change (a `part` or `part of` added, removed or
+//!   naming another file), with a pubspec.yaml or without one: a `_name` is
+//!   its library's (upstream #2832), so an unchanged file that joined or left
+//!   it, or whose library changed, re-resolves whole, and in each unchanged
+//!   file that stays in it the references naming a `_name` declared in the
+//!   files that joined or left are retried at their sites (a chain's later
+//!   links share the site of its first, and a declaration's type is read by
+//!   name with no privacy gate); when one of the files that joined or left
+//!   was itself changed, added or removed, what it declared before is not at
+//!   hand, and the files that stay re-resolve whole; a subclass whose
+//!   `extends`, `with` or `implements` names a `_` type gains or loses its
+//!   members as the type's file comes into or leaves the subclass's library,
+//!   so the supertypes the files that joined or left declare, or name in
+//!   their inheritance clauses, are checked that way too, pubspec or none;
 //! - a change to a file's imports alone re-resolves the files whose scope
 //!   takes its imports, the parts below it (the file itself re-resolves as
 //!   every changed file does);
@@ -251,6 +265,10 @@ pub(crate) struct DartLibraryRefresh {
     pub(crate) names: BTreeSet<String>,
     /// Parked imports in unchanged files to retry at their sites.
     pub(crate) sites: Vec<FileReferenceSite>,
+    /// Unchanged files that stay in a library whose files changed, with the
+    /// `_name`s the files that joined or left it declare: the references
+    /// naming one are retried at their sites (upstream #2832).
+    pub(crate) private_sites: BTreeMap<String, BTreeSet<String>>,
     /// Rows to write once the sync's resolution is persisted (`None`
     /// deletes).
     rows: BTreeMap<String, Option<LibraryRow>>,
@@ -309,6 +327,15 @@ fn read_text(project_root: &Path, path: &str, max_file_size: u64) -> Option<Stri
 /// one for its packages.
 fn is_dart_path(path: &str) -> bool {
     path.ends_with(".dart")
+}
+
+/// Whether a reference's name writes one of `names` as one of its
+/// identifiers (`_helper`, `g._local`, `_Impl.make().run`, `_Mode.on`): the
+/// name split at every character no Dart identifier holds.
+pub(crate) fn names_one_of(reference_name: &str, names: &BTreeSet<String>) -> bool {
+    reference_name
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .any(|segment| !segment.is_empty() && names.contains(segment))
 }
 
 /// The last segment of an import's URI: the file name of every project file
@@ -433,6 +460,73 @@ pub(crate) fn dart_library_refresh(
                     .filter_map(|path| after.library_of_file(path, &context)),
             )
             .collect();
+        // A `_name` is its library's, read from `part` and `part of` alone,
+        // with a pubspec.yaml or without one (upstream #2832). A file that
+        // joined or left a library sees other private names, and is seen by
+        // other files, so it re-resolves whole. A file that stays sees other
+        // private names only where it names one the files that joined or
+        // left declare: those references are retried at their sites. The
+        // private names of a file the sync changed, added or removed are the
+        // store's new ones or none, not what it declared before, so then the
+        // files that stay re-resolve whole.
+        let mut joined_or_left: BTreeSet<String> = BTreeSet::new();
+        for library in &libraries {
+            let (old, new) = (
+                before.library_members(library, &context),
+                after.library_members(library, &context),
+            );
+            if old == new {
+                continue;
+            }
+            let moved: BTreeSet<&String> = old.symmetric_difference(&new).collect();
+            joined_or_left.extend(
+                moved
+                    .iter()
+                    .filter(|path| is_dart_path(path) && !removed.contains(path.as_str()))
+                    .map(|path| (*path).clone()),
+            );
+            for path in &moved {
+                if unchanged(path) && is_dart_path(path) {
+                    refresh.files.insert((*path).clone());
+                }
+            }
+            let stays: Vec<&String> = old
+                .intersection(&new)
+                .filter(|path| unchanged(path) && is_dart_path(path))
+                .collect();
+            if stays.is_empty() {
+                continue;
+            }
+            if moved.iter().any(|path| !unchanged(path)) {
+                for path in stays {
+                    refresh.files.insert(path.clone());
+                }
+                continue;
+            }
+            let mut private: BTreeSet<String> = BTreeSet::new();
+            for path in moved.iter().filter(|path| is_dart_path(path)) {
+                for node in store.nodes_by_file_path(path)? {
+                    if node.language == Language::Dart && node.name.starts_with('_') {
+                        private.insert(node.name);
+                    }
+                }
+            }
+            if private.is_empty() {
+                continue;
+            }
+            for path in stays {
+                refresh
+                    .private_sites
+                    .entry(path.clone())
+                    .or_default()
+                    .extend(private.iter().cloned());
+            }
+        }
+        for path in after_files.iter().filter(|path| unchanged(path)) {
+            if before.library_of_file(path, &context) != after.library_of_file(path, &context) {
+                refresh.files.insert(path.clone());
+            }
+        }
         // Each library apart: a name can leave one library's reach while
         // another brings it in.
         let mut moved: Vec<(String, Vec<NameFilter>, Vec<NameFilter>)> = Vec::new();
@@ -498,6 +592,18 @@ pub(crate) fn dart_library_refresh(
         for file in &refresh.files {
             types.extend(store.inheritance_ref_names_in_file(file)?);
         }
+        // A `_` type is its library's with a pubspec.yaml or without one
+        // (upstream #2832), which `reach_of` reads only with one. A file that
+        // joined or left a library had every declaration's reach moved, so
+        // the private types it declares are among the names above; a
+        // subclass it declares, changed by this sync or not, names its
+        // supertypes in its inheritance clauses. Either way the subclass
+        // gains or loses the members of a private supertype whose file is,
+        // or no longer is, of its library, in the files that stay and in
+        // every importer.
+        for file in &joined_or_left {
+            types.extend(store.inheritance_ref_names_in_file(file)?);
+        }
         let mut through: BTreeSet<String> = BTreeSet::new();
         for name in &types {
             let decls: Vec<String> = context
@@ -516,6 +622,9 @@ pub(crate) fn dart_library_refresh(
                     decls.iter().any(|decl| {
                         before.reach_of(file, decl, name, &context)
                             != after.reach_of(file, decl, name, &context)
+                            || (name.starts_with('_')
+                                && before.private_visible(file, decl, &context)
+                                    != after.private_visible(file, decl, &context))
                     })
                 });
             if moved {

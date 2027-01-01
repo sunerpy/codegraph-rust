@@ -81,10 +81,26 @@ fn first_line<'f>(facts: &'f SourceFacts, node: &Node) -> Option<&'f str> {
     (index < facts.line_count()).then(|| facts.line(index))
 }
 
-/// The superclass the `@interface` on `decl`'s first line writes, the part
-/// one Objective-C class declaration adds to [`objc_supertypes_of`].
+/// The line of `class`'s `@interface`: the first line of its span that
+/// holds one (upstream #2691). A class may open with an attribute macro on
+/// a line of its own, like `NS_SWIFT_NAME(CrashInstallationStandard)` above
+/// KSCrash's `@interface KSCrashInstallationStandard : KSCrashInstallation`.
+/// Reads at most the class's own lines.
+fn interface_line<'f>(facts: &'f SourceFacts, class: &Node) -> Option<&'f str> {
+    let first = usize::try_from(class.start_line.checked_sub(1)?).ok()?;
+    let last = usize::try_from(class.end_line)
+        .ok()?
+        .min(facts.line_count());
+    (first..last)
+        .map(|index| facts.line(index))
+        .find(|line| line.contains("@interface"))
+}
+
+/// The superclass the `@interface` of `decl` writes ([`interface_line`]),
+/// the part one Objective-C class declaration adds to
+/// [`objc_supertypes_of`].
 pub(crate) fn written_superclass_of(facts: &SourceFacts, decl: &Node) -> Option<String> {
-    first_line(facts, decl).and_then(written_superclass)
+    interface_line(facts, decl).and_then(written_superclass)
 }
 
 /// The superclasses an Objective-C class's `@interface` declarations name,
@@ -108,7 +124,7 @@ pub(crate) fn objc_supertypes_of(name: &str, context: &dyn ResolutionContext) ->
         let Some(facts) = context.source_facts(&decl.file_path) else {
             continue;
         };
-        if let Some(sup) = first_line(&facts, &decl).and_then(written_superclass)
+        if let Some(sup) = written_superclass_of(&facts, &decl)
             && !supers.contains(&sup)
         {
             supers.push(sup);
@@ -302,9 +318,9 @@ pub fn head_row_key(file_path: &str) -> String {
     format!("{HEAD_ROW_KEY_PREFIX}{file_path}")
 }
 
-/// One Objective-C class or property, as the readers of this module take it
-/// from its first line: the superclass a class's `@interface` names, the
-/// type a property is declared with.
+/// One Objective-C class or property, as the readers of this module take
+/// it: the superclass a class's `@interface` line names, the type a
+/// property's first line declares it with.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct HeadEntry {
     /// `class` or `property`.
@@ -328,12 +344,12 @@ impl HeadRow {
             .iter()
             .filter(|node| node.language == Language::ObjC)
             .filter_map(|node| {
-                let line = first_line(&facts, node);
                 let (kind, written) = match node.kind {
-                    NodeKind::Class => ("class", line.and_then(written_superclass)),
+                    NodeKind::Class => ("class", written_superclass_of(&facts, node)),
                     NodeKind::Property => (
                         "property",
-                        line.and_then(|line| written_property_type(line, &node.name)),
+                        first_line(&facts, node)
+                            .and_then(|line| written_property_type(line, &node.name)),
                     ),
                     _ => return None,
                 };
@@ -548,5 +564,28 @@ mod tests {
             ]
         );
         assert_eq!(HeadRow::decode(&row.encode()), Some(row));
+    }
+
+    /// A class that opens with an attribute macro on its own line takes its
+    /// superclass from its `@interface` line, in the row and the readers;
+    /// an `@implementation` has none however far its lines run.
+    #[test]
+    fn a_class_an_attribute_macro_opens_reads_its_interface_line() {
+        let text = "NS_SWIFT_NAME(Standard)\n@interface Std : Base\n@end\n@implementation Std\n- (BOOL)validate {\n    return [super validate];\n}\n@end\n";
+        let opened = node(NodeKind::Class, "Std", "Std.m", (1, 3));
+        let implementation = node(NodeKind::Class, "Std", "Std.m", (4, 8));
+        let facts = SourceFacts::new(Arc::from(text));
+        assert_eq!(
+            written_superclass_of(&facts, &opened).as_deref(),
+            Some("Base")
+        );
+        assert_eq!(written_superclass_of(&facts, &implementation), None);
+        let row = HeadRow::of(text, &[opened, implementation]);
+        assert!(
+            row.entries
+                .iter()
+                .any(|entry| entry.kind == "class" && entry.written.as_deref() == Some("Base")),
+            "{row:?}"
+        );
     }
 }

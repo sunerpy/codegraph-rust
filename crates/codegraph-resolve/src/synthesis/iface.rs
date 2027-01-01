@@ -6,6 +6,8 @@
 //! (`go-implements`) also runs the methods its embeddings promote into it
 //! (#2414's `promotedInto`, W7-15b).
 
+mod parameters;
+
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
@@ -18,18 +20,33 @@ use super::go::{is_embedding, method_key, type_kind};
 use super::stage::{View, node_order};
 
 /// The languages whose methods a call through an interface reaches
-/// (upstream `IFACE_OVERRIDE_LANGS`): not tsx or jsx.
-const LANGUAGES: [Language; 10] = [
+/// (upstream `IFACE_OVERRIDE_LANGS`). A `.tsx` or `.jsx` class is a
+/// TypeScript or JavaScript class, and its base or interface is often in a
+/// `.ts` file, or the other way round (#2828).
+const LANGUAGES: [Language; 12] = [
     Language::Java,
     Language::Kotlin,
     Language::CSharp,
     Language::TypeScript,
+    Language::Tsx,
     Language::JavaScript,
+    Language::Jsx,
     Language::Swift,
     Language::Scala,
     Language::Go,
     Language::Rust,
     Language::ArkTs,
+];
+
+/// The languages whose static and instance methods override only their own
+/// kind (upstream `STATIC_SPLIT_LANGS`, #2761): a JS/TS class's statics are
+/// inherited and overridden by the subclass's statics, its instance methods
+/// by instance methods.
+const STATIC_SPLIT: [Language; 4] = [
+    Language::TypeScript,
+    Language::Tsx,
+    Language::JavaScript,
+    Language::Jsx,
 ];
 
 /// The languages whose files open the pass (upstream's `ifaceEdges` gate).
@@ -305,9 +322,17 @@ fn node_in(view: &View<'_>, nodes: &HashMap<String, Node>, id: &str) -> Result<O
     }
 }
 
+/// A Java static method is hidden and a private one is not inherited.
+/// Neither declaration can be an endpoint of Java virtual dispatch. Other
+/// languages keep their own dispatch rules, including in mixed hierarchies.
+fn dispatchable_method(method: &Node) -> bool {
+    method.language != Language::Java
+        || (!method.is_static && method.visibility.as_deref() != Some("private"))
+}
+
 /// Interface dispatch (`interfaceOverrideEdges`): for each concrete type,
 /// along each of its `extends` and `implements` edges, each method of the
-/// base links to every method of the type with its name (all overloads),
+/// base links to the matching methods of the type with its name,
 /// or its [`method_key`] for a Go interface, at most
 /// [`MAX_CALLBACKS_PER_CHANNEL`] an edge. A Go type's only dispatching
 /// supertype is an interface: its other supertype edges are embeddings. A
@@ -357,6 +382,7 @@ pub(super) fn interface_override_edges(view: &View<'_>) -> Result<Vec<Edge>> {
     };
     let mut edges = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut pairing = parameters::Filter::default();
     let mut promoted: Vec<(&Node, Vec<Node>, usize)> = Vec::new();
     for (_, class) in &concrete {
         // Upstream's `getOutgoingEdges(id, ['implements', 'extends'])`:
@@ -377,7 +403,14 @@ pub(super) fn interface_override_edges(view: &View<'_>) -> Result<Vec<Edge>> {
         // Every overload of a name: a call may resolve to any of them.
         let mut by_name: HashMap<String, Vec<&Node>> = HashMap::new();
         let mut by_go_key: HashMap<String, Vec<&Node>> = HashMap::new();
+        let mut excluded_names = HashSet::new();
         for method in &implementing {
+            if !dispatchable_method(method) {
+                // It still makes this name overloaded. It cannot compete
+                // with an instance method for the best parameter spelling.
+                excluded_names.insert(method.name.as_str());
+                continue;
+            }
             by_name.entry(method.name.clone()).or_default().push(method);
             by_go_key
                 .entry(method_key(method))
@@ -400,7 +433,20 @@ pub(super) fn interface_override_edges(view: &View<'_>) -> Result<Vec<Edge>> {
             let go_keys = base.language == Language::Go && base.kind == NodeKind::Interface;
             let mut added = 0;
             let mut unmatched: Vec<Node> = Vec::new();
-            for base_method in methods.of_base(&base)? {
+            let base_methods = methods.of_base(&base)?;
+            let mut repeated = HashSet::new();
+            if parameters::compares(base.language) {
+                let mut names = HashSet::new();
+                for method in &base_methods {
+                    if !names.insert(method.name.as_str()) {
+                        repeated.insert(method.name.clone());
+                    }
+                }
+            }
+            for base_method in base_methods {
+                if !dispatchable_method(&base_method) {
+                    continue;
+                }
                 if added >= MAX_CALLBACKS_PER_CHANNEL {
                     break;
                 }
@@ -415,13 +461,37 @@ pub(super) fn interface_override_edges(view: &View<'_>) -> Result<Vec<Edge>> {
                     }
                     continue;
                 };
+                // A single name on each side still dispatches as before, even
+                // if their signatures differ. An overload on either side is
+                // the reason to distinguish methods (#2820).
+                let narrowed;
+                let matching = if parameters::compares(base_method.language)
+                    && (matching.len() > 1
+                        || repeated.contains(&base_method.name)
+                        || excluded_names.contains(base_method.name.as_str()))
+                {
+                    narrowed = pairing.select(view, &base_method, matching)?;
+                    &narrowed
+                } else {
+                    matching
+                };
                 for method in matching {
                     if added >= MAX_CALLBACKS_PER_CHANNEL {
                         break;
                     }
-                    if base_method.id == method.id
-                        || !seen.insert((base_method.id.clone(), method.id.clone()))
+                    if base_method.id == method.id {
+                        continue;
+                    }
+                    // A JS/TS static method overrides only a static one, and
+                    // an instance method only an instance one (#2761): B's
+                    // `s()` and the `static s()` of `class A extends B` are
+                    // unrelated, and a call to one never runs the other.
+                    if STATIC_SPLIT.contains(&method.language)
+                        && base_method.is_static != method.is_static
                     {
+                        continue;
+                    }
+                    if !seen.insert((base_method.id.clone(), method.id.clone())) {
                         continue;
                     }
                     edges.push(synthesized(

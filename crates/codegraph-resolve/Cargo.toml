@@ -13,6 +13,12 @@ rust-version.workspace = true
 description = "Cross-file symbol resolution (import resolver, name matcher, framework resolvers) for CodeGraph-rs."
 readme = "../../README.md"
 
+[features]
+# Test seams for dependents' test builds: the steps of the C/C++ line reading
+# the sync's lane tests bound (`name_matcher::take_steps`). NEVER enabled in
+# the shipped binary.
+test-hooks = []
+
 [dependencies]
 codegraph-core = { path = "../codegraph-core" }
 codegraph-store = { path = "../codegraph-store" }

@@ -8,6 +8,54 @@
       "resolvedBy": "import"
     },
     "provenance": null,
+    "source": "file:pkg/__init__.py",
+    "target": "file:pkg/models/__init__.py"
+  },
+  {
+    "col": 0,
+    "kind": "imports",
+    "line": 1,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:pkg/models/__init__.py",
+    "target": "file:pkg/models/user.py"
+  },
+  {
+    "col": 0,
+    "kind": "imports",
+    "line": 1,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:pkg/models/user.py",
+    "target": "file:pkg/models/base.py"
+  },
+  {
+    "col": 0,
+    "kind": "imports",
+    "line": 1,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:pkg/service.py",
+    "target": "file:pkg/__init__.py"
+  },
+  {
+    "col": 0,
+    "kind": "imports",
+    "line": 1,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
     "source": "file:tests/test_service.py",
     "target": "file:pkg/service.py"
   },

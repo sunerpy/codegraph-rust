@@ -11,26 +11,6 @@
   },
   {
     "candidates": null,
-    "col": 12,
-    "file_path": "consumer.rs",
-    "from_node_id": "file:consumer.rs",
-    "language": "rust",
-    "line": 1,
-    "reference_kind": "imports",
-    "reference_name": "crate::Bits"
-  },
-  {
-    "candidates": null,
-    "col": 18,
-    "file_path": "consumer.rs",
-    "from_node_id": "file:consumer.rs",
-    "language": "rust",
-    "line": 1,
-    "reference_kind": "imports",
-    "reference_name": "crate::Greet"
-  },
-  {
-    "candidates": null,
     "col": 23,
     "file_path": "impl_ownership.rs",
     "from_node_id": "method:6ddb55846e243b76871de524e0099384",
@@ -38,16 +18,6 @@
     "line": 64,
     "reference_kind": "references",
     "reference_name": "Self"
-  },
-  {
-    "candidates": null,
-    "col": 25,
-    "file_path": "consumer.rs",
-    "from_node_id": "file:consumer.rs",
-    "language": "rust",
-    "line": 1,
-    "reference_kind": "imports",
-    "reference_name": "crate::UnitStruct"
   },
   {
     "candidates": null,

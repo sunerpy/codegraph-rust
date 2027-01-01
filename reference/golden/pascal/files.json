@@ -1,0 +1,146 @@
+[
+  {
+    "content_hash": "a6da53ad72314d5e1a80ec11aace34419ecb68d4c2396c3acdfd0b71e2b9e5fb",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 3,
+    "path": "Alternatives.pas",
+    "size": 621
+  },
+  {
+    "content_hash": "99ed244ba4ea339571871ef55ff3f9ec35422263867b748a92a00b6fdad893f6",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 5,
+    "path": "Assembler.pas",
+    "size": 744
+  },
+  {
+    "content_hash": "6fa87f6166d0d8e8b76193a6298f300d65569f9e03fb5507111ed3fa89235391",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 7,
+    "path": "Auth.pas",
+    "size": 479
+  },
+  {
+    "content_hash": "e262e1f82ac14671a01a4ec5e1861a2930a0dff91d7a8a59a076e4779b462926",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 5,
+    "path": "Base.pas",
+    "size": 254
+  },
+  {
+    "content_hash": "f70e89fb2f825e9c7a0245ffa954d5d031265918f2c80e987e84d497dbf86aa3",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 3,
+    "path": "Begins.pas",
+    "size": 292
+  },
+  {
+    "content_hash": "cb9696c37a10a299ed7ec7648851e20c8bedf49a84284f3a6ac994b27522a1fa",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 2,
+    "path": "Forms.pas",
+    "size": 441
+  },
+  {
+    "content_hash": "f06766bdb6a082cbe07294cf21b5b26e69c15cb9603b2f97dbbdc06b54468a6d",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 5,
+    "path": "Headers.pas",
+    "size": 421
+  },
+  {
+    "content_hash": "a4389aa76a09faf414a648d993b402240472dc9e2ec53c521735056f88fcb50d",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 3,
+    "path": "Labels.pas",
+    "size": 325
+  },
+  {
+    "content_hash": "617a4180ac4353578f3369ed29f3d890215df48a51890d06a96abd7086f84594",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 3,
+    "path": "Lib.pas",
+    "size": 189
+  },
+  {
+    "content_hash": "24e98a7cc81737b8696498435cb5e46a02a909a58002241c61637e05862232ce",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 5,
+    "path": "Loop.pas",
+    "size": 517
+  },
+  {
+    "content_hash": "8fbf25d7d341543c28936f579c691d13d69ba9e03b6a5eedf462a189bc004ce3",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 6,
+    "path": "Marks.pas",
+    "size": 525
+  },
+  {
+    "content_hash": "14021c9def5ff542dba0cfc759f1f3abaad3923065e4348cb31d9caf49e242ad",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 8,
+    "path": "Min.pas",
+    "size": 498
+  },
+  {
+    "content_hash": "ba144a39f5785b1439cb6a8065034a4bd3a00d96a633bcf5b920777d7d39e4cf",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 10,
+    "path": "People.pas",
+    "size": 708
+  },
+  {
+    "content_hash": "6b06074a5e3508e10c536d0b9fc032fa417dc8ee38605201059aa118cf6d8475",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 6,
+    "path": "Records.pas",
+    "size": 700
+  },
+  {
+    "content_hash": "c6d1623935ea28b9f8386aa63aa894585b4cdd9b7375802fe0da63350d0b4ccb",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 6,
+    "path": "Recv.pas",
+    "size": 428
+  },
+  {
+    "content_hash": "f47b95b9a21b3611a0af4b6ccf340caeff2d5f13a06ca398ec6162cbb0a77bd1",
+    "errors": null,
+    "generated": 0,
+    "language": "pascal",
+    "node_count": 3,
+    "path": "Reraises.pas",
+    "size": 291
+  }
+]

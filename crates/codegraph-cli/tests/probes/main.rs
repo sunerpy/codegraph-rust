@@ -8,7 +8,54 @@
 //! `cargo test --test probes -- pr2392` finds every probe of one family. The
 //! harness and its selector notation are documented in [`support`].
 
+mod aspnet_routes;
+mod c_preparse;
+mod callee_shapes;
+mod cpp_auto_locals;
+mod cpp_declarations;
+mod cpp_macro_methods;
+mod cpp_members;
+mod cpp_receivers;
+mod csharp_calls;
+mod dart_names;
+mod enclosing_members;
+mod exact_name_confidence;
+mod go_decls;
+mod go_imports;
+mod go_scope;
+mod grammar_upgrades;
+mod iface_overloads;
+mod java_records;
+mod jest_manual_mocks;
+mod js_call_scope;
+mod js_default_bindings;
+mod js_module_paths;
+mod js_reexports;
+mod js_workspaces;
+mod jsx_components;
+mod jsx_local_tags;
+mod jsx_wrappers;
+mod jvm_initializers;
+mod jvm_supertypes;
+mod kotlin_rewrites;
+mod pascal_routines;
+mod py_bases;
+mod py_globals;
+mod py_modules;
+mod py_overloads;
+mod py_scope;
+mod py_self;
+mod reference_target_kind;
+mod rust_calls;
+mod rust_uses;
+mod scan_scope;
+mod self_loops;
+mod sfc_elements;
 mod support;
+mod swift_calls;
+mod ts_dispatch;
+mod ts_hierarchy;
+mod ts_typed_receivers;
 
 use support::{Project, assert_edge, assert_no_edge, assert_unresolved};
 
@@ -6632,10 +6679,10 @@ class basic_json
         );
     }
 
-    /// Upstream #2443: the end of a declaration begun on the line above
-    /// names no type, not even its template argument's
-    /// (`CachableEntry<BlobContents>>>& blob_reqs` under
-    /// `autovector<std::pair<…,`).
+    /// Upstream #2443, as #2555 changed it: the end of a declaration begun on
+    /// the line above is read with that line, not as its template argument's
+    /// type (`CachableEntry<BlobContents>>>& blob_reqs` under
+    /// `autovector<std::pair<…,` declares an `autovector`).
     #[test]
     fn pr2443_a_declaration_tail_from_the_line_above_names_no_type() {
         let project = nested_template_project(&[
@@ -6670,8 +6717,8 @@ class basic_json
         ]);
         let graph = project.graph();
         assert_eq!(
-            callees(graph, "rocksdb::MultiGetBlob"),
-            Vec::<String>::new(),
+            resolved_callees(graph, "rocksdb::MultiGetBlob"),
+            ["rocksdb::autovector::size instance-method@0.9"],
             "{}",
             graph.report()
         );
@@ -7524,10 +7571,12 @@ mod java {
     }
 
     /// #2195 with a package only Scala files declare: Scala files index no
-    /// namespace node (neither upstream nor here), so the package is no
-    /// project package and the import owns its name, as upstream decides it.
+    /// namespace node (neither upstream nor here), but the import's leading
+    /// `app` is a project package, so the import owns no name. The Java
+    /// `Circle` of another package is not in reach, which leaves Scala's,
+    /// the class the import names, as the one candidate.
     #[test]
-    fn pr2195_a_package_only_scala_declares_is_outside() {
+    fn pr2195_an_import_of_a_package_only_scala_declares_names_its_class() {
         let project = Project::new()
             .file(
                 "src/scala/Geometry.scala",
@@ -7552,9 +7601,15 @@ mod java {
         );
         assert_eq!(
             edges_from(graph, "src/app/Area.java"),
-            Vec::<String>::new(),
+            ["references Circle"],
             "{}",
             graph.report()
+        );
+        graph.assert_edge(
+            "method app::Area::of",
+            "references",
+            "class Circle @src/scala/Geometry.scala",
+            Some("exact-match"),
         );
     }
 
@@ -8425,6 +8480,67 @@ mod kotlin {
             "{}",
             graph.report()
         );
+    }
+
+    /// A Kotlin file that ends in `@` after a class head, with no newline
+    /// after it, is indexed: tree-sitter-kotlin-ng 1.1.0's scanner never
+    /// returns on one, and `codegraph init` did not finish. An init still
+    /// running after 20 s is killed before the test fails, so no spinning
+    /// process outlives the test.
+    #[test]
+    fn a_kotlin_file_ending_in_an_annotation_without_a_newline_is_indexed() {
+        use std::ffi::OsStr;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        let project = Project::new().file("src/A.kt", "class A\n@");
+        let logs = assert_fs::TempDir::new().expect("create a log directory");
+        let log = |name: &str| std::fs::File::create(logs.path().join(name)).expect("create a log");
+        let mut init = Command::new(super::support::bin())
+            .arg("init")
+            .arg(project.root())
+            .current_dir(project.root())
+            .env("CODEGRAPH_NO_DAEMON", "1")
+            .env("CODEGRAPH_NO_WATCH", "1")
+            .stdin(Stdio::null())
+            .stdout(log("init.out"))
+            .stderr(log("init.err"))
+            .spawn()
+            .expect("spawn codegraph init");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let exit = loop {
+            if let Some(exit) = init.try_wait().expect("poll codegraph init") {
+                break Some(exit);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let stderr = || std::fs::read_to_string(logs.path().join("init.err")).unwrap_or_default();
+        let Some(exit) = exit else {
+            let _ = init.kill();
+            let _ = init.wait();
+            panic!(
+                "`codegraph init` did not finish within 20 s and was killed\n--- stderr\n{}",
+                stderr()
+            );
+        };
+        assert!(
+            exit.success(),
+            "`codegraph init` exited with {exit}\n--- stderr\n{}",
+            stderr()
+        );
+        let output = super::support::codegraph(
+            project.root(),
+            [
+                OsStr::new("status"),
+                project.root().as_os_str(),
+                OsStr::new("--json"),
+            ],
+        );
+        let status: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("`status --json` prints JSON");
+        assert_eq!(status["fileCount"], 1, "{status}");
     }
 }
 
@@ -10779,17 +10895,12 @@ mod swift {
     /// after `try?` and `try` are the control. Upstream's TortureTry.swift,
     /// reduced to calls whose callees the project declares.
     ///
-    /// Not yet on Windows: the held tree-sitter-swift 0.7.3 builds the `try!`
-    /// entry of its scanner's 64-bit mask as `1UL << 32`, which MSVC folds to
-    /// 0, so there `try! Message2(…)` parses as a call of `! Message2` and
-    /// `try! Settings.Defaults.load()` loses its receiver. 0.7.4 fixes it but
-    /// regenerates the grammar, which needs a walker change first
-    /// (docs/grammar-manifest.md); drop the `ignore` with that upgrade.
+    /// On every platform: tree-sitter-swift 0.7.3 built the `try!` entry of
+    /// its scanner's 64-bit mask as `1UL << 32`, which MSVC folds to 0, so a
+    /// Windows build parsed `try! Message2(…)` as a call of `! Message2` and
+    /// `try! Settings.Defaults.load()` lost its receiver; 0.7.4 writes
+    /// `1ULL << FAKE_TRY_BANG` (bit 33 there).
     #[test]
-    #[cfg_attr(
-        windows,
-        ignore = "tree-sitter-swift 0.7.3 misparses `try!` on MSVC (upstream #2683)"
-    )]
     fn pr2683_a_call_after_try_bang_links_what_it_calls() {
         let project = Project::new()
             .file(
@@ -11575,6 +11686,8 @@ mod go {
                     "Ptr WatchResponse",
                     "Slice WatchResponse",
                     "WatchChan WatchResponse",
+                    // #2655: a struct references its fields' types.
+                    "WatchResponse Event",
                 ],
                 "{label}\n{report}"
             );
@@ -11783,6 +11896,8 @@ mod go {
             assert_eq!(
                 type_refs(graph, "gin.go"),
                 [
+                    // #2655: a struct references its fields' types.
+                    "Context HandlersChain",
                     "Generic List",
                     "Grid Cell",
                     "HandlerFunc Context",
@@ -17108,10 +17223,10 @@ mod dart_chains {
     /// class is a member of it first; a closure's untyped parameter hides a
     /// field of its name. And the reading of a reference placed where its
     /// chain starts: a receiver-less call of the name inside the chain's
-    /// arguments is that call's own; an arrow this grammar ended in front of
-    /// a call (`() => a ?? b.load()`, recorded by the bare name where the
-    /// arrow's tail starts) is a chain link written after `b.`, which links
-    /// nothing rather than a namesake.
+    /// arguments is that call's own. An arrow tree-sitter-dart 0.2.0 ended in
+    /// front of a call (`() => a ?? b.load()`) linked nothing; 0.3.0 ends it
+    /// after the call, a call on the parameter `b`, which links its type's
+    /// method.
     #[test]
     fn keep_rust_dart_chain_typing_reads_the_evidence_upstream_reads() {
         let project = Project::new()
@@ -17269,7 +17384,13 @@ mod dart_chains {
             ],
             "{report}"
         );
-        assert_eq!(use_from("misparsedArrow"), Vec::<String>::new(), "{report}");
+        // tree-sitter-dart 0.3.0 ends the arrow after the call, so `b.load()`
+        // is a call on the parameter `b`.
+        assert_eq!(
+            use_from("misparsedArrow"),
+            ["misparsedArrow -> Repo::load"],
+            "{report}"
+        );
         assert_eq!(
             from("lib/types.dart", "viaClosure"),
             ["viaClosure -> A::next"],
@@ -18321,8 +18442,8 @@ mod dart_prefixes {
     /// it. Never a method, getter or function: `@riverpod` is
     /// riverpod_annotation's constant, not the analyzer's extension getter,
     /// and `@meta.protected` / `@meta.immutable` are package:meta's. KEEP-RUST:
-    /// this grammar writes a dotted annotation's name as a `qualified` node,
-    /// recorded by its last name as upstream records it.
+    /// this grammar writes a dotted annotation's name as a `qualified_name`
+    /// node, recorded by its last name as upstream records it.
     #[test]
     fn pr2390_a_dart_annotation_links_what_it_is_written_as() {
         let project = Project::new()
@@ -19118,11 +19239,9 @@ mod import_bindings {
     ];
 
     /// What this port's fresh index links from the importers to the modules
-    /// (upstream's `LINKS`, in this port's graph: it does not link Astro's
-    /// `Shell` to the `BaseLayout` component, upstream's one other link).
-    /// Express's mount route references the router its default import names
-    /// (W7-19a).
-    const LINKS: [&str; 22] = [
+    /// (upstream's `LINKS`, in this port's graph). Express's mount route
+    /// references the router its default import names (W7-19a).
+    const LINKS: [&str; 24] = [
         // The test file's top-level `const page = <Component />` renders it
         // (W7-14e's `jsx-render`), recomputed with the import's link.
         "calls constant src/pages/groups_page.test.tsx -> function src/pages/groups_page.tsx::Component",
@@ -19139,12 +19258,14 @@ mod import_bindings {
         "imports file src/layouts/LayoutMain.vue -> file src/views/error/404.vue::404.vue",
         "imports file src/pages/groups_page.test.tsx -> file src/pages/groups_page.tsx::groups_page.tsx",
         "imports file src/pages/groups_page.test.tsx -> function src/pages/groups_page.tsx::Component",
+        "imports file src/pages/index.astro -> component src/layouts/BaseLayout.astro::BaseLayout",
         "imports file src/pages/index.astro -> file src/layouts/BaseLayout.astro::BaseLayout.astro",
         "imports file src/routes/routes.ts -> file src/routes/tag/tag.controller.ts::tag.controller.ts",
         "imports file src/use-ns.ts -> file src/ns.ts::ns.ts",
         "instantiates function src/draw.ts -> class src/widgets/Widget.ts::Widget",
         "references component src/App.svelte -> component src/lib/Hero.svelte::Hero",
         "references component src/layouts/LayoutMain.vue -> component src/views/error/404.vue::404",
+        "references component src/pages/index.astro -> component src/layouts/BaseLayout.astro::BaseLayout",
         "references constant src/pages/groups_page.test.tsx -> function src/pages/groups_page.tsx::Component",
         "references route backend/server.js -> constant backend/routes/uploadRoutes.js::router",
     ];
@@ -20325,12 +20446,13 @@ mod frameworks {
             "class UsersService @src/admin/users.service.ts",
         );
         // The file's own class, though another file is named by the
-        // convention.
+        // convention: the one candidate in the reference's file is a
+        // settled exact-name pick, above the convention's guess.
         graph.assert_edge(
             "method Session::constructor",
             "references",
             "class AuthGuard @src/auth/session.ts",
-            Some("framework"),
+            Some("exact-match"),
         );
         graph.assert_no_edge(
             "method Session::constructor",
@@ -21489,14 +21611,13 @@ mod express {
         }
     }
 
-    /// Strategy 1 asks Express first, as upstream registers it, so where it
-    /// and a later framework answer one reference at the same confidence,
-    /// Express's answer stands. `validateContext()` is a middleware name to
-    /// Express and a context name to React, each `0.8` to the file's own
-    /// declaration; a second declaration elsewhere keeps name matching
-    /// below them. Without Express the edge is React's.
+    /// `validateContext()` is a middleware name to Express and a context
+    /// name to React, each `0.8` to the file's own declaration. A bare call
+    /// reaches no other file's namesake of a name its file binds, so that
+    /// declaration is the one candidate left to name matching, which scores
+    /// it 0.9 and outranks both conventions, with Express or without it.
     #[test]
-    fn express_answers_a_confidence_tie_ahead_of_react() {
+    fn a_files_own_declaration_outranks_the_express_and_react_conventions() {
         let app = "import express from 'express';\nconst app = express();\nfunction validateContext() {\n  return (req: any, res: any, next: any) => next();\n}\napp.use(validateContext());\nexport default app;\n";
         for (dependencies, framework) in [
             ("\"express\":\"^4.18.0\",\"react\":\"^18.2.0\"", "express"),
@@ -21519,9 +21640,9 @@ mod express {
                 "function validateContext @server/app.ts",
             );
             assert_eq!(edges.len(), 1, "{framework}\n{}", graph.report());
-            assert_eq!(edges[0].resolved_by(), Some("framework"));
-            assert_eq!(edges[0].metadata["framework"], framework);
-            assert_eq!(edges[0].confidence(), Some(0.8));
+            assert_eq!(edges[0].resolved_by(), Some("exact-match"));
+            assert_eq!(edges[0].metadata.get("framework"), None);
+            assert_eq!(edges[0].confidence(), Some(0.9));
         }
     }
 }
@@ -30001,7 +30122,7 @@ mod synthesis {
         assert_eq!((edge.line, edge.col), (Some(7), None), "{edge:?}");
         assert_eq!(
             project_metadata_with_prefix(&project.db(), "synthesis_version"),
-            [("synthesis_version".to_string(), "24".to_string())]
+            [("synthesis_version".to_string(), "25".to_string())]
         );
     }
 
@@ -30974,12 +31095,11 @@ mod synthesis {
         links
     }
 
-    /// Upstream's interface pass: each method of an interface links to
-    /// every method of its implementation with that name, overloads
-    /// included (a call may resolve to any of them), as a `calls` edge from
-    /// the base method's line.
+    /// Upstream's interface pass (#2820): the same two base overloads reach
+    /// only their matching implementations, with the original call and
+    /// registration metadata on each edge.
     #[test]
-    fn w714c_an_interface_method_reaches_each_overload_of_its_implementation() {
+    fn w714c_an_interface_overload_reaches_its_matching_implementation() {
         let project = Project::new()
             .file(
                 "src/app/Repo.java",
@@ -30987,12 +31107,9 @@ mod synthesis {
             )
             .index();
         let graph = graph_of(&project);
-        assert_eq!(
-            interface_links(graph),
-            vec!["app::Repo::save -> app::JpaRepo::save"; 4],
-            "{}",
-            graph.report()
-        );
+        let mut pairs = Vec::new();
+        assert_eq!(graph.nodes_matching("method app::Repo::save").len(), 2);
+        assert_eq!(graph.nodes_matching("method app::JpaRepo::save").len(), 2);
         for edge in graph
             .edges
             .iter()
@@ -31002,6 +31119,12 @@ mod synthesis {
                 graph.node(&edge.source).unwrap(),
                 graph.node(&edge.target).unwrap(),
             );
+            pairs.push((
+                source.qualified_name.as_str(),
+                source.start_line,
+                target.qualified_name.as_str(),
+                target.start_line,
+            ));
             assert_eq!(edge.kind, "calls", "{edge:?}");
             assert_eq!(
                 (edge.line, edge.col),
@@ -31016,6 +31139,16 @@ mod synthesis {
                 "{edge:?}"
             );
         }
+        pairs.sort_unstable();
+        assert_eq!(
+            pairs,
+            [
+                ("app::Repo::save", 4, "app::JpaRepo::save", 9),
+                ("app::Repo::save", 5, "app::JpaRepo::save", 10),
+            ],
+            "incorrect cross-pair in interface dispatch: {}",
+            graph.report()
+        );
     }
 
     /// Every language the pass reads links through its supertype edges: a
@@ -31126,9 +31259,10 @@ mod synthesis {
     }
 
     /// The languages outside upstream's set link nothing through the pass:
-    /// a `.tsx` class implementing an interface, a Python subclass and a
-    /// C++ one (whose overrides are the C++ pass's); neither does a class
-    /// without methods.
+    /// a Python subclass and a C++ one (whose overrides are the C++
+    /// pass's); neither does a class without methods. A `.tsx` class
+    /// implementing a `.ts` interface links, as a `.ts` one does (upstream
+    /// #2828 put TSX and JSX in the set).
     #[test]
     fn w714c_other_languages_and_empty_classes_link_nothing() {
         let project = Project::new()
@@ -31165,7 +31299,7 @@ mod synthesis {
         }
         assert_eq!(
             interface_links(graph),
-            Vec::<String>::new(),
+            ["Shape::area -> Square::area"],
             "{}",
             graph.report()
         );
@@ -44303,16 +44437,17 @@ mod mobile_bridges {
     }
 
     /// KEEP-RUST (W7-21): an Objective-C message to `self` reaches the
-    /// sender's own method by name. Another class's method of the selector
-    /// makes that match score 0.4, below the 0.6 the bridge gives the
-    /// `@objc` Swift method the selector's base name names, but a bridge
-    /// fills in only where no candidate in the message's language is.
+    /// sender's own method by name. A category's method of the selector in
+    /// the sender's file makes that match score 0.4, a pick by line distance,
+    /// below the 0.6 the bridge gives the `@objc` Swift method the selector's
+    /// base name names, but a bridge fills in only where no candidate in the
+    /// message's language is.
     #[test]
     fn w721_a_message_the_sender_answers_stays_off_the_bridge() {
         let project = index(&[
             (
                 "Foo.m",
-                "@implementation Foo\n- (id)objectAtIndex:(NSUInteger)index {\n    return nil;\n}\n- (id)first {\n    return [self objectAtIndex:0];\n}\n@end\n",
+                "@implementation Foo\n- (id)objectAtIndex:(NSUInteger)index {\n    return nil;\n}\n- (id)first {\n    return [self objectAtIndex:0];\n}\n@end\n\n@implementation Foo (Paging)\n- (id)objectAtIndex:(NSUInteger)index {\n    return nil;\n}\n@end\n",
             ),
             (
                 "Bar.m",
@@ -44343,10 +44478,11 @@ mod mobile_bridges {
     }
 
     /// KEEP-RUST (W7-21): a bare JavaScript call reaches the function its
-    /// own file declares. A Java `@ReactMethod` of the name makes that match
-    /// score 0.4, below the bridge's 0.6 answer by name, but the bridge fills
-    /// in only where no candidate in the call's language is. A call through
-    /// `NativeModules.Fx` still reaches the Java method at 0.95.
+    /// own file declares. A Java `@ReactMethod` of the name is no candidate
+    /// of a bare call, so that function is the one left and scores 0.9, above
+    /// the bridge's 0.6 answer by name, which would fill in only where no
+    /// candidate in the call's language is. A call through `NativeModules.Fx`
+    /// still reaches the Java method at 0.95.
     #[test]
     fn w721_a_function_the_file_declares_stays_off_the_bridge() {
         let project = index(&[
@@ -44370,7 +44506,7 @@ mod mobile_bridges {
         );
         let local = out_of(graph, use_feature, "calls");
         assert_eq!(local[0].resolved_by(), Some("exact-match"));
-        assert_eq!(local[0].confidence(), Some(0.4));
+        assert_eq!(local[0].confidence(), Some(0.9));
         let native_feature = node(graph, "nativeFeature", "src/index.ts");
         assert_eq!(
             callees(graph, native_feature),
@@ -44671,8 +44807,11 @@ mod arkui {
     /// entry. Upstream asserts the `add -> addToCart` call, which this port
     /// already reaches through the property's type; what ohpm adds is the
     /// binding, by import through the entry's re-export. The module
-    /// reference names no path, so it stays unresolved, as upstream's
-    /// `isJsPathSpecifier` leaves a bare specifier (#2263).
+    /// reference names no path, but a bare module some import names is the
+    /// file `resolve_import_path` finds for it (upstream `isJsBareModuleRef`,
+    /// #2649): the member's entry. Before #2649 it stayed unresolved, as
+    /// `isJsPathSpecifier` leaves a bare specifier (#2263); this assertion is
+    /// rewritten for that contract.
     #[test]
     fn w724a1_ohpm_bare_import_resolves_to_the_members_entry() {
         let project = Project::new()
@@ -44699,9 +44838,10 @@ mod arkui {
             project,
             "method GoodsViewModel::add" => calls => "method CartRepository::addToCart"
         );
-        assert_unresolved!(
+        assert_edge!(
             project,
-            "file:feature/goods/src/main/ets/GoodsViewModel.ets" => imports => "data"
+            "file:feature/goods/src/main/ets/GoodsViewModel.ets" => imports => "file:core/data/Index.ets",
+            resolved_by = "import"
         );
     }
 
@@ -45114,6 +45254,105 @@ mod arkui {
             synthesized(ambiguous.graph(), "arkui-route"),
             Vec::<String>::new()
         );
+    }
+
+    /// An ohpm manifest of 1,024,000 bytes naming `name` and the entry
+    /// `src/entry.ets`: the step budget of one workspace load reads three
+    /// such manifests whole and refuses the fourth's read part way.
+    fn large_ohpm_manifest(name: &str) -> String {
+        let head = format!("{{ \"name\": \"{name}\", \"main\": \"src/entry.ets\", \"pad\": \"");
+        let tail = "\" }\n";
+        let text = format!(
+            "{head}{}{tail}",
+            "x".repeat(1_024_000 - head.len() - tail.len())
+        );
+        assert_eq!(text.len(), 1_024_000);
+        text
+    }
+
+    /// The ohpm members `data1` to `data4` under `core/`, each manifest of
+    /// 1,024,000 bytes but `data4`'s when `refused` is false, and a consumer
+    /// of `data4`'s entry. `data4` holds a router call to `pages/Detail`, a
+    /// page `core/data1` (a member) and `entry/` (no member) each hold, one
+    /// to `pages/Cart`, which only `data4` holds, and an emit of a dotted
+    /// key that a function in `data4` and one in `entry/` subscribe to.
+    fn ohpm_scope_project(refused: bool) -> Project {
+        let page =
+            |name: &str| format!("@Entry\n@Component\nstruct {name} {{\n  build() {{\n  }}\n}}\n");
+        let mut project = Project::new()
+            .file(
+                "feature/goods/oh-package.json5",
+                "{ \"name\": \"goods\", \"dependencies\": { \"data1\": \"file:../../core/data1\", \"data2\": \"file:../../core/data2\", \"data3\": \"file:../../core/data3\", \"data4\": \"file:../../core/data4\" } }\n",
+            )
+            .file(
+                "feature/goods/src/main/ets/Use.ets",
+                "import { v4 } from \"data4\";\n\nexport function use(): number {\n  return v4();\n}\n",
+            )
+            .file(
+                "core/data4/src/main/ets/Nav.ets",
+                "import router from '@ohos.router';\n\nexport function go(): void {\n  router.pushUrl({ url: 'pages/Detail' });\n}\n\nexport function open(): void {\n  router.pushUrl({ url: 'pages/Cart' });\n}\n",
+            )
+            .file(
+                "core/data4/src/main/ets/Bus.ets",
+                "import emitter from '@ohos.events.emitter';\n\nexport function fire(): void {\n  emitter.emit(EventIds.CART_CHANGED);\n}\n\nexport function hear(): void {\n  emitter.on(EventIds.CART_CHANGED, () => {});\n}\n",
+            )
+            .file("core/data4/src/main/ets/pages/Cart.ets", &page("Cart"))
+            .file("core/data1/src/main/ets/pages/Detail.ets", &page("Detail"))
+            .file("entry/src/main/ets/pages/Detail.ets", &page("Detail"))
+            .file(
+                "entry/src/main/ets/Listen.ets",
+                "import emitter from '@ohos.events.emitter';\n\nexport function listen(): void {\n  emitter.on(EventIds.CART_CHANGED, () => {});\n}\n",
+            );
+        for index in 1..=4 {
+            let name = format!("data{index}");
+            let manifest = if index == 4 && !refused {
+                "{ \"name\": \"data4\", \"main\": \"src/entry.ets\" }\n".to_string()
+            } else {
+                large_ohpm_manifest(&name)
+            };
+            project = project
+                .file(&format!("core/{name}/oh-package.json5"), &manifest)
+                .file(
+                    &format!("core/{name}/src/entry.ets"),
+                    &format!("export function v{index}(): number {{\n  return {index};\n}}\n"),
+                );
+        }
+        project
+    }
+
+    /// An ohpm member whose `main` read the workspace load's step budget
+    /// refuses resolves no import, but its folder, which the `file:`
+    /// dependency names without the read, stays its module for the router
+    /// and emitter bridges, as when its manifest is small and read whole:
+    /// its call to a page two other modules hold stays ambiguous, and its
+    /// emit pairs with the subscriber in its own folder, not the one in
+    /// `entry/`, which is no member.
+    #[test]
+    fn w724a2_a_refused_ohpm_members_folder_stays_its_module() {
+        let (refused, init) = ohpm_scope_project(true).index_capturing();
+        let small = ohpm_scope_project(false).index();
+        let stderr = String::from_utf8_lossy(&init.stderr);
+        assert!(
+            stderr.contains("stopped at their budget"),
+            "the load refused data4's read: {stderr}"
+        );
+        let consumer = "file:feature/goods/src/main/ets/Use.ets";
+        assert_no_edge!(refused, consumer => imports => "function v4");
+        assert_edge!(small, consumer => imports => "function v4");
+        for project in [&refused, &small] {
+            assert_no_edge!(project, "function go" => calls => "struct Detail @entry/src/main/ets/pages/Detail.ets");
+            assert_no_edge!(project, "function go" => calls => "struct Detail @core/data1/src/main/ets/pages/Detail.ets");
+            assert_edge!(project, "function open" => calls => "struct Cart");
+            assert_edge!(project, "function fire" => calls => "function hear");
+            assert_no_edge!(project, "function fire" => calls => "function listen");
+        }
+        for by in ["arkui-route", "arkui-emitter"] {
+            assert_eq!(
+                synthesized(refused.graph(), by),
+                synthesized(small.graph(), by),
+                "{by}"
+            );
+        }
     }
 }
 

@@ -156,6 +156,30 @@
     "target": "struct:306ad387530d1e49ad70e35ee0097658"
   },
   {
+    "col": 10,
+    "kind": "references",
+    "line": 21,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "struct:8aefb8f45fcaf50d0ec2790e5cf8a531",
+    "target": "type_alias:e73237bbfed7e10ddc7970e008f40349"
+  },
+  {
+    "col": 10,
+    "kind": "references",
+    "line": 8,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "struct:f3bd083b128204a4a98cb72d3ad0e848",
+    "target": "type_alias:e73237bbfed7e10ddc7970e008f40349"
+  },
+  {
     "col": 11,
     "kind": "calls",
     "line": 8,
@@ -441,6 +465,18 @@
     "target": "type_alias:d37ff45960d1ced0ea7715b31b2064d3"
   },
   {
+    "col": 22,
+    "kind": "calls",
+    "line": 19,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "component:0c2df2f7d459dcea12a463694976dcd7",
+    "target": "function:4a0a192ed01bc54b4119555df6ab0425"
+  },
+  {
     "col": 23,
     "kind": "references",
     "line": 18,
@@ -469,9 +505,8 @@
     "kind": "references",
     "line": 14,
     "metadata": {
-      "confidence": 0.7,
-      "framework": "go",
-      "resolvedBy": "framework"
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
     },
     "provenance": null,
     "source": "function:207fddb9f2ee9a4411fbcefb730ff29a",
@@ -568,13 +603,25 @@
     "kind": "references",
     "line": 18,
     "metadata": {
-      "confidence": 0.7,
-      "framework": "go",
-      "resolvedBy": "framework"
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
     },
     "provenance": null,
     "source": "function:f8f21c17f8656f84fc213474805a9ec3",
     "target": "struct:306ad387530d1e49ad70e35ee0097658"
+  },
+  {
+    "col": 33,
+    "kind": "references",
+    "line": 22,
+    "metadata": {
+      "confidence": 0.95,
+      "fnRef": true,
+      "resolvedBy": "function-ref"
+    },
+    "provenance": null,
+    "source": "component:f74058222cb6649c0db9a827ae7a9ae5",
+    "target": "function:8f5b72053ff7706cdb08df0c55f7af7a"
   },
   {
     "col": 35,
@@ -593,7 +640,7 @@
     "kind": "calls",
     "line": 5,
     "metadata": {
-      "confidence": 0.7,
+      "confidence": 0.9,
       "resolvedBy": "exact-match"
     },
     "provenance": null,
@@ -647,6 +694,30 @@
     "provenance": null,
     "source": "method:6c6925fe488048baffe7829bf858bf9d",
     "target": "class:0d1fdbdc20d3c1524720e79b000ddd1d"
+  },
+  {
+    "col": 40,
+    "kind": "references",
+    "line": 10,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "struct:9913848e6f980d5dd318f7e9c0c30431",
+    "target": "struct:1c8d98fa3bc515c71e3b7706aac50e26"
+  },
+  {
+    "col": 40,
+    "kind": "references",
+    "line": 15,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "struct:306ad387530d1e49ad70e35ee0097658",
+    "target": "struct:1c8d98fa3bc515c71e3b7706aac50e26"
   },
   {
     "col": 40,
@@ -787,9 +858,8 @@
     "kind": "instantiates",
     "line": 15,
     "metadata": {
-      "confidence": 0.7,
-      "framework": "go",
-      "resolvedBy": "framework"
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
     },
     "provenance": null,
     "source": "function:207fddb9f2ee9a4411fbcefb730ff29a",
@@ -806,6 +876,30 @@
     "provenance": null,
     "source": "function:33d9d8364fb2a1c7aabe3039389f7a9c",
     "target": "function:706e19e00afd3aaea61071890ff2d2ba"
+  },
+  {
+    "col": 7,
+    "kind": "references",
+    "line": 27,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "function:a9aecb462a10d6650f368d2460c39c08",
+    "target": "component:0c2df2f7d459dcea12a463694976dcd7"
+  },
+  {
+    "col": 7,
+    "kind": "references",
+    "line": 28,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "function:a9aecb462a10d6650f368d2460c39c08",
+    "target": "component:f74058222cb6649c0db9a827ae7a9ae5"
   },
   {
     "col": 7,
@@ -861,7 +955,7 @@
     "kind": "calls",
     "line": 8,
     "metadata": {
-      "confidence": 0.5,
+      "confidence": 0.9,
       "resolvedBy": "exact-match"
     },
     "provenance": null,
@@ -921,9 +1015,8 @@
     "kind": "instantiates",
     "line": 19,
     "metadata": {
-      "confidence": 0.7,
-      "framework": "go",
-      "resolvedBy": "framework"
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
     },
     "provenance": null,
     "source": "function:f8f21c17f8656f84fc213474805a9ec3",
@@ -1139,6 +1232,19 @@
   {
     "col": null,
     "kind": "calls",
+    "line": 18,
+    "metadata": {
+      "synthesizedBy": "jsx-render",
+      "via": "Button",
+      "wrapped": true
+    },
+    "provenance": "heuristic",
+    "source": "component:0c2df2f7d459dcea12a463694976dcd7",
+    "target": "function:595130805dbc5283cae772b2aac73fa1"
+  },
+  {
+    "col": null,
+    "kind": "calls",
     "line": 2,
     "metadata": {
       "registeredAt": "js/src/app.js:2",
@@ -1191,6 +1297,19 @@
   {
     "col": null,
     "kind": "calls",
+    "line": 22,
+    "metadata": {
+      "synthesizedBy": "jsx-render",
+      "via": "Button",
+      "wrapped": true
+    },
+    "provenance": "heuristic",
+    "source": "component:f74058222cb6649c0db9a827ae7a9ae5",
+    "target": "function:595130805dbc5283cae772b2aac73fa1"
+  },
+  {
+    "col": null,
+    "kind": "calls",
     "line": 23,
     "metadata": {
       "field": "Discovery.refreshf",
@@ -1215,6 +1334,30 @@
     "provenance": "heuristic",
     "source": "method:0f7eaf3a1a022ad3a1c6e72c49bf6a12",
     "target": "function:63f50595e4b93b47584b5a76d0547a43"
+  },
+  {
+    "col": null,
+    "kind": "calls",
+    "line": 24,
+    "metadata": {
+      "synthesizedBy": "jsx-render",
+      "via": "QuietButton"
+    },
+    "provenance": "heuristic",
+    "source": "function:a9aecb462a10d6650f368d2460c39c08",
+    "target": "component:f74058222cb6649c0db9a827ae7a9ae5"
+  },
+  {
+    "col": null,
+    "kind": "calls",
+    "line": 24,
+    "metadata": {
+      "synthesizedBy": "jsx-render",
+      "via": "ToneButton"
+    },
+    "provenance": "heuristic",
+    "source": "function:a9aecb462a10d6650f368d2460c39c08",
+    "target": "component:0c2df2f7d459dcea12a463694976dcd7"
   },
   {
     "col": null,
@@ -2354,6 +2497,87 @@
     "line": null,
     "metadata": null,
     "provenance": null,
+    "source": "file:js/src/Badge.jsx",
+    "target": "component:0c2df2f7d459dcea12a463694976dcd7"
+  },
+  {
+    "col": null,
+    "kind": "contains",
+    "line": null,
+    "metadata": null,
+    "provenance": null,
+    "source": "file:js/src/Badge.jsx",
+    "target": "component:f74058222cb6649c0db9a827ae7a9ae5"
+  },
+  {
+    "col": null,
+    "kind": "contains",
+    "line": null,
+    "metadata": null,
+    "provenance": null,
+    "source": "file:js/src/Badge.jsx",
+    "target": "constant:7bef6592725711e0e3aad799ee630407"
+  },
+  {
+    "col": null,
+    "kind": "contains",
+    "line": null,
+    "metadata": null,
+    "provenance": null,
+    "source": "file:js/src/Badge.jsx",
+    "target": "function:4a0a192ed01bc54b4119555df6ab0425"
+  },
+  {
+    "col": null,
+    "kind": "contains",
+    "line": null,
+    "metadata": null,
+    "provenance": null,
+    "source": "file:js/src/Badge.jsx",
+    "target": "function:595130805dbc5283cae772b2aac73fa1"
+  },
+  {
+    "col": null,
+    "kind": "contains",
+    "line": null,
+    "metadata": null,
+    "provenance": null,
+    "source": "file:js/src/Badge.jsx",
+    "target": "function:8f5b72053ff7706cdb08df0c55f7af7a"
+  },
+  {
+    "col": null,
+    "kind": "contains",
+    "line": null,
+    "metadata": null,
+    "provenance": null,
+    "source": "file:js/src/Badge.jsx",
+    "target": "function:a9aecb462a10d6650f368d2460c39c08"
+  },
+  {
+    "col": null,
+    "kind": "contains",
+    "line": null,
+    "metadata": null,
+    "provenance": null,
+    "source": "file:js/src/Badge.jsx",
+    "target": "import:869801b9334586980186c1701ced17ce"
+  },
+  {
+    "col": null,
+    "kind": "contains",
+    "line": null,
+    "metadata": null,
+    "provenance": null,
+    "source": "file:js/src/Badge.jsx",
+    "target": "import:869a298c66ec7896adecd9f43d967e10"
+  },
+  {
+    "col": null,
+    "kind": "contains",
+    "line": null,
+    "metadata": null,
+    "provenance": null,
     "source": "file:js/src/Counter.tsx",
     "target": "function:33d9d8364fb2a1c7aabe3039389f7a9c"
   },
@@ -3027,5 +3251,27 @@
     "provenance": null,
     "source": "constant:df0d8b2254e4ba3660d72179cef212c8",
     "target": "constant:d3bb0e99a96c57777bb522356d235e1b"
+  },
+  {
+    "col": null,
+    "kind": "references",
+    "line": null,
+    "metadata": {
+      "valueRef": true
+    },
+    "provenance": null,
+    "source": "function:4a0a192ed01bc54b4119555df6ab0425",
+    "target": "constant:7bef6592725711e0e3aad799ee630407"
+  },
+  {
+    "col": null,
+    "kind": "references",
+    "line": null,
+    "metadata": {
+      "valueRef": true
+    },
+    "provenance": null,
+    "source": "function:a9aecb462a10d6650f368d2460c39c08",
+    "target": "constant:7bef6592725711e0e3aad799ee630407"
   }
 ]

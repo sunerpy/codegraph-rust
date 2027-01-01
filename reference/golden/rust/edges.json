@@ -12,6 +12,30 @@
     "target": "method:e3a6ddebdcc8fea332bc9fd28acd3c7b"
   },
   {
+    "col": 12,
+    "kind": "imports",
+    "line": 1,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:consumer.rs",
+    "target": "union:466d8ec81e4f465f813cbcac35562ca9"
+  },
+  {
+    "col": 18,
+    "kind": "imports",
+    "line": 1,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:consumer.rs",
+    "target": "trait:822b89fd17ee8e49a50fbe03e4fe72de"
+  },
+  {
     "col": 22,
     "kind": "references",
     "line": 48,
@@ -34,6 +58,18 @@
     "provenance": null,
     "source": "function:190b8fbf32e627648ed53f2ce8cc285c",
     "target": "union:466d8ec81e4f465f813cbcac35562ca9"
+  },
+  {
+    "col": 25,
+    "kind": "imports",
+    "line": 1,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "import"
+    },
+    "provenance": null,
+    "source": "file:consumer.rs",
+    "target": "struct:280f7daaeca096946aa3484658c88063"
   },
   {
     "col": 25,

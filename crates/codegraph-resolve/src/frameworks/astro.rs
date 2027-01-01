@@ -12,6 +12,7 @@ use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 use serde_json::Value;
 
+use super::component_folder::in_referencing_folder;
 use super::js_scan::JS_SPACE;
 use super::page_component::{page_component_ref, resolve_page_component};
 use super::{framework_node, sole};
@@ -175,10 +176,10 @@ fn is_pascal_case(name: &str) -> bool {
 }
 
 /// Upstream `resolveComponent`, each tier resolved only through its sole
-/// candidate: the components of the name whose path starts with the
-/// referencing file's directory (no trailing `/`: an empty one at the root),
+/// candidate: the components of the name in the referencing file's folder
+/// or below it ([`in_referencing_folder`]; a file at the root has none),
 /// else every component of the name. Upstream takes the first of the
-/// directory's; several are ambiguous here, and several elsewhere are
+/// folder's; several are ambiguous here, and several elsewhere are
 /// ambiguous upstream too (#764), both left to the name matcher.
 fn resolve_component(
     name: &str,
@@ -190,12 +191,11 @@ fn resolve_component(
         .into_iter()
         .filter(|node| node.kind == NodeKind::Component)
         .collect();
-    let from_dir = from_file.rfind('/').map_or("", |slash| &from_file[..slash]);
-    let in_dir = |node: &&Arc<Node>| node.file_path.starts_with(from_dir);
-    if components.iter().any(|node| in_dir(&node)) {
-        sole(components.iter().filter(in_dir)).map(|node| node.id.clone())
-    } else {
+    let near = in_referencing_folder(from_file, &components, |node| node.file_path.as_str());
+    if near.is_empty() {
         sole(components.iter()).map(|node| node.id.clone())
+    } else {
+        sole(near).map(|node| node.id.clone())
     }
 }
 
@@ -653,10 +653,15 @@ mod tests {
         assert_eq!(target(&ctx_of(vec![near, twin, far.clone()]), &tag), None);
         let other = component("src/layouts/Card.astro", "Card");
         assert_eq!(target(&ctx_of(vec![far.clone(), other]), &tag), None);
-        // The directory is a prefix without its `/`, as upstream reads it.
+        // The folder is compared whole (#3020): `src/pagesmith/` is not
+        // `src/pages/`, so its `Card` is one more elsewhere.
         let sibling = component("src/pagesmith/Card.astro", "Card");
         assert_eq!(
             target(&ctx_of(vec![sibling.clone(), far.clone()]), &tag),
+            None
+        );
+        assert_eq!(
+            target(&ctx_of(vec![sibling.clone()]), &tag),
             Some((sibling.id, 0.8))
         );
     }

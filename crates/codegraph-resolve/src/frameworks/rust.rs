@@ -1202,6 +1202,15 @@ pub fn actix() {
             })
     }
 
+    /// Declarations of the modules the `use`s below walk through, each where
+    /// a `#[path]` puts it: the walk can't tell such a module, so the name
+    /// a `use` binds through it is left to the rules under test.
+    const X_MOD: &str = "#[path = \"routes/x.rs\"] mod x;";
+    const A_MOD: &str = "#[path = \"routes/a.rs\"] mod a;";
+    const HANDLERS_MOD: &str = "#[path = \"routes/handlers.rs\"] mod handlers;";
+    const OTHER_MOD: &str = "#[path = \"routes/other.rs\"] mod other;";
+    const MODELS_MOD: &str = "#[path = \"routes/models.rs\"] mod models;";
+
     fn ctx_of(nodes: Vec<Node>) -> RouteCtx {
         nodes.into_iter().fold(RouteCtx::default(), |ctx, node| {
             let file = node.file_path.clone();
@@ -1216,6 +1225,8 @@ pub fn actix() {
             let other = node(NodeKind::Function, name, "src/other/users.rs", 3);
             let ctx = ctx_of(vec![other, preferred.clone()]);
             let uses = [
+                HANDLERS_MOD,
+                OTHER_MOD,
                 &*format!("use crate::handlers::users::{name};"),
                 &*format!("use crate::other::users::{name};"),
             ];
@@ -1238,7 +1249,7 @@ pub fn actix() {
             assert_eq!(
                 resolve_with(
                     ctx,
-                    &["use crate::x::list_handler;"],
+                    &[X_MOD, "use crate::x::list_handler;"],
                     "list_handler",
                     EdgeKind::Calls
                 ),
@@ -1251,7 +1262,7 @@ pub fn actix() {
     #[test]
     fn a_handler_is_no_method() {
         let method = node(NodeKind::Method, "list_handler", "src/handlers/users.rs", 3);
-        let uses = ["use crate::handlers::users::list_handler;"];
+        let uses = [HANDLERS_MOD, "use crate::handlers::users::list_handler;"];
         let ctx = ctx_of(vec![method.clone()]);
         assert_eq!(
             resolve_with(ctx, &uses, "list_handler", EdgeKind::Calls),
@@ -1286,7 +1297,7 @@ pub fn actix() {
                 assert_eq!(
                     resolve_with(
                         ctx,
-                        &[&*format!("use crate::x::{name};")],
+                        &[X_MOD, &*format!("use crate::x::{name};")],
                         name,
                         EdgeKind::References
                     ),
@@ -1305,7 +1316,7 @@ pub fn actix() {
         assert_eq!(
             resolve_with(
                 ctx,
-                &["use crate::x::UserService;"],
+                &[X_MOD, "use crate::x::UserService;"],
                 "UserService",
                 EdgeKind::References
             ),
@@ -1325,7 +1336,7 @@ pub fn actix() {
                 let other = node(NodeKind::Struct, "User", "src/legacy/user.rs", 3);
                 let ctx = ctx_of(vec![other, preferred.clone()]);
                 assert_eq!(
-                    resolve_with(ctx, &["use crate::x::User;"], "User", kind),
+                    resolve_with(ctx, &[X_MOD, "use crate::x::User;"], "User", kind),
                     Some((preferred.id, 0.7)),
                     "{dir} {kind:?}"
                 );
@@ -1334,7 +1345,12 @@ pub fn actix() {
         // A trait is no model.
         let ctx = ctx_of(vec![node(NodeKind::Trait, "User", "src/models/user.rs", 3)]);
         assert_eq!(
-            resolve_with(ctx, &["use crate::x::User;"], "User", EdgeKind::References),
+            resolve_with(
+                ctx,
+                &[X_MOD, "use crate::x::User;"],
+                "User",
+                EdgeKind::References
+            ),
             None
         );
     }
@@ -1348,7 +1364,7 @@ pub fn actix() {
         assert_eq!(
             resolve_with(
                 ctx,
-                &["use crate::x::User2;"],
+                &[X_MOD, "use crate::x::User2;"],
                 "User2",
                 EdgeKind::References
             ),
@@ -1360,7 +1376,12 @@ pub fn actix() {
         let user = node(NodeKind::Struct, "User", "src/models/user.rs", 3);
         let ctx = ctx_of(vec![user.clone()]);
         assert_eq!(
-            resolve_with(ctx, &["use crate::x::User;"], "User", EdgeKind::References),
+            resolve_with(
+                ctx,
+                &[X_MOD, "use crate::x::User;"],
+                "User",
+                EdgeKind::References
+            ),
             Some((user.id, 0.7))
         );
         let ctx = ctx_of(vec![file_node("src/v.rs")]);
@@ -1382,7 +1403,7 @@ pub fn actix() {
         assert_eq!(
             resolve_with(
                 ctx,
-                &["use crate::a::x::list_handler;"],
+                &[A_MOD, "use crate::a::x::list_handler;"],
                 "list_handler",
                 EdgeKind::Calls
             ),
@@ -1394,7 +1415,7 @@ pub fn actix() {
         assert_eq!(
             resolve_with(
                 ctx,
-                &["use crate::a::x::list_handler;"],
+                &[A_MOD, "use crate::a::x::list_handler;"],
                 "list_handler",
                 EdgeKind::Calls
             ),
@@ -1440,7 +1461,7 @@ pub fn actix() {
         assert_eq!(
             resolve_with(
                 ctx,
-                &["use crate::models::context::Context;"],
+                &[MODELS_MOD, "use crate::models::context::Context;"],
                 "Context",
                 EdgeKind::References
             ),
@@ -1459,7 +1480,7 @@ pub fn actix() {
         assert_eq!(
             resolve_with(
                 ctx,
-                &["use crate::x::UserService;"],
+                &[X_MOD, "use crate::x::UserService;"],
                 "UserService",
                 EdgeKind::References
             ),

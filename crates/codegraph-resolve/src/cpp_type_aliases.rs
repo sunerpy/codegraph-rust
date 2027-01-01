@@ -81,7 +81,7 @@ struct TypeName {
 }
 
 /// `SkipList<const char*, Cmp<int>>::Iterator` → `SkipList::Iterator`.
-pub(crate) fn strip_template_arguments(text: &str) -> String {
+pub fn strip_template_arguments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut depth = 0usize;
     for c in text.chars() {
@@ -160,8 +160,37 @@ pub(crate) fn is_cpp_pointer_type(raw: &str) -> bool {
 /// The `::` segments of a written type: `const ns::Foo<T>&` → `["ns", "Foo"]`.
 /// `None` when what is written is not a plain (possibly qualified) type name:
 /// `unsigned int`, `decltype(…)`, a function type.
-pub(crate) fn cpp_type_segments(raw: &str) -> Option<Vec<String>> {
+pub fn cpp_type_segments(raw: &str) -> Option<Vec<String>> {
     cpp_type_name(raw).map(|name| name.names)
+}
+
+/// The top-level arguments of the first template argument list in a written
+/// type (upstream #2440 `cppTemplateArguments`): `["Iterator"]` for `const
+/// std::unique_ptr<Iterator>&`, `["Foo", "Deleter<Foo>"]` for
+/// `std::unique_ptr<Foo, Deleter<Foo>>`. `None` when it has none, or the list
+/// is not closed. Linear in the text.
+pub(crate) fn cpp_template_arguments(raw: &str) -> Option<Vec<String>> {
+    let open = raw.find('<')?;
+    let mut depth = 0usize;
+    for (at, c) in raw[open..].char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    let inner = &raw[open + 1..open + at];
+                    return Some(
+                        split_top_level(inner)
+                            .into_iter()
+                            .map(|argument| argument.trim().to_string())
+                            .collect(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// C and C++ declare the names a C++ file can see (a header may be either).
@@ -189,7 +218,7 @@ pub(crate) fn is_class_kind(kind: NodeKind) -> bool {
 
 /// Scopes visible from inside the scope `qualified`, innermost first, ending
 /// with the global scope.
-pub(crate) fn scopes_within(qualified: &str) -> Vec<String> {
+pub fn scopes_within(qualified: &str) -> Vec<String> {
     let parts: Vec<&str> = if qualified.is_empty() {
         Vec::new()
     } else {
@@ -203,7 +232,7 @@ pub(crate) fn scopes_within(qualified: &str) -> Vec<String> {
 
 /// The scope a declaration sits in: `leveldb::MemTable` for
 /// `leveldb::MemTable::Table`.
-pub(crate) fn parent_scope(qualified: &str) -> &str {
+pub fn parent_scope(qualified: &str) -> &str {
     qualified.rsplit_once("::").map_or("", |(scope, _)| scope)
 }
 
@@ -283,7 +312,7 @@ fn declaration_text(node: &Node, context: &dyn ResolutionContext) -> Option<Stri
 }
 
 /// Split `text` on commas outside `<>`, `()`, `[]` and `{}`.
-fn split_top_level(text: &str) -> Vec<&str> {
+pub(crate) fn split_top_level(text: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
@@ -306,7 +335,7 @@ fn split_top_level(text: &str) -> Vec<&str> {
 /// char*, KeyComparator>` for `typedef SkipList<const char*, KeyComparator>
 /// Table;` and for `using Table = SkipList<const char*, KeyComparator>;`.
 /// `None` when `text` declares no alias of that name.
-fn aliased_type_in(text: &str, name: &str) -> Option<String> {
+pub fn aliased_type_in(text: &str, name: &str) -> Option<String> {
     let escaped = regex::escape(name);
     // Each pattern compiles only when `text` writes what it needs.
     if let Some(using) = (text.contains("using") && text.contains(name))
@@ -337,7 +366,12 @@ fn aliased_type_in(text: &str, name: &str) -> Option<String> {
 /// Lines `start_line - 4 ..= start_line - 1` of `facts`' text, the last cut
 /// before `start_column`, joined by `separator`: the text a declaration's
 /// `template <…>` header ends.
-fn text_before(facts: &SourceFacts, start_line: i64, start_column: i64, separator: &str) -> String {
+pub(crate) fn text_before(
+    facts: &SourceFacts,
+    start_line: i64,
+    start_column: i64,
+    separator: &str,
+) -> String {
     let at = line_index(start_line);
     let mut parts: Vec<&str> = (at.saturating_sub(3)..at.min(facts.line_count()))
         .map(|index| facts.line(index))
@@ -446,6 +480,36 @@ enum Declared {
 /// Which declarations a lookup can see; every one unless a caller narrows it
 /// (upstream #2407).
 pub(crate) type Visible<'v> = Option<&'v dyn Fn(&Node) -> bool>;
+
+/// Whether a lookup that sees what `visible` lets it can see a type
+/// declaration named `name` ([`lookup_segments`]).
+pub(crate) fn cpp_declares_type(
+    name: &str,
+    context: &dyn ResolutionContext,
+    visible: &dyn Fn(&Node) -> bool,
+) -> bool {
+    !type_declarations(name, context, Some(visible)).is_empty()
+}
+
+/// The type declarations named like a segment of a written type, as
+/// [`cpp_class_named`] reads its segments, that a lookup that sees what
+/// `visible` lets it can see: a lookup of `{path}::{written}` finds nothing
+/// unless the path's first segment declares a type or one of these (or of
+/// the path's own later segments) writes it in its qualified name
+/// ([`lookup_segments`]). `None` when `written` is no plain type name.
+pub(crate) fn cpp_segment_declarations(
+    written: &str,
+    context: &dyn ResolutionContext,
+    visible: &dyn Fn(&Node) -> bool,
+) -> Option<Vec<Arc<Node>>> {
+    let name = cpp_type_name(written)?;
+    Some(
+        name.names
+            .iter()
+            .flat_map(|segment| type_declarations(segment, context, Some(visible)))
+            .collect(),
+    )
+}
 
 /// C and C++ declarations named `name` that can stand for a type or scope.
 fn type_declarations(
@@ -558,9 +622,17 @@ fn collect_template_header(
     let Some(at) = before.rfind("template") else {
         return;
     };
+    // Specifiers, attributes and macros may come between the header and
+    // where the declaration starts (upstream #2532): protobuf's `template
+    // <typename T, typename... Args>` / `PROTOBUF_NDEBUG_INLINE static T*
+    // Create(…)`.
     static HEADER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let header =
-        HEADER.get_or_init(|| Regex::new(r"^template\s*<([\s\S]*)>\s*$").expect("template list"));
+    let header = HEADER.get_or_init(|| {
+        Regex::new(
+            r"^template\s*<([\s\S]*)>(?:\s*(?:\[\[[^\]]*\]\]|(?:static|inline|constexpr|consteval|virtual|explicit|friend|extern)\b|[A-Z][A-Z0-9]*_[A-Z0-9_]*\b(?:\s*\([^()]*\))?))*\s*$",
+        )
+        .expect("template list")
+    });
     let Some(list) = header.captures(&before[at..]) else {
         return;
     };
@@ -589,12 +661,25 @@ pub(crate) fn template_parameters_around(
     let Some(facts) = context.source_facts(&node.file_path) else {
         return Arc::default();
     };
+    template_parameters_in(node, &facts, &|scope| {
+        context.get_nodes_by_qualified_name_shared(scope)
+    })
+}
+
+/// [`template_parameters_around`] of `node`, whose file's facts are `facts`,
+/// with `named` the nodes of a qualified name (those of `node`'s file are
+/// read).
+pub(crate) fn template_parameters_in(
+    node: &Node,
+    facts: &SourceFacts,
+    named: &dyn Fn(&str) -> Vec<Arc<Node>>,
+) -> Arc<BTreeSet<String>> {
     facts.cpp_template_parameters(&node.id, |facts| {
         let mut names = BTreeSet::new();
         collect_template_header(facts, node.start_line, node.start_column, &mut names);
         let mut scope = parent_scope(&node.qualified_name);
         while !scope.is_empty() {
-            for class in context.get_nodes_by_qualified_name_shared(scope) {
+            for class in named(scope) {
                 if !is_c_family(&class)
                     || !is_class_kind(class.kind)
                     || class.file_path != node.file_path
@@ -822,6 +907,55 @@ pub(crate) fn resolve_cpp_aliased_type(
     }
 }
 
+/// What [`cpp_aliased_type_written`] reads of an alias.
+#[derive(Debug, Clone)]
+pub(crate) enum CppAliasText {
+    /// The name is no alias the lookup finds.
+    NotAnAlias,
+    /// An alias whose type can't be read: one each `#if` arm declares
+    /// differently, a member of the aliased type (`Table::Iterator`), an
+    /// alias template, or a `decltype(…)` or `typename …` type.
+    Unreadable,
+    /// The type the alias names, as its declaration writes it, and the alias.
+    Written { text: String, alias: Arc<Node> },
+}
+
+/// The type the C++ alias written as `written` names, as the alias's
+/// declaration writes it, template arguments and all (upstream #2492
+/// `cppAliasedTypeWritten`): `std::vector<std::shared_ptr<BlobFileMetaData>>`
+/// for rocksdb's `BlobFiles` under `using BlobFiles = std::vector<…>;`. The
+/// alias is looked up from `scopes` (innermost first), as [`cpp_class_named`]
+/// looks a name up, and only its own text is read: what that names is the
+/// caller's to look up in turn, from where the alias is declared.
+pub(crate) fn cpp_aliased_type_written(
+    written: &str,
+    scopes: &[String],
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> CppAliasText {
+    let Some(name) = cpp_type_name(written) else {
+        return CppAliasText::NotAnAlias;
+    };
+    let (found, next) = lookup_segments(&name, scopes, reference, context, None);
+    let alias = match found {
+        None | Some(Declared::Class(_)) | Some(Declared::Other) => {
+            return CppAliasText::NotAnAlias;
+        }
+        Some(Declared::Ambiguous(_)) => return CppAliasText::Unreadable,
+        Some(Declared::Alias(alias)) => alias,
+    };
+    if next != name.names.len() || is_alias_template(&alias, context) {
+        return CppAliasText::Unreadable;
+    }
+    static OPAQUE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let opaque =
+        OPAQUE.get_or_init(|| Regex::new(r"\b(?:typename|decltype)\b").expect("opaque type"));
+    match declaration_text(&alias, context).and_then(|text| aliased_type_in(&text, &alias.name)) {
+        Some(text) if !opaque.is_match(&text) => CppAliasText::Written { text, alias },
+        _ => CppAliasText::Unreadable,
+    }
+}
+
 /// The name receiver inference gives a type resolved through aliases: the
 /// aliased type's last segment (`SkipList`), as for any declared type, with
 /// the nested part of a name reached through the alias kept on it
@@ -835,6 +969,22 @@ pub(crate) fn cpp_aliased_type_name(resolved: &CppAliasedType) -> String {
         .cloned()
         .collect::<Vec<_>>()
         .join("::")
+}
+
+/// The qualified name of the project class a type resolved through aliases
+/// is, if it is one: `leveldb::SkipList::Iterator` (upstream #2493
+/// `cppAliasedClass`).
+pub(crate) fn cpp_aliased_class(
+    resolved: &CppAliasedType,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    let names: Vec<String> = resolved
+        .target
+        .iter()
+        .chain(&resolved.rest)
+        .cloned()
+        .collect();
+    class_named(&names, &scopes_within(&resolved.scope), context)
 }
 
 /// What a C++ type name names when it is looked up for a class (upstream
@@ -932,6 +1082,14 @@ pub(crate) fn cpp_class_named(
 /// and how many of its segments that took: a class's member is looked up in
 /// the class, and an alias ends the walk (the rest of the name starts at the
 /// returned index). `visible` narrows the declarations the lookup can see.
+///
+/// It finds something only when the lookup sees a type declaration named
+/// like the first segment, or one named like a later segment whose
+/// qualified name writes the first followed by `::`: the scope walk starts
+/// from the first segment's declarations, and the spelled prefixes match a
+/// later segment's by qualified name. [`cpp_declares_type`] and
+/// [`cpp_segment_declarations`] tell those apart, so a caller can leave out
+/// the lookups that cannot find anything.
 fn lookup_segments(
     name: &TypeName,
     scopes: &[String],
@@ -1109,6 +1267,24 @@ fn expand(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_written_type_lists_its_first_template_arguments() {
+        assert_eq!(
+            cpp_template_arguments("const std::unique_ptr<Iterator>&"),
+            Some(vec!["Iterator".to_string()])
+        );
+        assert_eq!(
+            cpp_template_arguments("std::unique_ptr<Foo, Deleter<Foo>>"),
+            Some(vec!["Foo".to_string(), "Deleter<Foo>".to_string()])
+        );
+        assert_eq!(
+            cpp_template_arguments("std::map<int, std::vector<é>>::iterator"),
+            Some(vec!["int".to_string(), "std::vector<é>".to_string()])
+        );
+        assert_eq!(cpp_template_arguments("Iterator*"), None);
+        assert_eq!(cpp_template_arguments("std::unique_ptr<Iterator"), None);
+    }
 
     fn segments(raw: &str) -> Option<Vec<String>> {
         cpp_type_segments(raw)

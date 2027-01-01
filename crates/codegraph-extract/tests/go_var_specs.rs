@@ -324,3 +324,6 @@ fn a_go_signature_counts_utf16_units_as_upstream() {
     );
     assert_eq!(signature_of(&result, NodeKind::Variable, "broken"), None);
 }
+
+#[path = "go_var_specs/go_declarations.rs"]
+mod go_declarations;

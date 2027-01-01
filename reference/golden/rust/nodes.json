@@ -1581,7 +1581,7 @@
     "start_column": 4,
     "start_line": 30,
     "type_parameters": null,
-    "visibility": null
+    "visibility": "private"
   },
   {
     "decorators": null,

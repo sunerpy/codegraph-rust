@@ -198,7 +198,7 @@ mixin Timestamped {
 
 // ---------------------------------------------------------------------------
 // Dart — enum + enum constants, type_alias, and import/export module names.
-// Covers enum_member_types (enum_constant), type_alias_types, and
+// Covers enum_member_types (enum_entry), type_alias_types, and
 // extract_import's library_import/library_export string-literal path.
 // ---------------------------------------------------------------------------
 

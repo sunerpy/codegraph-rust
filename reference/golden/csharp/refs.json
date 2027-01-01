@@ -88,5 +88,15 @@
     "line": 50,
     "reference_kind": "references",
     "reference_name": "Console"
+  },
+  {
+    "candidates": null,
+    "col": 42,
+    "file_path": "src/App/Store.cs",
+    "from_node_id": "method:360b9af06af1e876cce7cf4bcfe932b0",
+    "language": "csharp",
+    "line": 50,
+    "reference_kind": "function_ref",
+    "reference_name": "Console.Out"
   }
 ]

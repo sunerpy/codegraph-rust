@@ -7,9 +7,10 @@
 //! binding names, the value's declaration with its initializer or
 //! annotation (#1292's `resolve_imported_instance_member`), that file's
 //! import of the class the declaration names (#2644's
-//! `ts_imported_type_file`), and an object literal's members and the
-//! imports they name (#1932's `resolve_object_literal_binding`). The digest
-//! covers, in order:
+//! `ts_imported_type_file`), an object literal's members and the imports
+//! they name (#1932's `resolve_object_literal_binding`), and the member of
+//! a namespace merged with a function the binding names (upstream #3345's
+//! `merged_namespace_member`). The digest covers, in order:
 //!
 //! - the import mappings resolution reads from the file's text
 //!   (`extract_import_mappings`: a regex over the whole text, so import
@@ -19,9 +20,12 @@
 //!   them a binding names: the first exported node of the name, or
 //!   Python's first top-level one), in the order the store lists a file's
 //!   nodes;
-//! - the full source lines of each such constant or variable.
+//! - the full source lines of each such constant or variable;
+//! - outside Python, the name of each `namespace` block at the file's top
+//!   level, with the kind and name of each declaration written directly in
+//!   it, in order (`top_level_namespace_members`).
 //!
-//! An edit that leaves all three alone (a function body, a comment, a line
+//! An edit that leaves all four alone (a function body, a comment, a line
 //! shift) moves no such answer.
 //!
 //! Every full index and migration writes a row for each text file of the
@@ -73,13 +77,22 @@ pub fn row_of(
     let SourceText::Text(text) = source else {
         return None;
     };
-    Some(hash_content(&facts_text(text, language, nodes, edges)))
+    Some(hash_content(&facts_text(
+        relative, text, language, nodes, edges,
+    )))
 }
 
 /// The canonical facts of a file: its import mappings as resolution
-/// extracts them, then its declarations as the module's bindings name them
-/// (see the module docs), in the store's order.
-fn facts_text(text: &str, language: Language, nodes: &[Node], edges: &[Edge]) -> String {
+/// extracts them, then its declarations as the module's bindings name them,
+/// then its top-level namespaces (see the module docs), in the store's
+/// order.
+fn facts_text(
+    relative: &str,
+    text: &str,
+    language: Language,
+    nodes: &[Node],
+    edges: &[Edge],
+) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
     let slice = |node: &Node| -> String {
         let start = usize::try_from(node.start_line.max(1) - 1).unwrap_or(0);
@@ -164,7 +177,7 @@ fn facts_text(text: &str, language: Language, nodes: &[Node], edges: &[Edge]) ->
     };
     let mappings =
         codegraph_resolve::import_resolver::extract_import_mappings(text, mapping_language);
-    let mut canonical = String::from("binding-facts/2\n");
+    let mut canonical = String::from("binding-facts/3\n");
     for mapping in &mappings {
         canonical.push_str(&format!(
             "mapping\t{}\t{}\t{}\t{}\t{}\n\u{1e}\n",
@@ -178,6 +191,22 @@ fn facts_text(text: &str, language: Language, nodes: &[Node], edges: &[Edge]) ->
     for (_, _, entry) in &declarations {
         canonical.push_str(entry);
         canonical.push_str("\n\u{1e}\n");
+    }
+    // Lines are left out, as above: a shift moves no member.
+    if language != Language::Python {
+        for (name, mut members) in
+            codegraph_resolve::import_resolver::top_level_namespace_members(relative, text, nodes)
+        {
+            canonical.push_str(&format!("namespace\t{name}\n\u{1e}\n"));
+            members.sort_by_key(|node| node.start_line);
+            for node in members {
+                canonical.push_str(&format!(
+                    "member\t{}\t{}\n\u{1e}\n",
+                    node.kind.as_str(),
+                    node.name
+                ));
+            }
+        }
     }
     canonical
 }
@@ -414,5 +443,73 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A member call on an imported function links a member of a namespace
+    /// merged with it (upstream #3345), read from the function's file: its
+    /// top-level namespaces and the kind and name of each declaration
+    /// written directly in one are facts. A rename, a move into another
+    /// namespace and a member's move out are; a member's body, a line shift
+    /// and a nested namespace's member are not.
+    #[test]
+    fn the_digest_reads_top_level_namespaces_and_their_members() {
+        let other = "export function observe(): number { return 1; }\nexport namespace other {\n  export function batch(): number { return 2; }\n  export namespace inner {\n    export function deep(): number { return 3; }\n  }\n}\n";
+        let nodes = [
+            node(
+                "file:src/logging.ts",
+                NodeKind::File,
+                "src/logging.ts",
+                (1, 8),
+            ),
+            node("function:observe", NodeKind::Function, "observe", (1, 1)),
+            node("function:batch", NodeKind::Function, "batch", (3, 3)),
+            node("function:deep", NodeKind::Function, "deep", (5, 5)),
+        ];
+        let edges = [
+            contains("file:src/logging.ts", "function:observe"),
+            contains("file:src/logging.ts", "function:batch"),
+            contains("file:src/logging.ts", "function:deep"),
+        ];
+        let base = digest(other, &nodes, &edges).expect("facts");
+        let same = |text: &str, nodes: &[Node]| {
+            assert_eq!(
+                digest(text, nodes, &edges).as_deref(),
+                Some(base.as_str()),
+                "{text}"
+            );
+        };
+        same(&other.replace("return 2", "return 5"), &nodes);
+        let renamed: Vec<Node> = nodes
+            .iter()
+            .cloned()
+            .map(|mut node| {
+                if node.name == "deep" {
+                    node.name = "deeper".to_string();
+                }
+                node
+            })
+            .collect();
+        same(&other.replace("deep()", "deeper()"), &renamed);
+        let shifted: Vec<Node> = nodes
+            .iter()
+            .cloned()
+            .map(|mut node| {
+                node.start_line += 1;
+                node.end_line += 1;
+                node
+            })
+            .collect();
+        same(&format!("// one line down\n{other}"), &shifted);
+        for moved in [
+            other.replace("namespace other", "namespace observe"),
+            "export function observe(): number { return 1; }\nexport namespace Outer { export namespace other {\n  export function batch(): number { return 2; }\n  export namespace inner {\n    export function deep(): number { return 3; }\n  }\n} }\n".to_string(),
+            "export function observe(): number { return 1; }\nexport namespace other {}\n  export function batch(): number { return 2; }\n  export namespace inner {\n    export function deep(): number { return 3; }\n  }\n\n".to_string(),
+        ] {
+            assert_ne!(
+                digest(&moved, &nodes, &edges),
+                Some(base.clone()),
+                "{moved}"
+            );
+        }
     }
 }

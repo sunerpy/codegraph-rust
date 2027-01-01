@@ -67,6 +67,89 @@ fn reads_a_single_file_component_through_its_script_block() {
     assert_eq!(regions[0].language, Language::TypeScript);
 }
 
+/// Upstream `ui-highlight.test.ts`, "skips a self-closing <script /> instead
+/// of reading on to the next script (#2989)" (`61776927`).
+#[test]
+fn skips_a_self_closing_script_instead_of_reading_on_to_the_next_script() {
+    let source =
+        "<script is:inline set:html={x} />\n<p>hi</p>\n<script>\nconst ready = true;\n</script>\n";
+    let regions = syntax_regions_for(source, Language::Astro).expect("regions");
+    assert_eq!(regions.len(), 1);
+    assert_eq!(
+        &source[regions[0].start..regions[0].end],
+        "\nconst ready = true;\n"
+    );
+}
+
+/// The components of upstream `vue-tsx-script.test.ts` (`9ee6718a`) the
+/// viewer case reads.
+const CARD_VUE: &str = "<script lang=\"tsx\">\nimport { defineComponent } from 'vue';\ninterface Props { label: string }\nfunction renderLabel(p: Props) {\n  return <span class=\"label\">{p.label}</span>;\n}\nexport default defineComponent({\n  props: { label: String },\n  setup(props) {\n    const helper = (x: number): number => x * 2;\n    return () => <div onClick={() => helper(1)}>{renderLabel(props as Props)}</div>;\n  },\n});\n</script>\n";
+const PLAIN_VUE: &str = "<template><p>{{ n }}</p></template>\n<script setup lang=\"ts\">\ninterface Count { n: number }\nconst count: Count = { n: 1 };\nconst n = count.n;\n</script>\n";
+const LEGACY_VUE: &str = "<template><p>{{ total }}</p></template>\n<script>\nexport default { computed: { total() { return sum(1, 2); } } };\nfunction sum(a, b) { return a + b; }\n</script>\n";
+
+fn region_languages(source: &str, host: Language) -> Vec<Language> {
+    syntax_regions_for(source, host)
+        .expect("regions")
+        .iter()
+        .map(|region| region.language)
+        .collect()
+}
+
+/// Upstream `vue-tsx-script.test.ts`, "is highlighted in the viewer with the
+/// grammar it was indexed with": a Vue `lang="tsx"` block is TSX, `ts` is
+/// TypeScript, no `lang` is JavaScript, and Svelte has no TSX scripts.
+#[test]
+fn highlights_a_components_script_with_the_grammar_it_was_indexed_with() {
+    assert_eq!(region_languages(CARD_VUE, Language::Vue), [Language::Tsx]);
+    assert_eq!(
+        region_languages(PLAIN_VUE, Language::Vue),
+        [Language::TypeScript]
+    );
+    assert_eq!(
+        region_languages(LEGACY_VUE, Language::Vue),
+        [Language::JavaScript]
+    );
+    assert_eq!(
+        region_languages(
+            "<script lang=\"tsx\">\nlet x = 1;\n</script>\n",
+            Language::Svelte
+        ),
+        [Language::JavaScript]
+    );
+    // The payload names the grammar the classes came from.
+    let lines: Vec<&str> = CARD_VUE.lines().collect();
+    assert_eq!(
+        highlight(&lines, Language::Vue).grammar.as_deref(),
+        Some("tsx")
+    );
+}
+
+/// The `lang` attribute is read as the extractors read it, case-sensitively
+/// (upstream `TS_LANG_ATTR`): `LANG="TS"` is JavaScript, though the element
+/// itself is found in any case.
+#[test]
+fn reads_an_uppercase_lang_attribute_as_javascript() {
+    assert_eq!(
+        region_languages(
+            "<SCRIPT LANG=\"TS\">\nlet x: number = 1;\n</SCRIPT>\n",
+            Language::Vue
+        ),
+        [Language::JavaScript]
+    );
+}
+
+/// A block closed with a space, `</script >`, is a region up to that tag.
+#[test]
+fn ends_a_region_at_a_closing_tag_written_with_a_space() {
+    let source = "<script setup>\nconst ready = true;\n</script >\n<template><p /></template>\n";
+    let regions = syntax_regions_for(source, Language::Vue).expect("regions");
+    assert_eq!(regions.len(), 1);
+    assert_eq!(
+        &source[regions[0].start..regions[0].end],
+        "\nconst ready = true;\n"
+    );
+}
+
 #[test]
 fn has_no_grammar_for_the_formats_that_only_have_file_level_extraction() {
     for language in [

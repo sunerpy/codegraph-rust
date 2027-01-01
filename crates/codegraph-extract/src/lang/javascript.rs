@@ -32,7 +32,8 @@ impl LanguageSpec for JavaScriptSpec {
     }
 
     fn class_types(&self) -> &'static [&'static str] {
-        &["class_declaration"]
+        // A named class expression too, as in TypeScript (upstream #2499).
+        &["class_declaration", "class"]
     }
 
     fn method_types(&self) -> &'static [&'static str] {
@@ -125,6 +126,13 @@ impl LanguageSpec for JavaScriptSpec {
 
     fn is_async(&self, node: Node<'_>) -> bool {
         has_direct_child_kind(node, "async")
+    }
+
+    /// A `static` method or field, as in TypeScript (upstream #2761): the
+    /// keyword is a child of its own, so a method named `static()` stays an
+    /// instance one.
+    fn is_static(&self, node: Node<'_>, _source: &str) -> bool {
+        has_direct_child_kind(node, "static")
     }
 
     fn is_const(&self, node: Node<'_>) -> bool {

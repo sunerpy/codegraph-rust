@@ -528,6 +528,61 @@ fn lists_direct_implementors_by_default_and_follows_subclasses_with_depth() {
     assert!(cube.is_match(&text), "{text}");
 }
 
+/// That `fixture` lists `sub`, a `kind` declared at `location`, as the one
+/// type extending `base`, in the `--json` answer and in the text one.
+#[track_caller]
+fn lists_the_one_subtype(fixture: &Fixture, base: &str, kind: &str, sub: &str, location_of: &str) {
+    let answer = fixture.json(base, &[]);
+    let rows: Vec<(String, String, String)> = implementations(&answer, 0)
+        .iter()
+        .map(|row| {
+            (
+                name(row),
+                row["relation"].as_str().unwrap_or_default().to_string(),
+                location(row),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [(
+            sub.to_string(),
+            "extends".to_string(),
+            location_of.to_string()
+        )],
+        "{answer:#}"
+    );
+    let text = fixture.text(base, &[]);
+    let line = Regex::new(&format!(
+        r"{kind}\s+{sub}\s+extends\s+{}\n",
+        regex::escape(location_of)
+    ))
+    .unwrap();
+    assert!(line.is_match(&text), "{text}");
+}
+
+/// A TypeScript interface that extends another interface is listed as its
+/// subtype: the index holds the interface's `extends` edge.
+#[test]
+fn lists_a_typescript_interface_that_extends_an_interface() {
+    let fixture = Fixture::new(&[(
+        "ts/animals.ts",
+        "export interface Animal { name(): string; }\nexport interface Dog extends Animal { bark(): void; }\n",
+    )]);
+    lists_the_one_subtype(&fixture, "Animal", "interface", "Dog", "ts/animals.ts:2");
+}
+
+/// A JavaScript class that extends another class is listed as its
+/// subtype: the index holds the class's `extends` edge.
+#[test]
+fn lists_a_javascript_class_that_extends_a_class() {
+    let fixture = Fixture::new(&[(
+        "js/vehicles.js",
+        "export class Vehicle { drive() {} }\nexport class Car extends Vehicle { honk() {} }\n",
+    )]);
+    lists_the_one_subtype(&fixture, "Vehicle", "class", "Car", "js/vehicles.js:2");
+}
+
 #[test]
 fn says_so_when_the_symbol_is_not_a_type() {
     let fixture = Fixture::workspace();

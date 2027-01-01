@@ -1573,6 +1573,29 @@ impl DartLibraries {
     pub fn library_of_file(&self, file: &str, context: &dyn ResolutionContext) -> Option<String> {
         self.library_of(file, context)
     }
+
+    /// The files of `library`, the library and its parts (upstream
+    /// `membersOf`, at most 1,000).
+    pub fn library_members(
+        &self,
+        library: &str,
+        context: &dyn ResolutionContext,
+    ) -> Arc<BTreeSet<String>> {
+        self.members_of(library, context)
+    }
+
+    /// Whether `decl` is a file of the library `from` belongs to, read from
+    /// `part` and `part of` alone (upstream #2832 `dartPrivateVisible`):
+    /// unlike [`Self::scope_of`] it needs no pubspec.yaml above the files,
+    /// as a part names its library by a path or by a library name. False
+    /// when the library of `from` cannot be found.
+    pub fn private_visible(&self, from: &str, decl: &str, context: &dyn ResolutionContext) -> bool {
+        if from == decl {
+            return true;
+        }
+        self.library_of(from, context)
+            .is_some_and(|library| self.members_of(&library, context).contains(decl))
+    }
 }
 
 /// Add `filter` to `file`'s filters (upstream `addFilter`): every name
@@ -1649,6 +1672,43 @@ pub fn in_same_dart_library(from: &str, decl: &str, context: &dyn ResolutionCont
         .dart_libraries()
         .scope_of(from, context)
         .is_some_and(|scope| scope.own.contains(decl))
+}
+
+/// Whether `node` is a Dart name private to its library (upstream #2832):
+/// a function, method, class (a mixin and an extension are classes here) or
+/// enum whose name starts with `_`, which upstream's extractor marks
+/// `private`. A typedef, a field or a variable it marks none.
+pub(crate) fn is_dart_library_private(node: &Node) -> bool {
+    node.language == Language::Dart
+        && node.name.starts_with('_')
+        && matches!(
+            node.kind,
+            NodeKind::Function | NodeKind::Method | NodeKind::Class | NodeKind::Enum
+        )
+}
+
+/// Whether a private Dart name declared in `decl` can be named in `from`
+/// (upstream #2832 `dartPrivateVisible`): both are files of one library,
+/// the library file and its parts. Dart keeps a `_name` to its library, not
+/// to its file, so a library split into `part`s calls its own private
+/// helpers across them ([`DartLibraries::private_visible`]).
+pub fn dart_private_visible(from: &str, decl: &str, context: &dyn ResolutionContext) -> bool {
+    context
+        .dart_libraries()
+        .private_visible(from, decl, context)
+}
+
+/// Whether `node` is a private Dart name another library declares, which
+/// nothing written in `reference`'s library can mean (upstream #2832
+/// `isDartPrivateOfAnotherLibrary`).
+pub(crate) fn is_dart_private_of_another_library(
+    node: &Node,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    is_dart_library_private(node)
+        && node.file_path != reference.file_path
+        && !dart_private_visible(&reference.file_path, &node.file_path, context)
 }
 
 /// The `project_metadata` key prefix of the Dart library rows (W4-DART-02).

@@ -58,6 +58,7 @@ pub(crate) enum PythonCallShape {
 pub(crate) struct BareCall {
     imported_from_outside: OnceCell<bool>,
     locally_bound: OnceCell<bool>,
+    bound_around_call: OnceCell<bool>,
 }
 
 pub(crate) fn python_call_shape(
@@ -181,19 +182,25 @@ pub(crate) fn fits_python_call_shape(
             if node.kind == NodeKind::Method {
                 return false;
             }
-            if node.file_path == reference.file_path {
-                return true;
-            }
-            if *call
-                .imported_from_outside
-                .get_or_init(|| is_python_name_imported_from_outside(name, reference, context))
+            if node.file_path != reference.file_path
+                && *call
+                    .imported_from_outside
+                    .get_or_init(|| is_python_name_imported_from_outside(name, reference, context))
             {
                 return false;
             }
-            is_fixture_in_reach(node, &reference.file_path, context)
-                || !*call
-                    .locally_bound
-                    .get_or_init(|| is_python_locally_bound(name, reference, context))
+            if !node.qualified_name.contains("::")
+                && *call.bound_around_call.get_or_init(|| {
+                    crate::python_globals::scope::bound_around_call(name, reference, context)
+                })
+            {
+                return is_fixture_in_reach(node, &reference.file_path, context);
+            }
+            node.file_path == reference.file_path
+                || is_fixture_in_reach(node, &reference.file_path, context)
+                || !*call.locally_bound.get_or_init(|| {
+                    crate::python_globals::scope::value_is_local(name, reference, context)
+                })
         }
         PythonCallShape::Chained { owner } => {
             let plain = |text: &str| text.replace('_', "").to_lowercase();
@@ -227,17 +234,19 @@ fn is_python_name_imported_from_outside(
     let Some(facts) = context.source_facts(&reference.file_path) else {
         return false;
     };
-    let Some(module) = facts
-        .python_from_imports(scan_from_imports)
-        .get(name)
-        .cloned()
+    let imports = crate::python_globals::scope::imports_for(reference, context);
+    let Some(module) = imports
+        .iter()
+        .rev()
+        .find(|imp| !imp.is_namespace && imp.local_name == name)
+        .map(|imp| imp.source.as_str())
     else {
         return false;
     };
     if module.starts_with('.') {
         return false;
     }
-    !facts.node_decision("python_module_local", &module, |_| {
+    !facts.node_decision("python_module_local", module, |_| {
         let rel = module.replace('.', "/");
         let (file, package) = (format!("{rel}.py"), format!("{rel}/__init__.py"));
         context.get_all_files_shared().iter().any(|f| {
@@ -249,110 +258,18 @@ fn is_python_name_imported_from_outside(
     })
 }
 
-/// Whether a `from … import` line of `file_path` binds `name`.
-pub(crate) fn python_imports_name(
-    file_path: &str,
-    name: &str,
-    context: &dyn ResolutionContext,
-) -> bool {
-    context.source_facts(file_path).is_some_and(|facts| {
-        facts
-            .python_from_imports(scan_from_imports)
-            .contains_key(name)
-    })
-}
-
-/// Whether the function around a Python reference, or its module, binds
-/// `name` itself: an assignment (`view = X.as_view()`, `a, view = …`,
-/// `view: T = …`), a parameter, a `for` / `with … as` / `except … as` target
-/// (upstream `isPythonLocallyBound`). Answered per reference line: upstream
-/// keeps the first answer for every later reference in the function, which
-/// would make the answer depend on resolution order.
-pub(crate) fn is_python_locally_bound(
-    name: &str,
-    reference: &RefView,
-    context: &dyn ResolutionContext,
-) -> bool {
-    // An imported name is the import's, for the import resolver to follow.
-    if python_imports_name(&reference.file_path, name, context) {
-        return false;
-    }
-    let Some(facts) = context.source_facts(&reference.file_path) else {
-        return false;
-    };
-    let function = context
-        .get_nodes_in_file_shared(&reference.file_path)
-        .into_iter()
-        .filter(|f| {
-            matches!(f.kind, NodeKind::Function | NodeKind::Method)
-                && f.start_line <= reference.line
-                && f.end_line >= reference.line
+/// Whether a from-import of the name is visible at this read.
+pub(crate) fn python_imports_name(reference: &RefView, context: &dyn ResolutionContext) -> bool {
+    context
+        .source_facts(&reference.file_path)
+        .is_some_and(|facts| {
+            facts
+                .python_from_imports(scan_from_imports)
+                .contains_key(&reference.reference_name)
         })
-        .min_by(|a, b| {
-            (a.end_line - a.start_line)
-                .cmp(&(b.end_line - b.start_line))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    let n = regex::escape(name);
-    let function_key = function
-        .as_ref()
-        .map(|f| format!("{}\0{name}\0{}", f.id, reference.line));
-    let locally = function_key.is_some_and(|key| {
-        facts.node_decision("python_local_binding", &key, |facts| {
-            // Code only: a docstring's `as user_display` binds nothing.
-            let (code, lines) = facts.python_comment_free();
-            let line = |index: usize| (index < lines.line_count()).then(|| lines.line(code, index));
-            let (Ok(assigns), Ok(targets), Ok(params)) = (
-                Regex::new(&format!(
-                    r"^\s*(?:[0-9A-Za-z_\s,*()\[\]]*,\s*)?\(?\*?{n}\)?\s*(?:,[0-9A-Za-z_\s,*()\[\]]*)?(?::[^=]+)?=(?:[^=]|$)"
-                )),
-                Regex::new(&format!(
-                    r"(?-u:\b)for\s+[0-9A-Za-z_\s,()]*(?-u:\b){n}(?-u:\b)[0-9A-Za-z_\s,()]*\s+in(?-u:\b)|(?-u:\b)as\s+{n}(?-u:\b)"
-                )),
-                Regex::new(&format!(r"[(,]\s*\*{{0,2}}{n}\s*(?:[:=,)]|$)")),
-            ) else {
-                return false;
-            };
-            static SIGNATURE_END: OnceLock<Regex> = OnceLock::new();
-            let signature_end = SIGNATURE_END
-                .get_or_init(|| Regex::new(r"\)\s*(?:->[^:]*)?:\s*(?:#.*)?$").expect("signature end"));
-            let Some(function) = function.as_ref() else {
-                return false;
-            };
-            // The signature up to its `:` (it may span lines), then the body
-            // above the reference.
-            let start = usize::try_from(function.start_line).unwrap_or(1).saturating_sub(1);
-            let limit = lines.line_count().min(start + 21);
-            let mut at = start;
-            let mut signature = String::new();
-            while at < limit {
-                let text = line(at).unwrap_or_default();
-                signature.push_str(text);
-                if signature_end.is_match(text) {
-                    break;
-                }
-                at += 1;
-            }
-            if params.is_match(signature.find('(').map_or("", |open| &signature[open..])) {
-                return true;
-            }
-            let before_reference = usize::try_from(reference.line).unwrap_or(0).saturating_sub(1);
-            (at + 1..before_reference).any(|index| {
-                line(index).is_some_and(|text| assigns.is_match(text) || targets.is_match(text))
-            })
-        })
-    });
-    // A module-level binding (`view = api_view(['GET'])(handler)`).
-    locally
-        || facts.node_decision("python_module_binding", name, |facts| {
-            let (code, lines) = facts.python_comment_free();
-            Regex::new(&format!(
-                r"^(?:[0-9A-Za-z_,\s]*,\s*)?{n}\s*(?:,[0-9A-Za-z_\s,]*)?(?::[^=]+)?=(?:[^=]|$)"
-            ))
-            .is_ok_and(|top| {
-                (0..lines.line_count()).any(|index| top.is_match(lines.line(code, index)))
-            })
-        })
+        && crate::python_globals::scope::imports_for(reference, context)
+            .iter()
+            .any(|imp| !imp.is_namespace && imp.local_name == reference.reference_name)
 }
 
 /// A pytest fixture: `@pytest.fixture` / `@fixture` above its `def`, or

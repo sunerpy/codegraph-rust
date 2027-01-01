@@ -3,7 +3,8 @@
 //!
 //! Import resolution reads a module's re-exports and export aliases (as
 //! `get_re_exports` reads a barrel), its CommonJS default (`module.exports =
-//! …`) and whether it has an `export default` statement; React reads the
+//! …`), whether it has an `export default` statement and what each one
+//! declares or names; React reads the
 //! binding each of its own exports names and the import that binding is or
 //! holds (`import Sidebar from './App'; export default Sidebar`). Name
 //! matching reads the names its export lists give and whether it is a
@@ -19,7 +20,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use codegraph_core::node_id::hash_content;
-use codegraph_core::types::Language;
+use codegraph_core::types::{Language, Node};
 use serde::{Deserialize, Serialize};
 
 use crate::import_resolver::{self, CommonJsDefault};
@@ -35,8 +36,15 @@ pub const VERSION_KEY: &str = "js_module_surface_version";
 /// The row format this build writes. 2: `targets` is the union over the
 /// JavaScript-family resolution languages (W4a-F4). 3: the digest covers the
 /// bindings a module's own exports name and the imports they forward, which
-/// are among the sources (W7-09e).
-pub const VERSION: &str = "3";
+/// are among the sources (W7-09e). 4: the digest covers a namespace import
+/// the module exports by clause (`import * as z from './x'; export { z }`),
+/// whose specifier is among the sources (upstream #2951), and what each of
+/// the module's `export default` statements declares or names. 5: the
+/// digest covers where the namespace and module blocks of a module with a
+/// default name are. 6: in their place, whether each declaration of a name
+/// the default is bound to binds it for the module (a function, a block or
+/// a function expression around it decides), in order.
+pub const VERSION: &str = "6";
 
 /// The canonical encoding of the default surface: an ES module none of whose
 /// text another file's resolution reads. No row records it.
@@ -56,6 +64,82 @@ pub struct ModuleSurface {
     /// `export { … } from`, `module.exports = require(…)`, an import one of
     /// its own exports names or holds), in order of first appearance.
     pub sources: Vec<String>,
+    /// The names its default export can be bound to, each once, in order of
+    /// first appearance ([`DefaultName`]).
+    pub defaults: Vec<DefaultName>,
+}
+
+/// A name a module's default export is bound to by its own text: what an
+/// `export default` statement declares or names, the local `export { X as
+/// default }` or `export default X` exports, or the binding `module.exports
+/// = X` sets. The digest records the name, not the declaration it names,
+/// whose kind decides whether it is the default
+/// ([`import_resolver::may_be_named_default`]): an interface `X` that
+/// becomes a class `X` leaves the digest as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultName {
+    pub name: String,
+    /// Written by the statement (`export default function X`): only a
+    /// function, class or component can be it.
+    pub declared: bool,
+}
+
+impl ModuleSurface {
+    /// For each of [`Self::defaults`], whether a node of `nodes`, the file's,
+    /// can be it, of any kind resolution takes for it. A sync that changes
+    /// the file compares the answers before and after the change: when they
+    /// differ, the default an importer reaches through the module can have
+    /// come or gone though the digest held.
+    pub fn default_answers(&self, nodes: &[Node]) -> Vec<bool> {
+        self.defaults
+            .iter()
+            .map(|default| {
+                nodes.iter().any(|node| {
+                    node.name == default.name
+                        && if default.declared {
+                            import_resolver::may_be_declared_default(node.kind)
+                        } else {
+                            import_resolver::may_be_named_default(node.kind)
+                        }
+                })
+            })
+            .collect()
+    }
+
+    /// For each of [`Self::defaults`] a binding names (not one an `export
+    /// default` statement declares), whether each node of `nodes` of the
+    /// name, of a kind resolution takes for it, is named by no container, in
+    /// source order: a module binding must be
+    /// ([`import_resolver::is_module_binding`]), and extraction decides it
+    /// where the text the digest reads can't tell (a function the module's
+    /// braces misplace for the reader). A sync compares them before and
+    /// after a change, as [`Self::default_answers`].
+    pub fn binding_qualifications(&self, nodes: &[Node]) -> Vec<Vec<bool>> {
+        self.defaults
+            .iter()
+            .filter(|default| !default.declared)
+            .map(|default| {
+                let mut named: Vec<&Node> = nodes
+                    .iter()
+                    .filter(|node| {
+                        node.name == default.name
+                            && import_resolver::may_be_named_default(node.kind)
+                    })
+                    .collect();
+                named.sort_by(|a, b| {
+                    (a.start_line, a.start_column, &a.id).cmp(&(
+                        b.start_line,
+                        b.start_column,
+                        &b.id,
+                    ))
+                });
+                named
+                    .into_iter()
+                    .map(|node| node.qualified_name == node.name)
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 /// A surface as its row stores it: with every project file its sources
@@ -126,12 +210,14 @@ pub fn module_surface(
         return Some(ModuleSurface {
             digest: hash_content("surface/1\nunread\n"),
             sources: Vec::new(),
+            defaults: Vec::new(),
         });
     };
-    let (canonical, sources) = canonical_surface(file_path, text);
+    let (canonical, sources, defaults) = canonical_surface(file_path, text);
     (canonical != DEFAULT_CANONICAL).then(|| ModuleSurface {
         digest: hash_content(&canonical),
         sources,
+        defaults,
     })
 }
 
@@ -169,20 +255,42 @@ pub fn resolve_targets(
     targets.into_iter().collect()
 }
 
-/// The canonical encoding of every fact and the forwarded specifiers. Each
-/// fact is computed by the function resolution itself calls, so whatever it
-/// reads differently moves the encoding.
-fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
+/// The canonical encoding of every fact, the forwarded specifiers and the
+/// names the default export is bound to. Each fact is computed by the
+/// function resolution itself calls, so whatever it reads differently moves
+/// the encoding.
+fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>, Vec<DefaultName>) {
     fn forward(source: &str, sources: &mut Vec<String>) {
         if !sources.iter().any(|known| known == source) {
             sources.push(source.to_string());
         }
     }
+    fn bind(name: &str, declared: bool, defaults: &mut Vec<DefaultName>) {
+        if !defaults
+            .iter()
+            .any(|known| known.name == name && known.declared == declared)
+        {
+            defaults.push(DefaultName {
+                name: name.to_string(),
+                declared,
+            });
+        }
+    }
     let mut out = String::from(DEFAULT_CANONICAL);
     let mut sources: Vec<String> = Vec::new();
+    let mut defaults: Vec<DefaultName> = Vec::new();
+    // The names bound by `export default X` or `export { X as default }`,
+    // read at the top level, and by `module.exports = X`, read where it is.
+    let mut bound: Vec<(String, Option<usize>)> = Vec::new();
+    let mut bound_at = |name: &str, at: Option<usize>| {
+        if !bound.iter().any(|known| known.0 == name && known.1 == at) {
+            bound.push((name.to_string(), at));
+        }
+    };
     // `get_re_exports` reads a JS-family barrel with the TypeScript rules,
     // and any other file with the importer's: TypeScript is the superset.
-    for re_export in import_resolver::extract_re_exports(text, Language::TypeScript) {
+    let re_exports = import_resolver::extract_re_exports(text, Language::TypeScript);
+    for re_export in &re_exports {
         let _ = match &re_export {
             ReExport::Wildcard { source } => {
                 forward(source, &mut sources);
@@ -206,24 +314,75 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
             ReExport::LocalAlias {
                 exported_name,
                 original_name,
-            } => writeln!(out, "local\t{exported_name}\t{original_name}"),
+            } => {
+                if exported_name == "default" {
+                    bind(original_name, false, &mut defaults);
+                    bound_at(original_name, None);
+                }
+                writeln!(out, "local\t{exported_name}\t{original_name}")
+            }
             ReExport::CommonJsAlias {
                 exported_name,
                 original_name,
             } => writeln!(out, "commonjs\t{exported_name}\t{original_name}"),
         };
     }
+    // A namespace import an export clause hands on, zod's `import * as z from
+    // './external'; export { z }`, is that module to an importer of `z`
+    // (`namespace_export_module`, upstream #2951).
+    let clause_locals: std::collections::BTreeSet<&str> = re_exports
+        .iter()
+        .filter_map(|re_export| match re_export {
+            ReExport::LocalAlias { original_name, .. } => Some(original_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !clause_locals.is_empty() {
+        for mapping in import_resolver::extract_import_mappings(text, Language::TypeScript) {
+            if mapping.is_namespace && clause_locals.contains(mapping.local_name.as_str()) {
+                forward(&mapping.source, &mut sources);
+                let _ = writeln!(
+                    out,
+                    "namespace-import\t{}\t{}",
+                    mapping.local_name, mapping.source
+                );
+            }
+        }
+    }
+    let facts = SourceFacts::new(Arc::from(text));
     if import_resolver::is_js_family_file(file_path) {
         let _ = match import_resolver::commonjs_default_of(text) {
-            Some(CommonJsDefault::Forward(source)) => {
+            Some((CommonJsDefault::Forward(source), _)) => {
                 forward(&source, &mut sources);
                 writeln!(out, "commonjs-forward\t{source}")
             }
-            Some(CommonJsDefault::Binding(name)) => writeln!(out, "commonjs-default\t{name}"),
+            Some((CommonJsDefault::Binding(name), at)) => {
+                bind(&name, false, &mut defaults);
+                bound_at(&name, Some(at));
+                writeln!(out, "commonjs-default\t{name}")
+            }
             None => Ok(()),
         };
         if import_resolver::has_esm_default_statement(text) {
             out.push_str("export-default\n");
+        }
+        // What each `export default` statement declares or names, which a
+        // default import an export clause hands on binds (G24), read as
+        // resolution reads it: off the comment-free text, so a statement
+        // after a block comment on its line counts.
+        if text.contains("default") {
+            for statement in import_resolver::default_statements(facts.ts_comment_free().0) {
+                let form = if statement.declared {
+                    "declares"
+                } else {
+                    "names"
+                };
+                bind(&statement.name, statement.declared, &mut defaults);
+                if !statement.declared {
+                    bound_at(&statement.name, None);
+                }
+                let _ = writeln!(out, "default-statement\t{form}\t{}", statement.name);
+            }
         }
         // What a tag imported from the module renders through (W7-09e).
         let (forwards, forwarded) = crate::frameworks::react::export_forwards(text);
@@ -235,7 +394,6 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
             forward(&source, &mut sources);
         }
     }
-    let facts = SourceFacts::new(Arc::from(text));
     match crate::name_matcher::read_module_exports(&facts) {
         None => out.push_str("no-module\n"),
         Some(names) => {
@@ -249,6 +407,28 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
     if crate::name_matcher::is_sealed_by_text(&facts) {
         out.push_str("sealed\n");
     }
+    // Whether each declaration of a bound name binds it for the module,
+    // which extraction's nodes don't tell (a function, a block or a function
+    // expression around a declaration decides; a block makes no node), and
+    // how many places a node of it can start at, which tells a destructured
+    // binding (one, and for most names no node) from the rest: a declaration
+    // that comes or goes, comes to bind or stops, or trades places with
+    // another, moves the digest; where it is does not.
+    for (name, at) in bound {
+        let read: String =
+            match crate::js_call_scope::module_declarations(file_path, &facts, &name, at) {
+                None => "unread".to_string(),
+                Some(declarations) => declarations
+                    .iter()
+                    .map(|declaration| {
+                        let binds = if declaration.binds { 'b' } else { '-' };
+                        format!("{binds}{},", declaration.starts.len())
+                    })
+                    .collect(),
+            };
+        let scope = if at.is_some() { "commonjs" } else { "module" };
+        let _ = writeln!(out, "binding\t{scope}\t{name}\t{read}");
+    }
     let svelte = file_path.ends_with(".svelte");
     if svelte || file_path.ends_with(".vue") {
         for block in crate::sfc_scripts::read_script_blocks(&facts, svelte) {
@@ -259,7 +439,7 @@ fn canonical_surface(file_path: &str, text: &str) -> (String, Vec<String>) {
             );
         }
     }
-    (out, sources)
+    (out, sources, defaults)
 }
 
 #[cfg(test)]
@@ -412,6 +592,237 @@ mod tests {
         assert_ne!(
             Some(unread.digest),
             digest("src/big.ts", "export * from './a';\n")
+        );
+    }
+
+    fn node(kind: codegraph_core::types::NodeKind, name: &str) -> Node {
+        Node {
+            id: format!("{}:{name}", kind.as_str()),
+            kind,
+            name: name.to_string(),
+            qualified_name: name.to_string(),
+            file_path: "src/m.ts".to_string(),
+            language: Language::TypeScript,
+            start_line: 1,
+            end_line: 1,
+            start_column: 0,
+            end_column: 1,
+            docstring: None,
+            signature: None,
+            visibility: None,
+            is_exported: false,
+            is_async: false,
+            is_static: false,
+            is_abstract: false,
+            decorators: Vec::new(),
+            type_parameters: Vec::new(),
+            return_type: None,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn the_defaults_are_the_names_the_text_binds_the_default_to() {
+        let names = |path: &str, text: &str| -> Vec<(String, bool)> {
+            module_surface(path, Language::TypeScript, Some(text))
+                .map(|surface| surface.defaults)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|default| (default.name, default.declared))
+                .collect()
+        };
+        assert_eq!(
+            names("src/m.ts", "export default function f() {}\n"),
+            [("f".to_string(), true)]
+        );
+        // The statement and the alias read the same binding once.
+        assert_eq!(
+            names("src/m.ts", "const g = 1;\nexport default g;\n"),
+            [("g".to_string(), false)]
+        );
+        assert_eq!(
+            names("src/m.ts", "function h() {}\nexport { h as default, h };\n"),
+            [("h".to_string(), false)]
+        );
+        assert_eq!(
+            names("src/m.js", "const k = 1;\nmodule.exports = k;\n"),
+            [("k".to_string(), false)]
+        );
+        assert!(
+            names(
+                "src/m.ts",
+                "export default wrap(x);\nexport * from './y';\n"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_statement_after_a_block_comment_moves_the_digest() {
+        let expression = "function f() {}\n/* the hook */ export default wrap(f);\n";
+        let declaration = "/* the hook */ export default function f() {}\n";
+        assert_ne!(
+            digest("src/m.ts", expression),
+            digest("src/m.ts", declaration)
+        );
+        assert_eq!(
+            module_surface("src/m.ts", Language::TypeScript, Some(declaration))
+                .map(|surface| surface.defaults.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_default_answers_by_the_kind_of_what_it_names() {
+        use codegraph_core::types::NodeKind;
+        let surface = module_surface(
+            "src/m.ts",
+            Language::TypeScript,
+            Some("export default function f() {}\nexport { g as default };\n"),
+        )
+        .expect("a surface");
+        // The clause's local is read with the re-exports, before the
+        // statements.
+        assert_eq!(
+            surface
+                .defaults
+                .iter()
+                .map(|default| (default.name.as_str(), default.declared))
+                .collect::<Vec<_>>(),
+            [("g", false), ("f", true)]
+        );
+        assert_eq!(
+            surface.default_answers(&[node(NodeKind::Interface, "g")]),
+            [false, false]
+        );
+        assert_eq!(
+            surface.default_answers(&[node(NodeKind::Function, "f"), node(NodeKind::Class, "g")]),
+            [true, true]
+        );
+        // A declared default is a function, class or component; a named one
+        // may also be a constant or a variable.
+        assert_eq!(
+            surface
+                .default_answers(&[node(NodeKind::Constant, "f"), node(NodeKind::Variable, "g")]),
+            [true, false]
+        );
+        assert_eq!(
+            surface.default_answers(&[node(NodeKind::Enum, "g"), node(NodeKind::TypeAlias, "f")]),
+            [false, false]
+        );
+    }
+
+    /// A module whose default names `useToken` declares it inside a
+    /// namespace or module block, or outside one: its nodes can be the same
+    /// either way (extraction makes no node for the block, and the
+    /// declaration keeps its line and column), so the digest is what tells
+    /// a block that comes or goes around it, whatever the block's name.
+    /// Where the block's braces are does not move it, nor do the words in
+    /// a comment or a string.
+    #[test]
+    fn a_block_around_a_default_moves_the_digest() {
+        let outside =
+            "// api\nexport function useToken() { return 0; }\n//\nexport default useToken;\n";
+        let variants = [
+            "namespace api {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
+            "module api {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
+            "namespace a.b {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
+            "namespace 工具 {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
+            "declare module 'x' {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
+            "declare global {\nexport function useToken() { return 0; }\n}\nexport default useToken;\n",
+        ];
+        let base = digest("src/m.ts", outside);
+        assert!(base.is_some());
+        for variant in variants {
+            assert_ne!(digest("src/m.ts", variant), base, "{variant}");
+        }
+        assert_eq!(
+            digest("src/m.ts", variants[0]),
+            digest(
+                "src/m.ts",
+                "namespace api\n{\nexport function useToken() { return 0; }\n}\nexport default useToken;\n"
+            )
+        );
+        assert_eq!(
+            digest(
+                "src/m.ts",
+                "// namespace api {\nexport function useToken() { return 0; }\nconst s = 'module x {';\nexport default useToken;\n"
+            ),
+            digest(
+                "src/m.ts",
+                "// \nexport function useToken() { return 0; }\nconst s = '';\nexport default useToken;\n"
+            )
+        );
+    }
+
+    /// The digest reads each declaration of a bound name, whether it binds
+    /// and how many places its node can start at, so a declaration that
+    /// comes to bind moves it though a node of the name is there before and
+    /// after: a bodiless signature (no declaration) that gains a body beside
+    /// a nested function of the name, a destructured binding (one place, no
+    /// node for this name) that becomes a constant (three) or trades places
+    /// with a block's function, a default that moves out of a namespace. The
+    /// same reading holds it, and so does an edit above the declaration.
+    #[test]
+    fn a_declaration_coming_to_bind_moves_the_digest() {
+        for (before, after) in [
+            (
+                "declare function useToken(): number;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n",
+                "function useToken(): number { return 1; }\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n",
+            ),
+            (
+                "const api = makeHooks();\nexport const { useToken } = api;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n",
+                "const api = makeHooks();\nexport const useToken = api.useToken;\n(function () {\n  function useToken() { return 0; }\n})();\nexport default useToken;\n",
+            ),
+            (
+                "const { useToken } = api;\n{\nfunction useToken() { return 0; }\n}\nexport default useToken;\n",
+                "// x\n\nfunction useToken() { return 0; }\n{ const { useToken } = api; }\nexport default useToken;\n",
+            ),
+            (
+                "namespace api { export function useToken() { return 0; } }\nexport default useToken;\n",
+                "namespace api { export const x = 1; }\nfunction useToken() {\n  return 0;\n}\nexport default useToken;\n",
+            ),
+        ] {
+            assert_ne!(
+                digest("src/m.ts", before),
+                digest("src/m.ts", after),
+                "{after}"
+            );
+        }
+        assert_eq!(
+            digest(
+                "src/m.ts",
+                "function useToken() { return 0; }\nexport default useToken;\n"
+            ),
+            digest(
+                "src/m.ts",
+                "import { a } from './a';\n\nfunction useToken() { return a; }\nexport default useToken;\n"
+            )
+        );
+    }
+
+    /// A function, a block or a function expression around a default's
+    /// declaration decides whether it binds the name for the module, which
+    /// its node does not tell (an `if` block keeps the node's line and
+    /// column): each moves the digest, and the same declaration read the
+    /// same way holds it.
+    #[test]
+    fn a_function_or_a_block_around_a_default_moves_the_digest() {
+        let top = "// ready\nfunction useToken() { return 0; }\n//\nexport default useToken;\n";
+        let base = digest("src/m.ts", top);
+        for variant in [
+            "if (ready) {\nfunction useToken() { return 0; }\n}\nexport default useToken;\n",
+            "(function () {\nfunction useToken() { return 0; }\n})();\nexport default useToken;\n",
+            "export const x =\nfunction useToken() { return 0; };\nexport default useToken;\n",
+        ] {
+            assert_ne!(digest("src/m.ts", variant), base, "{variant}");
+        }
+        assert_eq!(
+            digest(
+                "src/m.ts",
+                "// set\nfunction useToken() { return 1; }\n// go\nexport default useToken;\n"
+            ),
+            base
         );
     }
 

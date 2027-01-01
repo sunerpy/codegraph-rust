@@ -10,11 +10,12 @@ use std::sync::{Arc, OnceLock};
 use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 
-use super::js_language_for;
+use super::component_folder::in_referencing_folder;
 use super::js_scan::{self, JS_SPACE};
 use super::lazy_loader::{self, LoadedPage};
 use super::react_router::{self, LAYOUT_PREFIX, LAZY_ROUTE_PREFIX};
 use super::react_tables;
+use super::{js_language_for, sole};
 use crate::alias_binding::{default_export_binding, extract_local_export_aliases};
 use crate::framework::{CrossFileNodes, FrameworkResolver};
 use crate::import_resolver::{extract_import_mappings, resolve_import_path, resolve_via_import};
@@ -138,14 +139,25 @@ impl FrameworkResolver for ReactResolver {
 
         // Pattern 1: component references (PascalCase).
         if component {
-            // A name the file declares itself as a value is that declaration,
-            // whatever refers to it (upstream #2420): the function the value
-            // wraps, or else the declaration, which name matching binds —
-            // never a same-named component in another app of the repository.
+            // A name the file declares itself is that declaration, whatever
+            // refers to it (upstream #2420, and `jsxChild`): never a
+            // same-named component beside it or in another app of the
+            // repository. A value is what it renders: the function it wraps,
+            // or else the declaration, which name matching binds.
             if let Some(own) = declared_component(name, &reference.file_path, context) {
                 return own
                     .component
                     .map(|component| framework_resolved(reference, component, 0.9));
+            }
+            // A function, class or component, the first by position. A name
+            // the file declares only as something else (a type alias, an
+            // enum) is not another file's component.
+            let own = own_declarations(name, &reference.file_path, context);
+            if let Some(component) = first_own_component(&own) {
+                return Some(framework_resolved(reference, component.id.clone(), 0.8));
+            }
+            if !own.is_empty() {
+                return None;
             }
             if let Some(target) = resolve_component(name, &reference.file_path, context) {
                 return Some(framework_resolved(reference, target, 0.8));
@@ -299,17 +311,19 @@ fn is_component_kind(kind: NodeKind) -> bool {
     )
 }
 
-/// `resolveComponent` (react.ts:296-323).
+/// `resolveComponent` (react.ts:296-323): the components of the name in the
+/// referencing file's folder or below it ([`in_referencing_folder`]), else
+/// those in a component folder, else all of them, each tier resolved only
+/// through its sole candidate. Upstream takes the first of a tier's; several
+/// are ambiguous here (#764), whichever the index lists first, and left to
+/// the name matcher.
 fn resolve_component(
     name: &str,
     from_file: &str,
     context: &dyn ResolutionContext,
 ) -> Option<String> {
-    let candidates = context.get_nodes_by_name_shared(name);
-    if candidates.is_empty() {
-        return None;
-    }
-    let components: Vec<_> = candidates
+    let components: Vec<Arc<Node>> = context
+        .get_nodes_by_name_shared(name)
         .into_iter()
         .filter(|n| is_component_kind(n.kind))
         .collect();
@@ -317,12 +331,9 @@ fn resolve_component(
         return None;
     }
 
-    let from_dir = dir_of(from_file);
-    if let Some(same_dir) = components
-        .iter()
-        .find(|n| n.file_path.starts_with(&from_dir))
-    {
-        return Some(same_dir.id.clone());
+    let near = in_referencing_folder(from_file, &components, |n| n.file_path.as_str());
+    if !near.is_empty() {
+        return sole(near).map(|n| n.id.clone());
     }
 
     const COMPONENT_DIRS: [&str; 7] = [
@@ -334,19 +345,16 @@ fn resolve_component(
         "/views/",
         "/src/views/",
     ];
-    if let Some(preferred) = components
+    let preferred: Vec<&Arc<Node>> = components
         .iter()
-        .find(|n| COMPONENT_DIRS.iter().any(|d| n.file_path.contains(d)))
-    {
-        return Some(preferred.id.clone());
+        .filter(|n| COMPONENT_DIRS.iter().any(|d| n.file_path.contains(d)))
+        .collect();
+    if !preferred.is_empty() {
+        return sole(preferred).map(|n| n.id.clone());
     }
 
     // Only an unambiguous single may resolve (react.ts:322).
-    if components.len() == 1 {
-        Some(components[0].id.clone())
-    } else {
-        None
-    }
+    sole(&components).map(|n| n.id.clone())
 }
 
 /// A value a file declares under a component's name, and what it renders
@@ -408,6 +416,40 @@ fn value_loader(
         Some(init) => lazy_loader::value_loader(&code[init..]),
         None => Ok(None),
     }
+}
+
+/// What `file_path` declares at its top level as `name` (upstream
+/// `ownDeclarations`): a type alias, an interface, a class, an enum, a
+/// function, a component or a value. A declaration nested in another carries
+/// its owner in its qualified name; an import, an export or the file is no
+/// declaration.
+fn own_declarations(
+    name: &str,
+    file_path: &str,
+    context: &dyn ResolutionContext,
+) -> Vec<Arc<Node>> {
+    context
+        .get_nodes_by_name_shared(name)
+        .into_iter()
+        .filter(|node| {
+            node.file_path == file_path
+                && node.qualified_name == name
+                && !matches!(
+                    node.kind,
+                    NodeKind::Import | NodeKind::Export | NodeKind::File
+                )
+        })
+        .collect()
+}
+
+/// The first function, class or component of a file's own declarations of a
+/// name ([`own_declarations`]), by position.
+fn first_own_component(own: &[Arc<Node>]) -> Option<&Arc<Node>> {
+    own.iter()
+        .filter(|node| is_component_kind(node.kind))
+        .min_by(|a, b| {
+            (a.start_line, a.start_column, &a.id).cmp(&(b.start_line, b.start_column, &b.id))
+        })
 }
 
 /// The module-level `const`, `let` or `var` `file_path` declares as `name`
@@ -485,6 +527,65 @@ fn handed_component(
             node.name == handed && node.qualified_name == handed && is_component_kind(node.kind)
         })
         .cloned()
+}
+
+/// The name of the component a wrapper component's declaration hands its
+/// rendering to (upstream `wrappedComponentName`, #2738): what `styled(…)`
+/// is given (outline's `styled(ActionButton)`, whatever `.attrs(…)`,
+/// `.withConfig(…)`, type arguments or template follow), or what a `memo` or
+/// `forwardRef` call wraps (`memo(Button)`, `React.memo(Row, areEqual)`,
+/// `memo(forwardRef(Input))`; [`js_scan::wrapped_name`]). React renders it
+/// whenever it renders the wrapper. `None` for a wrapper of an element
+/// (`styled.div`, `styled('a')`), for one around an inline render function,
+/// which has a body of its own, and for a name that is no PascalCase
+/// component's or is the wrapper's own.
+pub(crate) fn wrapped_component_name(
+    component: &Node,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    let code = strip_comments_for_regex(
+        &declaration_text(component, context),
+        CommentLang::TypeScript,
+    );
+    let init = js_scan::initializer_at(&code, component.name.len())?;
+    let expression = code[init..js_scan::statement_end(&code, init, false)].trim();
+    let name = match styled_base(expression) {
+        Some(base) => base,
+        None if wraps_through_memo_or_forward_ref(expression) => js_scan::wrapped_name(expression)?,
+        None => return None,
+    };
+    (is_pascal_case(name) && name != component.name).then(|| name.to_string())
+}
+
+/// The identifier `styled(…)` is given first, `^styled\s*\(\s*([A-Za-z_$][\w$]*)\s*[,)]`.
+fn styled_base(expression: &str) -> Option<&str> {
+    let rest = expression.strip_prefix("styled")?.trim_start();
+    let rest = rest.strip_prefix('(')?.trim_start();
+    let length = rest
+        .bytes()
+        .take_while(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+        .count();
+    let name = &rest[..length];
+    (name.starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '_' | '$'))
+        && rest[length..].trim_start().starts_with([',', ')']))
+    .then_some(name)
+}
+
+/// Whether `expression` starts with a `memo` or `forwardRef` call,
+/// `React.` before it or not (`^(?:React\s*\.\s*)?(?:memo|forwardRef)\b`).
+fn wraps_through_memo_or_forward_ref(expression: &str) -> bool {
+    let rest = expression
+        .strip_prefix("React")
+        .and_then(|rest| rest.trim_start().strip_prefix('.'))
+        .map_or(expression, str::trim_start);
+    ["memo", "forwardRef"].iter().any(|callee| {
+        rest.strip_prefix(callee).is_some_and(|after| {
+            !after
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+    })
 }
 
 /// The binding a value holds and nothing more (upstream `heldBinding`):
@@ -1078,6 +1179,18 @@ fn layout_component(
         if let Some(own) = declared_component(spec, &reference.file_path, context) {
             return Some(own.component.unwrap_or_else(|| own.declaration.id.clone()));
         }
+        // So does a function, class or component it declares at its top
+        // level, the first by position, as the file's tags take it: never a
+        // namesake below its folder, which upstream's `resolveComponent`
+        // takes when the index lists it first. A name the file declares only
+        // as something else is no other file's component.
+        let own = own_declarations(spec, &reference.file_path, context);
+        if let Some(component) = first_own_component(&own) {
+            return Some(component.id.clone());
+        }
+        if !own.is_empty() {
+            return None;
+        }
         return resolve_component(spec, &reference.file_path, context);
     };
     let via_import = resolve_via_import(
@@ -1253,13 +1366,6 @@ fn strip_context_suffix(name: &str) -> &str {
         stripped
     } else {
         name
-    }
-}
-
-fn dir_of(file: &str) -> String {
-    match file.rfind('/') {
-        Some(idx) => file[..idx].to_string(),
-        None => String::new(),
     }
 }
 
@@ -1539,12 +1645,6 @@ mod tests {
         assert!(is_component_kind(NodeKind::Function));
         assert!(is_component_kind(NodeKind::Class));
         assert!(!is_component_kind(NodeKind::Variable));
-    }
-
-    #[test]
-    fn dir_of_cases() {
-        assert_eq!(dir_of("src/a/b.tsx"), "src/a");
-        assert_eq!(dir_of("top.tsx"), "");
     }
 
     #[test]
@@ -2335,6 +2435,112 @@ mod tests {
             "import App from './App';\nconst { Sidebar } = App;\nexport default Sidebar;\n",
         ] {
             assert_eq!(export_forwards(text), (vec![], vec![]), "{text:?}");
+        }
+    }
+
+    /// What `name`'s tag in `from` renders, over `nodes` listed in that
+    /// order (the order a name lookup gives them in).
+    fn tag_target(name: &str, from: &str, nodes: &[Node]) -> Option<String> {
+        let ctx = nodes.iter().cloned().fold(Ctx::default(), Ctx::node);
+        ReactResolver
+            .resolve(
+                &a_ref(name, EdgeKind::References, from, Language::Tsx),
+                &ctx,
+            )
+            .map(|resolved| resolved.target_node_id)
+    }
+
+    /// A function `name` declared at the top of `file`, at `line`.
+    fn top_function(name: &str, file: &str, line: i64) -> Node {
+        placed(NodeKind::Function, name, file, (line, line), (0, 0))
+    }
+
+    /// Two definitions in one tier, the referencing file's folder (or one
+    /// below it) or the component folders, resolve none, whichever the
+    /// lookup lists first.
+    #[test]
+    fn several_definitions_in_one_tier_resolve_none_in_either_order() {
+        let near = vec![
+            top_function("Widget", "src/ui/Widget.tsx", 1),
+            top_function("Widget", "src/ui/forms/Widget.tsx", 1),
+        ];
+        let preferred = vec![
+            top_function("Badge", "src/components/a/Badge.tsx", 1),
+            top_function("Badge", "src/pages/b/Badge.tsx", 1),
+        ];
+        for (name, nodes) in [("Widget", near), ("Badge", preferred)] {
+            let reversed: Vec<Node> = nodes.iter().rev().cloned().collect();
+            assert_eq!(tag_target(name, "src/ui/Card.tsx", &nodes), None, "{name}");
+            assert_eq!(
+                tag_target(name, "src/ui/Card.tsx", &reversed),
+                None,
+                "{name}, reversed"
+            );
+        }
+    }
+
+    /// Upstream `wrappedComponentName`'s two readings: the base `styled(…)`
+    /// is given, and a `memo` / `forwardRef` call, `React.` or not.
+    #[test]
+    fn a_wrapper_names_its_styled_base_or_what_memo_wraps() {
+        for (expression, base) in [
+            (
+                "styled(ActionButton).attrs(() => ({}))`x`",
+                Some("ActionButton"),
+            ),
+            ("styled ( Box , { shouldForwardProp })", Some("Box")),
+            ("styled.div`x`", None),
+            ("styled('a')`x`", None),
+            ("styledFoo(Box)", None),
+        ] {
+            assert_eq!(styled_base(expression), base, "{expression}");
+        }
+        for (expression, wraps) in [
+            ("memo(Button, areEqual)", true),
+            ("React . memo(Row)", true),
+            ("forwardRef(Inner)", true),
+            ("memoize(Row)", false),
+            ("observer(Row)", false),
+        ] {
+            assert_eq!(
+                wraps_through_memo_or_forward_ref(expression),
+                wraps,
+                "{expression}"
+            );
+        }
+    }
+
+    /// A tag renders the component its own file declares over a namesake in
+    /// its folder, whichever the lookup lists first.
+    #[test]
+    fn the_files_own_component_wins_in_either_order() {
+        let own = top_function("Pill", "src/ui/Toolbar.tsx", 1);
+        let beside = top_function("Pill", "src/ui/Pill.tsx", 1);
+        for nodes in [[own.clone(), beside.clone()], [beside.clone(), own.clone()]] {
+            assert_eq!(
+                tag_target("Pill", "src/ui/Toolbar.tsx", &nodes),
+                Some(own.id.clone())
+            );
+        }
+    }
+
+    /// A name the file declares only as something no component is (a type
+    /// alias) resolves to no component elsewhere, even the one beside it.
+    #[test]
+    fn a_name_the_file_declares_as_no_component_resolves_none() {
+        let alias = placed(
+            NodeKind::TypeAlias,
+            "Option",
+            "src/ui/Select.tsx",
+            (1, 1),
+            (0, 30),
+        );
+        let beside = top_function("Option", "src/ui/Option.tsx", 1);
+        for nodes in [
+            [alias.clone(), beside.clone()],
+            [beside.clone(), alias.clone()],
+        ] {
+            assert_eq!(tag_target("Option", "src/ui/Select.tsx", &nodes), None);
         }
     }
 }

@@ -127,6 +127,23 @@ pub(crate) fn retarget_overload(
     let Some(own) = set.own.as_ref().map(arity_of) else {
         return result;
     };
+    let retarget = |id: &str| ResolvedRef {
+        target_node_id: id.to_string(),
+        ..result.clone()
+    };
+    // A Swift closure, trailing or in the parentheses, says which of two
+    // overloads alike in their labels it means (upstream #3186), read before
+    // the parentheses are: a trailing closure may have none.
+    if reference.language == Language::Swift
+        && let Some(chosen) =
+            swift_overload_for_closure(&result.target_node_id, &set, reference, context)
+    {
+        return if chosen == result.target_node_id {
+            result
+        } else {
+            retarget(&chosen)
+        };
+    }
     let Some(args) = paren_list_after(
         &reference.file_path,
         reference.line,
@@ -135,10 +152,6 @@ pub(crate) fn retarget_overload(
         context,
     ) else {
         return result;
-    };
-    let retarget = |id: &str| ResolvedRef {
-        target_node_id: id.to_string(),
-        ..result.clone()
     };
     if reference.language == Language::Swift {
         // Swift overloads by argument label as much as by count.
@@ -204,6 +217,79 @@ pub(crate) fn retarget_overload(
         [only] => retarget(only),
         _ => result,
     }
+}
+
+/// The one of `candidates`, overloads of a C or C++ method named `name`,
+/// whose parameters take as many arguments as the call `reference` passes,
+/// read at the call; `None` when the call's arguments can't be read, or
+/// none or several of them take that many.
+pub(crate) fn cpp_overload_by_arity(
+    candidates: &[Arc<Node>],
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    let args = paren_list_after(
+        &reference.file_path,
+        reference.line,
+        usize::try_from(reference.column).unwrap_or(0),
+        name,
+        context,
+    )?;
+    let count = if args.trim().is_empty() {
+        0
+    } else {
+        split_top_level(&args).len()
+    };
+    let fits: Vec<&Arc<Node>> = candidates
+        .iter()
+        .filter(|candidate| {
+            overload_of(candidate, name, context).is_some_and(|entry| entry.arity.takes(count))
+        })
+        .collect();
+    match fits.as_slice() {
+        [only] => Some(Arc::clone(only)),
+        _ => None,
+    }
+}
+
+/// An ordinary method reached through a generated C++ return type. The
+/// chain reader already found the terminal call, which may repeat a name
+/// that occurred earlier in the receiver. Require a unique readable fit.
+pub(crate) fn cpp_macro_chain_overload(
+    target: Arc<Node>,
+    arguments: Option<&str>,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    let methods: Vec<_> = context
+        .get_nodes_by_qualified_name_shared(&target.qualified_name)
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::Method && node.language == Language::Cpp)
+        .collect();
+    if methods.len() < 2
+        || methods
+            .iter()
+            .any(|node| crate::cpp_receivers::macro_method_head(node).is_some())
+    {
+        return Some(target);
+    }
+    // cpp_literals_blanked keeps the opening quote of ordinary literals.
+    // Count it as one token without letting it hide the next argument.
+    let count = split_top_level(&arguments?.replace(['"', '\''], "_")).len();
+    let mut chosen = None;
+    for method in methods {
+        let params = paren_list_after(
+            &method.file_path,
+            method.start_line,
+            usize::try_from(method.start_column).ok()?,
+            &method.name,
+            context,
+        )?;
+        if parameters_and_arity(&params).1.takes(count) && chosen.replace(method).is_some() {
+            return None;
+        }
+    }
+    chosen
 }
 
 /// How a C# overload takes a call's arguments.
@@ -544,16 +630,12 @@ fn overload_set_of(id: &str, context: &dyn ResolutionContext) -> Option<Overload
 
 /// The declared parameters of the overload `node` of a method named `name`.
 fn overload_of(node: &Node, name: &str, context: &dyn ResolutionContext) -> Option<Overload> {
-    let list = paren_list_after(&node.file_path, node.start_line, 0, name, context)?;
-    let params: Vec<String> = split_top_level(&list)
-        .into_iter()
-        .filter(|p| !p.is_empty() && p != "void")
-        .collect();
-    let min = params
-        .iter()
-        .filter(|p| !p.contains('=') && !is_pack(p))
-        .count();
-    let max = (!params.iter().any(|p| is_pack(p))).then_some(params.len());
+    let list = if let Some(head) = crate::cpp_receivers::macro_method_head(node) {
+        paren_list_in(head, 0, name, context)
+    } else {
+        paren_list_after(&node.file_path, node.start_line, 0, name, context)
+    }?;
+    let (params, arity) = parameters_and_arity(&list);
     let extension = node.language == Language::CSharp
         && params
             .first()
@@ -564,12 +646,25 @@ fn overload_of(node: &Node, name: &str, context: &dyn ResolutionContext) -> Opti
         (Vec::new(), String::new())
     };
     Some(Overload {
-        arity: Arity { min, max },
+        arity,
         extension,
         params,
         type_params,
         constraints,
     })
+}
+
+fn parameters_and_arity(list: &str) -> (Vec<String>, Arity) {
+    let params: Vec<String> = split_top_level(list)
+        .into_iter()
+        .filter(|p| !p.is_empty() && p != "void")
+        .collect();
+    let min = params
+        .iter()
+        .filter(|p| !p.contains('=') && !is_pack(p))
+        .count();
+    let max = (!params.iter().any(|p| is_pack(p))).then_some(params.len());
+    (params, Arity { min, max })
 }
 
 /// A variadic parameter: `...` (outside one level of `<…>`), C#'s `params`,
@@ -595,6 +690,194 @@ fn argument_label(argument: &str) -> String {
             c[1].to_string()
         }
         _ => "_".to_string(),
+    }
+}
+
+/// The most overloads of one name [`swift_overload_for_closure`] reads: each
+/// call reads every overload's parameters, so a set past this many is left
+/// to the label check, which reads them too.
+const SWIFT_CLOSURE_OVERLOADS: usize = 64;
+
+/// Whether a Swift parameter (`_ body: @escaping (Int) -> Void`) takes a
+/// function (upstream `isSwiftFunctionParameter`): its type, before any
+/// default, has a `->`, and is no `@autoclosure` (which is passed a value),
+/// no array (`[() -> Void]`) and no generic type (`Box<() -> Void>`).
+fn is_swift_function_parameter(param: &str) -> bool {
+    let ty = param.find(':').map_or(param, |at| &param[at + 1..]);
+    let ty = ty.find('=').map_or(ty, |at| &ty[..at]);
+    let head = ty.trim_start_matches(crate::dart_scope::is_js_space);
+    ty.contains("->")
+        && !ty.contains("@autoclosure")
+        && !head.starts_with('[')
+        && !is_generic_type(head)
+}
+
+/// Whether `head` starts with a generic type's name and its `<`
+/// (`/^[A-Za-z_][\w.]*\s*</`).
+fn is_generic_type(head: &str) -> bool {
+    if !head
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        return false;
+    }
+    let name_end = head
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+        .unwrap_or(head.len());
+    head[name_end..]
+        .trim_start_matches(crate::dart_scope::is_js_space)
+        .starts_with('<')
+}
+
+/// A Swift argument's value: the argument with its label (`by: { … }`)
+/// dropped.
+fn argument_value(argument: &str) -> &str {
+    static LABEL: OnceLock<Regex> = OnceLock::new();
+    let label = LABEL.get_or_init(|| Regex::new(r"^\s*[A-Za-z_]\w*\s*:").expect("swift label"));
+    match label.find(argument) {
+        Some(m) if !argument[m.end()..].starts_with(':') => &argument[m.end()..],
+        _ => argument,
+    }
+}
+
+/// The overload a Swift call means when its last argument says which
+/// (upstream #3186 `swiftOverloadForClosure`): of a type's overloads alike in
+/// their labels, a closure, trailing or in the parentheses, goes to the one
+/// whose parameter for it takes a function, and any other value to the one
+/// whose parameter does not. Alamofire's `didStop.write(true)` is
+/// `Protected.write(_ value:)`, and `write { $0 = value }` in that method's
+/// body is `write(_ closure:)`. `None` when no overload takes a function, the
+/// call's arguments cannot be read, or not exactly one overload fits. The
+/// call's text is the twelve lines from its own, read once; each overload's
+/// parameters are the set's, read once per pass.
+fn swift_overload_for_closure(
+    target: &str,
+    set: &OverloadSet,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    static CONDITION: OnceLock<Regex> = OnceLock::new();
+    if set.siblings.len() + 1 > SWIFT_CLOSURE_OVERLOADS {
+        return None;
+    }
+    let overloads: Vec<(&str, Option<&[String]>)> =
+        std::iter::once((target, set.own.as_ref().map(|own| own.params.as_slice())))
+            .chain(set.siblings.iter().map(|(id, entry)| {
+                (
+                    id.as_str(),
+                    entry.as_ref().map(|entry| entry.params.as_slice()),
+                )
+            }))
+            .collect();
+    if !overloads.iter().any(|(_, params)| {
+        params.is_some_and(|params| params.iter().any(|p| is_swift_function_parameter(p)))
+    }) {
+        return None;
+    }
+    let facts = context.source_facts(&reference.file_path)?;
+    let start = usize::try_from(reference.line).ok()?.checked_sub(1)?;
+    let end = (start + 12).min(facts.line_count());
+    if start >= end {
+        return None;
+    }
+    let text = facts.join_lines(start, end, "\n");
+    let from = usize::try_from(reference.column).unwrap_or(0);
+    let rest = text.get(from..)?;
+    if !rest.contains(set.name.as_str()) {
+        return None;
+    }
+    let named = context
+        .compiled_regex(&format!(
+            r"(?-u:\b){}\s*(?:<[^<>()]*>)?\s*[({{]",
+            regex::escape(&set.name)
+        ))?
+        .find(rest)?;
+    // The `(` or `{` the name is followed by.
+    let after = from + named.end() - 1;
+    let close = if text[after..].starts_with('(') {
+        let mut depth = 0usize;
+        let mut close = None;
+        for (offset, c) in text[after..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(after + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        close?
+    } else {
+        after
+    };
+    let written = if close > after {
+        &text[after + 1..close]
+    } else {
+        ""
+    };
+    let args = if written.trim().is_empty() {
+        Vec::new()
+    } else {
+        split_top_level(written)
+    };
+    let after_close = if close > after { close + 1 } else { after };
+    let condition = CONDITION.get_or_init(|| {
+        Regex::new(r"^\s*(?:\}\s*else\s+)?(?:if|guard|while|for|switch)(?-u:\b)")
+            .expect("swift condition")
+    });
+    // The `{` after a condition is the statement's own: Swift takes no
+    // trailing closure there.
+    let trailing = text[after_close..]
+        .trim_start_matches(crate::dart_scope::is_js_space)
+        .starts_with('{')
+        && !facts
+            .raw_line(start)
+            .is_some_and(|line| condition.is_match(line.trim_end_matches('\r')));
+    if !trailing && args.is_empty() {
+        return None;
+    }
+    let closure = trailing
+        || args
+            .last()
+            .is_some_and(|last| argument_value(last).trim().starts_with('{'));
+    let labels: Vec<String> = args.iter().map(|arg| argument_label(arg)).collect();
+    // Whether the parameter the last argument binds to takes a function;
+    // `None` when the call does not fit the declaration.
+    let takes_function = |params: &[String]| -> Option<bool> {
+        let mut next = 0;
+        let mut bound: Option<&str> = None;
+        let mut trailed = !trailing;
+        for param in params {
+            if next < labels.len() && swift_labels_fit(std::slice::from_ref(&labels[next]), param) {
+                next += 1;
+                if next == labels.len() && !trailing {
+                    bound = Some(param);
+                }
+            } else if !trailed && next == labels.len() && is_swift_function_parameter(param) {
+                trailed = true;
+                bound = Some(param);
+            } else if !swift_labels_fit(&[], param) {
+                return None;
+            }
+        }
+        (next == labels.len())
+            .then_some(bound)
+            .flatten()
+            .map(is_swift_function_parameter)
+    };
+    let chosen: Vec<&str> = overloads
+        .iter()
+        .filter(|(_, params)| params.and_then(takes_function) == Some(closure))
+        .map(|(id, _)| *id)
+        .collect();
+    match chosen.as_slice() {
+        [only] => Some((*only).to_string()),
+        _ => None,
     }
 }
 
@@ -637,44 +920,12 @@ fn swift_labels_fit(labels: &[String], param_list: &str) -> bool {
 }
 
 /// Split `a, f(b, c), d<e, f>` at its top-level commas (upstream
-/// `splitCppTopLevel`): a quoted string is one unit, `(`, `[`, `{` and `<`
-/// nest, and `->` closes nothing.
+/// `splitCppTopLevel`): a quoted string is one unit, `(`, `[` and `{` nest,
+/// and a `<` nests only when it opens template arguments, so a comparison or
+/// shift in an argument opens nothing (upstream #2553; every language that
+/// counts arguments here reads it so, as upstream does).
 pub(crate) fn split_top_level(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut current = String::new();
-    let mut at = 0;
-    while at < chars.len() {
-        let ch = chars[at];
-        if ch == '"' || ch == '\'' {
-            let mut end = at + 1;
-            while end < chars.len() && chars[end] != ch {
-                end += if chars[end] == '\\' { 2 } else { 1 };
-            }
-            let stop = (end + 1).min(chars.len());
-            current.extend(&chars[at..stop]);
-            at = end + 1;
-            continue;
-        }
-        match ch {
-            '(' | '[' | '{' | '<' => depth += 1,
-            ')' | ']' | '}' => depth = depth.saturating_sub(1),
-            '>' if at == 0 || chars[at - 1] != '-' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if ch == ',' && depth == 0 {
-            out.push(current.trim().to_string());
-            current.clear();
-        } else {
-            current.push(ch);
-        }
-        at += 1;
-    }
-    if !current.trim().is_empty() {
-        out.push(current.trim().to_string());
-    }
-    out
+    crate::cpp_namespaces::split_at_top_level_commas(text)
 }
 
 /// The balanced `( … )` after `name`, from `line` / `column` of `file`
@@ -692,14 +943,28 @@ pub(crate) fn paren_list_after(
     if start >= end {
         return None;
     }
-    let text = facts.join_lines(start, end, "\n");
+    paren_list_in(&facts.join_lines(start, end, "\n"), column, name, context)
+}
+
+/// The balanced parameter or argument list in source text or in the
+/// expanded signature of a C++ method.
+pub(crate) fn paren_list_in(
+    text: &str,
+    column: usize,
+    name: &str,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
     let rest = text.get(column..)?;
-    let at = Regex::new(&format!(
-        r"(?-u:\b){}\s*(?:<[^<>()]*>)?\s*\(",
-        regex::escape(name)
-    ))
-    .ok()?
-    .find(rest)?;
+    // The pattern writes the name: text without it has no list after it.
+    if !rest.contains(name) {
+        return None;
+    }
+    let at = context
+        .compiled_regex(&format!(
+            r"(?-u:\b){}\s*(?:<[^<>()]*>)?\s*\(",
+            regex::escape(name)
+        ))?
+        .find(rest)?;
     let open = column + at.end() - 1;
     let mut depth = 0usize;
     for (offset, ch) in text[open..].char_indices() {
@@ -720,9 +985,38 @@ pub(crate) fn paren_list_after(
 #[cfg(test)]
 mod tests {
     use super::{
-        Arity, Overload, OverloadSet, csharp_extension_choice, declares_array, is_array_creation,
-        split_top_level, swift_labels_fit,
+        Arity, Overload, OverloadSet, argument_value, csharp_extension_choice, declares_array,
+        is_array_creation, is_swift_function_parameter, split_top_level, swift_labels_fit,
     };
+
+    #[test]
+    fn a_swift_parameter_takes_a_function_when_its_type_is_one() {
+        for param in [
+            "_ closure: (inout Value) throws -> U",
+            "done: @escaping (Int) -> Void",
+            "handler: (@Sendable () -> Void)? = nil",
+            "_ body: () -> Void",
+        ] {
+            assert!(is_swift_function_parameter(param), "{param}");
+        }
+        for param in [
+            "_ value: Value",
+            "contentType: @autoclosure () -> String",
+            "_ items: [() -> Void]",
+            "_ box: Box<() -> Void>",
+            "_ count: Int = 0",
+            "flag: Bool = { () -> Bool in true }()",
+        ] {
+            assert!(!is_swift_function_parameter(param), "{param}");
+        }
+    }
+
+    #[test]
+    fn a_swift_arguments_value_drops_its_label() {
+        assert_eq!(argument_value("by: { $0 }").trim(), "{ $0 }");
+        assert_eq!(argument_value("{ $0 = 1 }").trim(), "{ $0 = 1 }");
+        assert_eq!(argument_value("Foo::bar").trim(), "Foo::bar");
+    }
 
     fn overload(params: &[&str]) -> Overload {
         generic(&[], params)
@@ -1007,6 +1301,31 @@ mod tests {
         );
         assert_eq!(split_top_level("p -> q, r"), ["p -> q", "r"]);
         assert!(split_top_level("  ").is_empty());
+    }
+
+    #[test]
+    fn an_explicit_type_argument_list_after_a_dot_or_a_path_is_one_argument() {
+        // Java's explicit type witness: `put(Collections.<String, Integer>emptyMap(), 1)`
+        // passes two arguments.
+        assert_eq!(
+            split_top_level("Collections.<String, Integer>emptyMap(), 1"),
+            ["Collections.<String, Integer>emptyMap()", "1"]
+        );
+        assert_eq!(
+            split_top_level("this.<K, V>make(a, b), c"),
+            ["this.<K, V>make(a, b)", "c"]
+        );
+        // Rust's turbofish: `f(convert::<u8, u16>(x), y)` passes two.
+        assert_eq!(
+            split_top_level("convert::<u8, u16>(x), y"),
+            ["convert::<u8, u16>(x)", "y"]
+        );
+        assert_eq!(
+            split_top_level("iter.collect::<HashMap<K, V>>(), n"),
+            ["iter.collect::<HashMap<K, V>>()", "n"]
+        );
+        // A comparison after a dot-less operand still opens nothing.
+        assert_eq!(split_top_level("a.b < c, d > e"), ["a.b < c", "d > e"]);
     }
 
     #[test]

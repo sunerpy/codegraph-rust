@@ -31,8 +31,8 @@ use anyhow::Result;
 use codegraph_core::source_file::{SourceText, read_stored_source};
 use codegraph_core::types::{Language, Node};
 use codegraph_resolve::cpp_namespaces::{
-    self, CppNamespaceFacts, MACRO_NAMESPACED_KINDS, NamespaceMacros, NamespaceRow, ROW_KEY_PREFIX,
-    UsageLine, macro_prefix_in,
+    self, CppNamespaceFacts, CppNamespaceTables, MACRO_NAMESPACED_KINDS, NamespaceMacros,
+    NamespaceRow, ROW_KEY_PREFIX, UsageLine, macro_prefix_in,
 };
 use codegraph_store::Store;
 
@@ -107,6 +107,8 @@ pub fn write_index_rows(store: &Store, scans: &mut [(String, NamespaceScan)]) ->
 /// What one sync recorded of a changed file.
 #[derive(Debug, Default)]
 struct Change {
+    /// Whether its row used an opener or closer before the change.
+    old_uses_macros: bool,
     /// Its C/C++ declarations before the change, when its row used an
     /// opener or closer.
     old_nodes: Vec<Node>,
@@ -126,6 +128,7 @@ impl NamespaceChanges {
     pub(crate) fn before_change(&mut self, store: &Store, path: &str) -> Result<()> {
         let uses_macros = read_row(store, path)?.is_some_and(|row| !row.usage.is_empty());
         let change = self.changes.entry(path.to_string()).or_default();
+        change.old_uses_macros |= uses_macros;
         if uses_macros {
             change.old_nodes = store
                 .nodes_by_file_path(path)?
@@ -145,6 +148,44 @@ impl NamespaceChanges {
     pub(crate) fn is_empty(&self) -> bool {
         self.changes.is_empty()
     }
+
+    /// Whether changed `path` used, or may now use, a namespace opener or
+    /// closer: its row before the change did, or its new text has a line
+    /// that may. `None` for a path the sync did not change.
+    pub(crate) fn may_use_macros(&self, path: &str) -> Option<bool> {
+        self.changes.get(path).map(|change| {
+            change.old_uses_macros
+                || change
+                    .new
+                    .as_ref()
+                    .is_some_and(|scan| !scan.candidates.is_empty())
+        })
+    }
+
+    /// The names of the namespace aliases the changed files' new texts
+    /// declare.
+    pub(crate) fn new_alias_names(&self) -> impl Iterator<Item = &str> {
+        self.changes
+            .values()
+            .filter_map(|change| change.new.as_ref())
+            .flat_map(|scan| scan.facts.aliases.iter().map(|(name, _)| name.as_str()))
+    }
+}
+
+/// Whether unchanged `path`'s row uses a namespace opener or closer.
+pub(crate) fn row_uses_macros(store: &Store, path: &str) -> Result<bool> {
+    Ok(read_row(store, path)?.is_some_and(|row| !row.usage.is_empty()))
+}
+
+/// The names of the namespace aliases every row records.
+pub(crate) fn row_alias_names(store: &Store) -> Result<HashSet<String>> {
+    let mut names = HashSet::new();
+    for (_, value) in store.project_metadata_with_prefix(ROW_KEY_PREFIX)? {
+        if let Some(row) = NamespaceRow::decode(&value) {
+            names.extend(row.facts.aliases.into_iter().map(|(name, _)| name));
+        }
+    }
+    Ok(names)
 }
 
 fn is_prefixed_kind(node: &Node) -> bool {
@@ -163,6 +204,12 @@ fn read_row(store: &Store, path: &str) -> Result<Option<NamespaceRow>> {
 pub(crate) struct NamespaceRefresh {
     /// Seeds for the C/C++ name lane.
     pub(crate) names: HashSet<String>,
+    /// The namespace tables of the tree as the sync leaves it, built from
+    /// the facts of every indexed file's row (the changed files' new ones)
+    /// in path order, as a pass reads them from the files: `None` when no
+    /// C/C++ file changed or the rows were rebuilt, and the passes read the
+    /// files.
+    pub(crate) tables: Option<CppNamespaceTables>,
     /// Rows to write once the sync's resolution is persisted (`None`
     /// deletes).
     rows: BTreeMap<String, Option<NamespaceRow>>,
@@ -353,6 +400,19 @@ pub(crate) fn namespace_refresh(
     }
     let old_macros = NamespaceMacros::from_facts(old_rows.values().map(|row| &row.facts));
     let new_macros = NamespaceMacros::from_facts(new_facts.values().copied());
+    // The tables a pass reads: every indexed file's facts, in path order (a
+    // row of a file no longer indexed is not read).
+    let indexed: HashSet<String> = store
+        .all_files()?
+        .into_iter()
+        .map(|file| file.path)
+        .collect();
+    refresh.tables = Some(CppNamespaceTables::from_facts(
+        new_facts
+            .iter()
+            .filter(|(path, _)| indexed.contains(**path))
+            .map(|(_, facts)| *facts),
+    ));
 
     // Seeds: what the changed files define and use.
     let mut seeds: HashSet<String> = HashSet::new();
@@ -501,6 +561,19 @@ mod tests {
         assert_eq!(
             body_names("namespace fmt { inline namespace v12 {").collect::<Vec<_>>(),
             ["fmt", "v12"]
+        );
+    }
+
+    /// A name outside ASCII is scanned for whole, as a call spelling it
+    /// writes it, and a body names it whole beside the ASCII runs in it.
+    #[test]
+    fn a_name_outside_ascii_is_scanned_for_whole() {
+        assert_eq!(scan_key("Größe").as_deref(), Some("Größe"));
+        assert_eq!(scan_key("~迭代器").as_deref(), Some("迭代器"));
+        let names: Vec<String> = body_names("namespace Größe { inline namespace 内部 {").collect();
+        assert!(
+            names.iter().any(|name| name == "Größe") && names.iter().any(|name| name == "内部"),
+            "{names:?}"
         );
     }
 

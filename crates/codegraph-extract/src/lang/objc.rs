@@ -77,6 +77,19 @@ impl LanguageSpec for ObjCSpec {
         &["property_declaration"]
     }
 
+    /// A macro alone on its line, like `NS_ASSUME_NONNULL_BEGIN` or
+    /// `RCT_EXTERN_C_BEGIN`, reads to the parser as the start of a
+    /// declaration: it swallowed the `typedef` below it, and an `@interface`
+    /// below it lost its class to error recovery. Blanked as in C++ (#2691),
+    /// by Objective-C's rules, offsets kept. A `typedef NS_ENUM(NSInteger,
+    /// Name) {` is rewritten as `enum Name {` first (#2694).
+    fn pre_parse(&self, source: &str, _file_path: &str) -> String {
+        crate::lang::cpp_preparse::blank_lone_macro_lines_with(
+            &crate::lang::foundation_enums::rewrite_foundation_enum_macros(source),
+            &crate::lang::cpp_preparse::OBJC_LONE_MACROS,
+        )
+    }
+
     fn name_field(&self) -> &'static str {
         "declarator"
     }

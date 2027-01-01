@@ -55,32 +55,6 @@
     "kind": "calls",
     "line": 3,
     "metadata": {
-      "confidence": 0.8,
-      "framework": "react",
-      "resolvedBy": "framework"
-    },
-    "provenance": null,
-    "source": "route:apps/tanstack/src/routes/index.tsx:3:/:tanstack",
-    "target": "function:9137efed7a4eda576ab983339ee0aebb"
-  },
-  {
-    "col": 0,
-    "kind": "calls",
-    "line": 3,
-    "metadata": {
-      "confidence": 0.8,
-      "framework": "react",
-      "resolvedBy": "framework"
-    },
-    "provenance": null,
-    "source": "route:apps/tanstack/src/routes/posts.tsx:3:/posts:tanstack",
-    "target": "function:5aeeebbe29a1bbdc7599b6af1126dab2"
-  },
-  {
-    "col": 0,
-    "kind": "calls",
-    "line": 3,
-    "metadata": {
       "confidence": 0.9,
       "resolvedBy": "exact-match"
     },
@@ -103,11 +77,34 @@
   {
     "col": 0,
     "kind": "calls",
+    "line": 3,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "route:apps/tanstack/src/routes/index.tsx:3:/:tanstack",
+    "target": "function:9137efed7a4eda576ab983339ee0aebb"
+  },
+  {
+    "col": 0,
+    "kind": "calls",
+    "line": 3,
+    "metadata": {
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
+    },
+    "provenance": null,
+    "source": "route:apps/tanstack/src/routes/posts.tsx:3:/posts:tanstack",
+    "target": "function:5aeeebbe29a1bbdc7599b6af1126dab2"
+  },
+  {
+    "col": 0,
+    "kind": "calls",
     "line": 4,
     "metadata": {
-      "confidence": 0.8,
-      "framework": "react",
-      "resolvedBy": "framework"
+      "confidence": 0.9,
+      "resolvedBy": "exact-match"
     },
     "provenance": null,
     "source": "route:apps/expo/app/index.tsx:/",
@@ -204,7 +201,7 @@
     "kind": "references",
     "line": 1,
     "metadata": {
-      "confidence": 0.7,
+      "confidence": 0.9,
       "resolvedBy": "exact-match"
     },
     "provenance": null,
@@ -216,7 +213,7 @@
     "kind": "references",
     "line": 1,
     "metadata": {
-      "confidence": 0.7,
+      "confidence": 0.9,
       "resolvedBy": "exact-match"
     },
     "provenance": null,
@@ -340,32 +337,6 @@
     "provenance": null,
     "source": "constant:dd5bc75347a5d9c5036bf26cb698787e",
     "target": "function:9137efed7a4eda576ab983339ee0aebb"
-  },
-  {
-    "col": 13,
-    "kind": "references",
-    "line": 4,
-    "metadata": {
-      "confidence": 0.95,
-      "fnRef": true,
-      "resolvedBy": "function-ref"
-    },
-    "provenance": null,
-    "source": "file:apps/tanstack/src/routes/index.tsx",
-    "target": "function:9137efed7a4eda576ab983339ee0aebb"
-  },
-  {
-    "col": 13,
-    "kind": "references",
-    "line": 4,
-    "metadata": {
-      "confidence": 0.95,
-      "fnRef": true,
-      "resolvedBy": "function-ref"
-    },
-    "provenance": null,
-    "source": "file:apps/tanstack/src/routes/posts.tsx",
-    "target": "function:5aeeebbe29a1bbdc7599b6af1126dab2"
   },
   {
     "col": 14,
@@ -503,19 +474,6 @@
     },
     "provenance": null,
     "source": "constant:aae634828e679bd138fccffb08050d6b",
-    "target": "function:39add68cb5c4bab5e7011e7970b8700b"
-  },
-  {
-    "col": 42,
-    "kind": "references",
-    "line": 7,
-    "metadata": {
-      "confidence": 0.8,
-      "fnRef": true,
-      "resolvedBy": "function-ref"
-    },
-    "provenance": null,
-    "source": "file:apps/vue/src/router/index.ts",
     "target": "function:39add68cb5c4bab5e7011e7970b8700b"
   },
   {

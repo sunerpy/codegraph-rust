@@ -1060,6 +1060,86 @@ pub fn blank_string_contents(text: &str) -> String {
     out
 }
 
+/// [`blank_string_contents`] read over bytes, with the contents of each
+/// regex literal blanked too, as upstream's `jsScopeFile` blanks them (B-TS7):
+/// each blanked byte but a newline becomes a space, so every byte offset of
+/// `text` is an offset of the result, and a bracket in `")"`, `` `${s})` ``
+/// or `/\)/` pairs with nothing. Run it after
+/// [`strip_js_comments_keeping_offsets`].
+///
+/// With the result comes whether it blanked a `{` or `}` where JSX text
+/// reads as a literal: a regular expression opened right after a `<` (a
+/// closing tag's `/`) or whose text starts with `>` (a self-closing tag's
+/// `/>`; no regular expression is written either way), or a quoted string
+/// that runs to its line's end (an apostrophe in JSX text).
+pub(crate) fn blank_js_literals_keeping_offsets(text: &str) -> (String, bool) {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let char_len = |at: usize| text[at..].chars().next().map_or(1, char::len_utf8);
+    let hides_brace =
+        |from: usize, to: usize| bytes[from..to].iter().any(|b| matches!(b, b'{' | b'}'));
+    let mut hides_jsx_braces = false;
+    let mut out = String::with_capacity(n);
+    // Bytes of `text` before this one are in `out`.
+    let mut copied = 0;
+    let mut i = 0;
+    while i < n {
+        let c = bytes[i];
+        if c == b'/' && regex_literal_may_start(&text[..i]) {
+            let mut end = i + 1;
+            let mut in_class = false;
+            while end < n && bytes[end] != b'\n' {
+                match bytes[end] {
+                    b'\\' => {
+                        end += 2;
+                        continue;
+                    }
+                    b'[' => in_class = true,
+                    b']' => in_class = false,
+                    b'/' if !in_class => break,
+                    _ => {}
+                }
+                end += 1;
+            }
+            if end < n && bytes[end] == b'/' {
+                hides_jsx_braces |= ((i > 0 && bytes[i - 1] == b'<')
+                    || bytes.get(i + 1) == Some(&b'>'))
+                    && hides_brace(i + 1, end);
+                blank_into(&mut out, text, &mut copied, i + 1, end, Blanking::Bytes);
+                i = end + 1;
+                continue;
+            }
+        }
+        if c == b'"' || c == b'\'' || c == b'`' {
+            let quote = c;
+            i += 1;
+            let start = i;
+            while i < n && bytes[i] != quote {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    // The backslash and the character it escapes, a newline
+                    // included.
+                    i += 1 + char_len(i + 1);
+                    continue;
+                }
+                if quote != b'`' && bytes[i] == b'\n' {
+                    break;
+                }
+                i += char_len(i);
+            }
+            hides_jsx_braces |=
+                quote != b'`' && bytes.get(i) != Some(&quote) && hides_brace(start, i);
+            blank_into(&mut out, text, &mut copied, start, i, Blanking::Bytes);
+            if i < n && bytes[i] == quote {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&text[copied..]);
+    (out, hides_jsx_braces)
+}
+
 /// Whether a `/` whose preceding text is `before` opens a regex literal:
 /// upstream tests `(?:^|[=(:,)!&|?;{}\[\]+*%~^<>-]|\b(?:return|…))\s*$`
 /// against the 32 characters before it, where `^` is the start of that window.

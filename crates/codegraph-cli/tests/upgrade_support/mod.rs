@@ -13,8 +13,10 @@ use codegraph_bench::oracle::{canonicalize_db, diff_canonical};
 use codegraph_core::IndexPaths;
 use codegraph_store::migrations::CURRENT_SCHEMA_VERSION;
 use codegraph_store::{
-    CURRENT_EXTRACTION_VERSION, CURRENT_STORAGE_PROTOCOL, ExtractionStatus, Store, checksum_hex,
+    CURRENT_EXTRACTION_VERSION, CURRENT_STORAGE_PROTOCOL, ExtractionStatus, NAMESPACE_BINDING_KEY,
+    Store, checksum_hex,
 };
+use rusqlite::OptionalExtension;
 
 pub fn assert_upgrade_skipped_untouched(project: &Path, reason: &str) {
     let paths = index_paths(project);
@@ -70,6 +72,11 @@ pub mod cold {
 
     impl Session {
         pub fn start(project: &Path, scratch: &Path) -> Self {
+            Self::start_with_env(project, scratch, &[])
+        }
+
+        /// [`Self::start`] with each of `env` also set for the session.
+        pub fn start_with_env(project: &Path, scratch: &Path, env: &[(&str, &str)]) -> Self {
             let stderr_log = scratch.join("serve.stderr.log");
             let mut child = Command::new(env!("CARGO_BIN_EXE_codegraph"))
                 .args(["serve", "--mcp", "--path"])
@@ -82,6 +89,7 @@ pub mod cold {
                 .env("CODEGRAPH_DAEMON_RETRY_MS", "200")
                 .env("CODEGRAPH_DAEMON_RETRY_MAX_MS", "1000")
                 .env("CODEGRAPH_WATCH_DEBOUNCE_MS", "100")
+                .envs(env.iter().copied())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(fs::File::create(&stderr_log).expect("create serve stderr log"))
@@ -151,12 +159,17 @@ pub mod cold {
         }
 
         pub fn search(&mut self, query: &str) -> String {
+            self.tool_text("codegraph_search", json!({ "query": query }))
+        }
+
+        /// The text of the tool `name`'s answer to `arguments`.
+        pub fn tool_text(&mut self, name: &str, arguments: Value) -> String {
             let id = self.next_id();
             self.write(json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "method": "tools/call",
-                "params": { "name": "codegraph_search", "arguments": { "query": query } }
+                "params": { "name": name, "arguments": arguments }
             }));
             let response = self.read_id(id);
             response["result"]["content"][0]["text"]
@@ -405,6 +418,78 @@ pub fn stage_state_slot(
     let [slot0, slot1] = paths.state_slots();
     fs::write(&slot0, body).expect("stage authoritative state slot");
     let _ = fs::remove_file(&slot1);
+}
+
+/// One state slot's bytes as a release that binds its database writes them:
+/// the six canonical fields under their checksum, then `databaseBinding` when
+/// `binding` names one, which the checksum does not cover, and no trailing
+/// newline. The identity is the test project's own.
+pub fn state_slot_record(
+    paths: &IndexPaths,
+    sequence: u64,
+    storage_protocol: u64,
+    extraction_version: u64,
+    phase: &str,
+    binding: Option<&str>,
+) -> String {
+    let identity = paths.project_identity();
+    let checksum = checksum_hex(
+        sequence,
+        storage_protocol,
+        extraction_version,
+        phase,
+        identity,
+    );
+    let binding = binding.map_or_else(String::new, |binding| {
+        format!(",\"databaseBinding\":\"{binding}\"")
+    });
+    format!(
+        "{{\"sequence\":{sequence},\"storageProtocol\":{storage_protocol},\
+         \"extractionVersion\":{extraction_version},\"phase\":\"{phase}\",\
+         \"projectIdentity\":\"{identity}\",\"checksum\":\"{checksum}\"{binding}}}"
+    )
+}
+
+/// [`stage_state_slot`] as a release that binds its database publishes the
+/// slot: it also names `binding`, after the checksum. The slot is written for
+/// the test project's own identity; one copied from the directory a release
+/// wrote it in would name another project.
+pub fn stage_state_slot_bound(
+    paths: &IndexPaths,
+    sequence: u64,
+    storage_protocol: u64,
+    extraction_version: u64,
+    phase: &str,
+    binding: &str,
+) {
+    let record = state_slot_record(
+        paths,
+        sequence,
+        storage_protocol,
+        extraction_version,
+        phase,
+        Some(binding),
+    );
+    let [slot0, slot1] = paths.state_slots();
+    fs::write(&slot0, record).expect("stage authoritative bound state slot");
+    let _ = fs::remove_file(&slot1);
+}
+
+/// The binding `db` records under `namespace_binding`, read through an
+/// `immutable=1` handle, which takes no lock and leaves no `-wal`/`-shm`.
+pub fn recorded_binding(db: &Path) -> Option<String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        format!("{}?immutable=1", sqlite_file_uri(db)),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .expect("open the database read-only");
+    conn.query_row(
+        "SELECT value FROM project_metadata WHERE key = ?1",
+        [NAMESPACE_BINDING_KEY],
+        |row| row.get(0),
+    )
+    .optional()
+    .expect("read the database's binding")
 }
 
 pub struct Run {

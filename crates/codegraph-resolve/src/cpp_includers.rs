@@ -171,6 +171,19 @@ impl CppIncluders {
         file
     }
 
+    /// The file [`Self::includers`] follows `include` to: the one its
+    /// include edge names, when that file's name or stem is the name the
+    /// include spells, as the walk looks includes up.
+    fn walked_file(
+        &mut self,
+        include: &Include,
+        context: &dyn ResolutionContext,
+    ) -> Option<String> {
+        let file = self.included_file(include, context)?;
+        let spelled = file_name(&include.spec);
+        (file_name(&file) == spelled || file_stem(&file) == spelled).then_some(file)
+    }
+
     /// The indexed file the `#include` an import node records names.
     pub(crate) fn included_file_of(
         &mut self,
@@ -210,7 +223,7 @@ impl CppIncluders {
                     if include.file == file_path || found.contains(&include.file) {
                         continue;
                     }
-                    if self.included_file(&include, context).as_deref() != Some(target.as_str()) {
+                    if self.walked_file(&include, context).as_deref() != Some(target.as_str()) {
                         continue;
                     }
                     found.insert(include.file.clone());
@@ -222,5 +235,162 @@ impl CppIncluders {
         self.includers
             .insert(file_path.to_string(), Arc::clone(&found));
         found
+    }
+}
+
+/// [`CppIncluders::includers`]' walk read forward, by the same edges: which
+/// of several declarations of a class a caller's member lookup reads is the
+/// one the walk finds its file among the includers of (`cpp_members`), so a
+/// sync that asks what an include change may move reads these.
+#[derive(Default)]
+pub struct CppIncludeWalk(CppIncluders);
+
+impl CppIncludeWalk {
+    /// What each C/C++ `#include` of `file` spells, with the file the walk
+    /// follows it to, for those it follows, in node order.
+    pub fn walked_includes(
+        &mut self,
+        file: &str,
+        context: &dyn ResolutionContext,
+    ) -> Vec<(String, String)> {
+        let mut walked = Vec::new();
+        for node in context.get_nodes_in_file_shared(file) {
+            if node.kind == NodeKind::Import && is_c_family(node.language) {
+                let include = Include::of(&node);
+                if let Some(to) = self.0.walked_file(&include, context) {
+                    walked.push((include.spec, to));
+                }
+            }
+        }
+        walked
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Read forward, the walk's edges take a file to exactly the files whose
+    /// [`CppIncluders::includers`] hold it: through an include of the
+    /// includer's own folder, of the project root, of a header by its stem,
+    /// past one spelling a folder holding no such file, and not through one
+    /// a `tsconfig` path maps to a file of another name, which the include
+    /// edge names and the walk does not look up.
+    #[test]
+    fn the_walk_read_forward_reaches_what_includers_finds() {
+        let files = [
+            (
+                "config/settings.h",
+                "namespace ns {\nclass Settings {};\n}\n",
+            ),
+            ("a/holder.h", "namespace ns {\nclass Holder {};\n}\n"),
+            ("b/holder.h", "namespace ns {\nclass Holder {};\n}\n"),
+            ("holder.h", "namespace ns {\nclass Root {};\n}\n"),
+            ("src/holder.h", "#include \"cfg\"\n"),
+            (
+                "src/mid.h",
+                "#include \"holder.h\"\n#include \"a/holder.h\"\n",
+            ),
+            (
+                "top.h",
+                "#include \"src/mid.h\"\n#include \"zz/holder.h\"\n#include \"b/holder\"\n#include \"holder.h\"\n",
+            ),
+            ("impl.cc", "#include \"top.h\"\n"),
+        ];
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("cg-cpp-includers-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"cfg":["config/settings.h"]}}}"#,
+        )
+        .expect("write tsconfig");
+        let mut store = codegraph_store::Store::open(&root.join("index.db")).expect("open store");
+        for (path, text) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&file, text).expect("write");
+            let result = codegraph_extract::extract_file(&root, path).expect("extract");
+            let language = result
+                .nodes
+                .iter()
+                .find(|node| node.kind == NodeKind::File)
+                .map_or(Language::Cpp, |node| node.language);
+            store
+                .upsert_file(&codegraph_core::types::FileRecord {
+                    path: path.to_string(),
+                    content_hash: "fixture".to_string(),
+                    language,
+                    size: 0,
+                    modified_at: 0,
+                    indexed_at: 0,
+                    node_count: result.nodes.len() as i64,
+                    errors: result.errors,
+                    generated: false,
+                })
+                .expect("upsert file");
+            store.upsert_nodes(&result.nodes).expect("upsert nodes");
+        }
+        let context = crate::context::StoreResolutionContext::new(&store, root.to_string_lossy());
+        let mut walk = CppIncludeWalk::default();
+        let mut includers = CppIncluders::default();
+        let reach = |from: &str, walk: &mut CppIncludeWalk| {
+            let mut reached = BTreeSet::new();
+            let mut queue = vec![from.to_string()];
+            while let Some(path) = queue.pop() {
+                for (_, to) in walk.walked_includes(&path, &context) {
+                    if to != from && reached.insert(to.clone()) {
+                        queue.push(to);
+                    }
+                }
+            }
+            reached
+        };
+        let reaches: Vec<(&str, BTreeSet<String>)> = files
+            .iter()
+            .map(|(path, _)| (*path, reach(path, &mut walk)))
+            .collect();
+        for (to, _) in files {
+            let found = includers.includers(to, &context);
+            let reaching: BTreeSet<String> = reaches
+                .iter()
+                .filter(|(from, reached)| *from != to && reached.contains(to))
+                .map(|(from, _)| from.to_string())
+                .collect();
+            assert_eq!(*found, reaching, "the files including {to}");
+        }
+        // Each shape is there: the alias names its file, and the walk
+        // leaves it.
+        let alias = context
+            .get_nodes_in_file_shared("src/holder.h")
+            .into_iter()
+            .find(|node| node.kind == NodeKind::Import)
+            .expect("the alias include");
+        assert_eq!(
+            includers.included_file_of(&alias, &context).as_deref(),
+            Some("config/settings.h")
+        );
+        assert_eq!(walk.walked_includes("src/holder.h", &context), Vec::new());
+        assert_eq!(
+            walk.walked_includes("top.h", &context),
+            [
+                ("src/mid.h".to_string(), "src/mid.h".to_string()),
+                ("b/holder".to_string(), "b/holder.h".to_string()),
+                ("holder.h".to_string(), "holder.h".to_string()),
+            ]
+        );
+        assert_eq!(
+            walk.walked_includes("src/mid.h", &context),
+            [
+                ("holder.h".to_string(), "src/holder.h".to_string()),
+                ("a/holder.h".to_string(), "a/holder.h".to_string()),
+            ]
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -52,6 +52,26 @@
   {
     "candidates": null,
     "col": 0,
+    "file_path": "js/src/Badge.jsx",
+    "from_node_id": "file:js/src/Badge.jsx",
+    "language": "jsx",
+    "line": 1,
+    "reference_kind": "imports",
+    "reference_name": "react"
+  },
+  {
+    "candidates": null,
+    "col": 0,
+    "file_path": "js/src/Badge.jsx",
+    "from_node_id": "file:js/src/Badge.jsx",
+    "language": "jsx",
+    "line": 2,
+    "reference_kind": "imports",
+    "reference_name": "styled-components"
+  },
+  {
+    "candidates": null,
+    "col": 0,
     "file_path": "js/src/Counter.tsx",
     "from_node_id": "file:js/src/Counter.tsx",
     "language": "tsx",
@@ -482,6 +502,26 @@
   {
     "candidates": null,
     "col": 27,
+    "file_path": "go/refresh/refresh.go",
+    "from_node_id": "struct:306ad387530d1e49ad70e35ee0097658",
+    "language": "go",
+    "line": 15,
+    "reference_kind": "references",
+    "reference_name": "Context"
+  },
+  {
+    "candidates": null,
+    "col": 27,
+    "file_path": "go/refresh/refresh.go",
+    "from_node_id": "struct:9913848e6f980d5dd318f7e9c0c30431",
+    "language": "go",
+    "line": 10,
+    "reference_kind": "references",
+    "reference_name": "Context"
+  },
+  {
+    "candidates": null,
+    "col": 27,
     "file_path": "js/src/Counter.tsx",
     "from_node_id": "function:33d9d8364fb2a1c7aabe3039389f7a9c",
     "language": "tsx",
@@ -598,6 +638,16 @@
     "line": 5,
     "reference_kind": "extends",
     "reference_name": "IRequestHandler"
+  },
+  {
+    "candidates": null,
+    "col": 33,
+    "file_path": "js/src/Badge.jsx",
+    "from_node_id": "component:0c2df2f7d459dcea12a463694976dcd7",
+    "language": "jsx",
+    "line": 19,
+    "reference_kind": "function_ref",
+    "reference_name": "props.kind"
   },
   {
     "candidates": null,
@@ -741,6 +791,16 @@
   },
   {
     "candidates": null,
+    "col": 6,
+    "file_path": "python/tasks.py",
+    "from_node_id": "variable:45295958f5a8ac0c2718c2762ebd3f5f",
+    "language": "python",
+    "line": 3,
+    "reference_kind": "calls",
+    "reference_name": "Celery"
+  },
+  {
+    "candidates": null,
     "col": 7,
     "file_path": "go/refresh/refresh.go",
     "from_node_id": "file:go/refresh/refresh.go",
@@ -758,6 +818,16 @@
     "line": 3,
     "reference_kind": "imports",
     "reference_name": "github.com/gogf/gf/v2/frame/g"
+  },
+  {
+    "candidates": null,
+    "col": 7,
+    "file_path": "js/src/Badge.jsx",
+    "from_node_id": "file:js/src/Badge.jsx",
+    "language": "jsx",
+    "line": 2,
+    "reference_kind": "imports",
+    "reference_name": "styled"
   },
   {
     "candidates": null,
@@ -802,6 +872,16 @@
   {
     "candidates": null,
     "col": 9,
+    "file_path": "js/src/Badge.jsx",
+    "from_node_id": "file:js/src/Badge.jsx",
+    "language": "jsx",
+    "line": 1,
+    "reference_kind": "imports",
+    "reference_name": "memo"
+  },
+  {
+    "candidates": null,
+    "col": 9,
     "file_path": "js/src/Counter.tsx",
     "from_node_id": "file:js/src/Counter.tsx",
     "language": "tsx",
@@ -818,16 +898,6 @@
     "line": 1,
     "reference_kind": "imports",
     "reference_name": "createApi"
-  },
-  {
-    "candidates": null,
-    "col": 9,
-    "file_path": "js/src/events.js",
-    "from_node_id": "function:994db1e9cc732ccb7ea9e3a57730e984",
-    "language": "javascript",
-    "line": 21,
-    "reference_kind": "calls",
-    "reference_name": "handlers[kind]"
   },
   {
     "candidates": null,

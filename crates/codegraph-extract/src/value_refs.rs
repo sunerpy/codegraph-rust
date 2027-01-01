@@ -28,6 +28,7 @@ pub(crate) fn has_value_refs(language: Language) -> bool {
         Language::TypeScript
             | Language::JavaScript
             | Language::Tsx
+            | Language::Jsx
             | Language::ArkTs
             | Language::Go
             | Language::Python
@@ -59,20 +60,25 @@ pub(crate) struct ValueRefs<'tree> {
     targets: HashMap<String, String>,
     /// How many target nodes carry each name.
     target_counts: HashMap<String, usize>,
+    /// Java target node id -> the name of the type that declares it.
+    java_owners: HashMap<String, String>,
     readers: Vec<Reader<'tree>>,
 }
 
 impl<'tree> ValueRefs<'tree> {
     /// Record a node as it is created: a constant or variable declared at file
     /// scope, or in a class, module, struct or enum, with a distinctive name
-    /// is a target; a function, method, constant or variable is a reader.
+    /// is a target; a function, method, constant, variable or component is
+    /// a reader.
     /// `parent_id` is the scope the node is declared in, `None` for a value no
-    /// other scope names by this name.
+    /// other scope names by this name. `qualified_name` is the node's.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn capture(
         &mut self,
         language: Language,
         kind: NodeKind,
         name: &str,
+        qualified_name: &str,
         id: &str,
         node: SyntaxNode<'tree>,
         parent_id: Option<&str>,
@@ -87,10 +93,22 @@ impl<'tree> ValueRefs<'tree> {
         if target_kind && is_distinctive(name) && parent_id.is_some_and(is_target_scope) {
             self.targets.insert(name.to_string(), id.to_string());
             *self.target_counts.entry(name.to_string()).or_default() += 1;
+            if language == Language::Java
+                && let Some(owner) = qualified_name.rsplit("::").nth(1)
+            {
+                self.java_owners.insert(id.to_string(), owner.to_string());
+            }
         }
+        // A component reads values as a function does, a wrapper's
+        // initializer as a constant's (`${BASE_CSS}` in a styled template,
+        // upstream #2738).
         if matches!(
             kind,
-            NodeKind::Function | NodeKind::Method | NodeKind::Constant | NodeKind::Variable
+            NodeKind::Function
+                | NodeKind::Method
+                | NodeKind::Constant
+                | NodeKind::Variable
+                | NodeKind::Component
         ) {
             self.readers.push(Reader {
                 id: id.to_string(),
@@ -149,6 +167,8 @@ impl<'tree> ValueRefs<'tree> {
                     if let Some(target) = self.targets.get(&name)
                         && *target != reader.id
                         && name != reader.name
+                        && !(language == Language::Java
+                            && self.is_foreign_java_field(node, target, source))
                         && seen.insert(target.clone())
                     {
                         edges.push(value_ref_edge(&reader.id, target));
@@ -158,6 +178,32 @@ impl<'tree> ValueRefs<'tree> {
             }
         }
         edges
+    }
+
+    /// Whether `node`, naming the Java constant `target`, is the field of a
+    /// read through another type (upstream #3189 `isForeignJavaField`):
+    /// `Other.PARSER` reads that class's constant, not this file's
+    /// `PARSER`. This file's is read bare, through `this`, or through the
+    /// name of the type declaring it (its last dotted segment).
+    fn is_foreign_java_field(&self, node: SyntaxNode<'tree>, target: &str, source: &str) -> bool {
+        let Some(access) = node
+            .parent()
+            .filter(|parent| parent.kind() == "field_access")
+        else {
+            return false;
+        };
+        let (Some(object), Some(field)) = (
+            child_by_field(access, "object"),
+            child_by_field(access, "field"),
+        ) else {
+            return false;
+        };
+        if field.start_byte() != node.start_byte() {
+            return false;
+        }
+        let written = node_text(object, source);
+        let qualifier = written.rsplit('.').next().unwrap_or_default().trim();
+        qualifier != "this" && self.java_owners.get(target).map(String::as_str) != Some(qualifier)
     }
 
     /// A name the file declares more often than it has target nodes of that
@@ -201,7 +247,7 @@ impl<'tree> ValueRefs<'tree> {
                 // a local.
                 "static_final_declaration"
                 | "initialized_identifier"
-                | "initialized_variable_definition" => bump(
+                | "initialized_variable_declaration" => bump(
                     node.named_children(&mut node.walk())
                         .find(|child| child.kind() == "identifier"),
                 ),
@@ -424,6 +470,7 @@ mod tests {
                     Language::C,
                     NodeKind::Constant,
                     "LIMIT_VALUE",
+                    "LIMIT_VALUE",
                     "constant:limit",
                     item,
                     Some(file),
@@ -431,6 +478,7 @@ mod tests {
                 "function_definition" => refs.capture(
                     Language::C,
                     NodeKind::Function,
+                    &format!("f{}", i - 1),
                     &format!("f{}", i - 1),
                     &format!("function:f{}", i - 1),
                     item,

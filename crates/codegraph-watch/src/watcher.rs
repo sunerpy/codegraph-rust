@@ -19,8 +19,8 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use codegraph_core::IndexPaths;
 use codegraph_core::config::Config;
 use codegraph_core::display::{escape_name, escape_path};
-use codegraph_extract::ExtensionOverrides;
-use codegraph_extract::engine::{LinkKind, NamePrune, ScanProjectResult};
+use codegraph_extract::engine::{LinkKind, MetLink, NamePrune, NamePruning, ScanProjectResult};
+use codegraph_extract::{ExtensionOverrides, ExtractOptions};
 
 use crate::policy::{WatchPolicy, watch_disabled_reason};
 use crate::sync::{
@@ -515,9 +515,12 @@ fn collect_watch_tree(root: &Path, policy: &WatchPolicy) -> (Vec<PathBuf>, Vec<P
                 // what keeps us out of node_modules/.venv/__pycache__/.git/etc.
                 // An ignored `config/` or `layout/` is still watched, not below
                 // it, for a Shopify theme marker, which counts wherever it is
-                // (W4-LIQ-01).
+                // (W4-LIQ-01), and a nested linked worktree for its `.git`,
+                // whose going brings it back.
                 Some(relative) if !policy.should_watch_dir(&relative) => {
-                    if policy.watches_for_theme_markers(&relative) {
+                    if policy.watches_for_theme_markers(&relative)
+                        || policy.watches_for_git_pointer(&relative)
+                    {
                         dirs.push(path);
                     }
                     continue;
@@ -558,7 +561,8 @@ struct TreeWalk {
 /// directory created in it afterwards has an event of its own and one created
 /// earlier is listed (upstream's `watchTree(dir, markExisting)` before #2025).
 /// An ignored `config/` or `layout/` is read for its files, which may mark a
-/// Shopify theme (W4-LIQ-01), and nothing below it. Symlinks are only noted,
+/// Shopify theme (W4-LIQ-01), and nothing below it; a nested linked worktree
+/// is registered for its `.git` and nothing below it. Symlinks are only noted,
 /// as there. Once it has taken one file past `limit`, the walk takes no more
 /// and only lists the remaining directories. A directory that cannot be read
 /// is skipped.
@@ -595,7 +599,9 @@ fn collect_arrived_tree(
                 }
                 match policy.normalize_relative(&path) {
                     Some(relative) if !policy.should_watch_dir(&relative) => {
-                        if policy.watches_for_theme_markers(&relative) {
+                        if policy.watches_for_theme_markers(&relative)
+                            || policy.watches_for_git_pointer(&relative)
+                        {
                             stack.push((path, false));
                         }
                     }
@@ -736,11 +742,19 @@ fn link_recheck_default() -> Option<Duration> {
     (!cfg!(windows)).then_some(LINK_RECHECK_INTERVAL)
 }
 
-/// One link as [`codegraph_extract::resolve_link`] reads it, the scan's own
-/// judgement, with the physical identity of a directory target: a directory
-/// replaced by another at the same path is watched again, as
-/// [`LinkState::target_identities`] has it.
-type LinkRead = Option<(LinkKind, PathBuf, Option<Vec<u8>>)>;
+/// One link as the scan reads it where it meets the link
+/// ([`NamePrune::read_link`]): for a link the scan's prune by name keeps, its
+/// kind and canonical target, as [`codegraph_extract::resolve_link`] reads
+/// them, with the physical identity of a directory target; for one it prunes,
+/// what it leads to, a file or a directory, and how it is pruned, and no
+/// more. A kept directory replaced by another at the same path is watched
+/// again, as [`LinkState::target_identities`] has it; a directory that gains
+/// or loses a linked worktree's `.git` is left or followed by the scan though
+/// the link leads to it as before. The scan reads no further of a link it
+/// prunes for what it leads to, so neither does the recheck: such a link led
+/// to a target made again, or to another one the scan prunes alike, reads the
+/// same and costs no reload.
+type LinkRead = Option<(MetLink, Option<Vec<u8>>)>;
 
 /// What the link recheck last read of each link the watcher knows, by logical
 /// path, sorted: every link the scan met, followed or not (below a followed
@@ -752,27 +766,41 @@ type LinkRead = Option<(LinkKind, PathBuf, Option<Vec<u8>>)>;
 /// [`LINK_RECHECK_INTERVAL`], and re-reads the links from the scan when one
 /// reads differently. A link the scan prunes by its name alone, such as a
 /// `node_modules` link, is never read: the scan never reads where it leads
-/// either. A JVM package `build` link, which the scan keeps only while it
-/// leads to a directory, is read like any other. Kept in memory only.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// either. A link the scan prunes for what it leads to
+/// ([`NamePruning::ByTarget`]: a JVM package `build` or a `build` below
+/// `src/` that leads to no directory, a directory a default glob names, a
+/// linked worktree) is read as far as the scan reads it, what it leads to and
+/// that prune, and each read holds the prune ([`LinkRead`]). Kept in memory
+/// only.
+#[derive(Debug, Default, Clone)]
 struct LinkRecheck {
     reads: Vec<(String, LinkRead)>,
+    /// The project's scan options the links were read under: a recheck
+    /// reads them under the same prune ([`NamePrune`]).
+    options: ExtractOptions,
 }
 
 impl LinkRecheck {
-    /// Read each link at the logical paths `relatives`.
-    fn read(reader: &LinkReader<'_>, relatives: impl IntoIterator<Item = String>) -> Self {
+    /// Read each link at the logical paths `relatives`, as `prune` prunes it.
+    fn read(
+        reader: &LinkReader<'_>,
+        prune: &NamePrune<'_>,
+        relatives: impl IntoIterator<Item = String>,
+    ) -> Self {
         let mut relatives = relatives.into_iter().collect::<Vec<_>>();
         relatives.sort();
         relatives.dedup();
         let reads = relatives
             .into_iter()
             .map(|relative| {
-                let read = reader.read(&relative);
+                let read = reader.read(prune, &relative);
                 (relative, read)
             })
             .collect();
-        Self { reads }
+        Self {
+            reads,
+            options: prune.options().clone(),
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -790,10 +818,11 @@ impl LinkRecheck {
     /// Each link read again: the logical paths of those that read
     /// differently, or `None` when every one reads as before.
     fn changed(&self, reader: &LinkReader<'_>) -> Option<Vec<String>> {
+        let prune = NamePrune::new(reader.project_root, &self.options);
         let changed = self
             .reads
             .iter()
-            .filter(|(relative, read)| reader.read(relative) != *read)
+            .filter(|(relative, read)| reader.read(&prune, relative) != *read)
             .map(|(relative, _)| relative.clone())
             .collect::<Vec<_>>();
         (!changed.is_empty()).then_some(changed)
@@ -809,7 +838,7 @@ struct LinkReader<'a> {
 }
 
 impl LinkReader<'_> {
-    fn read(&self, relative: &str) -> LinkRead {
+    fn read(&self, prune: &NamePrune<'_>, relative: &str) -> LinkRead {
         #[cfg(test)]
         if let Some(counts) = self.counts {
             *counts
@@ -819,18 +848,21 @@ impl LinkReader<'_> {
                 .entry(relative.to_string())
                 .or_default() += 1;
         }
-        read_link(self.project_root, relative)
+        read_link(prune, relative)
     }
 }
 
-fn read_link(project_root: &Path, relative: &str) -> LinkRead {
-    let (kind, target) =
-        codegraph_extract::resolve_link(project_root, &project_root.join(relative))?;
-    let identity = match kind {
-        LinkKind::Dir => codegraph_core::index_paths::physical_identity_of(&target),
-        LinkKind::File => None,
+/// The link at `relative` read as [`LinkRead`] has it, under the project's
+/// `prune`: the physical identity only of the directory a kept link leads to.
+fn read_link(prune: &NamePrune<'_>, relative: &str) -> LinkRead {
+    let met = prune.read_link(relative)?;
+    let identity = match &met {
+        MetLink::Kept(LinkKind::Dir, target) => {
+            codegraph_core::index_paths::physical_identity_of(target)
+        }
+        MetLink::Kept(LinkKind::File, _) | MetLink::Pruned(..) => None,
     };
-    Some((kind, target, identity))
+    Some((met, identity))
 }
 
 /// What reading the links found.
@@ -881,15 +913,19 @@ fn reload_links(
 ///    below a followed link that resolves now ([`settle_reads`]). A change to
 ///    one of these between the scan's visit and the read would pass for what
 ///    the scan found, so each read is compared with the scan's own, with no
-///    system call: for a followed link its kind and canonical target, for a
-///    link it did not follow the kind it read, if any. When they differ, the
-///    link changed while the scan ran, the recheck compares with what the
-///    scan found (for a link it did not follow, nothing it followed), and the
-///    next recheck is due at once. The scan keeps no target of a link it did
-///    not follow, so for such a link read only after the scan one window
-///    stays: a change to another target of the same kind, which matters for
-///    a link the scan skipped for its target (a directory scanned already,
-///    or one no link may lead into).
+///    system call: for a followed link its kind and canonical target, and
+///    that the prune keeps it; for a link it did not follow the kind it
+///    read, if any, and for one it left as a linked worktree
+///    ([`ScanProjectResult::linked_worktrees`]) that the prune still leaves
+///    it as one. When they differ, the link changed while the scan ran, the
+///    recheck compares with what the scan found (for a link it did not
+///    follow, nothing it followed), and the next recheck is due at once. The
+///    scan keeps no target of a link it did not follow, so for such a link
+///    read only after the scan one window stays: a change to another target
+///    of the same kind, which matters for a link the scan skipped for its
+///    target (a directory scanned already, or one no link may lead into). A
+///    target that gains a linked worktree's `.git` in between leaves such a
+///    link unfollowed all the same.
 ///
 /// No link the scan prunes by its name alone ([`NamePrune`]) is read; without
 /// the project's scan options, which say which those are, no link is read at
@@ -918,7 +954,7 @@ fn load_links(
             if let Some(counts) = reader.counts {
                 counts.after_scan.run();
             }
-            let (recheck, unsettled) = settle_reads(reader, &before, &walked, &scan);
+            let (recheck, unsettled) = settle_reads(reader, &prune, &before, &walked, &scan);
             LoadedLinks {
                 links: LinkState::from_scan(&scan, policy),
                 recheck,
@@ -934,6 +970,7 @@ fn load_links(
                     .into_iter()
                     .filter(|(relative, _)| walked.contains(relative))
                     .collect(),
+                options: before.options,
             },
             ..LoadedLinks::default()
         },
@@ -953,7 +990,7 @@ fn read_before_scan(
         .iter()
         .map(|(relative, _)| relative.clone())
         .filter(|relative| !prune.prunes(relative));
-    LinkRecheck::read(reader, walked.iter().cloned().chain(known))
+    LinkRecheck::read(reader, prune, walked.iter().cloned().chain(known))
 }
 
 /// Step 2 of [`load_links`]: what the next recheck compares with, for every
@@ -962,6 +999,7 @@ fn read_before_scan(
 /// it.
 fn settle_reads(
     reader: &LinkReader<'_>,
+    prune: &NamePrune<'_>,
     before: &LinkRecheck,
     walked: &[String],
     scan: &ScanProjectResult,
@@ -983,7 +1021,7 @@ fn settle_reads(
         .map(|relative| {
             let read = match before.get(&relative) {
                 Some(read) => read.clone(),
-                None => reader.read(&relative),
+                None => reader.read(prune, &relative),
             };
             (relative, read)
         })
@@ -994,9 +1032,10 @@ fn settle_reads(
             continue;
         };
         let read = &mut reads[at].1;
-        let as_scanned = read
-            .as_ref()
-            .is_some_and(|(kind, target, _)| *kind == link.kind && *target == link.canonical);
+        let as_scanned = matches!(
+            read,
+            Some((MetLink::Kept(kind, target), _)) if *kind == link.kind && *target == link.canonical
+        );
         if as_scanned {
             continue;
         }
@@ -1004,15 +1043,17 @@ fn settle_reads(
         if before.get(&link.relative).is_none() {
             // Read after the scan only, the read may hold the change already:
             // the next recheck compares with what the scan found instead.
-            *read = Some((link.kind, link.canonical.clone(), None));
+            *read = Some((MetLink::Kept(link.kind, link.canonical.clone()), None));
         }
     }
     // A link the scan met and did not follow, read after the scan only, that
     // now resolves, and not to the kind the scan read (it led nowhere then,
     // or to the other kind), changed after the scan's visit: the scan might
-    // follow it now. The next recheck compares with what the scan followed
-    // of it, nothing, so it finds the change. One that leads nowhere now
-    // agrees with the scan not following it.
+    // follow it now. So did one the scan left as a linked worktree
+    // (`linked_worktrees`, sorted) that the prune no longer leaves as one.
+    // The next recheck compares with what the scan followed of it, nothing,
+    // so it finds the change. One that leads nowhere now agrees with the
+    // scan not following it.
     for link in &scan.unfollowed_links {
         if before.get(&link.relative).is_some() {
             continue;
@@ -1021,16 +1062,32 @@ fn settle_reads(
             continue;
         };
         let read = &mut reads[at].1;
-        let Some((kind, ..)) = read else {
+        let Some((met, _)) = read else {
             continue;
         };
-        if Some(*kind) == link.kind {
+        let left_as_worktree = scan.linked_worktrees.binary_search(&link.relative).is_ok();
+        let still_left = matches!(
+            met,
+            MetLink::Pruned(
+                _,
+                NamePruning::ByTarget {
+                    linked_worktree: true
+                }
+            )
+        );
+        if Some(met.kind()) == link.kind && (!left_as_worktree || still_left) {
             continue;
         }
         unsettled = true;
         *read = None;
     }
-    (LinkRecheck { reads }, unsettled)
+    (
+        LinkRecheck {
+            reads,
+            options: prune.options().clone(),
+        },
+        unsettled,
+    )
 }
 
 /// The followed links of `links` that lead to another file than when
@@ -1051,7 +1108,8 @@ fn retargeted_file_links(
         .iter()
         .filter(|relative| {
             let read = next.get(relative);
-            matches!(read, Some(Some((LinkKind::File, ..)))) && read != previous.get(relative)
+            matches!(read, Some(Some((met, _))) if met.kind() == LinkKind::File)
+                && read != previous.get(relative)
         })
         .cloned()
         .collect()
@@ -1239,7 +1297,8 @@ fn register_new_dirs_with(
 /// per-directory backends, ignoring a failure as [`register_new_dirs`] does; a
 /// no-op on the recursive ones. `dir` is a directory the walk of an arriving
 /// tree is about to read ([`collect_arrived_tree`]), or a new ignored one
-/// watched for a Shopify theme marker (W4-LIQ-01).
+/// watched for a Shopify theme marker (W4-LIQ-01) or a new nested linked
+/// worktree watched for its `.git`.
 fn register_dir_alone(watcher: &SharedWatcher, dir: &Path) {
     if watch_registration(platform_watch_backend()) == WatchRegistration::SingleRootRecursive {
         return;
@@ -2930,7 +2989,50 @@ fn event_loop(ctx: EventLoopCtx) {
                     }
                 }
 
-                for (path, relative, is_control) in normalized {
+                // A `.git` below the root that came, went or changed as a
+                // file may make the directory holding it a linked worktree,
+                // pruned whole, or no longer one (upstream #848, #945), though
+                // none of its files changed: the `.git` goes to the sync,
+                // which reclassifies the directory's files. A `.git`
+                // directory created or changed in place, an embedded clone at
+                // work, moves nothing.
+                let git_pointers = normalized
+                    .iter()
+                    .filter(|(path, _, is_control)| {
+                        !is_control && !(creates_or_modifies && path.is_dir())
+                    })
+                    .filter_map(|(_, relative, _)| {
+                        let dir = runtime_scope.policy.git_pointer_dir(relative)?;
+                        Some((relative.clone(), dir))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                // A `project.godot` that came or went moves the `addons/`
+                // beside it in or out of scope (OD-B17), and such a `.git` its
+                // directory: the folder is met as if it had an event of its
+                // own, so a folder back in scope is watched again, and walked
+                // when the watcher does not know it; the sync handed the
+                // `project.godot` or the `.git` reclassifies its files. Met
+                // with none of the batch's removal hint, mount, unmount or
+                // metadata change: the folder is there or not whatever
+                // removed the file, and what came to the file came to it
+                // alone.
+                let moved_folders = normalized
+                    .iter()
+                    .filter(|(_, _, is_control)| !is_control)
+                    .filter_map(|(_, relative, _)| {
+                        runtime_scope.policy.godot_addons_beside(relative)
+                    })
+                    .chain(git_pointers.values().cloned())
+                    .filter(|folder| normalized.iter().all(|(_, relative, _)| relative != folder))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|folder| (project_root.join(&folder), folder, false, true))
+                    .collect::<Vec<_>>();
+                for (path, relative, is_control, moved_folder) in normalized
+                    .into_iter()
+                    .map(|(path, relative, is_control)| (path, relative, is_control, false))
+                    .chain(moved_folders)
+                {
                     if is_control || !runtime_scope.enabled {
                         continue;
                     }
@@ -2951,7 +3053,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     // backend drops events, only a full scan finds the change.
                     // The directory stays known, so below it is watched again
                     // when still there, and is a removed directory when gone.
-                    if unmount && known_dirs.contains(&relative) {
+                    if unmount && !moved_folder && known_dirs.contains(&relative) {
                         full_sync_pending = true;
                         begin_lost_event_recovery(
                             &degraded,
@@ -2966,7 +3068,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     // A file system mounted at a watched directory brings the
                     // files it holds without an event each, and covers what
                     // was there: only a full scan finds either change.
-                    if mount && known_dirs.contains(&relative) {
+                    if mount && !moved_folder && known_dirs.contains(&relative) {
                         full_sync_pending = true;
                         begin_lost_event_recovery(
                             &degraded,
@@ -2975,7 +3077,11 @@ fn event_loop(ctx: EventLoopCtx) {
                             &format!("a file system was mounted at {}", escape_name(&relative)),
                         );
                     }
-                    let removal = effective_removal(removal, &relative, &known_dirs, path.is_dir());
+                    let removal = if moved_folder {
+                        RemovalHint::None
+                    } else {
+                        effective_removal(removal, &relative, &known_dirs, path.is_dir())
+                    };
                     if classify_removed_directory(removal, &relative, &mut known_dirs) {
                         if runtime_scope.policy.should_watch_dir(&relative) {
                             full_sync_pending = true;
@@ -3001,6 +3107,7 @@ fn event_loop(ctx: EventLoopCtx) {
                     // for a removed directory, only the full scan finds what
                     // changed. No event was lost, so this is no recovery.
                     if metadata
+                        && !moved_folder
                         && known_dirs.contains(&relative)
                         && runtime_scope.policy.should_watch_dir(&relative)
                     {
@@ -3033,6 +3140,18 @@ fn event_loop(ctx: EventLoopCtx) {
                                 queue_path(&mut pending, marker, now, &mut scheduled);
                             }
                         }
+                    }
+                    // A new nested linked worktree is watched for its `.git`
+                    // alone, whose going brings the worktree back into scope.
+                    if path.is_dir()
+                        && !runtime_scope.policy.should_watch_dir(&relative)
+                        && runtime_scope.policy.watches_for_git_pointer(&relative)
+                        && !known_dirs.contains(&relative)
+                        && !fs::symlink_metadata(&path)
+                            .is_ok_and(|meta| meta.file_type().is_symlink())
+                    {
+                        register_dir_alone(&watcher, &path);
+                        known_dirs.insert(relative.clone());
                     }
                     if path.is_dir() && runtime_scope.policy.should_watch_dir(&relative) {
                         // A new link is the scan's to follow (above); a new real
@@ -3155,7 +3274,8 @@ fn event_loop(ctx: EventLoopCtx) {
                         &control_paths,
                         &relative,
                         path.is_dir(),
-                    ) {
+                    ) || git_pointers.contains_key(&relative)
+                    {
                         queue_with_aliases(
                             &mut pending,
                             &link_state,
@@ -3344,7 +3464,8 @@ fn event_loop(ctx: EventLoopCtx) {
                         // Links that read as before change nothing. Each
                         // costs about a dozen system calls, more the deeper
                         // its path: resolving it reads each directory on the
-                        // way as a possible link.
+                        // way as a possible link. One the scan prunes for
+                        // what it leads to is not resolved and costs a few.
                         if let Some(changed) = recheck.changed(&reader) {
                             #[cfg(test)]
                             if let Some(counts) = &link_recheck_counts {
@@ -6695,6 +6816,294 @@ mod tests {
                 .iter()
                 .any(|paths| paths.iter().any(|p| p == "config/settings_data.json")),
             "JSON that marks no theme is not handed on: {synced:?}"
+        );
+    }
+
+    /// Upstream #848: a linked worktree nested in the project is no part of
+    /// it, so the watcher watches nothing below it and an edit there reaches
+    /// no sync, while one beside it does.
+    #[test]
+    fn an_edit_in_a_nested_linked_worktree_reaches_no_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-nested-worktree");
+        fs::create_dir_all(dir.path().join("wt/src")).unwrap();
+        fs::write(
+            dir.path().join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", dir.path().display()),
+        )
+        .unwrap();
+        fs::write(dir.path().join("wt/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/a.ts"), "export const a = 1;\n").unwrap();
+        let (watcher, synced) = pointer_watcher(dir.path());
+
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("wt/src/a.ts"), "export const a = 2;\n").unwrap();
+        fs::write(dir.path().join("wt/src/b.ts"), "export const b = 2;\n").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("src/a.ts"), "export const a = 2;\n").unwrap();
+        let mut seen = false;
+        for _ in 0..60 {
+            if synced
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == "src/a.ts"))
+            {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            seen,
+            "the edit beside the worktree reaches a sync: {synced:?}"
+        );
+        assert!(
+            !synced
+                .iter()
+                .any(|paths| paths.iter().any(|p| p.starts_with("wt/"))),
+            "no edit in the worktree reaches a sync: {synced:?}"
+        );
+    }
+
+    /// Starts a watcher on `root` whose sync records the paths it is handed,
+    /// with a wait for a path to reach one. It has handled its setup's events
+    /// ([`fence_setup_events`]), with what it recorded until then cleared:
+    /// FSEvents can report a file the setup wrote after the start.
+    fn pointer_watcher(root: &Path) -> (ProjectWatcher, Arc<Mutex<Vec<Vec<String>>>>) {
+        let (completed, on_sync_complete) = sync_completions();
+        let synced = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let recorder = Arc::clone(&synced);
+        let sync_fn: SyncFn = Arc::new(move |paths| {
+            recorder.lock().unwrap().push(paths.clone());
+            Ok(SyncOutcome {
+                files_checked: paths.len(),
+                ..Default::default()
+            })
+        });
+        let watcher = ProjectWatcher::start(
+            root,
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                sync_fn: Some(sync_fn),
+                on_sync_complete: Some(on_sync_complete),
+                ..WatchOptions::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        fence_setup_events(root, &completed);
+        synced.lock().unwrap().clear();
+        (watcher, synced)
+    }
+
+    /// Whether `file` reaches a sync `synced` records within three seconds.
+    fn pointer_reaches_sync(synced: &Mutex<Vec<Vec<String>>>, file: &str) -> bool {
+        for _ in 0..60 {
+            if synced
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == file))
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// Upstream #848: when only the `.git` pointer of a nested linked
+    /// worktree goes, the folder is no worktree any more, though none of its
+    /// files changed: the pointer reaches the sync, which reclassifies the
+    /// folder's files, the watcher walks the folder's directories, and a file
+    /// written there later reaches a sync.
+    #[test]
+    fn a_nested_worktree_whose_pointer_goes_is_watched_again() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-worktree-pointer-goes");
+        fs::create_dir_all(dir.path().join("wt/src")).unwrap();
+        fs::write(
+            dir.path().join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", dir.path().display()),
+        )
+        .unwrap();
+        fs::write(dir.path().join("wt/src/only.ts"), "export const o = 1;\n").unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
+        let (watcher, synced) = pointer_watcher(dir.path());
+
+        std::thread::sleep(Duration::from_millis(150));
+        fs::remove_file(dir.path().join("wt/.git")).unwrap();
+        let pointer_seen = pointer_reaches_sync(&synced, "wt/.git");
+        let walked = pointer_reaches_sync(&synced, "wt/src/only.ts");
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("wt/src/later.ts"), "export const l = 1;\n").unwrap();
+        let later_seen = pointer_reaches_sync(&synced, "wt/src/later.ts");
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            pointer_seen,
+            "the removed pointer reaches a sync: {synced:?}"
+        );
+        assert!(walked, "the folder's files reach a sync: {synced:?}");
+        assert!(
+            later_seen,
+            "a file written there later reaches a sync: {synced:?}"
+        );
+    }
+
+    /// Upstream #848: a `.git` pointer naming a worktree written into a
+    /// watched folder makes it a linked worktree, though none of its files
+    /// changed: the pointer reaches the sync, which drops the folder's files,
+    /// and an edit there afterwards reaches none.
+    #[test]
+    fn a_pointer_written_into_a_watched_folder_reaches_a_sync() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-worktree-pointer-arrives");
+        fs::create_dir_all(dir.path().join("wt/src")).unwrap();
+        fs::write(dir.path().join("wt/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
+        let (watcher, synced) = pointer_watcher(dir.path());
+
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(
+            dir.path().join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", dir.path().display()),
+        )
+        .unwrap();
+        let pointer_seen = pointer_reaches_sync(&synced, "wt/.git");
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("wt/src/a.ts"), "export const a = 2;\n").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(dir.path().join("main.ts"), "export const m = 2;\n").unwrap();
+        let beside_seen = pointer_reaches_sync(&synced, "main.ts");
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            pointer_seen,
+            "the written pointer reaches a sync: {synced:?}"
+        );
+        assert!(beside_seen, "an edit beside it reaches a sync: {synced:?}");
+        assert!(
+            !synced
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == "wt/src/a.ts")),
+            "no edit in the worktree reaches a sync: {synced:?}"
+        );
+    }
+
+    /// Upstream #848: a nested linked worktree that arrives whole, its
+    /// pointer in place, by itself or inside a folder that arrives, is
+    /// watched for its `.git` alone, so the pointer's going later reaches a
+    /// sync and the worktree's files with it; a `.git` directory made in a
+    /// watched folder, an embedded clone, hands nothing on.
+    #[test]
+    fn a_nested_worktree_that_arrives_whole_is_watched_for_its_pointer() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-worktree-arrives-whole");
+        let staging = dir.path().join(".codegraph-staging");
+        for worktree in ["wt", "group/inner"] {
+            fs::create_dir_all(staging.join(worktree).join("src")).unwrap();
+            fs::write(
+                staging.join(worktree).join(".git"),
+                format!(
+                    "gitdir: {}/.git/worktrees/{}\n",
+                    dir.path().display(),
+                    worktree.rsplit('/').next().unwrap()
+                ),
+            )
+            .unwrap();
+            fs::write(
+                staging.join(worktree).join("src/only.ts"),
+                "export const o = 1;\n",
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(dir.path().join("vendored")).unwrap();
+        fs::write(dir.path().join("vendored/lib.ts"), "export const v = 1;\n").unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
+        let (watcher, synced) = pointer_watcher(dir.path());
+
+        std::thread::sleep(Duration::from_millis(150));
+        fs::rename(staging.join("wt"), dir.path().join("wt")).unwrap();
+        fs::rename(staging.join("group"), dir.path().join("group")).unwrap();
+        fs::create_dir_all(dir.path().join("vendored/.git/objects")).unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 2;\n").unwrap();
+        let arrival_handled = pointer_reaches_sync(&synced, "main.ts");
+        std::thread::sleep(Duration::from_millis(150));
+        fs::remove_file(dir.path().join("wt/.git")).unwrap();
+        fs::remove_file(dir.path().join("group/inner/.git")).unwrap();
+        let seen = [
+            "wt/.git",
+            "wt/src/only.ts",
+            "group/inner/.git",
+            "group/inner/src/only.ts",
+        ]
+        .map(|file| (file, pointer_reaches_sync(&synced, file)));
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            arrival_handled,
+            "the edit beside it reaches a sync: {synced:?}"
+        );
+        for (file, reached) in seen {
+            assert!(reached, "{file} reaches a sync: {synced:?}");
+        }
+        assert!(
+            !synced
+                .iter()
+                .any(|paths| paths.iter().any(|p| p.starts_with("vendored/"))),
+            "an embedded clone's `.git` hands nothing on: {synced:?}"
+        );
+    }
+
+    /// OD-B17: the default `addons` is skipped only beside a `project.godot`,
+    /// so once a Godot project's `project.godot` goes, the `addons/` beside
+    /// it is first-party code: the watcher walks it, hands its files to the
+    /// sync and watches it, so a file written there later reaches a sync.
+    #[test]
+    fn addons_is_watched_once_its_project_godot_goes() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-godot-addons");
+        fs::write(dir.path().join("project.godot"), "config_version=5\n").unwrap();
+        fs::create_dir_all(dir.path().join("addons/tool")).unwrap();
+        fs::write(
+            dir.path().join("addons/tool/plugin.ts"),
+            "export const p = 1;\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("main.ts"), "export const m = 1;\n").unwrap();
+
+        let (watcher, synced) = pointer_watcher(dir.path());
+        fs::write(
+            dir.path().join("addons/tool/vendored.ts"),
+            "export const v = 1;\n",
+        )
+        .unwrap();
+        fs::remove_file(dir.path().join("project.godot")).unwrap();
+        let removal_seen = pointer_reaches_sync(&synced, "project.godot");
+        let walked = pointer_reaches_sync(&synced, "addons/tool/plugin.ts");
+        std::thread::sleep(Duration::from_millis(150));
+        fs::write(
+            dir.path().join("addons/tool/later.ts"),
+            "export const l = 1;\n",
+        )
+        .unwrap();
+        let later_seen = pointer_reaches_sync(&synced, "addons/tool/later.ts");
+        watcher.stop();
+        let synced = synced.lock().unwrap().clone();
+        assert!(
+            removal_seen,
+            "the removed project.godot reaches a sync: {synced:?}"
+        );
+        assert!(walked, "the folder's files reach a sync: {synced:?}");
+        assert!(
+            later_seen,
+            "a file written there later reaches a sync: {synced:?}"
         );
     }
 
@@ -10323,6 +10732,111 @@ mod tests {
         );
     }
 
+    /// A `.git` file's metadata change is a file's: the folder holding it is
+    /// met as if it had an event of its own, but that is no metadata change
+    /// of the folder, so the `.git` goes to a path-scoped sync and no full
+    /// sync runs.
+    #[test]
+    fn a_git_pointer_metadata_change_runs_no_full_sync() {
+        use notify::event::MetadataKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-git-pointer-metadata");
+        fs::create_dir_all(dir.path().join("lib/src")).unwrap();
+        fs::write(dir.path().join("lib/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.path().join("lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                ..WatchOptions::default()
+            },
+            || Ok(()),
+        );
+        for (shape, kind) in [
+            ("a `.git` file's metadata change", MetadataKind::Any),
+            (
+                "a `.git` file's permission change",
+                MetadataKind::Permissions,
+            ),
+            ("a `.git` file's owner change", MetadataKind::Ownership),
+        ] {
+            watcher.ingest_notify_event_for_tests(Ok(Event::new(EventKind::Modify(
+                ModifyKind::Metadata(kind),
+            ))
+            .add_path(root.join("lib/.git"))));
+            watcher.flush_for_tests();
+            assert!(
+                log.full.recv_timeout(Duration::from_millis(300)).is_err(),
+                "{shape} runs no full sync"
+            );
+        }
+        watcher.stop();
+        let incremental = log.incremental.lock().unwrap().clone();
+        assert!(
+            incremental
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == "lib/.git")),
+            "the `.git` reaches a path-scoped sync: {incremental:?}"
+        );
+    }
+
+    /// A mount or an unmount reported at a `.git` file, a file bind-mounted
+    /// in place or taken away, changes that file alone: the folder holding it
+    /// is met as if it had an event of its own, but no file system came to
+    /// or went from the folder, so no full sync runs.
+    #[test]
+    fn a_mount_or_unmount_at_a_git_pointer_runs_no_full_sync() {
+        use notify::event::CreateKind;
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-git-pointer-mount");
+        fs::create_dir_all(dir.path().join("lib/src")).unwrap();
+        fs::write(dir.path().join("lib/src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(dir.path().join("lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        let root = w729_root(dir.path());
+        let (watcher, log) = logging_watcher(
+            dir.path(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                ..WatchOptions::default()
+            },
+            || Ok(()),
+        );
+        for (shape, event) in [
+            (
+                "an inotify unmount at a `.git` file",
+                unmount_event(root.join("lib/.git")),
+            ),
+            (
+                "an FSEvents unmount at a `.git` file",
+                Event::new(EventKind::Remove(RemoveKind::Other))
+                    .add_path(root.join("lib/.git"))
+                    .set_info("mount"),
+            ),
+            (
+                "a mount at a `.git` file",
+                Event::new(EventKind::Create(CreateKind::Other))
+                    .add_path(root.join("lib/.git"))
+                    .set_info("mount"),
+            ),
+        ] {
+            watcher.ingest_notify_event_for_tests(Ok(event));
+            watcher.flush_for_tests();
+            assert!(
+                log.full.recv_timeout(Duration::from_millis(300)).is_err(),
+                "{shape} runs no full sync"
+            );
+        }
+        watcher.stop();
+        let incremental = log.incremental.lock().unwrap().clone();
+        assert!(
+            incremental
+                .iter()
+                .any(|paths| paths.iter().any(|p| p == "lib/.git")),
+            "the `.git` reaches a path-scoped sync: {incremental:?}"
+        );
+    }
+
     /// Each metadata change notify may report at a watched directory that can
     /// change what the index reads below it runs the one full sync: inotify
     /// reports a chmod, chown or utime as `Metadata(Any)`; FSEvents reports a
@@ -11528,6 +12042,278 @@ mod tests {
         );
     }
 
+    /// One step of a [`TargetPruneProject`]'s setup or change. A path under
+    /// `proj/` is in the project, any other beside it.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy)]
+    enum TargetStep {
+        /// A link at the first path to the second, a path beside the project.
+        Link(&'static str, &'static str),
+        /// A file holding this text, its directories made.
+        Write(&'static str, &'static str),
+        /// A file removed.
+        Remove(&'static str),
+        /// A directory removed with everything in it.
+        RemoveDir(&'static str),
+    }
+
+    /// A project holding `a.ts`, with a directory of its own beside it, for
+    /// a link the scan prunes for what it leads to ([`target_prune_case`]).
+    #[cfg(target_os = "linux")]
+    struct TargetPruneProject {
+        dir: crate::sync::tests::TestDir,
+        outside: LinkTarget,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl TargetPruneProject {
+        fn new(name: &str) -> Self {
+            let dir = crate::sync::tests::TestDir::new(name);
+            fs::write(dir.path().join("a.ts"), "export const a = 1;\n").unwrap();
+            Self {
+                dir,
+                outside: LinkTarget::new(name),
+            }
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn at(&self, path: &str) -> PathBuf {
+            match path.strip_prefix("proj/") {
+                Some(rest) => self.root().join(rest),
+                None => self.outside.0.join(path),
+            }
+        }
+
+        /// Take `steps` in order; `false` when no symlink can be made here.
+        fn apply(&self, steps: &[TargetStep]) -> bool {
+            for &step in steps {
+                match step {
+                    TargetStep::Link(at, target) => {
+                        let at = self.at(at);
+                        fs::create_dir_all(at.parent().unwrap()).unwrap();
+                        if !symlink_at(&self.at(target), &at, true) {
+                            return false;
+                        }
+                    }
+                    TargetStep::Write(at, text) => {
+                        let at = self.at(at);
+                        fs::create_dir_all(at.parent().unwrap()).unwrap();
+                        fs::write(at, text).unwrap();
+                    }
+                    TargetStep::Remove(at) => fs::remove_file(self.at(at)).unwrap(),
+                    TargetStep::RemoveDir(at) => fs::remove_dir_all(self.at(at)).unwrap(),
+                }
+            }
+            true
+        }
+    }
+
+    /// A live watcher (inotify, the links read again every 200 ms) over a
+    /// [`TargetPruneProject`]: `before` is taken before the index is built
+    /// and the watcher starts, `change` once the watcher has handled its
+    /// setup. The change is to what a link the scan prunes for what it leads
+    /// to leads to, beside the project, so no event reports it and nothing
+    /// but the recheck can notice it. Within [`LINK_CASE_WITHIN`] of the
+    /// change the watched index must equal a fresh index of the disk, its
+    /// graph and its record of the links it follows ([`graph_rows`]). Skipped
+    /// as root.
+    #[cfg(target_os = "linux")]
+    fn target_prune_case(case: &str, before: &[TargetStep], change: &[TargetStep]) {
+        use std::os::unix::fs::MetadataExt as _;
+        let watch = TargetPruneProject::new(&format!("tprune-{case}-watch"));
+        if fs::metadata(watch.root()).unwrap().uid() == 0 {
+            eprintln!("running as root: the target prune link cases skip");
+            return;
+        }
+        if !watch.apply(before) {
+            return;
+        }
+        crate::sync::sync_project_once(watch.root()).expect("index the watched project");
+        let (completed, on_sync_complete) = sync_completions();
+        let watcher = ProjectWatcher::start(
+            watch.root(),
+            WatchOptions {
+                debounce: Duration::from_millis(50),
+                // No periodic full reconcile: the case is what the watcher
+                // notices of the change itself.
+                drift_sentinel: None,
+                on_sync_complete: Some(on_sync_complete),
+                ..rechecking()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        fence_setup_events(watch.root(), &completed);
+
+        let fresh = TargetPruneProject::new(&format!("tprune-{case}-fresh"));
+        fs::copy(
+            watch.root().join(SETUP_FENCE),
+            fresh.root().join(SETUP_FENCE),
+        )
+        .unwrap();
+        assert!(
+            fresh.apply(before) && fresh.apply(change),
+            "the watched project's links could be made"
+        );
+        crate::sync::sync_project_once(fresh.root()).expect("index the fresh project");
+        let fresh = graph_rows(fresh.root(), &fresh.outside.0);
+        assert_ne!(
+            graph_rows(watch.root(), &watch.outside.0),
+            fresh,
+            "[{case}] the change is one the index must follow"
+        );
+
+        completed.lock().unwrap().clear();
+        assert!(watch.apply(change));
+        let deadline = Instant::now() + LINK_CASE_WITHIN;
+        let mut checked = 0;
+        let converged = loop {
+            let syncs = completed.lock().unwrap().len();
+            if syncs > checked {
+                checked = syncs;
+                if graph_rows(watch.root(), &watch.outside.0) == fresh {
+                    break true;
+                }
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let syncs = completed.lock().unwrap().clone();
+        watcher.stop();
+        if !converged {
+            let rows = graph_rows(watch.root(), &watch.outside.0);
+            let watch_only = rows
+                .iter()
+                .filter(|row| !fresh.contains(row))
+                .collect::<Vec<_>>();
+            let fresh_only = fresh
+                .iter()
+                .filter(|row| !rows.contains(row))
+                .collect::<Vec<_>>();
+            panic!(
+                "[{case}] {LINK_CASE_WITHIN:?} after the change the watched index is not a fresh \
+                 index of the disk; syncs run: {syncs:?}; watch-only rows: {watch_only:#?}; \
+                 fresh-only rows: {fresh_only:#?}"
+            );
+        }
+    }
+
+    /// `src/build`, a link named `build` below `src/`, dangles when the index
+    /// is built, so the scan prunes it; then its target `sb` appears as a
+    /// directory holding source, and a fresh index follows the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_src_build_link_whose_target_appears_is_followed_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        target_prune_case(
+            "srcbuild-appears",
+            &[TargetStep::Link("proj/src/build", "sb")],
+            &[TargetStep::Write("sb/t.ts", "export const t = 1;\n")],
+        );
+    }
+
+    /// The same link at `src/build` in `ext/`, the directory beside the
+    /// project that its followed link `ext` leads to, where the watch walk
+    /// never meets it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_src_build_link_below_a_followed_link_whose_target_appears_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        target_prune_case(
+            "ext-srcbuild-appears",
+            &[
+                TargetStep::Write("ext/e.ts", "export const e = 1;\n"),
+                TargetStep::Link("proj/ext", "ext"),
+                TargetStep::Link("ext/src/build", "xsb"),
+            ],
+            &[TargetStep::Write("xsb/t.ts", "export const t = 1;\n")],
+        );
+    }
+
+    /// `wtl` leads to `wtx`, a linked worktree beside the project, so the
+    /// scan prunes it; then `wtx` loses its `.git` pointer, and a fresh index
+    /// follows the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_to_a_linked_worktree_that_loses_its_git_pointer_is_followed_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        target_prune_case(
+            "worktree-pointer-goes",
+            &[
+                TargetStep::Write("wtx/w.ts", "export const w = 1;\n"),
+                TargetStep::Write("wtx/.git", "gitdir: /nowhere/repo/.git/worktrees/wtx\n"),
+                TargetStep::Link("proj/wtl", "wtx"),
+            ],
+            &[TargetStep::Remove("wtx/.git")],
+        );
+    }
+
+    /// `src/bazel-gen.ts`, named by a default glob, leads to a directory, so
+    /// the scan prunes it; then the directory is replaced by a source file,
+    /// and a fresh index holds the link as that file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_glob_named_link_whose_directory_turns_into_a_source_file_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        target_prune_case(
+            "glob-dir-to-file",
+            &[
+                TargetStep::Write("bzf/t.ts", "export const t = 1;\n"),
+                TargetStep::Link("proj/src/bazel-gen.ts", "bzf"),
+            ],
+            &[
+                TargetStep::RemoveDir("bzf"),
+                TargetStep::Write("bzf", "export const g = 1;\n"),
+            ],
+        );
+    }
+
+    /// `wtl` leads to the linked worktree `wtx` through `hop`, a link beside
+    /// the project, so the scan prunes it; then `hop` is made to lead to
+    /// `plain`, a directory that is no worktree, and a fresh index follows
+    /// the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_to_a_linked_worktree_led_to_a_plain_directory_is_followed_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        target_prune_case(
+            "worktree-to-plain",
+            &[
+                TargetStep::Write("wtx/w.ts", "export const w = 1;\n"),
+                TargetStep::Write("wtx/.git", "gitdir: /nowhere/repo/.git/worktrees/wtx\n"),
+                TargetStep::Write("plain/p.ts", "export const p = 1;\n"),
+                TargetStep::Link("hop", "wtx"),
+                TargetStep::Link("proj/wtl", "hop"),
+            ],
+            &[TargetStep::Remove("hop"), TargetStep::Link("hop", "plain")],
+        );
+    }
+
+    /// `src/build`, a link named `build` below `src/`, leads to a file when
+    /// the index is built, so the scan prunes it; then the file is replaced
+    /// by a directory holding source, and a fresh index follows the link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symlink_src_build_link_whose_file_turns_into_a_directory_is_followed_under_a_live_watcher() {
+        let _env = crate::test_env::env_guard();
+        target_prune_case(
+            "srcbuild-file-to-dir",
+            &[
+                TargetStep::Write("sbf", "not a directory\n"),
+                TargetStep::Link("proj/src/build", "sbf"),
+            ],
+            &[
+                TargetStep::Remove("sbf"),
+                TargetStep::Write("sbf/t.ts", "export const t = 1;\n"),
+            ],
+        );
+    }
+
     /// A recording watcher ([`fenced_recording_watcher`]) that reads its links
     /// again every 20 ms and counts what the recheck does, with the watch
     /// calls its relinks make.
@@ -11740,6 +12526,357 @@ mod tests {
         assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
         assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
         assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// A tree holding a link for each rule the scan prunes by name past
+    /// `ignore_dirs` itself, with the links the scan follows beside them.
+    /// Pruned by their names alone, and never met, are `game/addons` (a Godot
+    /// project's `addons`) and `build`; `wt/inner` (a link in a nested linked
+    /// worktree) is never met either, as the scan prunes `wt`. Pruned for what
+    /// they lead to, and met, are `bazel-out` and `src/pkg.egg-info`
+    /// (directory links a default glob names) and `wtlink` (a link to a linked
+    /// worktree). Followed are `ext`, `addons` (first-party: no
+    /// `project.godot` beside it), `src/build/gen` (in a `build` below `src/`)
+    /// and `lib/src/build` (a link named `build` below `src/`); `bazel-gone`,
+    /// dangling, is no directory, so the scan meets it and does not follow
+    /// it. Returns the outside directories the links never met lead to, or
+    /// `None` when no symlink can be made.
+    #[cfg(unix)]
+    fn name_pruned_link_tree(root: &Path, outside: &Path) -> Option<Vec<PathBuf>> {
+        fs::write(root.join("a.ts"), "export const a = 1;\n").unwrap();
+        for dir in ["src/build", "lib/src", "game", "wt/src"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("game/project.godot"), "config_version=5\n").unwrap();
+        fs::write(
+            root.join("wt/.git"),
+            format!("gitdir: {}/.git/worktrees/wt\n", root.display()),
+        )
+        .unwrap();
+        fs::write(root.join("wt/src/w.ts"), "export const w = 1;\n").unwrap();
+        let followed = ["lib", "firstparty", "gen", "gen2"];
+        let by_target = ["bazel", "eggs", "wt2"];
+        let unmet = ["inner", "plugins", "out"];
+        for target in followed.iter().chain(&by_target).chain(&unmet) {
+            fs::create_dir_all(outside.join(target)).unwrap();
+            fs::write(
+                outside.join(target).join(format!("{target}.ts")),
+                "export {};\n",
+            )
+            .unwrap();
+        }
+        fs::write(
+            outside.join("wt2/.git"),
+            format!("gitdir: {}/main/.git/worktrees/wt2\n", outside.display()),
+        )
+        .unwrap();
+        let links = [
+            ("lib", "ext"),
+            ("firstparty", "addons"),
+            ("gen", "src/build/gen"),
+            ("gen2", "lib/src/build"),
+            ("none", "bazel-gone"),
+            ("bazel", "bazel-out"),
+            ("eggs", "src/pkg.egg-info"),
+            ("wt2", "wtlink"),
+            ("inner", "wt/inner"),
+            ("plugins", "game/addons"),
+            ("out", "build"),
+        ];
+        links
+            .iter()
+            .all(|(target, at)| symlink_at(&outside.join(target), &root.join(at), true))
+            .then(|| unmet.iter().map(|target| outside.join(target)).collect())
+    }
+
+    /// The links of [`name_pruned_link_tree`] the scan never meets: pruned by
+    /// their names alone, or in a directory it prunes.
+    #[cfg(unix)]
+    const UNMET_LINKS: [&str; 3] = ["build", "game/addons", "wt/inner"];
+    /// The links of [`name_pruned_link_tree`] the scan prunes for what they
+    /// lead to: it meets them.
+    #[cfg(unix)]
+    const BY_TARGET_LINKS: [&str; 3] = ["bazel-out", "src/pkg.egg-info", "wtlink"];
+    /// Every link of [`name_pruned_link_tree`] the scan meets.
+    #[cfg(unix)]
+    const MET_LINKS: [&str; 8] = [
+        "addons",
+        "bazel-gone",
+        "bazel-out",
+        "ext",
+        "lib/src/build",
+        "src/build/gen",
+        "src/pkg.egg-info",
+        "wtlink",
+    ];
+
+    /// The scan prunes by name more than `ignore_dirs` names: a directory a
+    /// default glob names, a linked worktree, a Godot project's `addons`; and
+    /// less: a `build` below `src/`, an `addons` with no `project.godot`
+    /// beside it. The recheck reads the links as the scan meets them: never
+    /// one it prunes by its name alone or never meets, also when its target
+    /// is made again, and each it meets each round, a link it prunes for what
+    /// it leads to as well.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_reads_a_link_pruned_for_its_target_and_never_one_pruned_by_name() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-pruned-rules");
+        let outside = LinkTarget::new("recheck-pruned-rules");
+        let Some(unmet_targets) = name_pruned_link_tree(dir.path(), &outside.0) else {
+            return;
+        };
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        // Each target made again is another directory: a read finds it.
+        for target in &unmet_targets {
+            fs::rename(target, target.with_extension("old")).unwrap();
+            fs::create_dir_all(target).unwrap();
+        }
+        let from = rounds();
+        let ran = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        let reads = counts.reads.lock().unwrap().clone();
+        assert!(ran, "five rounds ran");
+        for link in UNMET_LINKS {
+            assert_eq!(reads.get(link), None, "{link} is never read: {reads:?}");
+        }
+        for link in MET_LINKS {
+            assert!(
+                reads.get(link).is_some_and(|&reads| reads >= 5),
+                "{link} is read each round: {reads:?}"
+            );
+        }
+        assert_eq!(
+            counts.changes.load(AtomicOrdering::SeqCst),
+            0,
+            "no link read differently, so the links were not read again"
+        );
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// A project whose links the scan prunes for what they lead to, each
+    /// leading beside the project through a link of its own there (`hop-*`),
+    /// so no event reports a change to what it leads to: `bazel-out`, a name
+    /// a default glob matches, to the empty directory `bz`; `wtl` to `wtx`, a
+    /// linked worktree; `src/build`, a `build` below `src/`, to the file
+    /// `sbf`. Beside them lie targets each could lead to instead: `bz2`, the
+    /// linked worktree `wty`, the file `sbg`, and the directories `plain` and
+    /// `plain2`. `false` when no symlink can be made.
+    #[cfg(unix)]
+    fn target_pruned_link_tree(root: &Path, outside: &Path) -> bool {
+        fs::write(root.join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        for dir in ["bz", "bz2", "wtx", "wty", "plain", "plain2"] {
+            fs::create_dir_all(outside.join(dir)).unwrap();
+        }
+        for (file, text) in [
+            ("bz2/t.ts", "export const t = 1;\n"),
+            ("wtx/w.ts", "export const w = 1;\n"),
+            ("wtx/.git", "gitdir: /nowhere/repo/.git/worktrees/wtx\n"),
+            ("wty/y.ts", "export const y = 1;\n"),
+            ("wty/.git", "gitdir: /nowhere/repo/.git/worktrees/wty\n"),
+            ("sbf", "not a directory\n"),
+            ("sbg", "not a directory either\n"),
+            ("plain/p.ts", "export const p = 1;\n"),
+            ("plain2/q.ts", "export const q = 1;\n"),
+        ] {
+            fs::write(outside.join(file), text).unwrap();
+        }
+        [("bz", "hop-bz"), ("wtx", "hop-wt"), ("sbf", "hop-sb")]
+            .iter()
+            .all(|(target, at)| symlink_at(&outside.join(target), &outside.join(at), true))
+            && [
+                ("hop-bz", "bazel-out"),
+                ("hop-wt", "wtl"),
+                ("hop-sb", "src/build"),
+            ]
+            .iter()
+            .all(|(target, at)| symlink_at(&outside.join(target), &root.join(at), true))
+    }
+
+    /// The links of [`target_pruned_link_tree`].
+    #[cfg(unix)]
+    const TARGET_PRUNED_LINKS: [&str; 3] = ["bazel-out", "src/build", "wtl"];
+
+    /// Make the link at `at` lead to `to` in one step: a new link renamed
+    /// over it, so no read meets it missing.
+    #[cfg(unix)]
+    fn relink_at_once(to: &Path, at: &Path) {
+        let next = at.with_extension("next");
+        std::os::unix::fs::symlink(to, &next).unwrap();
+        fs::rename(&next, at).unwrap();
+    }
+
+    /// Guard: the scan judges a link it prunes for what it leads to by that
+    /// alone, a directory a default glob names, a linked worktree, a `build`
+    /// below `src/` that is no directory, so the recheck reads no more of it.
+    /// Under a live recheck of [`target_pruned_link_tree`], `bz` is made
+    /// again (a new empty directory renamed over it) and `sbf` too, then each
+    /// link is made to lead to another target the scan prunes alike, `bz2`,
+    /// `wty` and `sbg`, every step taken at once beside the project. Every
+    /// link reads as before: the links are not read from a walk and a scan
+    /// again, and nothing syncs or is watched again.
+    ///
+    /// notify 9's FSEvents backend may report the three links, made before
+    /// the watcher started, after it did: each such report reads the links
+    /// from a walk again and finds them as they were. So the walks are
+    /// counted from a baseline taken once the walk count stayed the same
+    /// for two rounds in a row.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_reads_nothing_new_of_a_link_led_to_a_target_pruned_alike() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-pruned-alike");
+        let outside = LinkTarget::new("recheck-pruned-alike");
+        if !target_pruned_link_tree(dir.path(), &outside.0) {
+            return;
+        }
+        let (watcher, synced, full, counts, heard) = rechecking_watcher(dir.path());
+        let rounds = || counts.rounds.load(AtomicOrdering::SeqCst);
+        let walks = || counts.walks.load(AtomicOrdering::SeqCst);
+        // The round and the walk count when the count last changed.
+        let mut steady = (rounds(), walks());
+        let idle = wait_until(|| {
+            let walked = walks();
+            if walked != steady.1 {
+                steady = (rounds(), walked);
+            }
+            rounds() >= steady.0 + 2
+        });
+        let baseline = steady.1;
+        fs::create_dir(outside.0.join("bz.next")).unwrap();
+        fs::rename(outside.0.join("bz.next"), outside.0.join("bz")).unwrap();
+        fs::write(outside.0.join("sbf.next"), "not a directory\n").unwrap();
+        fs::rename(outside.0.join("sbf.next"), outside.0.join("sbf")).unwrap();
+        let from = rounds();
+        let remade = wait_until(|| rounds() >= from + 5);
+        for (to, at) in [("bz2", "hop-bz"), ("wty", "hop-wt"), ("sbg", "hop-sb")] {
+            relink_at_once(&outside.0.join(to), &outside.0.join(at));
+        }
+        let from = rounds();
+        let retargeted = wait_until(|| rounds() >= from + 5);
+        watcher.stop();
+        assert!(
+            idle && remade && retargeted,
+            "the recheck ran, its walk count steady first"
+        );
+        let reads = counts.reads.lock().unwrap().clone();
+        for link in TARGET_PRUNED_LINKS {
+            assert!(
+                reads.get(link).is_some_and(|&reads| reads >= 12),
+                "{link} is read each round: {reads:?}"
+            );
+        }
+        assert_eq!(
+            counts.changes.load(AtomicOrdering::SeqCst),
+            0,
+            "every link reads as before"
+        );
+        assert_eq!(
+            walks() - baseline,
+            0,
+            "the links were not read from a walk and a scan again after the \
+             {baseline} walks before the targets changed"
+        );
+        assert_eq!(full.load(AtomicOrdering::SeqCst), 0, "no full sync");
+        assert_eq!(syncs_past_the_fence(&synced), Vec::<Vec<String>>::new());
+        assert_eq!(*heard.lock().unwrap(), Vec::new(), "no relink");
+    }
+
+    /// The recheck's prune by name ([`NamePrune`]) is the scan's: of the
+    /// links the watch walk meets, it keeps exactly those the scan meets,
+    /// whichever rule prunes the others, and reading the links again reads
+    /// each kept link once and no other.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_keeps_a_walked_link_iff_the_scan_meets_it() {
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-prune-agrees");
+        let outside = LinkTarget::new("recheck-prune-agrees");
+        if name_pruned_link_tree(dir.path(), &outside.0).is_none() {
+            return;
+        }
+        let paths = crate::sync::index_paths(dir.path()).unwrap();
+        let root = paths.project();
+        let policy = WatchPolicy::new(root);
+        let scope = ProjectScope::load(root, &paths).unwrap();
+        let scan =
+            codegraph_extract::engine::scan_project_with_stats(root, &scope.options).unwrap();
+        let met = scan
+            .links
+            .iter()
+            .map(|link| link.relative.clone())
+            .chain(
+                scan.unfollowed_links
+                    .iter()
+                    .map(|link| link.relative.clone()),
+            )
+            .collect::<BTreeSet<_>>();
+        let followed = scan
+            .links
+            .iter()
+            .map(|link| link.relative.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(met, MET_LINKS.map(String::from).into_iter().collect());
+        assert_eq!(
+            followed,
+            BTreeSet::from(["addons", "ext", "lib/src/build", "src/build/gen"])
+        );
+        for link in BY_TARGET_LINKS {
+            assert_eq!(
+                scan.unfollowed_links
+                    .iter()
+                    .find(|unfollowed| unfollowed.relative == link)
+                    .map(|unfollowed| unfollowed.kind),
+                Some(Some(LinkKind::Dir)),
+                "{link} is met as the directory link it is"
+            );
+        }
+        assert_eq!(scan.linked_worktrees, ["wt", "wtlink"]);
+        let walked = collect_watch_tree(root, &policy)
+            .1
+            .iter()
+            .filter_map(|link| policy.normalize_relative(link))
+            .collect::<Vec<_>>();
+        let mut expected_walked = MET_LINKS
+            .iter()
+            .chain(&UNMET_LINKS)
+            .filter(|link| !link.starts_with("wt/"))
+            .map(|link| link.to_string())
+            .collect::<Vec<_>>();
+        expected_walked.sort();
+        assert_eq!(
+            walked, expected_walked,
+            "the walk stays out of the worktree"
+        );
+        let prune = NamePrune::new(root, &scope.options);
+        let kept = walked
+            .iter()
+            .filter(|link| !prune.prunes(link))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(kept, met, "kept by the recheck, met by the scan");
+        let counts = LinkRecheckCounts::default();
+        let reader = LinkReader {
+            project_root: root,
+            counts: Some(&counts),
+        };
+        let loaded = reload_links(&reader, &paths, &policy, Some(&LinkRecheck::default()));
+        let rechecked = loaded
+            .recheck
+            .reads
+            .iter()
+            .map(|(link, _)| link.clone())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(rechecked, met);
+        assert_eq!(
+            *counts.reads.lock().unwrap(),
+            met.iter()
+                .map(|link| (link.clone(), 1))
+                .collect::<BTreeMap<_, _>>()
+        );
     }
 
     /// Guard: the scan prunes `node_modules`, and `build` outside a JVM
@@ -12015,7 +13152,7 @@ mod tests {
             let scan =
                 codegraph_extract::engine::scan_project_with_stats(&root, &self.options).unwrap();
             after();
-            settle_reads(&reader, &before, &walked, &scan)
+            settle_reads(&reader, &prune, &before, &walked, &scan)
         }
 
         fn changed(&self, recheck: &LinkRecheck) -> Option<Vec<String>> {
@@ -12081,8 +13218,48 @@ mod tests {
                 .get("ext/deep")
                 .cloned()
                 .flatten()
-                .map(|read| read.1),
-            Some(fs::canonicalize(project.outside.0.join("a")).unwrap())
+                .map(|read| read.0),
+            Some(MetLink::Kept(
+                LinkKind::Dir,
+                fs::canonicalize(project.outside.0.join("a")).unwrap()
+            ))
+        );
+        assert_eq!(
+            project.changed(&recheck),
+            Some(vec!["ext/deep".to_string()])
+        );
+    }
+
+    /// `ext/deep`, read only after the scan, leads to `a`, which becomes a
+    /// linked worktree (its `.git` pointer is written) between the scan's
+    /// visit and that read: the scan's prune no longer keeps the link, though
+    /// it leads where the scan found. The recheck compares with what the scan
+    /// found, so the next recheck finds the change, and it is due at once.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_read_after_the_scan_of_a_target_turned_linked_worktree_keeps_what_the_scan_found() {
+        let Some(project) = ReadsAroundTheScan::new("reads-after-worktree") else {
+            return;
+        };
+        let pointer = project.outside.0.join("a/.git");
+        let (recheck, unsettled) = project.load(
+            || (),
+            || fs::write(&pointer, "gitdir: /nowhere/repo/.git/worktrees/a\n").unwrap(),
+        );
+        assert!(
+            unsettled,
+            "the prune leaves ext/deep now, though the scan followed it"
+        );
+        assert_eq!(
+            recheck
+                .get("ext/deep")
+                .cloned()
+                .flatten()
+                .map(|read| read.0),
+            Some(MetLink::Kept(
+                LinkKind::Dir,
+                fs::canonicalize(project.outside.0.join("a")).unwrap()
+            ))
         );
         assert_eq!(
             project.changed(&recheck),
@@ -12153,6 +13330,32 @@ mod tests {
         );
     }
 
+    /// `ext/deep`, read only after the scan, leads to `a`, a linked worktree
+    /// when the scan meets the link, so the scan leaves it as one; `a` loses
+    /// its `.git` pointer between the scan's visit and the read after the
+    /// scan, so the scan might follow the link now. The recheck compares with
+    /// what the scan followed of it, nothing, so the next recheck finds the
+    /// change, and it is due at once.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_unfollowed_worktree_link_whose_pointer_goes_after_the_scan_is_due_at_once() {
+        let Some(project) = ReadsAroundTheScan::new("reads-unfollowed-worktree") else {
+            return;
+        };
+        let pointer = project.outside.0.join("a/.git");
+        fs::write(&pointer, "gitdir: /nowhere/repo/.git/worktrees/a\n").unwrap();
+        let (recheck, unsettled) = project.load(|| (), || fs::remove_file(&pointer).unwrap());
+        assert!(
+            unsettled,
+            "ext/deep leads to no linked worktree now, though the scan left it as one"
+        );
+        assert_eq!(recheck.get("ext/deep"), Some(&None));
+        assert_eq!(
+            project.changed(&recheck),
+            Some(vec!["ext/deep".to_string()])
+        );
+    }
+
     /// `ext/locked`, below `ext`, leads to a directory the scan cannot list
     /// (mode 0000) when it comes to follow it, so it does not; the directory
     /// gets its bits back between the scan and the read after it. The scan
@@ -12217,7 +13420,7 @@ mod tests {
                 .get("ext/notes.txt")
                 .cloned()
                 .flatten()
-                .map(|read| read.0),
+                .map(|read| read.0.kind()),
             Some(LinkKind::File)
         );
         assert_eq!(
@@ -12260,7 +13463,10 @@ mod tests {
             recheck
                 .reads
                 .iter()
-                .map(|(relative, read)| (relative.as_str(), read.as_ref().map(|read| read.0)))
+                .map(|(relative, read)| (
+                    relative.as_str(),
+                    read.as_ref().map(|read| read.0.kind())
+                ))
                 .collect::<Vec<_>>(),
             vec![
                 ("ext", Some(LinkKind::Dir)),
@@ -12319,6 +13525,7 @@ mod tests {
                 ("ext/node_modules".to_string(), None),
                 ("node_modules".to_string(), None),
             ],
+            ..LinkRecheck::default()
         };
         let before = read_before_scan(&reader, &prune, &[], &previous);
         assert_eq!(
@@ -12370,6 +13577,7 @@ mod tests {
             .into_iter()
             .map(|relative| (relative.to_string(), None))
             .collect(),
+            ..LinkRecheck::default()
         };
         let before = read_before_scan(&reader, &prune, &[], &previous);
         let read = ["ext", "ext/src/main/kotlin/y/build"];
@@ -12411,6 +13619,7 @@ mod tests {
     fn symlink_recheck_after_a_link_changed_during_the_scan_is_due_at_once() {
         let known = LinkRecheck {
             reads: vec![("ext".to_string(), None)],
+            ..LinkRecheck::default()
         };
         let every = Some(Duration::from_secs(60));
         let later = Instant::now() + Duration::from_secs(3600);
@@ -12678,8 +13887,10 @@ mod tests {
             project_root: root,
             counts: None,
         };
+        let options = codegraph_extract::ExtractOptions::default();
         let recheck = LinkRecheck::read(
             &reader,
+            &NamePrune::new(root, &options),
             walked
                 .iter()
                 .filter_map(|link| policy.normalize_relative(link)),
@@ -12688,7 +13899,10 @@ mod tests {
             recheck
                 .reads
                 .iter()
-                .map(|(relative, read)| (relative.as_str(), read.as_ref().map(|read| read.0)))
+                .map(|(relative, read)| (
+                    relative.as_str(),
+                    read.as_ref().map(|read| read.0.kind())
+                ))
                 .collect::<Vec<_>>(),
             vec![("ext", Some(LinkKind::Dir))]
         );
@@ -12705,6 +13919,157 @@ mod tests {
             Some(vec!["ext".to_string()]),
             "another directory at the target's path"
         );
+    }
+
+    /// `wtl` leads to `wtx`, a linked worktree beside the project, so the
+    /// scan prunes it for what it leads to and the recheck reads it. When
+    /// `wtx` loses its `.git` pointer the link reads differently, though it
+    /// leads to the same directory, and reading the links again follows it;
+    /// when the pointer comes back it reads differently again.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_reads_a_link_whose_target_stops_being_a_linked_worktree_as_changed() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-worktree-pointer");
+        let outside = LinkTarget::new("recheck-worktree-pointer");
+        let pointer = outside.0.join("wtx/.git");
+        fs::create_dir_all(outside.0.join("wtx")).unwrap();
+        fs::write(outside.0.join("wtx/w.ts"), "export const w = 1;\n").unwrap();
+        fs::write(&pointer, "gitdir: /nowhere/repo/.git/worktrees/wtx\n").unwrap();
+        if !symlink_at(&outside.0.join("wtx"), &dir.path().join("wtl"), true) {
+            return;
+        }
+        let paths = crate::sync::index_paths(dir.path()).unwrap();
+        let root = paths.project();
+        let policy = WatchPolicy::new(root);
+        let reader = LinkReader {
+            project_root: root,
+            counts: None,
+        };
+        let loaded = reload_links(&reader, &paths, &policy, Some(&LinkRecheck::default()));
+        assert!(
+            loaded.links.link_paths.is_empty(),
+            "the scan prunes wtl as a linked worktree"
+        );
+        assert!(
+            matches!(loaded.recheck.get("wtl"), Some(Some(_))),
+            "the recheck reads wtl"
+        );
+        assert_eq!(
+            loaded.recheck.changed(&reader),
+            None,
+            "read again, it reads the same"
+        );
+        fs::remove_file(&pointer).unwrap();
+        assert_eq!(
+            loaded.recheck.changed(&reader),
+            Some(vec!["wtl".to_string()]),
+            "wtx is no linked worktree now"
+        );
+        let next = reload_links(&reader, &paths, &policy, Some(&loaded.recheck));
+        assert_eq!(
+            next.links.link_paths,
+            BTreeSet::from(["wtl".to_string()]),
+            "the scan follows wtl now"
+        );
+        assert_eq!(next.recheck.changed(&reader), None);
+        fs::write(&pointer, "gitdir: /nowhere/repo/.git/worktrees/wtx\n").unwrap();
+        assert_eq!(
+            next.recheck.changed(&reader),
+            Some(vec!["wtl".to_string()]),
+            "wtx is a linked worktree again"
+        );
+    }
+
+    /// The links of [`target_pruned_link_tree`], which the scan prunes for
+    /// what they lead to, read the same while the scan prunes them alike:
+    /// when each target is made again (the old one kept aside, so the new one
+    /// cannot reuse its inode), and when each link is made to lead to another
+    /// target pruned alike. Each reads differently once it leads to a target
+    /// the scan judges otherwise: `bazel-out` to a file, `wtl` to a directory
+    /// that is no worktree, `src/build` to a directory; reading the links
+    /// again then follows the last two.
+    #[cfg(unix)]
+    #[test]
+    fn symlink_recheck_reads_a_target_pruned_link_the_same_while_the_scan_prunes_it_alike() {
+        let _env = crate::test_env::env_guard();
+        let dir = crate::sync::tests::TestDir::new("watch-recheck-pruned-alike-reads");
+        let outside = LinkTarget::new("recheck-pruned-alike-reads");
+        if !target_pruned_link_tree(dir.path(), &outside.0) {
+            return;
+        }
+        let paths = crate::sync::index_paths(dir.path()).unwrap();
+        let root = paths.project();
+        let policy = WatchPolicy::new(root);
+        let reader = LinkReader {
+            project_root: root,
+            counts: None,
+        };
+        let loaded = reload_links(&reader, &paths, &policy, Some(&LinkRecheck::default()));
+        assert!(
+            loaded.links.link_paths.is_empty(),
+            "the scan follows none of the links"
+        );
+        assert_eq!(
+            loaded
+                .recheck
+                .reads
+                .iter()
+                .map(|(relative, read)| (relative.as_str(), read.is_some()))
+                .collect::<Vec<_>>(),
+            TARGET_PRUNED_LINKS
+                .iter()
+                .map(|link| (*link, true))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            loaded.recheck.changed(&reader),
+            None,
+            "read again, they read the same"
+        );
+        for target in ["bz", "wtx"] {
+            fs::rename(
+                outside.0.join(target),
+                outside.0.join(format!("{target}.old")),
+            )
+            .unwrap();
+            fs::create_dir(outside.0.join(target)).unwrap();
+        }
+        fs::write(
+            outside.0.join("wtx/.git"),
+            "gitdir: /nowhere/repo/.git/worktrees/wtx\n",
+        )
+        .unwrap();
+        fs::remove_file(outside.0.join("sbf")).unwrap();
+        fs::write(outside.0.join("sbf"), "not a directory\n").unwrap();
+        assert_eq!(
+            loaded.recheck.changed(&reader),
+            None,
+            "each target made again is pruned alike"
+        );
+        for (to, at) in [("bz2", "hop-bz"), ("wty", "hop-wt"), ("sbg", "hop-sb")] {
+            relink_at_once(&outside.0.join(to), &outside.0.join(at));
+        }
+        assert_eq!(
+            loaded.recheck.changed(&reader),
+            None,
+            "each other target is pruned alike"
+        );
+        for (to, at) in [("sbf", "hop-bz"), ("plain", "hop-wt"), ("plain2", "hop-sb")] {
+            relink_at_once(&outside.0.join(to), &outside.0.join(at));
+        }
+        assert_eq!(
+            loaded.recheck.changed(&reader),
+            Some(TARGET_PRUNED_LINKS.map(String::from).to_vec()),
+            "each target is judged otherwise"
+        );
+        let next = reload_links(&reader, &paths, &policy, Some(&loaded.recheck));
+        assert_eq!(
+            next.links.link_paths,
+            BTreeSet::from(["src/build".to_string(), "wtl".to_string()]),
+            "the scan follows src/build and wtl now"
+        );
+        assert_eq!(next.recheck.changed(&reader), None);
     }
 
     /// The recheck runs every minute on Linux and macOS; Windows runs the

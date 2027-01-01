@@ -84,11 +84,13 @@ export const useCurried = create<S>()((set) => {
         "{:#?}",
         result.nodes
     );
-    // The outer application is named by its callee text, as any curried
-    // call is.
+    // The outer application calls the value `create<S>()` returns, which
+    // names nothing, so it records no reference, as any curried call's
+    // outer application does (upstream `ae0fc631`); the inner call is
+    // still `create`.
     assert_eq!(
         calls_from(&result, "useCurried"),
-        vec!["create", "create<S>()", "loadSeed"]
+        vec!["create", "loadSeed"]
     );
     assert_eq!(calls_from(&result, "useCurried::bump"), vec!["set"]);
 }

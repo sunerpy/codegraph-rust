@@ -115,12 +115,14 @@ pub(crate) fn migrate_project(
     let mut scala_rows = Vec::new();
     let mut csharp_rows = Vec::new();
     let mut member_rows = Vec::new();
+    let mut cpp_member_rows = Vec::new();
     let mut ruby_rows = Vec::new();
     let mut cfml_rows = Vec::new();
     let mut solidity_rows = Vec::new();
     let mut swift_rows = Vec::new();
     let mut objc_rows = Vec::new();
     let mut go_rows = Vec::new();
+    let mut rust_module_rows = Vec::new();
     let mut php_rows = Vec::new();
     let mut class_head_rows = Vec::new();
     let mut bridge_rows = Vec::new();
@@ -199,7 +201,8 @@ pub(crate) fn migrate_project(
         if let Some(scan) = crate::cpp_namespace_rows::scan_of(relative, file.language, &source) {
             namespace_scans.push((relative.clone(), scan));
         }
-        if let Some(row) = crate::java_heads::row_of(file.language, &source, &result.nodes) {
+        if let Some(row) = crate::java_heads::encoded_row_of(file.language, &source, &result.nodes)
+        {
             head_rows.push((relative.clone(), row));
         }
         if let Some(row) =
@@ -217,6 +220,9 @@ pub(crate) fn migrate_project(
         }
         if let Some(row) = crate::member_surfaces::row_of(file.language, &source, &result.nodes) {
             member_rows.push((relative.clone(), row));
+        }
+        if let Some(row) = crate::cpp_member_rows::row_of(file.language, &source, &result.nodes) {
+            cpp_member_rows.push((relative.clone(), row));
         }
         if let Some(row) = crate::ruby_heads::row_of(file.language, &source, &result.nodes) {
             ruby_rows.push((relative.clone(), row));
@@ -237,6 +243,9 @@ pub(crate) fn migrate_project(
         }
         if let Some(row) = crate::go_heads::row_of(file.language, &source, &result.nodes) {
             go_rows.push((relative.clone(), row));
+        }
+        if let Some(row) = crate::rust_modules::row_of(file.language, &source, &result.nodes) {
+            rust_module_rows.push((relative.clone(), row));
         }
         if let Some(row) = crate::php_heads::row_of(file.language, &source, &result.nodes) {
             php_rows.push((relative.clone(), row));
@@ -305,6 +314,8 @@ pub(crate) fn migrate_project(
     drop(csharp_rows);
     crate::member_surfaces::write_index_rows(rebuild.store(), &mut member_rows)?;
     drop(member_rows);
+    crate::cpp_member_rows::write_index_rows(rebuild.store(), &mut cpp_member_rows)?;
+    drop(cpp_member_rows);
     crate::ruby_heads::write_index_rows(rebuild.store(), &mut ruby_rows)?;
     drop(ruby_rows);
     crate::cfml_heads::write_index_rows(rebuild.store(), &mut cfml_rows)?;
@@ -318,6 +329,8 @@ pub(crate) fn migrate_project(
     drop(objc_rows);
     crate::go_heads::write_index_rows(rebuild.store(), &mut go_rows)?;
     drop(go_rows);
+    crate::rust_modules::write_index_rows(rebuild.store(), &mut rust_module_rows)?;
+    drop(rust_module_rows);
     crate::php_heads::write_index_rows(rebuild.store(), &mut php_rows)?;
     drop(php_rows);
     crate::class_heads::write_index_rows(rebuild.store(), &mut class_head_rows)?;
@@ -348,6 +361,7 @@ pub(crate) fn migrate_project(
     crate::swift_heads::write_marker(rebuild.store())?;
     crate::objc_heads::write_marker(rebuild.store())?;
     crate::go_heads::write_marker(rebuild.store())?;
+    crate::rust_modules::write_marker(rebuild.store())?;
     crate::rust_receivers::write_marker(rebuild.store())?;
     crate::php_heads::write_marker(rebuild.store())?;
     crate::class_heads::write_marker(rebuild.store())?;

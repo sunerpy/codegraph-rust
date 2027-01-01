@@ -477,8 +477,9 @@ pub(crate) fn pre_parse_cpp_source(source: &str, file_path: &str) -> String {
 
 fn try_pre_parse_cpp_source(source: &str, file_path: &str) -> Option<String> {
     use super::cpp_preparse as passes;
-    let source =
-        passes::flatten_mid_statement_conditionals(&passes::rewrite_cpp_access_macros(source));
+    let source = passes::flatten_mid_statement_conditionals(&passes::rewrite_cpp_access_macros(
+        &super::foundation_enums::rewrite_foundation_enum_macros(source),
+    ));
     let text = |bytes: Vec<u8>| String::from_utf8(bytes).ok();
     let blanked = text(blank_msvc_com_interface_keyword(source.as_bytes().to_vec()))?;
     let blanked = passes::blank_cpp_inline_macros(&passes::blank_cpp_export_macros(&blanked));
@@ -763,10 +764,30 @@ fn blank_cpp_inline_annotation_macros(bytes: Vec<u8>) -> Vec<u8> {
 /// the char after the balanced `(...)` must START A DECLARATION (`[A-Za-z_~#]`) —
 /// so a statement call (`FOO(x);`) or expression fragment is never blanked.
 fn blank_cpp_annotation_macro_calls(bytes: Vec<u8>) -> Vec<u8> {
+    blank_annotation_macro_calls(bytes, false)
+}
+
+/// [`blank_cpp_annotation_macro_calls`] as the C pre-parse runs it (upstream
+/// #2773 `keepCReturnTypes`): redis's `REDIS_NO_SANITIZE("bounds")` above a
+/// definition is markup and goes, but a column-0 macro that wraps the return
+/// type of the function declared after it is that type, cJSON's
+/// `CJSON_PUBLIC(char *) cJSON_Print(…)`, and stays
+/// ([`super::c_preparse::is_c_return_type_macro`]). A macro whose bytes hold
+/// a character other than ASCII before the declaration on its line stays
+/// too: spaces for it would move the declaration's UTF-16 column. The
+/// return-type checks read at most four times the text's length in all; past
+/// that the text is left as written.
+pub(crate) fn blank_c_annotation_macro_calls(source: &str) -> String {
+    let out = blank_annotation_macro_calls(source.as_bytes().to_vec(), true);
+    String::from_utf8(out).unwrap_or_else(|_| source.to_string())
+}
+
+fn blank_annotation_macro_calls(bytes: Vec<u8>, keep_c_return_types: bool) -> Vec<u8> {
     let source = match std::str::from_utf8(&bytes) {
         Ok(source) => source,
         Err(_) => return bytes,
     };
+    let mut budget = 4 * source.len() + 4096;
     static GATE: OnceLock<Regex> = OnceLock::new();
     let gate = GATE.get_or_init(|| {
         Regex::new(r"(?m)^[ \t]*[A-Z][A-Z0-9_]{2,}\s*\(").expect("annotation-gate regex")
@@ -802,6 +823,31 @@ fn blank_cpp_annotation_macro_calls(bytes: Vec<u8>) -> Vec<u8> {
         let starts_decl = bytes
             .get(j)
             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b'~' || *b == b'#');
+        if starts_decl && keep_c_return_types {
+            let open = whole.end() - 1;
+            if indent_len == 0 {
+                match super::c_preparse::is_c_return_type_macro(
+                    source,
+                    whole.start(),
+                    open,
+                    end,
+                    j,
+                    &mut budget,
+                ) {
+                    Ok(true) => {
+                        search_from = end;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(super::c_preparse::OverBudget) => return bytes,
+                }
+            }
+            if !bytes[whole.start() + indent_len..end].is_ascii() && !bytes[end..j].contains(&b'\n')
+            {
+                search_from = end;
+                continue;
+            }
+        }
         if starts_decl {
             spans.push((whole.start() + indent_len, end));
         }

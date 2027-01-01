@@ -97,19 +97,37 @@ impl LanguageSpec for CSpec {
         include_import(node, source)
     }
     fn pre_parse(&self, source: &str, _file_path: &str) -> String {
+        // `typedef NS_ENUM(NSInteger, Name) {` as `enum Name {` (#2694).
+        let source = &crate::lang::foundation_enums::rewrite_foundation_enum_macros(source);
         let blanked = blank_c_designated_macro_args(source);
         // Upstream's deferral round 2 (#1353), in its order.
         let blanked = crate::lang::c_preparse::blank_c_round_two(&blanked);
+        // Markup macro calls before a declaration, a macro that is the
+        // function's return type kept (#1346, #2773).
+        let blanked = crate::lang::cpp::blank_c_annotation_macro_calls(&blanked);
+        // A macro before its block, its name kept as a statement where one
+        // stands (#1346, `cbd9817f`, #3172).
+        let blanked = crate::lang::c_statement_macros::blank_c_statement_macro_calls(&blanked);
+        // A macro alone on its line, by C's rules (#1346, #2709).
+        let blanked = crate::lang::cpp_preparse::blank_lone_macro_lines_with(
+            &blanked,
+            &crate::lang::cpp_preparse::C_LONE_MACROS,
+        );
         let blanked = blank_c_leading_attr_macros(&blanked);
         let blanked = if crate::lang::cpp::looks_like_cuda_source(&blanked) {
             crate::lang::cpp::blank_cuda_constructs_str(&blanked)
         } else {
             blanked
         };
-        // Every directive line as written (upstream #1346), then the one pass
-        // that edits a `#define` on purpose.
-        crate::lang::c_preparse::blank_c_named_variadic_define_dots(
+        // Every directive line as written (upstream #1346), then the passes
+        // that edit directive lines on purpose: a named-variadic `#define`'s
+        // dots, and a damaged `#if` group's directives (`cbd9817f`).
+        let restored = crate::lang::c_preparse::blank_c_named_variadic_define_dots(
             &crate::lang::cpp_preparse::restore_directive_lines(source, &blanked),
+        );
+        crate::lang::c_mask::with_raw_strings_masked(
+            &restored,
+            crate::lang::c_conditionals::blank_c_unbalanced_conditional_branches,
         )
     }
 }

@@ -108,3 +108,6 @@ fn swift_getter_local_binding_is_not_a_field() {
         result.nodes
     );
 }
+
+#[path = "swift_computed_properties/wrapped_calls.rs"]
+mod wrapped_calls;

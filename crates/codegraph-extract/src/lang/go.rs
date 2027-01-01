@@ -138,6 +138,21 @@ impl LanguageSpec for GoSpec {
         true
     }
 
+    /// A doc comment ends on the line right above its declaration, and a
+    /// blank line ends it, as go doc reads it (go/parser's lead comment): a
+    /// banner or a note above that blank line documents nothing (upstream
+    /// #2678).
+    fn docstring_skips_detached_comments(&self) -> bool {
+        true
+    }
+
+    /// A directive Go tools read, like `//go:embed static` or
+    /// `//nolint:errcheck`, is no part of the doc comment go doc shows
+    /// (upstream #2679).
+    fn docstring_skips_directives(&self) -> bool {
+        true
+    }
+
     fn resolve_type_alias_kind(&self, node: Node<'_>, _source: &str) -> Option<NodeKind> {
         let type_child = child_by_field(node, "type")?;
         match type_child.kind() {
@@ -147,6 +162,10 @@ impl LanguageSpec for GoSpec {
         }
     }
 
+    /// Exported by the case of the `name` field: a function, a method, a
+    /// type spec, and a var or const spec, whose first name is the one its
+    /// node is given (never the declaration around a spec, which has no
+    /// name).
     fn is_exported(&self, node: Node<'_>, source: &str) -> bool {
         child_by_field(node, "name")
             .and_then(|name| node_text(name, source).bytes().next())

@@ -3,6 +3,9 @@
 //! expansion from a call; a local declaration emits one constructor reference
 //! per object it constructs, and none for what constructs nothing.
 
+#[path = "cpp_macros_and_constructions/cpp_macro_methods.rs"]
+mod cpp_macro_methods;
+
 use codegraph_core::types::{EdgeKind, ExtractionResult, Language, NodeKind};
 use codegraph_extract::extract_source;
 use codegraph_extract::lang::cpp_constructor_reference_name;
