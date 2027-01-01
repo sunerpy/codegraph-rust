@@ -790,3 +790,24 @@ fn a_template_parameter_cannot_supply_the_owner_of_a_generated_method() {
     e.calls("proto::ordinary", &["proto::Descriptor::name"]);
     e.done();
 }
+
+/// A spelling that normally selects a specialization can name a template
+/// parameter in the caller.
+#[test]
+fn a_dependent_template_argument_is_not_a_concrete_specialization() {
+    let src = format!(
+        "{SPECIALIZATIONS}
+namespace proto {{
+template<class int64_t>
+int spelling_collision(Reflection& receiver) {{ return receiver.read<int64_t>(); }}
+template<typename int32_t>
+int owner_collision() {{ return Traits<int32_t>::get(); }}
+}}
+"
+    );
+    let indexed = index(&[&[("template.cpp", &src)]]);
+    let mut e = Expect::new(&indexed);
+    e.calls("proto::spelling_collision", &[]);
+    e.calls("proto::owner_collision", &[]);
+    e.done();
+}
