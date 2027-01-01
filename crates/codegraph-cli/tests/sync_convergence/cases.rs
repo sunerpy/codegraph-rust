@@ -46313,22 +46313,24 @@ pub fn python_builtin_name_import_added() -> Case {
         .edge_after("function run", "instantiates", "class TimeoutError")
 }
 
-// The declaration line (and thus ID) stays fixed in both classes. The start
-// and end of this edit are legal Java: static hiding versus an override.
-fn java_override_modifiers(base: &str, child: &str, public_after: bool) -> Case {
-    let parent = |access: &str| format!("class Base {{\n {access} void ping() {{}}\n}}\n");
-    let derived =
-        |access: &str| format!("class Child extends Base {{\n {access} void ping() {{}}\n}}\n");
+// Removing either modifier changes eligibility without changing either ID.
+const JAVA_VIRTUAL_BASE: &str = "class Base {\n public void ping() {}\n}\n";
+const JAVA_PRIVATE_BASE: &str = "class Base {\n private void ping() {}\n}\n";
+const JAVA_STATIC_BASE: &str = "class Base {\n public static void ping() {}\n}\n";
+const JAVA_VIRTUAL_CHILD: &str = "class Child extends Base {\n public void ping() {}\n}\n";
+const JAVA_STATIC_CHILD: &str = "class Child extends Base {\n public static void ping() {}\n}\n";
+fn java_override_modifiers(base: &'static str, child: &'static str, public_after: bool) -> Case {
+    let (nonvirtual, ordinary) = ((base, child), (JAVA_VIRTUAL_BASE, JAVA_VIRTUAL_CHILD));
     let ((old_base, old_child), (new_base, new_child)) = if public_after {
-        ((base, child), ("public", "public"))
+        (nonvirtual, ordinary)
     } else {
-        (("public", "public"), (base, child))
+        (ordinary, nonvirtual)
     };
     let case = Case::new(Change::BodyEdit, &[Language::Java])
-        .file("Base.java", &parent(old_base))
-        .file("Child.java", &derived(old_child))
-        .write("Base.java", &parent(new_base))
-        .write("Child.java", &derived(new_child));
+        .file("Base.java", old_base)
+        .file("Child.java", old_child)
+        .write("Base.java", new_base)
+        .write("Child.java", new_child);
     let (from, to) = (
         "method Base::ping @Base.java:2",
         "method Child::ping @Child.java:2",
@@ -46342,14 +46344,14 @@ fn java_override_modifiers(base: &str, child: &str, public_after: bool) -> Case 
     }
 }
 pub fn java_private_method_becomes_an_override() -> Case {
-    java_override_modifiers("private", "public", true)
+    java_override_modifiers(JAVA_PRIVATE_BASE, JAVA_VIRTUAL_CHILD, true)
 }
 pub fn java_override_becomes_a_private_base_declaration() -> Case {
-    java_override_modifiers("private", "public", false)
+    java_override_modifiers(JAVA_PRIVATE_BASE, JAVA_VIRTUAL_CHILD, false)
 }
 pub fn java_static_hiding_becomes_an_override() -> Case {
-    java_override_modifiers("public static", "public static", true)
+    java_override_modifiers(JAVA_STATIC_BASE, JAVA_STATIC_CHILD, true)
 }
 pub fn java_override_becomes_static_hiding() -> Case {
-    java_override_modifiers("public static", "public static", false)
+    java_override_modifiers(JAVA_STATIC_BASE, JAVA_STATIC_CHILD, false)
 }
