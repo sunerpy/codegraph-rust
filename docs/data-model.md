@@ -837,14 +837,16 @@ and what a sync re-reads and re-resolves when one moves, is in
 [`architecture.md`](architecture.md#daemon-and-watch-lifecycle). They are not a
 canonical surface.
 
-`synthesis_version` (24) vouches that the synthesized edges are the synthesis
+`synthesis_version` (25) vouches that the synthesized edges are the synthesis
 stage's output over the current base graph and the files it read beside the
 index. A full index and a migration write it after the stage. A sync withdraws
 it before its first change, before a lane bootstrap's first write, before the
 orphan sweep, and when a file `synthesis_unindexed_inputs` records reads
 differently, and, when it changed the index, bootstrapped a lane, swept, or
 found the marker missing or at another version, runs the stage and writes the
-marker back as its last write. A build before version 24 recomputed the stage
+marker back as its last write. An index marked 24 still has the old overload
+pairing rules. Its first sync rebuilds the synthesized edges even when no source
+file changed; later syncs can reuse the recorded steps. A build before version 24 recomputed the stage
 whole without touching the step records below, so the value tells a record of
 this engine from edges such a build wrote: the first sync of an index another
 version marked runs the stage whole. It is not a canonical surface.

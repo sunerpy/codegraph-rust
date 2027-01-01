@@ -683,11 +683,17 @@ and the component a wrapper component (`styled(Base)`, `memo(Base)`) wraps,
 which its file declares at its top or imports from a project module
 (`jsx-render`, with `wrapped` on a wrapper's), a C++ virtual override (`cpp-override`), a call through
 an interface or a base type reaching the same-named methods of the types that
-implement or extend it (TypeScript, TSX, JavaScript and JSX classes alike,
-across their files, a static method only a static one and an instance
-method only an instance one), a Go interface's unexported method only those of its
-package, and the method a Go struct's embedding promotes into it
-(`interface-impl`, with `promotedInto`), a Kotlin Multiplatform
+implement or extend it (`interface-impl`). A method declared once on each
+side pairs by name. For Java, Kotlin, C# and Scala overloads, each base
+method first selects implementations of the same arity. Exact parameter
+types take precedence over possible matches: generic arguments, nullable
+spelling and the base declaration's type parameters may be indistinguishable.
+Across languages only arity is compared. C# parameter lists come from the
+indexed declarations, with the lines read recorded for incremental sync.
+For TypeScript, TSX, JavaScript and JSX classes, only methods of the same
+static or instance kind pair. A Go interface's unexported method pairs only
+within its package; a Go struct also dispatches to the methods its embeddings
+promote into it (`promotedInto`). Other passes link a Kotlin Multiplatform
 declaration's `actual`s (`kotlin-expect-actual`), a generated gRPC server
 stub's methods reaching the same-named methods of each hand-written Go struct
 declaring all of them (`go-grpc-stub-impl`), React Native's event channel: the
