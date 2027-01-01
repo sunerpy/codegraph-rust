@@ -619,30 +619,88 @@ def related():
         );
         let p = Project::new().file("views.py", &source).index();
         let g = p.graph();
-        let lines = |from: &str, to: &str| {
-            let mut lines: Vec<_> = g
-                .edges_matching(from, "references", to)
-                .iter()
-                .map(|edge| edge.line.unwrap())
-                .collect();
-            lines.sort();
-            lines
-        };
-        assert_eq!(
-            lines("function related", "function related::Fan"),
+        // The extractor only emits the first function_ref per caller and
+        // name. Ask the same resolver directly in both orders, as upstream
+        // does, so the later reads, including the RHS, are tested as well.
+        let paths = codegraph_core::IndexPaths::resolve(p.root(), None).unwrap();
+        let store = codegraph_store::Store::open_for_read(
+            &paths,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            || false,
+        )
+        .unwrap();
+        for order in [[7, 8, 9], [9, 8, 7]] {
+            let ctx =
+                codegraph_resolve::StoreResolutionContext::new(&store, p.root().to_string_lossy());
+            let target = |caller: &str, name: &str, line: i64| {
+                let r = codegraph_resolve::types::RefView {
+                    row_id: None,
+                    from_node_id: g.nodes_named("function", caller)[0].id.clone(),
+                    reference_name: name.to_owned(),
+                    reference_kind: codegraph_core::types::EdgeKind::References,
+                    line,
+                    column: 13,
+                    file_path: "views.py".into(),
+                    language: codegraph_core::types::Language::Python,
+                    is_function_ref: true,
+                    reference_subkind: None,
+                };
+                codegraph_resolve::name_matcher::match_function_ref(&r, &ctx)
+                    .map(|r| g.node(&r.target_node_id).unwrap().qualified_name.as_str())
+            };
+            for line in order {
+                assert_eq!(
+                    target("outer", "view", line),
+                    (line <= 8).then_some("outer::view"),
+                    "{order:?}, line {line}"
+                );
+            }
             if arguments.starts_with("Fan") {
-                vec![16, 18]
-            } else {
-                vec![18]
-            },
-            "{}",
-            g.report()
+                assert_eq!(target("related", "Fan", 16), Some("related::Fan"));
+            }
+            assert_eq!(target("related", "Fan", 18), Some("related::Fan"));
+        }
+        assert_eq!(
+            g.edges_matching("function related", "references", "function related::Fan")[0].line,
+            Some(if arguments.starts_with("Fan") { 16 } else { 18 })
         );
         assert_eq!(
-            lines("function outer", "function outer::view"),
-            [7, 8],
-            "{}",
-            g.report()
+            g.edges_matching("function outer", "references", "function outer::view")[0].line,
+            Some(7)
         );
     }
+}
+
+#[test]
+fn pr3377_a_function_import_is_no_package_reexport() {
+    let p = Project::new()
+        .file(
+            "pkg/__init__.py",
+            "def prepare():\n    from .api import execute\n    execute()\n",
+        )
+        .file("pkg/api.py", "def execute():\n    return 1\n")
+        .file(
+            "main.py",
+            "import pkg\ndef caller():\n    return pkg.execute()\n",
+        )
+        .index();
+    assert_eq!(
+        calls(p.graph(), "pkg/__init__.py", "prepare"),
+        ["execute@pkg/api.py"]
+    );
+    assert!(
+        calls(p.graph(), "main.py", "caller").is_empty(),
+        "{}",
+        p.graph().report()
+    );
+}
+
+#[test]
+fn pr3046_common_method_names_still_reach_a_visible_project_module() {
+    let p = Project::new().file("pkg/__init__.py","")
+        .file("pkg/api.py", "def get(key):\n    return key\n")
+        .file("main.py", "from pkg import api\ndef real():\n    return api.get('key')\ndef fake(api):\n    return api.get('key')\n")
+        .index();
+    assert_eq!(calls(p.graph(), "main.py", "real"), ["get@pkg/api.py"]);
+    assert!(calls(p.graph(), "main.py", "fake").is_empty());
 }
