@@ -968,6 +968,9 @@ pub(super) fn walk_retry_sites(
             let mut names: BTreeSet<String> = BTreeSet::new();
             for (supertype, old) in &moves.types {
                 names.extend(model.members(supertype, *old).iter().cloned());
+                if supertype.language == codegraph_core::types::Language::Python {
+                    super::attributes::extend_names(store, changes, supertype, *old, &mut names)?;
+                }
             }
             if names.is_empty() {
                 continue;

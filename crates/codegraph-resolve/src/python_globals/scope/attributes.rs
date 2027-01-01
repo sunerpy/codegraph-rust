@@ -331,3 +331,31 @@ pub(crate) fn self_call(
     }
     resolved
 }
+
+/// Read the same class attributes for a sync row as for a call. One
+/// statement pass per changed file, even if it holds many classes.
+pub fn by_class(
+    facts: &crate::source_facts::SourceFacts,
+    nodes: &[Node],
+) -> BTreeMap<String, Attributes> {
+    let declarations: Vec<_> = nodes
+        .iter()
+        .filter(|node| {
+            matches!(
+                node.kind,
+                NodeKind::Function | NodeKind::Method | NodeKind::Class
+            )
+        })
+        .cloned()
+        .map(Arc::new)
+        .collect();
+    let table = Arc::new(super::CallGlobals::declarations(&declarations));
+    let scopes = Scopes::for_table(Arc::clone(&table), facts);
+    table
+        .nodes
+        .iter()
+        .zip(scopes.scopes)
+        .filter(|(_, scope)| !scope.attributes.is_empty())
+        .map(|(node, scope)| (node.id.clone(), scope.attributes))
+        .collect()
+}

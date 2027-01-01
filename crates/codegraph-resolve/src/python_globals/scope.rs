@@ -58,6 +58,10 @@ pub(crate) struct Scopes {
 impl Scopes {
     fn build(file: &str, facts: &SourceFacts, context: &dyn ResolutionContext) -> Self {
         let table = facts.python_call_globals(|| CallGlobals::build(file, facts, context));
+        Self::for_table(table, facts)
+    }
+
+    fn for_table(table: Arc<CallGlobals>, facts: &SourceFacts) -> Self {
         let mut result = Self {
             scopes: (0..table.spans.len()).map(|_| Scope::default()).collect(),
             table: Arc::clone(&table),

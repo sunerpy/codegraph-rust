@@ -86,14 +86,14 @@ use codegraph_resolve::source_facts::SourceFacts;
 use codegraph_store::Store;
 use codegraph_store::queries::{FileReferenceSite, PythonImportAliases, ReferenceSite};
 
+mod attributes;
 mod walks;
 
 /// Metadata key present when no sync left a class-name call unrefreshed.
 pub const VERSION_KEY: &str = "class_heads_version";
-/// Value of [`VERSION_KEY`]: 3 since a Python entry records its base list
-/// read whole, without type arguments, a factory base by its class and
-/// arguments, a plain function's call by its arguments.
-pub const VERSION: &str = "3";
+/// Version four records the names and proved bindings of Python callable
+/// attributes, including opaque writes that shadow other candidates.
+pub const VERSION: &str = "4";
 
 /// How many levels up a walk from a class name goes (`inheritedClassMethod`).
 const WALK_LEVELS: usize = 5;
@@ -169,12 +169,19 @@ fn row_of_text(language: Language, text: &str, nodes: &[Node]) -> Option<HeadsRo
         return None;
     }
     let facts = SourceFacts::new(Arc::from(text));
+    let mut attributes =
+        if language == Language::Python && nodes.iter().any(|n| n.kind == NodeKind::Class) {
+            codegraph_resolve::class_heads::python_attributes(&facts, nodes)
+        } else {
+            BTreeMap::new()
+        };
     let mut entries: Vec<HeadEntry> = nodes
         .iter()
         .filter_map(|node| {
             declaration_heads(&facts, node).map(|heads| HeadEntry {
                 language: node.language,
                 name: node.name.clone(),
+                attributes: attributes.remove(&node.id).unwrap_or_default(),
                 heads,
             })
         })
@@ -231,6 +238,8 @@ struct Change {
 #[derive(Debug, Default)]
 pub(crate) struct ClassHeadChanges {
     changes: BTreeMap<String, Change>,
+    /// A file need not hold a class to supply an imported callable.
+    python_targets: BTreeSet<String>,
     /// The `extends` and `implements` edges into the changed files'
     /// declarations whose calls climb them ([`climbs_edges`]) before the
     /// change, by source node: each edge's site, its target and the
@@ -253,6 +262,11 @@ impl ClassHeadChanges {
         old_nodes: &[Node],
         new: Option<(Language, &SourceText, &[Node])>,
     ) -> Result<()> {
+        attributes::note_targets(
+            &mut self.python_targets,
+            old_nodes,
+            new.map_or(&[], |(_, _, ns)| ns),
+        );
         let new_row = new.and_then(|(language, source, nodes)| row_of(language, source, nodes));
         if let Some(change) = self.changes.get_mut(path) {
             // A file changed twice in one sync keeps what it held before the
@@ -1100,7 +1114,7 @@ pub(crate) fn class_head_refresh(
     refresh.seeded.clone_from(&seeds);
     // The stored rows of the files the sync did not change, read once for
     // both walks below.
-    let stored = if roots.is_empty() && seeds.is_empty() {
+    let stored = if roots.is_empty() && seeds.is_empty() && changes.python_targets.is_empty() {
         Vec::new()
     } else {
         rows_outside(store, changes)?
@@ -1135,6 +1149,14 @@ pub(crate) fn class_head_refresh(
         refresh.sites = sites;
         instance_classes.extend(python_receivers);
     }
+    refresh.sites.extend(attributes::sites(
+        store,
+        &stored,
+        changes,
+        aliases.as_ref(),
+        stored_refs,
+        &unchanged,
+    )?);
     if !instance_classes.is_empty() {
         let aliases = match aliases {
             Some(aliases) => aliases,
@@ -1498,6 +1520,7 @@ mod tests {
             language,
             name: name.to_string(),
             heads: heads.iter().map(|head| (*head).to_string()).collect(),
+            attributes: Default::default(),
         }
     }
 

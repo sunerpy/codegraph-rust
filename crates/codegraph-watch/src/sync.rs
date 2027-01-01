@@ -11392,6 +11392,7 @@ pub(crate) mod tests {
                 entries: vec![crate::class_heads::HeadEntry {
                     language: codegraph_core::types::Language::Python,
                     name: "Child".to_string(),
+                    attributes: Default::default(),
                     heads: Vec::new(),
                 }],
             };

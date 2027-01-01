@@ -2080,40 +2080,7 @@ pub(crate) struct CallGlobals {
 impl CallGlobals {
     fn build(file: &str, facts: &SourceFacts, context: &dyn ResolutionContext) -> Self {
         let all = context.get_nodes_in_file_shared(file);
-        let mut nodes: Vec<Arc<Node>> = all
-            .iter()
-            .filter(|node| {
-                matches!(
-                    node.kind,
-                    NodeKind::Class | NodeKind::Function | NodeKind::Method
-                )
-            })
-            .cloned()
-            .collect();
-        nodes.sort_by(|a, b| {
-            a.start_line
-                .cmp(&b.start_line)
-                .then_with(|| b.end_line.cmp(&a.end_line))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let mut table = Self::default();
-        let mut open: Vec<usize> = Vec::new();
-        for node in &nodes {
-            while open
-                .last()
-                .is_some_and(|&top| table.spans[top].end < node.start_line)
-            {
-                open.pop();
-            }
-            table.spans.push(Span {
-                start: node.start_line,
-                end: node.end_line,
-                function: matches!(node.kind, NodeKind::Function | NodeKind::Method),
-                parent: open.last().copied(),
-            });
-            open.push(table.spans.len() - 1);
-        }
-        table.nodes = nodes;
+        let mut table = Self::declarations(&all);
         let mut globals: Vec<&Arc<Node>> = all
             .iter()
             .filter(|node| {
@@ -2164,6 +2131,44 @@ impl CallGlobals {
             .filter(|node| matches!(node.kind, NodeKind::Function | NodeKind::Method))
             .map(|node| node.id.clone())
             .collect();
+        table
+    }
+
+    fn declarations(all: &[Arc<Node>]) -> Self {
+        let mut nodes: Vec<Arc<Node>> = all
+            .iter()
+            .filter(|node| {
+                matches!(
+                    node.kind,
+                    NodeKind::Class | NodeKind::Function | NodeKind::Method
+                )
+            })
+            .cloned()
+            .collect();
+        nodes.sort_by(|a, b| {
+            a.start_line
+                .cmp(&b.start_line)
+                .then_with(|| b.end_line.cmp(&a.end_line))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut table = Self::default();
+        let mut open: Vec<usize> = Vec::new();
+        for node in &nodes {
+            while open
+                .last()
+                .is_some_and(|&top| table.spans[top].end < node.start_line)
+            {
+                open.pop();
+            }
+            table.spans.push(Span {
+                start: node.start_line,
+                end: node.end_line,
+                function: matches!(node.kind, NodeKind::Function | NodeKind::Method),
+                parent: open.last().copied(),
+            });
+            open.push(table.spans.len() - 1);
+        }
+        table.nodes = nodes;
         table
     }
 

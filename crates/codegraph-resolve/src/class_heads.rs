@@ -6,6 +6,10 @@
 
 use std::sync::OnceLock;
 
+pub use crate::python_globals::scope::attributes::{
+    Attributes as PythonAttributes, Function as PythonFunction, by_class as python_attributes,
+};
+
 use codegraph_core::types::{Language, Node, NodeKind};
 use regex::Regex;
 
@@ -93,15 +97,26 @@ pub struct HeadEntry {
     pub language: Language,
     pub name: String,
     pub heads: Vec<String>,
+    /// Python callable attributes, by name. An opaque assignment still
+    /// blocks an unrelated method of the same name.
+    #[serde(default, skip_serializing_if = "PythonAttributes::is_empty")]
+    pub attributes: PythonAttributes,
 }
 
 impl Ord for HeadEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.language.as_str(), &self.name, &self.heads).cmp(&(
-            other.language.as_str(),
-            &other.name,
-            &other.heads,
-        ))
+        (
+            self.language.as_str(),
+            &self.name,
+            &self.heads,
+            &self.attributes,
+        )
+            .cmp(&(
+                other.language.as_str(),
+                &other.name,
+                &other.heads,
+                &other.attributes,
+            ))
     }
 }
 
