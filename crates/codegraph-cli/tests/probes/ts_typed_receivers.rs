@@ -1948,3 +1948,41 @@ fn a_default_import_of_a_stated_default_types_by_that_default() {
         }
     }
 }
+
+/// The exported value of a module can share a name with an unrelated type.
+/// A constructor alias still constructs the class on the right of the assignment.
+#[test]
+fn a_default_constructor_alias_ignores_a_namesake_interface() {
+    let project = Project::new()
+        .file("package.json", APP)
+        .file("Widget.ts", "export class Widget { render() { return 2; } }\nexport interface WidgetImpl { render(): string; }\nconst WidgetImpl = Widget;\nexport default WidgetImpl;\n")
+        .file("Use.ts", "import Widget from './Widget';\nexport function main() {\n  new Widget().render();\n  const w = new Widget();\n  w.render();\n}\n")
+        .index();
+    for line in [3, 5] {
+        assert_eq!(
+            calls_at(project.graph(), "Use.ts", line),
+            vec!["Widget.ts::Widget::render"],
+            "{}",
+            project.graph().report()
+        );
+    }
+}
+
+/// The default class inherits its method. A class inside another function
+/// declares one of its own, under the same class and method names.
+#[test]
+fn a_default_class_inherits_past_a_nested_namesake() {
+    let project = Project::new()
+        .file("package.json", APP)
+        .file("Widget.ts", "class Widget { render() { return 2; } }\nexport default class WidgetImpl extends Widget {}\nexport function helper() {\n  class WidgetImpl { render() { return 'other'; } }\n  return WidgetImpl;\n}\n")
+        .file("Use.ts", "import Widget from './Widget';\nexport function main() {\n  new Widget().render();\n  const w = new Widget();\n  w.render();\n}\n")
+        .index();
+    for line in [3, 5] {
+        assert_eq!(
+            calls_at(project.graph(), "Use.ts", line),
+            vec!["Widget.ts::Widget::render"],
+            "{}",
+            project.graph().report()
+        );
+    }
+}
