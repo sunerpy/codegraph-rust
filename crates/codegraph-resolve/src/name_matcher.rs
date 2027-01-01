@@ -12931,7 +12931,7 @@ pub fn match_function_ref(
         && !candidates
             .iter()
             .any(|n| crate::python_values::is_fixture_in_reach(n, &reference.file_path, context))
-        && crate::python_values::is_python_locally_bound(
+        && crate::python_globals::scope::value_is_local(
             &reference.reference_name,
             reference,
             context,
@@ -13024,11 +13024,7 @@ pub fn match_function_ref(
     if candidates.len() == 1
         && (named.len() == 1
             || (reference.language == Language::Python
-                && crate::python_values::python_imports_name(
-                    &reference.file_path,
-                    &reference.reference_name,
-                    context,
-                )))
+                && crate::python_values::python_imports_name(reference, context)))
     {
         return Some(ResolvedRef::new(
             reference.clone(),

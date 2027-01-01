@@ -1097,6 +1097,17 @@ fn extract_python_imports(content: &str) -> Vec<ImportMapping> {
     for caps in imp_re.captures_iter(&content) {
         let source = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
         let alias = caps.get(2).map(|m| m.as_str());
+        // An unaliased dotted import binds its root, not the last path
+        // component. Keep the legacy top-level mapping for type lookups,
+        // but do not make an indented one a new file-wide type alias.
+        if alias.is_none()
+            && source.contains('.')
+            && caps
+                .get(0)
+                .is_some_and(|m| m.as_str().starts_with([' ', '\t']))
+        {
+            continue;
+        }
         let local_name = alias
             .map(str::to_string)
             .unwrap_or_else(|| source.rsplit('.').next().unwrap_or(source).to_string());

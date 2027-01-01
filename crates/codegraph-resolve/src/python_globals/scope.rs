@@ -217,6 +217,30 @@ pub(crate) fn bound_around_call(
             .is_some_and(|scope| scope.owns(name))
 }
 
+/// The value read above or on the first binding statement can still be
+/// the function itself (`view = wrap(view)`). Cache its binding line, not
+/// the answer for whichever reference happened to ask first.
+pub(crate) fn value_is_local(
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    let Some(facts) = context.source_facts(&reference.file_path) else {
+        return false;
+    };
+    let index = scopes(&reference.file_path, &facts, context);
+    if index.in_expression(name, reference, &facts) {
+        return true;
+    }
+    if let Some(scope) = index.local(name, reference.line) {
+        return scope
+            .assigned
+            .get(name)
+            .is_some_and(|&at| at < reference.line);
+    }
+    index.module.assigned.contains_key(name) && !index.module.imports.contains_key(name)
+}
+
 /// A local import of an optional dependency cannot be proved by the stem
 /// of a file in some unrelated package.
 pub(crate) fn local_import(
