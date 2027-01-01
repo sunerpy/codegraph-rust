@@ -1911,12 +1911,24 @@ fn qualifier_chain_start(bytes: &[u8], at: usize) -> usize {
     }
 }
 
+/// A macro-defined method's source spells the invocation. Its signature
+/// stores the expanded head (#2605). The only other C++ callable signatures
+/// are constructors' parenthesized parameter lists, which may also contain `::`.
+pub(crate) fn macro_method_head(node: &Node) -> Option<&str> {
+    if node.language != Language::Cpp || node.kind != NodeKind::Method {
+        return None;
+    }
+    node.signature
+        .as_deref()
+        .filter(|head| !head.starts_with('(') && head.contains("::"))
+}
+
 /// The return type of a C or C++ function, as its declaration writes it
 /// (upstream #2492 `cppWrittenReturnType`): `std::vector<const
 /// FieldDescriptor*>` for `std::vector<const FieldDescriptor*>
 /// FieldNumberOrder(…)` (the index keeps only `vector`). `None` for none that
 /// can be read: a constructor, `void`, `auto` or `decltype(…)`. Reads the
-/// declaration's first three lines.
+/// declaration's first three lines or a macro's expanded head.
 pub(crate) fn cpp_written_return_type(
     function: &Node,
     context: &dyn ResolutionContext,
@@ -1931,13 +1943,18 @@ pub(crate) fn written_return_type_in(
     function: &Node,
     facts: &crate::source_facts::SourceFacts,
 ) -> Option<String> {
-    let first = usize::try_from(function.start_line - 1).ok()?;
-    if first >= facts.line_count() {
-        return None;
-    }
-    let last = (first + 3).min(facts.line_count());
-    let joined = facts.join_lines(first, last, " ");
-    let head = from_column(&joined, function.start_column);
+    let joined;
+    let head = if let Some(head) = macro_method_head(function) {
+        head
+    } else {
+        let first = usize::try_from(function.start_line - 1).ok()?;
+        if first >= facts.line_count() {
+            return None;
+        }
+        let last = (first + 3).min(facts.line_count());
+        joined = facts.join_lines(first, last, " ");
+        from_column(&joined, function.start_column)
+    };
     let bytes = head.as_bytes();
     // The leftmost name, with the qualifiers written before it, a call
     // follows: what precedes is the return type.

@@ -591,7 +591,11 @@ fn overload_set_of(id: &str, context: &dyn ResolutionContext) -> Option<Overload
 
 /// The declared parameters of the overload `node` of a method named `name`.
 fn overload_of(node: &Node, name: &str, context: &dyn ResolutionContext) -> Option<Overload> {
-    let list = paren_list_after(&node.file_path, node.start_line, 0, name, context)?;
+    let list = if let Some(head) = crate::cpp_receivers::macro_method_head(node) {
+        paren_list_in(head, 0, name, context)
+    } else {
+        paren_list_after(&node.file_path, node.start_line, 0, name, context)
+    }?;
     let params: Vec<String> = split_top_level(&list)
         .into_iter()
         .filter(|p| !p.is_empty() && p != "void")
@@ -895,7 +899,17 @@ pub(crate) fn paren_list_after(
     if start >= end {
         return None;
     }
-    let text = facts.join_lines(start, end, "\n");
+    paren_list_in(&facts.join_lines(start, end, "\n"), column, name, context)
+}
+
+/// The balanced parameter or argument list in source text or in the
+/// expanded signature of a C++ method.
+pub(crate) fn paren_list_in(
+    text: &str,
+    column: usize,
+    name: &str,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
     let rest = text.get(column..)?;
     // The pattern writes the name: text without it has no list after it.
     if !rest.contains(name) {

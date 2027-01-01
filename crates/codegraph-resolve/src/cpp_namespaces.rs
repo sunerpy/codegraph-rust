@@ -917,8 +917,12 @@ fn cpp_overload_fit(
     if !matches!(node.kind, NodeKind::Function | NodeKind::Method) {
         return -1;
     }
-    let Some(list) = cpp_paren_list_after(&node.file_path, node.start_line, 0, name, context)
-    else {
+    let list = if let Some(head) = crate::cpp_receivers::macro_method_head(node) {
+        crate::overloads::paren_list_in(head, 0, name, context)
+    } else {
+        cpp_paren_list_after(&node.file_path, node.start_line, 0, name, context)
+    };
+    let Some(list) = list else {
         return 0;
     };
     let parameters: Vec<String> = split_cpp_top_level(&list)
