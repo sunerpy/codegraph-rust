@@ -322,6 +322,14 @@ fn node_in(view: &View<'_>, nodes: &HashMap<String, Node>, id: &str) -> Result<O
     }
 }
 
+/// A Java static method is hidden and a private one is not inherited.
+/// Neither declaration can be an endpoint of Java virtual dispatch. Other
+/// languages keep their own dispatch rules, including in mixed hierarchies.
+fn dispatchable_method(method: &Node) -> bool {
+    method.language != Language::Java
+        || (!method.is_static && method.visibility.as_deref() != Some("private"))
+}
+
 /// Interface dispatch (`interfaceOverrideEdges`): for each concrete type,
 /// along each of its `extends` and `implements` edges, each method of the
 /// base links to the matching methods of the type with its name,
@@ -395,7 +403,14 @@ pub(super) fn interface_override_edges(view: &View<'_>) -> Result<Vec<Edge>> {
         // Every overload of a name: a call may resolve to any of them.
         let mut by_name: HashMap<String, Vec<&Node>> = HashMap::new();
         let mut by_go_key: HashMap<String, Vec<&Node>> = HashMap::new();
+        let mut excluded_names = HashSet::new();
         for method in &implementing {
+            if !dispatchable_method(method) {
+                // It still makes this name overloaded. It cannot compete
+                // with an instance method for the best parameter spelling.
+                excluded_names.insert(method.name.as_str());
+                continue;
+            }
             by_name.entry(method.name.clone()).or_default().push(method);
             by_go_key
                 .entry(method_key(method))
@@ -429,6 +444,9 @@ pub(super) fn interface_override_edges(view: &View<'_>) -> Result<Vec<Edge>> {
                 }
             }
             for base_method in base_methods {
+                if !dispatchable_method(&base_method) {
+                    continue;
+                }
                 if added >= MAX_CALLBACKS_PER_CHANNEL {
                     break;
                 }
@@ -448,7 +466,9 @@ pub(super) fn interface_override_edges(view: &View<'_>) -> Result<Vec<Edge>> {
                 // the reason to distinguish methods (#2820).
                 let narrowed;
                 let matching = if parameters::compares(base_method.language)
-                    && (matching.len() > 1 || repeated.contains(&base_method.name))
+                    && (matching.len() > 1
+                        || repeated.contains(&base_method.name)
+                        || excluded_names.contains(base_method.name.as_str()))
                 {
                     narrowed = pairing.select(view, &base_method, matching)?;
                     &narrowed
