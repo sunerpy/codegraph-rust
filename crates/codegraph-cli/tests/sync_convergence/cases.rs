@@ -45455,6 +45455,336 @@ pub fn python_package_reexport_chain_end_loses_the_name() -> Case {
         .edge_after("file:alias.py", "imports", "file:pkg/f.py")
 }
 
+const PY_DEFINES_NAME: &str = "Y = 1\n\n\ndef name():\n    return 0\n";
+
+/// A package `pkg` whose `__init__.py` star-imports `.x`, which re-exports
+/// from `.y` as `x_source` writes it, beside the submodule `pkg/name.py` and
+/// two unchanged importers of `name`, as itself and under an alias;
+/// `pkg/y.py` holds `y_source` (`None`: no such file). A star import in a
+/// package binds no name before a submodule, so both importers take
+/// `pkg/name.py` whatever the chain's end defines.
+fn python_package_star_chain(
+    change: Change,
+    x_source: &'static str,
+    y_source: Option<&'static str>,
+) -> Case {
+    python_package_star_chain_in(change, "from .x import *\n", x_source, y_source)
+}
+
+/// [`python_package_star_chain`] with `init` as the package's `__init__.py`.
+fn python_package_star_chain_in(
+    change: Change,
+    init: &'static str,
+    x_source: &'static str,
+    y_source: Option<&'static str>,
+) -> Case {
+    let case = Case::new(change, &[Language::Python])
+        .file("pkg/__init__.py", init)
+        .file("pkg/x.py", x_source)
+        .file("pkg/name.py", "X = 1\n")
+        .file("main.py", "from pkg import name\n")
+        .file("alias.py", "from pkg import name as nm\n");
+    match y_source {
+        Some(source) => case.file("pkg/y.py", source),
+        None => case,
+    }
+}
+
+/// The importers of `name` in [`python_package_star_chain`] take the
+/// submodule before and after the edit, never what `pkg/y.py` defines.
+fn takes_the_star_package_submodule(case: Case, importers: [&'static str; 2]) -> Case {
+    importers.into_iter().fold(case, |case, importer| {
+        case.edge_before(importer, "imports", "file:pkg/name.py")
+            .edge_after(importer, "imports", "file:pkg/name.py")
+            .no_edge_before(importer, "imports", "function name @pkg/y.py")
+            .no_edge_after(importer, "imports", "function name @pkg/y.py")
+    })
+}
+
+/// The module two star imports into the package comes to define `name`:
+/// the unchanged importers keep the submodule, on sync as in a fresh index.
+pub fn python_package_star_chain_end_gains_the_name() -> Case {
+    takes_the_star_package_submodule(
+        python_package_star_chain(Change::ReexportEdit, "from .y import *\n", Some("Y = 1\n"))
+            .write("pkg/y.py", PY_DEFINES_NAME),
+        ["file:main.py", "file:alias.py"],
+    )
+}
+
+/// The other way: the end of the star chain stops defining `name`.
+pub fn python_package_star_chain_end_loses_the_name() -> Case {
+    takes_the_star_package_submodule(
+        python_package_star_chain(
+            Change::ReexportEdit,
+            "from .y import *\n",
+            Some(PY_DEFINES_NAME),
+        )
+        .write("pkg/y.py", "Y = 1\n"),
+        ["file:main.py", "file:alias.py"],
+    )
+}
+
+/// The same past a named re-export: the package star-imports `.x`, which
+/// re-exports `name` from `.y` by name, and `pkg/y.py` comes to define it.
+pub fn python_package_star_then_named_reexport_end_gains_the_name() -> Case {
+    takes_the_star_package_submodule(
+        python_package_star_chain(
+            Change::ReexportEdit,
+            "from .y import name\n",
+            Some("Y = 1\n"),
+        )
+        .write("pkg/y.py", PY_DEFINES_NAME),
+        ["file:main.py", "file:alias.py"],
+    )
+}
+
+/// The other way: `pkg/y.py` stops defining `name`.
+pub fn python_package_star_then_named_reexport_end_loses_the_name() -> Case {
+    takes_the_star_package_submodule(
+        python_package_star_chain(
+            Change::ReexportEdit,
+            "from .y import name\n",
+            Some(PY_DEFINES_NAME),
+        )
+        .write("pkg/y.py", "Y = 1\n"),
+        ["file:main.py", "file:alias.py"],
+    )
+}
+
+/// The end of the star chain is a file added later.
+pub fn python_package_star_chain_end_added() -> Case {
+    takes_the_star_package_submodule(
+        python_package_star_chain(Change::AddImportTarget, "from .y import *\n", None)
+            .write("pkg/y.py", PY_DEFINES_NAME),
+        ["file:main.py", "file:alias.py"],
+    )
+}
+
+/// The other way: the end of the star chain goes.
+pub fn python_package_star_chain_end_removed() -> Case {
+    takes_the_star_package_submodule(
+        python_package_star_chain(
+            Change::DeleteImportedModule,
+            "from .y import *\n",
+            Some(PY_DEFINES_NAME),
+        )
+        .remove("pkg/y.py"),
+        ["file:main.py", "file:alias.py"],
+    )
+}
+
+/// Importers of `name` from the star-chain package, as itself (`m*.py`) and
+/// under an alias (`a*.py`), more than a retry key wakes.
+static PY_STAR_CHAIN_IMPORTER_PATHS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
+    (0..300)
+        .map(|index| (format!("m{index}.py"), format!("a{index}.py")))
+        .collect()
+});
+
+/// [`python_package_star_chain`] with 300 importers of each form.
+fn python_package_star_chain_crowd(change: Change, y_source: &'static str) -> Case {
+    PY_STAR_CHAIN_IMPORTER_PATHS.iter().fold(
+        python_package_star_chain(change, "from .y import *\n", Some(y_source)),
+        |case, (plain, aliased)| {
+            case.file(plain.as_str(), "from pkg import name\n")
+                .file(aliased.as_str(), "from pkg import name as nm\n")
+        },
+    )
+}
+
+/// The end of the star chain comes to define `name` for 600 importers: each
+/// keeps the submodule.
+pub fn python_package_star_chain_end_gains_the_name_for_many_importers() -> Case {
+    takes_the_star_package_submodule(
+        python_package_star_chain_crowd(Change::ReexportEdit, "Y = 1\n")
+            .write("pkg/y.py", PY_DEFINES_NAME),
+        ["file:m299.py", "file:a299.py"],
+    )
+}
+
+/// The other way, with as many importers.
+pub fn python_package_star_chain_end_loses_the_name_for_many_importers() -> Case {
+    takes_the_star_package_submodule(
+        python_package_star_chain_crowd(Change::ReexportEdit, PY_DEFINES_NAME)
+            .write("pkg/y.py", "Y = 1\n"),
+        ["file:m299.py", "file:a299.py"],
+    )
+}
+
+const PY_STAR_INIT_WITH_AN_IMPORT: &str = "from .x import *\nfrom .other import os\n";
+
+/// The end of the star chain comes to define `name` in the sync that gives
+/// the package an unrelated import too.
+pub fn python_package_star_chain_end_gains_the_name_as_the_package_gains_an_import() -> Case {
+    takes_the_star_package_submodule(
+        python_package_star_chain(Change::ReexportEdit, "from .y import *\n", Some("Y = 1\n"))
+            .file("pkg/other.py", "import os\n")
+            .write("pkg/__init__.py", PY_STAR_INIT_WITH_AN_IMPORT)
+            .write("pkg/y.py", PY_DEFINES_NAME),
+        ["file:main.py", "file:alias.py"],
+    )
+}
+
+/// The other way: the package drops the import as the end of the chain
+/// stops defining `name`.
+pub fn python_package_star_chain_end_loses_the_name_as_the_package_drops_an_import() -> Case {
+    takes_the_star_package_submodule(
+        python_package_star_chain_in(
+            Change::ReexportEdit,
+            PY_STAR_INIT_WITH_AN_IMPORT,
+            "from .y import *\n",
+            Some(PY_DEFINES_NAME),
+        )
+        .file("pkg/other.py", "import os\n")
+        .write("pkg/__init__.py", "from .x import *\n")
+        .write("pkg/y.py", "Y = 1\n"),
+        ["file:main.py", "file:alias.py"],
+    )
+}
+
+const PY_CORE_LISTS_A: &str =
+    "__all__ = [\"a\"]\n\n\ndef a():\n    return 0\n\n\ndef helpers():\n    return 0\n";
+const PY_CORE_LISTS_HELPERS: &str = "__all__ = [\"a\", \"helpers\"]\n\n\ndef a():\n    return 0\n\n\ndef helpers():\n    return 0\n";
+
+/// A package whose `__init__.py` is `init`, star-importing `.core`, which
+/// `core` writes with an `__all__`, beside the submodule `pkg/helpers.py`
+/// and two unchanged importers of `helpers`, as itself and under an alias.
+fn python_package_listed_star(init: &'static str, core: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Python])
+        .file("pkg/__init__.py", init)
+        .file("pkg/core.py", core)
+        .file("pkg/helpers.py", "def hh():\n    return 0\n")
+        .file("main.py", "from pkg import helpers\n")
+        .file("alias.py", "from pkg import helpers as hp\n")
+}
+
+/// The importers of `helpers` in [`python_package_listed_star`] take the
+/// submodule before and after the edit, never what `pkg/core.py` defines.
+fn takes_the_listed_star_submodule(case: Case) -> Case {
+    ["file:main.py", "file:alias.py"]
+        .into_iter()
+        .fold(case, |case, importer| {
+            case.edge_before(importer, "imports", "file:pkg/helpers.py")
+                .edge_after(importer, "imports", "file:pkg/helpers.py")
+                .no_edge_before(importer, "imports", "function helpers @pkg/core.py")
+                .no_edge_after(importer, "imports", "function helpers @pkg/core.py")
+        })
+}
+
+/// The star source comes to list `helpers` in `__all__` in the sync that
+/// touches the package too.
+pub fn python_package_star_source_lists_the_name_as_the_package_is_touched() -> Case {
+    takes_the_listed_star_submodule(
+        python_package_listed_star("from .core import *\n", PY_CORE_LISTS_A)
+            .write("pkg/__init__.py", "from .core import *\n# touched\n")
+            .write("pkg/core.py", PY_CORE_LISTS_HELPERS),
+    )
+}
+
+/// The other way: `__all__` stops listing `helpers`.
+pub fn python_package_star_source_unlists_the_name_as_the_package_is_touched() -> Case {
+    takes_the_listed_star_submodule(
+        python_package_listed_star("from .core import *\n# touched\n", PY_CORE_LISTS_HELPERS)
+            .write("pkg/__init__.py", "from .core import *\n")
+            .write("pkg/core.py", PY_CORE_LISTS_A),
+    )
+}
+
+/// A package `pkg` whose `__init__.py` is `init`, beside `pkg/x.py`
+/// defining `name`, the submodule `pkg/name.py` and two unchanged importers
+/// of `name`, as itself and under an alias.
+fn python_package_star_statement(init: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Python])
+        .file("pkg/__init__.py", init)
+        .file("pkg/x.py", PY_DEFINES_NAME)
+        .file("pkg/name.py", "X = 1\n")
+        .file("main.py", "from pkg import name\n")
+        .file("alias.py", "from pkg import name as nm\n")
+}
+
+/// The package comes to star-import `.x`, which defines `name`: the
+/// importers keep the submodule.
+pub fn python_package_star_import_added_beside_the_submodule() -> Case {
+    ["file:main.py", "file:alias.py"].into_iter().fold(
+        python_package_star_statement("").write("pkg/__init__.py", "from .x import *\n"),
+        |case, importer| {
+            case.edge_before(importer, "imports", "file:pkg/name.py")
+                .edge_after(importer, "imports", "file:pkg/name.py")
+                .no_edge_after(importer, "imports", "function name @pkg/x.py")
+        },
+    )
+}
+
+/// The other way: the package stops star-importing `.x`.
+pub fn python_package_star_import_removed_beside_the_submodule() -> Case {
+    ["file:main.py", "file:alias.py"].into_iter().fold(
+        python_package_star_statement("from .x import *\n").write("pkg/__init__.py", ""),
+        |case, importer| {
+            case.edge_before(importer, "imports", "file:pkg/name.py")
+                .edge_after(importer, "imports", "file:pkg/name.py")
+                .no_edge_before(importer, "imports", "function name @pkg/x.py")
+        },
+    )
+}
+
+const PY_DEFINES_ORIG: &str = "X = 1\n\n\ndef orig():\n    return 0\n";
+
+/// A package `pkg` whose `__init__.py` is `init` (re-exporting `f` from
+/// `.a`), where `pkg/a.py` re-exports it as `a_source` writes it (`orig as
+/// f` from `b`), beside `pkg/b.py` without `orig`, the submodule `pkg/f.py`
+/// and two unchanged importers of `f`, as itself and under an alias.
+fn python_package_renaming_chain(init: &'static str, a_source: &'static str) -> Case {
+    Case::new(Change::ReexportEdit, &[Language::Python])
+        .file("pkg/__init__.py", init)
+        .file("pkg/a.py", a_source)
+        .file("pkg/b.py", "X = 1\n")
+        .file("pkg/f.py", "def ff():\n    return 0\n")
+        .file("main.py", "from pkg import f\n")
+        .file("alias.py", "from pkg import f as g\n")
+        .edge_before("file:main.py", "imports", "file:pkg/f.py")
+        .edge_before("file:alias.py", "imports", "file:pkg/f.py")
+}
+
+/// The end of a re-export chain that renames on the way comes to define
+/// `orig`: a fresh index's package binding finds it, but the touched name
+/// is `orig`, and the package parks `f` (B-F14-PYSYNC).
+pub fn python_package_renaming_chain_end_gains_the_name() -> Case {
+    python_package_renaming_chain("from .a import f\n", "from .b import orig as f\n")
+        .write("pkg/b.py", PY_DEFINES_ORIG)
+        .edge_after("file:main.py", "imports", "function orig @pkg/b.py")
+        .edge_after("file:alias.py", "imports", "function orig @pkg/b.py")
+}
+
+/// The same in a sync that touches the package too (a comment).
+pub fn python_package_renaming_chain_end_gains_the_name_as_the_package_is_touched() -> Case {
+    python_package_renaming_chain("from .a import f\n", "from .b import orig as f\n")
+        .write("pkg/__init__.py", "from .a import f\n# touched\n")
+        .write("pkg/b.py", PY_DEFINES_ORIG)
+        .edge_after("file:main.py", "imports", "function orig @pkg/b.py")
+        .edge_after("file:alias.py", "imports", "function orig @pkg/b.py")
+}
+
+/// The same in a sync that changes a value of the package.
+pub fn python_package_renaming_chain_end_gains_the_name_as_a_package_value_changes() -> Case {
+    python_package_renaming_chain(
+        "__version__ = \"1\"\nfrom .a import f\n",
+        "from .b import orig as f\n",
+    )
+    .write("pkg/__init__.py", "__version__ = \"2\"\nfrom .a import f\n")
+    .write("pkg/b.py", PY_DEFINES_ORIG)
+    .edge_after("file:main.py", "imports", "function orig @pkg/b.py")
+    .edge_after("file:alias.py", "imports", "function orig @pkg/b.py")
+}
+
+/// A renaming chain whose middle link names `b` undotted: the binding finds
+/// `pkg/b.py` by the module path's suffix, a link no edge records, so sync
+/// cannot walk back from `pkg/b.py` to the package (B-F14-PYSYNC).
+pub fn python_package_chain_through_a_suffix_found_module_gains_the_name() -> Case {
+    python_package_renaming_chain("from .a import f\n", "from b import orig as f\n")
+        .write("pkg/b.py", PY_DEFINES_ORIG)
+        .edge_after("file:main.py", "imports", "function orig @pkg/b.py")
+}
+
 /// An unchanged importer of `f` under an alias from a package `pkg` that
 /// binds no `f` and has no submodule of it: the name parks under the alias.
 const PY_ALIASED_F_USER: &str = "from pkg import f as g\n";

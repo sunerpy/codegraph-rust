@@ -941,6 +941,110 @@ fn pr1921_a_module_beside_the_package_folder_binds_no_submodule_name() {
     }
 }
 
+/// A star import in a package's `__init__.py` binds no name before a
+/// submodule of that name (upstream's `pythonStarAllows` binds what `from m
+/// import *` binds; docs/upstream-sync/KNOWN_DIFFS.md): `from pkg import
+/// name` beside `pkg/name.py` takes the submodule, as itself and under an
+/// alias, whether the star source's `__all__` leaves the name out (f1) or
+/// lists it, the name starts with `_` (f2), or two star sources hold it and
+/// the first one's `__all__` leaves it out (g1).
+#[test]
+fn pr1921_a_package_star_import_binds_no_name_before_its_submodule() {
+    let project = index(&[
+        ("listed/__init__.py", "from .core import *\n"),
+        (
+            "listed/core.py",
+            "__all__ = [\"a\"]\n\n\ndef a():\n    return 0\n\n\ndef helpers():\n    return 0\n",
+        ),
+        ("listed/a.py", "X = 1\n"),
+        ("listed/helpers.py", "def hh():\n    return 0\n"),
+        ("under/__init__.py", "from .core import *\n"),
+        (
+            "under/core.py",
+            "def a():\n    return 0\n\n\ndef _private():\n    return 0\n",
+        ),
+        ("under/_private.py", "def pp():\n    return 0\n"),
+        ("two/__init__.py", "from .a import *\nfrom .b import *\n"),
+        (
+            "two/a.py",
+            "__all__ = [\"x\"]\n\n\ndef x():\n    return 0\n\n\ndef name():\n    return 0\n",
+        ),
+        ("two/b.py", "def name():\n    return 0\n"),
+        ("two/name.py", "def n():\n    return 0\n"),
+        ("f1.py", "from listed import helpers\n"),
+        ("f1_alias.py", "from listed import helpers as hp\n"),
+        ("f1_listed.py", "from listed import a\n"),
+        ("f2.py", "from under import _private\n"),
+        ("f2_alias.py", "from under import _private as pv\n"),
+        ("g1.py", "from two import name\n"),
+        ("g1_alias.py", "from two import name as nm\n"),
+    ]);
+    let graph = project.graph();
+    let expected: [(&[&str], &str, &[&str]); 4] = [
+        (
+            &["f1.py", "f1_alias.py"],
+            "file:helpers.py@listed/helpers.py",
+            &["function:helpers@listed/core.py"],
+        ),
+        (
+            &["f1_listed.py"],
+            "file:a.py@listed/a.py",
+            &["function:a@listed/core.py"],
+        ),
+        (
+            &["f2.py", "f2_alias.py"],
+            "file:_private.py@under/_private.py",
+            &["function:_private@under/core.py"],
+        ),
+        (
+            &["g1.py", "g1_alias.py"],
+            "file:name.py@two/name.py",
+            &["function:name@two/a.py", "function:name@two/b.py"],
+        ),
+    ];
+    for (files, want, never) in expected {
+        for file in files {
+            for avoided in never {
+                assert_takes(graph, file, want, avoided);
+            }
+        }
+    }
+}
+
+/// With no submodule of the name, a package's star import still re-exports
+/// what its source holds through the generic import loop, as itself and
+/// under an alias, a name `__all__` leaves out too (upstream leaves that
+/// one unresolved): only the package binding reads no star import.
+#[test]
+fn a_package_star_import_still_reexports_through_the_import_loop() {
+    let project = index(&[
+        ("listed/__init__.py", "from .core import *\n"),
+        (
+            "listed/core.py",
+            "__all__ = [\"a\"]\n\n\ndef a():\n    return 0\n\n\ndef unlisted():\n    return 0\n",
+        ),
+        ("plain.py", "from listed import a\n"),
+        ("aliased.py", "from listed import a as aa\n"),
+        ("plain_unlisted.py", "from listed import unlisted\n"),
+        ("aliased_unlisted.py", "from listed import unlisted as ul\n"),
+    ]);
+    for (file, name) in [
+        ("plain.py", "a"),
+        ("aliased.py", "a"),
+        ("plain_unlisted.py", "unlisted"),
+        ("aliased_unlisted.py", "unlisted"),
+    ] {
+        assert_imports(
+            project.graph(),
+            file,
+            &[
+                "file:__init__.py@listed/__init__.py",
+                &format!("function:{name}@listed/core.py"),
+            ],
+        );
+    }
+}
+
 /// A name a from-import binds under an alias is what the module binds as
 /// the name imported, or the submodule of that name, and nothing else: where
 /// the module holds neither (a package with no such submodule yet, a module

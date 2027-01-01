@@ -4858,6 +4858,28 @@ matrix! {
     python_package_reexport_source_removed,
     python_package_reexport_chain_end_gains_the_name,
     python_package_reexport_chain_end_loses_the_name,
+    python_package_star_chain_end_gains_the_name,
+    python_package_star_chain_end_loses_the_name,
+    python_package_star_then_named_reexport_end_gains_the_name,
+    python_package_star_then_named_reexport_end_loses_the_name,
+    python_package_star_chain_end_added,
+    python_package_star_chain_end_removed,
+    python_package_star_chain_end_gains_the_name_for_many_importers,
+    python_package_star_chain_end_loses_the_name_for_many_importers,
+    python_package_star_chain_end_gains_the_name_as_the_package_gains_an_import,
+    python_package_star_chain_end_loses_the_name_as_the_package_drops_an_import,
+    python_package_star_source_lists_the_name_as_the_package_is_touched,
+    python_package_star_source_unlists_the_name_as_the_package_is_touched,
+    python_package_star_import_added_beside_the_submodule,
+    python_package_star_import_removed_beside_the_submodule,
+    #[ignore = "B-F14-PYSYNC: a re-export chain that renames on the way wakes the package's importers by no name the change touched"]
+    python_package_renaming_chain_end_gains_the_name,
+    #[ignore = "B-F14-PYSYNC: a re-export chain that renames on the way wakes the package's importers by no name the change touched"]
+    python_package_renaming_chain_end_gains_the_name_as_the_package_is_touched,
+    #[ignore = "B-F14-PYSYNC: a re-export chain that renames on the way wakes the package's importers by no name the change touched"]
+    python_package_renaming_chain_end_gains_the_name_as_a_package_value_changes,
+    #[ignore = "B-F14-PYSYNC: a re-export chain link found by the module path's suffix has no edge sync can walk back"]
+    python_package_chain_through_a_suffix_found_module_gains_the_name,
     #[ignore = "B-F14-PYSYNC: a name parked under its alias wakes by no name its module comes to bind"]
     python_aliased_name_parked_until_the_package_defines_it,
     #[ignore = "B-F14-PYSYNC: a name parked under its alias wakes by no name its module comes to bind"]
