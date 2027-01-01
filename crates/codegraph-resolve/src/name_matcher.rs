@@ -9538,6 +9538,20 @@ pub fn match_method_call(
                 )
             };
             if let Some(typed) = typed {
+                // C++ lookup deliberately declines a template parameter
+                // (`template<class Descriptor>`). A fallback using only
+                // that name cannot prove a macro method's owner.
+                if reference.language == Language::Cpp
+                    && !cpp_declaration.raw.contains("::")
+                    && context
+                        .get_node_by_id_shared(&typed.target_node_id)
+                        .is_some_and(|n| crate::cpp_receivers::macro_method_head(&n).is_some())
+                    && let Some(caller) = context.get_node_by_id_shared(&reference.from_node_id)
+                    && crate::cpp_type_aliases::template_parameters_around(&caller, context)
+                        .contains(&inferred)
+                {
+                    return None;
+                }
                 // `medium and 0xff` on an Int: the standard library's
                 // member, not a project `Int.and(Long)` (upstream #2174).
                 if reference.language == Language::Kotlin

@@ -1923,6 +1923,91 @@ pub(crate) fn macro_method_head(node: &Node) -> Option<&str> {
         .filter(|head| !head.starts_with('(') && head.contains("::"))
 }
 
+/// Explicit template arguments on a generated method's owner and on the
+/// method itself. Both are absent from the stored qualified name.
+#[derive(PartialEq, Eq)]
+struct Specialization {
+    owner: Option<Vec<String>>,
+    method: Option<Vec<String>>,
+}
+
+fn specialization(text: &str, name: &str) -> Option<Specialization> {
+    for (at, _) in text.match_indices(name) {
+        if at > 0 && is_word_byte(text.as_bytes()[at - 1]) {
+            continue;
+        }
+        let after = text[at + name.len()..].trim_start();
+        let (method, rest) = if after.starts_with('<') {
+            let end = past_template_arguments(after.as_bytes(), 0)?;
+            (
+                cpp_template_arguments(&after[..end]),
+                after[end..].trim_start(),
+            )
+        } else {
+            (None, after)
+        };
+        if !rest.starts_with('(') {
+            continue;
+        }
+        let owner = text[..at]
+            .trim_end()
+            .strip_suffix("::")
+            .and_then(|base| split_trailing_template_arguments(base).1)
+            .and_then(cpp_template_arguments);
+        return Some(Specialization { owner, method });
+    }
+    None
+}
+
+/// A qualified or typed call can select a family of generated explicit
+/// specializations. Keep the actual arguments local to this reference:
+/// cpp_method_of's cache key identifies the family, not the call site.
+/// An unbound argument `T` does not choose the first concrete specialization.
+pub(crate) fn specialized_macro_target(
+    target: &Node,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    fn explicit(node: &Node) -> Option<&str> {
+        macro_method_head(node)?
+            .strip_prefix("template")?
+            .trim_start()
+            .strip_prefix('<')?
+            .trim_start()
+            .strip_prefix('>')
+    }
+    if reference.language != Language::Cpp || explicit(target).is_none() {
+        return Some(target.id.clone());
+    }
+    let facts = context.source_facts(&reference.file_path)?;
+    let first = usize::try_from(reference.line).ok()?.checked_sub(1)?;
+    let column = usize::try_from(reference.column).ok()?;
+    let mut text = String::new();
+    for index in first..(first + 4).min(facts.line_count()) {
+        let line = facts.raw_line(index)?;
+        let from = if first == index { column } else { 0 };
+        if let Some(code) = crate::name_matcher::cpp_code_of(line.get(from..)?) {
+            text.push_str(&code);
+            text.push(' ');
+        }
+    }
+    let args = specialization(&text, &target.name)?;
+    if args.owner.is_none() && args.method.is_none() {
+        return None;
+    }
+    let mut matches = context
+        .get_nodes_by_qualified_name_shared(&target.qualified_name)
+        .into_iter()
+        .filter(|method| {
+            explicit(method)
+                .and_then(|head| specialization(head, &target.name))
+                .as_ref()
+                == Some(&args)
+        });
+    let chosen = matches.next()?;
+    matches.next().is_none().then(|| chosen.id.clone())
+}
+
 /// The only expansion an otherwise bare method name can reach comes
 /// from the caller's class or a base. The extractor also records a bare
 /// name when it drops a complex receiver, as in `(*other)->type()`.

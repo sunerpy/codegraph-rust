@@ -2634,15 +2634,18 @@ impl ReferenceResolver {
         reference: &RefView,
         context: &dyn ResolutionContext,
     ) -> Option<ResolvedRef> {
-        let result = result?;
+        let mut result = result?;
         if reference.reference_kind != EdgeKind::Calls {
             return Some(result);
         }
-        if context
-            .get_node_by_id_shared(&result.target_node_id)
-            .is_some_and(|target| crate::c_macro_visibility::is_define_constant(&target))
-        {
-            return None;
+        if let Some(target) = context.get_node_by_id_shared(&result.target_node_id) {
+            if crate::c_macro_visibility::is_define_constant(&target) {
+                return None;
+            }
+            if crate::cpp_receivers::macro_method_head(&target).is_some() {
+                result.target_node_id =
+                    crate::cpp_receivers::specialized_macro_target(&target, reference, context)?;
+            }
         }
         if crate::c_macro_visibility::is_visible_macro(&self.macro_visibility, reference, context) {
             return None;
