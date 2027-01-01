@@ -2764,6 +2764,7 @@ fn sync_paths_with_store(
                 store,
                 &context,
                 &added_targets,
+                &path_keys,
             )?;
             let roots = crate::js_module_retry::python_root_module_files(store, &added_targets)?;
             for file in

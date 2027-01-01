@@ -3833,27 +3833,17 @@ impl Store {
         .collect()
     }
 
-    /// The failed names Python from-imports bind under an alias (`h` of
-    /// `from . import helpers as h`), each with its file and the statement
-    /// it sits in, which a sync that adds files resolves again: no added
-    /// file's key is the alias. A name sits inside its statement's import
-    /// node, past where the node starts (its module); a statement spelling
-    /// no ` as ` is left out. Distinct rows, by name then file, through no
-    /// ceiling.
-    pub fn failed_python_aliased_imports(&self) -> rusqlite::Result<Vec<(String, String, String)>> {
+    /// Python from-imports with an alias, including names already resolved
+    /// through a star import. An added submodule can displace that answer.
+    /// Read each statement once, however many names it imports.
+    pub fn python_aliased_imports(&self) -> rusqlite::Result<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT DISTINCT r.reference_name, r.file_path, n.signature \
-             FROM unresolved_refs r JOIN nodes n \
-             ON n.file_path = r.file_path AND n.start_line <= r.line \
-             WHERE r.reference_kind = 'imports' AND r.language = 'python' \
-             AND r.reference_name NOT GLOB '*.*' \
-             AND n.kind = 'import' AND n.language = 'python' AND n.signature GLOB 'from*' \
-             AND n.signature GLOB '*[' || char(9, 10, 13, 32) || ']as[' || char(9, 10, 13, 32) || ']*' \
-             AND (r.line > n.start_line OR r.col > n.start_column) \
-             AND (r.line < n.end_line OR (r.line = n.end_line AND r.col <= n.end_column)) \
-             ORDER BY r.reference_name, r.file_path, n.signature",
+            "SELECT DISTINCT file_path, signature FROM nodes \
+             WHERE kind = 'import' AND language = 'python' AND signature GLOB 'from*' \
+             AND signature GLOB '*[' || char(9, 10, 13, 32) || ']as[' || char(9, 10, 13, 32) || ']*' \
+             ORDER BY file_path, signature",
         )?;
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect()
     }
 

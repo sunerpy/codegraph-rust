@@ -91,16 +91,17 @@ pub(crate) fn js_module_retry_files(
     Ok(files)
 }
 
-/// The files holding a failed name a Python from-import binds under an
+/// The files holding a name a Python from-import binds under an
 /// alias (`from . import helpers as h`, `from lib.sub import thing as tt`)
 /// whose submodule, the statement's module and the name it imports, is now
 /// one of `added`: the alias is no key of the added file, at any count.
-/// One scan of such names, and one resolution per distinct submodule and
-/// importing directory.
+/// Even a resolved alias can move from a star import to the new file.
+/// Filter by the exported name before resolving each submodule per directory.
 pub(crate) fn python_aliased_submodule_files(
     store: &Store,
     context: &dyn ResolutionContext,
     added: &BTreeSet<&str>,
+    path_keys: &[String],
 ) -> Result<BTreeSet<String>> {
     let mut files = BTreeSet::new();
     if !added.iter().any(|path| path.ends_with(".py")) {
@@ -108,9 +109,11 @@ pub(crate) fn python_aliased_submodule_files(
     }
     // submodule, importing directory -> the files written there.
     let mut groups: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    for (alias, file, statement) in store.failed_python_aliased_imports()? {
+    for (file, statement) in store.python_aliased_imports()? {
         for mapping in extract_import_mappings(&statement, Language::Python) {
-            if mapping.local_name != alias || mapping.exported_name == alias {
+            if mapping.local_name == mapping.exported_name
+                || path_keys.binary_search(&mapping.exported_name).is_err()
+            {
                 continue;
             }
             let dot = if mapping.source.ends_with('.') {
