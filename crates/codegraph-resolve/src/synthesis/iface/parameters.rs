@@ -184,7 +184,9 @@ impl Filter {
     }
 }
 
-/// Read at most the first 40 declaration lines, from its UTF-16 start column.
+/// Read at most the first 40 declaration lines. Tree-sitter stores UTF-8 byte
+/// columns on these declarations; the UTF-16 column disambiguating some node
+/// IDs is not the position stored on a node.
 /// Each exact slice (missing or drifted included) is recorded for incremental reuse.
 fn declaration_until<T>(
     view: &View<'_>,
@@ -218,15 +220,10 @@ fn declaration_until<T>(
     Ok(None)
 }
 
-fn byte_column(line: &str, units: i64) -> Option<usize> {
-    let mut left = usize::try_from(units).ok()?;
-    for (at, c) in line.char_indices() {
-        if left == 0 {
-            return Some(at);
-        }
-        left = left.checked_sub(c.len_utf16())?;
-    }
-    (left == 0).then_some(line.len())
+fn byte_column(line: &str, column: i64) -> Option<usize> {
+    let byte = usize::try_from(column).ok()?;
+    // This rejects past-the-end offsets and splits inside a UTF-8 code point.
+    line.is_char_boundary(byte).then_some(byte)
 }
 
 fn word(c: char) -> bool {
@@ -568,8 +565,8 @@ mod tests {
     fn csharp_parameters_start_at_the_declaration_not_the_attribute_string_or_neighbour() {
         let text = r#"/* ☀🧪 */ void Earlier() {} [A(@"""Read(int)""", '\'')] object IFace.Read<T>(ref T data) => Read();"#;
         let pos = text.find("[A(").unwrap();
-        let units = text[..pos].encode_utf16().count() as i64;
-        let rest = &text[byte_column(text, units).unwrap()..];
+        assert_ne!(pos, text[..pos].encode_utf16().count());
+        let rest = &text[byte_column(text, pos as i64).unwrap()..];
         let code = crate::csharp_scopes::blank_non_code(rest);
         assert_eq!(csharp_list(&code, "Read"), Some("ref T data"));
         assert!(byte_column("🧪", 1).is_none());
