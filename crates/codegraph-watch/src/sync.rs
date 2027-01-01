@@ -2360,9 +2360,10 @@ fn sync_paths_with_store(
                 let names = codegraph_resolve::import_resolver::python_reexported_names(
                     file, statement, &context,
                 );
+                let bound = codegraph_resolve::import_resolver::python_named_reexports(statement);
                 changed_names
                     .python_package_submodules
-                    .extend(python_package_submodules(file, &names));
+                    .extend(python_package_submodules(file, &bound));
                 python_reexported.extend(names);
             }
         }
@@ -2866,9 +2867,10 @@ fn sync_paths_with_store(
         }
         // A package `__init__.py` re-resolved for a file it imports from, or
         // holding a parked import of a touched name (the end of a re-export
-        // chain came to define it), can come to bind a name it re-exports,
-        // or stop (what it binds is what that file holds): the edges into
-        // the submodules of those names re-resolve where they are written.
+        // chain came to define it), can come to bind a name it re-exports by
+        // name, or stop (what it binds is what that file holds; a star import
+        // binds nothing before a submodule): the edges into the submodules of
+        // those names re-resolve where they are written.
         let parked_packages: Vec<String> = store
             .unresolved_refs_by_names(&name_list)?
             .into_iter()
@@ -2884,28 +2886,22 @@ fn sync_paths_with_store(
             })
             .cloned()
             .collect();
-        if !packages.is_empty() {
-            let context = codegraph_resolve::StoreResolutionContext::new(
-                store,
-                project_root.to_string_lossy(),
-            )
-            .with_max_file_size(scope.options.max_file_size);
-            for init in &packages {
-                let mut names = BTreeSet::new();
-                for statement in python_import_statements(&store.nodes_by_file_path(init)?) {
-                    names.extend(codegraph_resolve::import_resolver::python_reexported_names(
-                        init, &statement, &context,
-                    ));
-                }
-                for submodule in python_package_submodules(init, &names) {
-                    for affected in store.reference_sites_dependent_on_file(&submodule)? {
-                        if !reindexed.contains(&affected.file_path) {
-                            merge_dependent_site(
-                                &mut dependent_sites,
-                                &mut dependent_fallbacks,
-                                affected,
-                            );
-                        }
+        for init in &packages {
+            let names: BTreeSet<String> =
+                python_import_statements(&store.nodes_by_file_path(init)?)
+                    .iter()
+                    .flat_map(|statement| {
+                        codegraph_resolve::import_resolver::python_named_reexports(statement)
+                    })
+                    .collect();
+            for submodule in python_package_submodules(init, &names) {
+                for affected in store.reference_sites_dependent_on_file(&submodule)? {
+                    if !reindexed.contains(&affected.file_path) {
+                        merge_dependent_site(
+                            &mut dependent_sites,
+                            &mut dependent_fallbacks,
+                            affected,
+                        );
                     }
                 }
             }

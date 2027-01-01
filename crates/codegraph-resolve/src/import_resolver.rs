@@ -4586,18 +4586,22 @@ pub(crate) fn python_module_symbol(
     name: &str,
     context: &dyn ResolutionContext,
 ) -> Option<Arc<Node>> {
-    python_module_symbol_at(file, name, context, 0)
+    python_module_symbol_at(file, name, context, 0, true)
 }
 
+/// [`python_module_symbol`] `depth` modules into the walk; with `stars`
+/// false, `file`'s own star imports offer nothing (the modules it reaches
+/// still follow theirs).
 fn python_module_symbol_at(
     file: &str,
     name: &str,
     context: &dyn ResolutionContext,
     depth: usize,
+    stars: bool,
 ) -> Option<Arc<Node>> {
-    let compute = || python_module_symbol_uncached(file, name, context, depth);
+    let compute = || python_module_symbol_uncached(file, name, context, depth, stars);
     let id = match context.source_facts(file) {
-        Some(facts) => facts.python_module_symbol(name, depth, compute),
+        Some(facts) => facts.python_module_symbol(name, depth, stars, compute),
         None => compute(),
     }?;
     context.get_node_by_id_shared(&id)
@@ -4608,6 +4612,7 @@ fn python_module_symbol_uncached(
     name: &str,
     context: &dyn ResolutionContext,
     depth: usize,
+    stars: bool,
 ) -> Option<String> {
     if let Some(own) = python_top_level_symbols(file, name, context).first() {
         return Some(own.id.clone());
@@ -4617,7 +4622,7 @@ fn python_module_symbol_uncached(
     }
     let follow = |source: &str, exported: &str| {
         let target = python_import_target(source, file, context)?;
-        python_module_symbol_at(&target, exported, context, depth + 1)
+        python_module_symbol_at(&target, exported, context, depth + 1, true)
     };
     let named: Vec<ImportMapping> = context
         .get_import_mappings(file, Language::Python)
@@ -4632,6 +4637,9 @@ fn python_module_symbol_uncached(
             }
         }
         _ => return None,
+    }
+    if !stars {
+        return None;
     }
     // A star import is not among the import mappings: read it here.
     let mut found: Option<Arc<Node>> = None;
@@ -4692,11 +4700,7 @@ pub fn python_reexported_names(
     statement: &str,
     context: &dyn ResolutionContext,
 ) -> BTreeSet<String> {
-    let mut names: BTreeSet<String> = extract_import_mappings(statement, Language::Python)
-        .into_iter()
-        .filter(|mapping| !mapping.is_namespace)
-        .map(|mapping| mapping.local_name)
-        .collect();
+    let mut names = python_named_reexports(statement);
     let code = crate::strip_comments::strip_comments_for_regex(
         statement,
         crate::strip_comments::CommentLang::Python,
@@ -4708,6 +4712,17 @@ pub fn python_reexported_names(
         }
     }
     names
+}
+
+/// The names a Python import statement binds by name (`from … import a, b
+/// as c`), none of a star import's: all a package's statement can bind
+/// before a submodule ([`python_package_binds`]).
+pub fn python_named_reexports(statement: &str) -> BTreeSet<String> {
+    extract_import_mappings(statement, Language::Python)
+        .into_iter()
+        .filter(|mapping| !mapping.is_namespace)
+        .map(|mapping| mapping.local_name)
+        .collect()
 }
 
 /// Every name the walk can find in the Python module `file` when it arrives
@@ -4760,8 +4775,9 @@ fn python_offered_names(
 /// Whether the package a Python from-import names binds the name it
 /// imports itself, as the generic import loop finds it
 /// ([`python_module_symbol`]): a top-level def, class or value of the
-/// package's `__init__.py`, or what a from-import or a star import there
-/// re-exports from a project file holding it. `from pkg import name` then
+/// package's `__init__.py`, or what a from-import there re-exports from a
+/// project file holding it; a star import there binds nothing (upstream
+/// reads one with `pythonStarAllows`). `from pkg import name` then
 /// takes that, not the submodule `pkg.name`, as CPython's `_handle_fromlist`
 /// reads the package's attribute first (upstream `pythonPackageBinds`,
 /// `6fe9dc12`, where `findExportedSymbol` must find a node). A plain
@@ -4775,7 +4791,7 @@ fn python_package_binds(
 ) -> bool {
     python_import_target(&imp.source, from_file, context).is_some_and(|package| {
         (package == "__init__.py" || package.ends_with("/__init__.py"))
-            && python_module_symbol(&package, &imp.exported_name, context).is_some()
+            && python_module_symbol_at(&package, &imp.exported_name, context, 0, false).is_some()
     })
 }
 

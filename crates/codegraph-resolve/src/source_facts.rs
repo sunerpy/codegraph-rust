@@ -197,7 +197,7 @@ pub struct SourceFacts {
         Arc<crate::rust_scope::RustUses>,
     )>,
     python_from_imports: OnceLock<HashMap<String, String>>,
-    python_module_symbols: Mutex<HashMap<(String, usize), Option<String>>>,
+    python_module_symbols: Mutex<HashMap<(String, usize, bool), Option<String>>>,
     python_file_scan: OnceLock<Arc<crate::python_globals::PythonFileScan>>,
     python_name_scans: Mutex<HashMap<String, Arc<crate::python_globals::NameScan>>>,
     python_globals: Mutex<HashMap<String, Arc<crate::python_globals::GlobalMemo>>>,
@@ -697,16 +697,18 @@ impl SourceFacts {
     }
 
     /// Memoised id of the definition this Python module offers as `name`
-    /// when asked `depth` modules into a re-export walk; `compute` runs at
-    /// most once per `(name, depth)`, without the lock held, so a walk may
-    /// come back to this module.
+    /// when asked `depth` modules into a re-export walk, through its own star
+    /// imports or not (`stars`); `compute` runs at most once per `(name,
+    /// depth, stars)`, without the lock held, so a walk may come back to
+    /// this module.
     pub(crate) fn python_module_symbol(
         &self,
         name: &str,
         depth: usize,
+        stars: bool,
         compute: impl FnOnce() -> Option<String>,
     ) -> Option<String> {
-        let key = (name.to_string(), depth);
+        let key = (name.to_string(), depth, stars);
         if let Some(known) = self
             .python_module_symbols
             .lock()
