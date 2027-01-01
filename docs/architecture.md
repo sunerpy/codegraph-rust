@@ -454,10 +454,10 @@ package (`...`, `.models`), whose stem key a crowded tail would leave out: no
 added file's name key finds those, or none past the per-key ceiling, so each distinct
 name, directory and language is resolved once over the written store, and a
 file whose import now names an added file is re-resolved whole. So is a file holding
-a failed name a Python from-import binds under an alias (`from . import helpers as h`)
-whose submodule, the statement's module and the name it imports, is now an added
-file: the alias is no key of that file, and each distinct submodule and directory
-is resolved once. So is every file, at any count, holding a failed undotted
+a Python from-import under an alias (`from . import helpers as h`) when the
+submodule it names has just appeared. The alias can already point into a star
+re-export. The retry checks the original name against the added files' path keys
+and resolves each matching submodule once per importing directory. So is every file, at any count, holding a failed undotted
 Python import (`from config import DEBUG`, `import config as cfg`, `import config`)
 of a module or package the sync adds at the project root (`config.py`,
 `config/__init__.py`): those names' failed references are read by name, one lookup
