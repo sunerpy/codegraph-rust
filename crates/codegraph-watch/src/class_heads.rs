@@ -1149,14 +1149,17 @@ pub(crate) fn class_head_refresh(
         refresh.sites = sites;
         instance_classes.extend(python_receivers);
     }
-    refresh.sites.extend(attributes::sites(
+    let attribute_sites = attributes::sites(
         store,
         &stored,
         changes,
         aliases.as_ref(),
         stored_refs,
         &unchanged,
-    )?);
+    )?;
+    #[cfg(test)]
+    ATTRIBUTE_SITES.with(|count| count.set(count.get() + attribute_sites.len()));
+    refresh.sites.extend(attribute_sites);
     if !instance_classes.is_empty() {
         let aliases = match aliases {
             Some(aliases) => aliases,
@@ -1468,6 +1471,17 @@ fn spread(
         }
     }
     Ok(refresh)
+}
+
+#[cfg(test)]
+thread_local! {
+    static ATTRIBUTE_SITES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
+/// Attribute sites selected in this thread before merging other lanes.
+#[cfg(test)]
+pub(crate) fn take_attribute_sites() -> usize {
+    ATTRIBUTE_SITES.with(std::cell::Cell::take)
 }
 
 /// How many times this thread read the changed files' part of the walks

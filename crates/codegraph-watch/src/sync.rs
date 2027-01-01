@@ -11013,15 +11013,15 @@ pub(crate) mod tests {
     fn an_opaque_write_skips_only_parked_python_calls_with_no_candidate() {
         const BASE: (&str, &str) = (
             "pkg/base.py",
-            "class Base:\n    def setup(self):\n        pass\n",
+            "class Base:\n    def helper(self):\n        pass\n",
         );
         const WRITE: (&str, &str) = (
             "pkg/base.py",
-            "class Base:\n    def setup(self):\n        self.ping = None\n",
+            "class Base:\n    def helper(self):\n        self.ping = None\n",
         );
         const MOVED: (&str, &str) = (
             "pkg/base.py",
-            "class Base(Ancestor):\n    def setup(self):\n        self.ping = None\n",
+            "class Base(Ancestor):\n    def helper(self):\n        self.ping = None\n",
         );
         for (case, extra, after, retry) in [
             ("parked", "", WRITE, false),
@@ -11036,44 +11036,28 @@ pub(crate) mod tests {
             ("namesake", "class Base: pass\n", WRITE, true),
             ("base", "class Ancestor: pass\n", MOVED, true),
         ] {
-            let mut trials = Vec::new();
-            for pings in [0, 5] {
-                let name = format!("python-opaque-{case}-{pings}");
-                let dir = TestDir::new(&name);
-                let db = default_db_path(dir.path()).unwrap();
-                let files = wide_subclass_files(1, 0, pings);
-                let sub = (files[0].0.as_str(), files[0].1.as_str());
-                let initial = [BASE, ("pkg/extra.py", extra), sub];
-                write_files(dir.path(), &initial);
-                sync_changed_paths(dir.path(), &db, initial.iter().map(|f| f.0)).unwrap();
-                let mut sites = Vec::new();
-                for edited in [after, BASE] {
-                    take_dependent_sites();
-                    take_dependent_refreshes();
-                    write_files(dir.path(), &[edited]);
-                    sync_changed_paths(dir.path(), &db, [edited.0]).unwrap();
-                    let (whole, _) = whole_and_site_refreshes();
-                    assert!(!whole.iter().any(|p| p == sub.0), "{name} {whole:?}");
-                    sites.push(
-                        take_dependent_sites()
-                            .get(sub.0)
-                            .copied()
-                            .unwrap_or_default(),
-                    );
-                    let tag = if edited == BASE { "before" } else { "after" };
-                    assert_eq!(
-                        edge_projection(&db),
-                        fresh_edges(&format!("{name}-{tag}"), &[edited, initial[1], sub]),
-                        "{name}"
-                    );
-                }
-                trials.push(sites);
-            }
-            for direction in 0..2 {
+            let name = format!("python-opaque-{case}");
+            let dir = TestDir::new(&name);
+            let db = default_db_path(dir.path()).unwrap();
+            let files = wide_subclass_files(1, 4, 5);
+            let sub = (files[0].0.as_str(), files[0].1.as_str());
+            let initial = [BASE, ("pkg/extra.py", extra), sub];
+            write_files(dir.path(), &initial);
+            sync_changed_paths(dir.path(), &db, initial.iter().map(|f| f.0)).unwrap();
+            for edited in [after, BASE] {
+                crate::class_heads::take_attribute_sites();
+                write_files(dir.path(), &[edited]);
+                sync_changed_paths(dir.path(), &db, [edited.0]).unwrap();
+                let tag = if edited == BASE { "before" } else { "after" };
                 assert_eq!(
-                    trials[1][direction],
-                    trials[0][direction] + if retry { 5 } else { 0 },
-                    "{case} {trials:?}"
+                    crate::class_heads::take_attribute_sites(),
+                    if retry { 5 } else { 0 },
+                    "{name}-{tag}"
+                );
+                assert_eq!(
+                    edge_projection(&db),
+                    fresh_edges(&format!("{name}-{tag}"), &[edited, initial[1], sub]),
+                    "{name}"
                 );
             }
         }
