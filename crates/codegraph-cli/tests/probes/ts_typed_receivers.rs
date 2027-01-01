@@ -1865,3 +1865,86 @@ fn a_default_import_after_another_exported_class_types_by_the_written_name() {
         }
     }
 }
+
+/// A default import of a module that states its default (`export default
+/// class WidgetImpl`, `export default WidgetImpl`) types a receiver as that
+/// declaration, whatever else the module declares under the written name:
+/// an interface (exported or not) or a type alias after the default, another
+/// class `Widget`, or the interface the default implements. `this._w`, `new
+/// Widget()`, `s: Widget` and `t = new Widget()` are `WidgetImpl`, in
+/// TypeScript and JavaScript alike, as they are under another local name
+/// (`import MyWidget`).
+#[test]
+fn a_default_import_of_a_stated_default_types_by_that_default() {
+    const IMPL: &str = "export default class WidgetImpl {\n  render(f: number) { return f; }\n}\n";
+    const IFACE: &str = "export interface Widget {\n  render(f: number): number;\n}\n";
+    let use_ts = |name: &str| {
+        format!(
+            "import {name} from './Widget';\nexport class Items {{\n  _w: {name};\n  constructor() {{\n    this._w = new {name}();\n  }}\n  go() {{\n    this._w.render(1);\n    new {name}().render(2);\n    const s: {name} = new {name}();\n    s.render(3);\n    const t = new {name}();\n    t.render(4);\n  }}\n}}\n"
+        )
+    };
+    let use_js = "import Widget from './Widget.js';\nexport class Items {\n  constructor() {\n    this._w = new Widget();\n  }\n  go() {\n    this._w.render(1);\n    new Widget().render(2);\n    const s = new Widget();\n    s.render(3);\n    const t = new Widget();\n    t.render(4);\n  }\n}\n";
+    let ts = |widget: String| ("ts", widget, use_ts("Widget"), [8, 9, 11, 13]);
+    let cases = [
+        ("n1", ts(format!("{IMPL}{IFACE}"))),
+        (
+            "n2",
+            ts(format!(
+                "{IMPL}interface Widget {{\n  render(f: number): number;\n}}\n"
+            )),
+        ),
+        (
+            "n3",
+            ts(format!(
+                "{IMPL}export type Widget = {{\n  render(f: number): number;\n}};\n"
+            )),
+        ),
+        (
+            "n4",
+            ts(format!(
+                "{IMPL}export class Widget {{\n  render(f: number) {{ return -f; }}\n}}\n"
+            )),
+        ),
+        (
+            "n5",
+            (
+                "js",
+                "export default class WidgetImpl {\n  render(f) { return f; }\n}\nexport class Widget {\n  render(f) { return -f; }\n}\n".to_string(),
+                use_js.to_string(),
+                [7, 8, 10, 12],
+            ),
+        ),
+        (
+            "n6",
+            ts("class WidgetImpl {\n  render(f: number) { return f; }\n}\nexport class Widget {\n  render(f: number) { return -f; }\n}\nexport default WidgetImpl;\n".to_string()),
+        ),
+        (
+            "n7",
+            ts(format!(
+                "{IFACE}export default class WidgetImpl implements Widget {{\n  render(f: number) {{ return f; }}\n}}\n"
+            )),
+        ),
+        (
+            "n8",
+            ("ts", format!("{IMPL}{IFACE}"), use_ts("MyWidget"), [8, 9, 11, 13]),
+        ),
+    ];
+    let mut project = Project::new().file("package.json", APP);
+    for (dir, (ext, widget, user, _)) in &cases {
+        project = project
+            .file(&format!("{dir}/src/Widget.{ext}"), widget)
+            .file(&format!("{dir}/src/Use.{ext}"), user);
+    }
+    let project = project.index();
+    let graph = project.graph();
+    for (dir, (ext, _, _, lines)) in &cases {
+        for line in lines {
+            assert_eq!(
+                calls_at(graph, &format!("{dir}/src/Use.{ext}"), *line),
+                vec![format!("{dir}/src/Widget.{ext}::WidgetImpl::render")],
+                "{dir} line {line}\n{}",
+                graph.report()
+            );
+        }
+    }
+}

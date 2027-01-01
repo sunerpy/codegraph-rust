@@ -4694,6 +4694,8 @@ matrix! {
     typescript_unseen_field_element_class_loses_a_namesake_without_the_method,
     typescript_imported_values_class_gains_the_method,
     typescript_imported_values_class_loses_the_method,
+    typescript_default_import_module_stops_stating_its_default,
+    typescript_default_import_module_states_its_default_again,
     javascript_local_added_shadows_an_import,
     typescript_imported_function_becomes_an_object_with_the_member,
     typescript_namespace_renamed_merges_with_an_imported_function,

@@ -44816,3 +44816,36 @@ pub fn typescript_imported_values_class_loses_the_method() -> Case {
         .edge_after("function viaNewNs", "calls", "constant sysNewNs")
         .edge_after("function viaBarrel", "calls", "constant sysBarrel")
 }
+
+const WIDGET_STATED_DEFAULT: &str = "export default class WidgetImpl {\n  render(f: number) { return f; }\n}\nexport interface Widget {\n  render(f: number): number;\n}\n";
+const WIDGET_NO_DEFAULT: &str = "export class WidgetImpl {\n  render(f: number) { return f; }\n}\nexport interface Widget {\n  render(f: number): number;\n}\n";
+const USE_DEFAULT_WIDGET: &str = "import Widget from './Widget';\nexport class Items {\n  _w: Widget;\n  constructor() {\n    this._w = new Widget();\n  }\n  go() {\n    this._w.render(1);\n    new Widget().render(2);\n    const s: Widget = new Widget();\n    s.render(3);\n    const t = new Widget();\n    t.render(4);\n  }\n}\n";
+
+/// B-TS3: a default import's receivers are the class the module states as
+/// its default (`export default class WidgetImpl`) while it states one, and
+/// the interface of the written name once the module only exports the
+/// class, the import's answer then a guess at its first export; the file
+/// keeps its lines, so no node of it moves.
+pub fn typescript_default_import_module_stops_stating_its_default() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/Widget.ts", WIDGET_STATED_DEFAULT)
+        .file("src/Use.ts", USE_DEFAULT_WIDGET)
+        .write("src/Widget.ts", WIDGET_NO_DEFAULT)
+        .edge_before("method Items::go", "calls", "method WidgetImpl::render")
+        .no_edge_before("method Items::go", "calls", "method Widget::render")
+        .edge_after("method Items::go", "calls", "method Widget::render")
+        .no_edge_after("method Items::go", "calls", "method WidgetImpl::render")
+}
+
+/// [`typescript_default_import_module_stops_stating_its_default`] the other
+/// way: the module states the class as its default again.
+pub fn typescript_default_import_module_states_its_default_again() -> Case {
+    Case::new(Change::BodyEdit, &[Language::TypeScript])
+        .file("src/Widget.ts", WIDGET_NO_DEFAULT)
+        .file("src/Use.ts", USE_DEFAULT_WIDGET)
+        .write("src/Widget.ts", WIDGET_STATED_DEFAULT)
+        .edge_before("method Items::go", "calls", "method Widget::render")
+        .no_edge_before("method Items::go", "calls", "method WidgetImpl::render")
+        .edge_after("method Items::go", "calls", "method WidgetImpl::render")
+        .no_edge_after("method Items::go", "calls", "method Widget::render")
+}
