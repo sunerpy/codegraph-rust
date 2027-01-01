@@ -253,6 +253,45 @@ pub(crate) fn cpp_overload_by_arity(
     }
 }
 
+/// An ordinary method reached through a generated C++ return type. The
+/// chain reader already found the terminal call, which may repeat a name
+/// that occurred earlier in the receiver. Require a unique readable fit.
+pub(crate) fn cpp_macro_chain_overload(
+    target: Arc<Node>,
+    arguments: Option<&str>,
+    context: &dyn ResolutionContext,
+) -> Option<Arc<Node>> {
+    let methods: Vec<_> = context
+        .get_nodes_by_qualified_name_shared(&target.qualified_name)
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::Method && node.language == Language::Cpp)
+        .collect();
+    if methods.len() < 2
+        || methods
+            .iter()
+            .any(|node| crate::cpp_receivers::macro_method_head(node).is_some())
+    {
+        return Some(target);
+    }
+    // cpp_literals_blanked keeps the opening quote of ordinary literals.
+    // Count it as one token without letting it hide the next argument.
+    let count = split_top_level(&arguments?.replace(['"', '\''], "_")).len();
+    let mut chosen = None;
+    for method in methods {
+        let params = paren_list_after(
+            &method.file_path,
+            method.start_line,
+            usize::try_from(method.start_column).ok()?,
+            &method.name,
+            context,
+        )?;
+        if parameters_and_arity(&params).1.takes(count) && chosen.replace(method).is_some() {
+            return None;
+        }
+    }
+    chosen
+}
+
 /// How a C# overload takes a call's arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Form {
@@ -596,15 +635,7 @@ fn overload_of(node: &Node, name: &str, context: &dyn ResolutionContext) -> Opti
     } else {
         paren_list_after(&node.file_path, node.start_line, 0, name, context)
     }?;
-    let params: Vec<String> = split_top_level(&list)
-        .into_iter()
-        .filter(|p| !p.is_empty() && p != "void")
-        .collect();
-    let min = params
-        .iter()
-        .filter(|p| !p.contains('=') && !is_pack(p))
-        .count();
-    let max = (!params.iter().any(|p| is_pack(p))).then_some(params.len());
+    let (params, arity) = parameters_and_arity(&list);
     let extension = node.language == Language::CSharp
         && params
             .first()
@@ -615,12 +646,25 @@ fn overload_of(node: &Node, name: &str, context: &dyn ResolutionContext) -> Opti
         (Vec::new(), String::new())
     };
     Some(Overload {
-        arity: Arity { min, max },
+        arity,
         extension,
         params,
         type_params,
         constraints,
     })
+}
+
+fn parameters_and_arity(list: &str) -> (Vec<String>, Arity) {
+    let params: Vec<String> = split_top_level(list)
+        .into_iter()
+        .filter(|p| !p.is_empty() && p != "void")
+        .collect();
+    let min = params
+        .iter()
+        .filter(|p| !p.contains('=') && !is_pack(p))
+        .count();
+    let max = (!params.iter().any(|p| is_pack(p))).then_some(params.len());
+    (params, Arity { min, max })
 }
 
 /// A variadic parameter: `...` (outside one level of `<…>`), C#'s `params`,

@@ -251,6 +251,7 @@ pub(crate) fn is_cpp_template_dependent_type(
     if let Some(held) = cpp_std_held_type(&written.text) {
         return is_cpp_template_dependent_type(
             &CppWrittenType {
+                via_macro: written.via_macro,
                 text: held,
                 site: written.site.clone(),
             },
@@ -404,20 +405,8 @@ pub(crate) fn cpp_project_scope_names(context: &dyn ResolutionContext) -> Arc<Ha
 /// How many lines a chained call's receiver is read over.
 const CHAIN_LINES: usize = 4;
 
-/// The receiver of the C++ call `reference`, which the extractor records by
-/// the method's name alone, when that receiver is another call's result:
-/// `f->item()` for `f->item()->Touch()` (upstream records it as
-/// `f.item().Touch`, #645). Read from the call's column, where the chain
-/// starts, over at most [`CHAIN_LINES`] lines of code: a name (`this`, a
-/// qualified name, template arguments) and then calls, subscripts and member
-/// accesses, until `.` or `->` and the method's name with an argument list
-/// after it, past a call; with whether that operator is `->`. `None` for any
-/// other receiver, and when the chain calls the method's name so more than
-/// once.
-pub(crate) fn cpp_call_chain_receiver(
-    reference: &RefView,
-    context: &dyn ResolutionContext,
-) -> Option<(String, bool)> {
+/// Masked source from the call's column, up to four lines.
+fn cpp_call_chain_text(reference: &RefView, context: &dyn ResolutionContext) -> Option<String> {
     let method = reference.reference_name.as_str();
     if !is_plain_name(method) {
         return None;
@@ -441,11 +430,24 @@ pub(crate) fn cpp_call_chain_receiver(
             text.push_str(&code);
         }
     }
-    chain_receiver_in(&text, method)
+    Some(text)
 }
 
-/// [`cpp_call_chain_receiver`] of the code `text`, which the chain starts.
-fn chain_receiver_in(text: &str, method: &str) -> Option<(String, bool)> {
+/// The receiver of the C++ call `reference`, which the extractor records by
+/// the method's name alone, when that receiver is another call's result:
+/// `f->item()` for `f->item()->Touch()` (upstream records it as
+/// `f.item().Touch`, #645). Read from the call's column, where the chain
+/// starts, over at most [`CHAIN_LINES`] lines of code: a name (`this`, a
+/// qualified name, template arguments) and then calls, subscripts and member
+/// accesses, until `.` or `->` and the method's name with an argument list
+/// after it, past a call; with whether that operator is `->`. `None` for any
+/// other receiver, and when the chain calls the method's name so more than
+/// once.
+/// An argument list extending beyond the text gives no known arity.
+fn cpp_call_chain_receiver<'s>(
+    text: &'s str,
+    method: &str,
+) -> Option<(&'s str, bool, Option<&'s str>)> {
     let bytes = text.as_bytes();
     let mut at = skip_space(bytes, 0);
     // The chain's start: a name, perhaps qualified, with template arguments.
@@ -454,7 +456,8 @@ fn chain_receiver_in(text: &str, method: &str) -> Option<(String, bool)> {
     }
     at = past_name(bytes, at)?;
     let mut called = false;
-    let mut found: Option<usize> = None;
+    let mut found = None;
+    let mut arguments = None;
     loop {
         let next = skip_space(bytes, at);
         match bytes.get(next) {
@@ -465,7 +468,17 @@ fn chain_receiver_in(text: &str, method: &str) -> Option<(String, bool)> {
                 at = past_name(bytes, skip_space(bytes, next + 2))?;
             }
             Some(b'(') => {
-                at = past_brackets(bytes, next)?;
+                let terminal = found.is_some_and(|(_, open)| open == next);
+                let Some(past) = past_brackets(bytes, next) else {
+                    if terminal {
+                        break;
+                    }
+                    return None;
+                };
+                if terminal {
+                    arguments = Some(&text[next + 1..past - 1]);
+                }
+                at = past;
                 called = true;
             }
             Some(b'[') => {
@@ -491,12 +504,12 @@ fn chain_receiver_in(text: &str, method: &str) -> Option<(String, bool)> {
                 let name_end = past_name(bytes, name_at)?;
                 if called
                     && &text[name_at..name_end] == method
-                    && argument_list_follows(bytes, name_end)
+                    && let Some(open) = argument_list_open(bytes, name_end)
                 {
                     if found.is_some() {
                         return None;
                     }
-                    found = Some(next);
+                    found = Some((next, open));
                 }
                 at = name_end;
                 called = false;
@@ -504,9 +517,9 @@ fn chain_receiver_in(text: &str, method: &str) -> Option<(String, bool)> {
             _ => break,
         }
     }
-    let end = found?;
+    let (end, _) = found?;
     let inner = text[..end].trim();
-    (!inner.is_empty()).then(|| (inner.to_string(), bytes[end] == b'-'))
+    (!inner.is_empty()).then_some((inner, bytes[end] == b'-', arguments))
 }
 
 fn is_plain_name(text: &str) -> bool {
@@ -589,14 +602,15 @@ fn past_angles(bytes: &[u8], at: usize) -> Option<usize> {
 /// Does an argument list follow byte `at`, past white space and template
 /// arguments (upstream `cppArgumentListFollows`)?
 pub(crate) fn argument_list_follows(bytes: &[u8], at: usize) -> bool {
+    argument_list_open(bytes, at).is_some()
+}
+
+fn argument_list_open(bytes: &[u8], at: usize) -> Option<usize> {
     let mut next = skip_space(bytes, at);
     if bytes.get(next) == Some(&b'<') {
-        let Some(past) = past_angles(bytes, next) else {
-            return false;
-        };
-        next = skip_space(bytes, past);
+        next = skip_space(bytes, past_angles(bytes, next)?);
     }
-    bytes.get(next) == Some(&b'(')
+    (bytes.get(next) == Some(&b'(')).then_some(next)
 }
 
 /// A C++ call chained on another call's result (`f->item()->Touch()`,
@@ -623,10 +637,14 @@ pub(crate) fn match_cpp_chain_call(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> CppTypedCall {
-    let Some((inner, arrow)) = cpp_call_chain_receiver(reference, context) else {
+    let Some(text) = cpp_call_chain_text(reference, context) else {
         return CppTypedCall::AsBefore;
     };
-    let Some(followed) = cpp_expression_type(&inner, reference, context, 1)
+    let Some((inner, arrow, arguments)) = cpp_call_chain_receiver(&text, &reference.reference_name)
+    else {
+        return CppTypedCall::AsBefore;
+    };
+    let Some(followed) = cpp_expression_type(inner, reference, context, 1)
         .and_then(|written| cpp_follow_written_aliases(&written, reference, context))
         .filter(|followed| !is_cpp_template_dependent_type(followed, context))
     else {
@@ -643,15 +661,18 @@ pub(crate) fn match_cpp_chain_call(
     } else {
         followed
     };
-    typed_call_on(&object, 0.85, reference, context)
+    if arguments.is_none() && !object.via_macro {
+        return CppTypedCall::AsBefore;
+    }
+    typed_call_on(&object, arguments, reference, context)
 }
 
 /// The call `reference` makes on an object of the written type `object`:
 /// its class's method, no edge for a type from outside the project or a
 /// class that surely lacks the method, or nothing told.
-pub(crate) fn typed_call_on(
+fn typed_call_on(
     object: &CppWrittenType,
-    confidence: f64,
+    arguments: Option<&str>,
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> CppTypedCall {
@@ -670,11 +691,25 @@ pub(crate) fn typed_call_on(
         };
     let method = crate::name_matcher::cpp_last_segment(&reference.reference_name);
     let method = method.rsplit('.').next().unwrap_or(method);
-    if let Some(target) = cpp_method_of(&class, method, reference, context) {
+    if let Some(mut target) = cpp_method_of(&class, method, reference, context) {
+        // Method lookup is shared across call sites. Only an expansion's
+        // return chain needs this additional, per-call overload check.
+        if object.via_macro && crate::cpp_receivers::macro_method_head(&target).is_none() {
+            let Some(chosen) =
+                crate::overloads::cpp_macro_chain_overload(target, arguments, context)
+            else {
+                return CppTypedCall::NoEdge;
+            };
+            target = chosen;
+        }
+        if arguments.is_none() {
+            // A truncated chain without an overload set used to fall back.
+            return CppTypedCall::AsBefore;
+        }
         return CppTypedCall::Call(ResolvedRef::new(
             reference.clone(),
             target.id.clone(),
-            confidence,
+            0.85,
             ResolvedBy::InstanceMethod,
         ));
     }
@@ -691,7 +726,9 @@ mod tests {
 
     #[test]
     fn a_chain_receiver_is_the_call_before_the_method() {
-        let read = |text: &str, method: &str| chain_receiver_in(text, method);
+        let read = |text: &str, method: &str| {
+            cpp_call_chain_receiver(text, method).map(|(name, arrow, _)| (name.to_string(), arrow))
+        };
         let inner = |text: &str, arrow: bool| Some((text.to_string(), arrow));
         assert_eq!(
             read("f->item()->Touch(1);", "Touch"),
@@ -722,15 +759,18 @@ mod tests {
     #[test]
     fn what_no_chain_receiver_is() {
         // A member, not a call.
-        assert_eq!(chain_receiver_in("o.x.Touch();", "Touch"), None);
+        assert_eq!(cpp_call_chain_receiver("o.x.Touch();", "Touch"), None);
         // The inner call itself.
-        assert_eq!(chain_receiver_in("f->item()->Touch();", "item"), None);
+        assert_eq!(cpp_call_chain_receiver("f->item()->Touch();", "item"), None);
         // A parenthesized object is no call.
-        assert_eq!(chain_receiver_in("(*it)->Visit();", "Visit"), None);
+        assert_eq!(cpp_call_chain_receiver("(*it)->Visit();", "Visit"), None);
         // Called twice on call results: which one the reference is, is not told.
-        assert_eq!(chain_receiver_in("f->get()->get()->get();", "get"), None);
+        assert_eq!(
+            cpp_call_chain_receiver("f->get()->get()->get();", "get"),
+            None
+        );
         // No argument list after the name.
-        assert_eq!(chain_receiver_in("f->item()->Touch;", "Touch"), None);
+        assert_eq!(cpp_call_chain_receiver("f->item()->Touch;", "Touch"), None);
     }
 
     #[test]
@@ -776,6 +816,7 @@ mod tests {
                 steps.set(steps.get() + 1);
                 if at == 0 {
                     Some(CppWrittenType {
+                        via_macro: false,
                         text: "Node".to_string(),
                         site: CppNameSite {
                             scope: String::new(),
@@ -847,6 +888,7 @@ mod tests {
                 steps.set(steps.get() + 1);
                 if at == 0 {
                     return Some(CppWrittenType {
+                        via_macro: false,
                         text: "Node".to_string(),
                         site: CppNameSite {
                             scope: String::new(),

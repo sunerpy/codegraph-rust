@@ -385,6 +385,7 @@ fn read_data_member(
             None => {
                 first = Some((
                     CppWrittenType {
+                        via_macro: false,
                         text: declared,
                         site: CppNameSite {
                             scope: declaration.qualified_name.clone(),

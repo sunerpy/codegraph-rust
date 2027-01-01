@@ -1744,6 +1744,8 @@ fn method_of(
 /// scope there (upstream #2492 `CppWrittenType`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CppWrittenType {
+    /// A method expansion supplied a return type in this receiver chain.
+    pub(crate) via_macro: bool,
     pub(crate) text: String,
     pub(crate) site: CppNameSite,
 }
@@ -1751,6 +1753,7 @@ pub(crate) struct CppWrittenType {
 impl CppWrittenType {
     fn with_text(&self, text: impl Into<String>) -> Self {
         Self {
+            via_macro: self.via_macro,
             text: text.into(),
             site: self.site.clone(),
         }
@@ -2339,6 +2342,7 @@ fn in_reading_order(functions: &[Arc<Node>]) -> Vec<&Arc<Node>> {
 fn cpp_return_type_at(function: &Node, context: &dyn ResolutionContext) -> Option<CppWrittenType> {
     let text = cpp_written_return_type(function, context)?;
     Some(CppWrittenType {
+        via_macro: macro_method_head(function).is_some(),
         text,
         site: CppNameSite {
             scope: crate::cpp_type_aliases::parent_scope(&function.qualified_name).to_string(),
@@ -2442,6 +2446,7 @@ pub(crate) fn cpp_follow_written_aliases(
                     text
                 };
                 current = CppWrittenType {
+                    via_macro: current.via_macro,
                     text,
                     site: CppNameSite {
                         scope: crate::cpp_type_aliases::parent_scope(&alias.qualified_name)
@@ -2760,6 +2765,7 @@ pub(crate) fn cpp_expression_type(
     let caller = context.get_node_by_id_shared(&reference.from_node_id)?;
     // What the calling function writes is looked up from inside it.
     let callers = CppWrittenType {
+        via_macro: false,
         text: String::new(),
         site: CppNameSite {
             scope: caller.qualified_name.clone(),
@@ -2854,8 +2860,14 @@ pub(crate) fn cpp_expression_type(
         let object = cpp_member_object(object, arrow, reference, context, depth)?;
         let class = cpp_written_class(&object, reference, context)?;
         let methods = cpp_methods_of(&class, member, reference, context);
+        let on_object = |mut result: CppWrittenType| {
+            // field(i)->containing_oneof()->DebugString(...): the
+            // intermediate method may itself be an ordinary definition.
+            result.via_macro |= object.via_macro;
+            result
+        };
         let Some(arguments) = arguments else {
-            return cpp_agreed_return_type_of(&methods, context);
+            return cpp_agreed_return_type_of(&methods, context).map(on_object);
         };
         // Explicit template arguments call a template, never an overload
         // that is none (upstream #2556).
@@ -2864,7 +2876,8 @@ pub(crate) fn cpp_expression_type(
             .filter(|function| !cpp_own_template_parameters(function, context).is_empty())
             .collect();
         return cpp_member_template_return(&templates, arguments, &callers, context)
-            .or_else(|| cpp_agreed_return_type_of(&templates, context));
+            .or_else(|| cpp_agreed_return_type_of(&templates, context))
+            .map(on_object);
     }
     // `f(…)`, `ns::f(…)`, `Class::f(…)`, `f<T>(…)`: looked up from the
     // caller outwards.
@@ -3528,6 +3541,7 @@ mod tests {
             self_id: None,
         };
         let written = |text: &str| CppWrittenType {
+            via_macro: false,
             text: text.to_string(),
             site: site.clone(),
         };
