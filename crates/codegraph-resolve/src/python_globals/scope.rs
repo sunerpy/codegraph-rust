@@ -199,6 +199,24 @@ pub(crate) fn imports_for(
     here.imports.get(head).cloned().unwrap_or_default()
 }
 
+/// A bare call cannot pick a module-level symbol if a nearer scope or
+/// the surrounding expression owns that name. A nested def is a candidate
+/// in its own right and is checked by the lexical reachability gate.
+pub(crate) fn bound_around_call(
+    name: &str,
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> bool {
+    let Some(facts) = context.source_facts(&reference.file_path) else {
+        return false;
+    };
+    let index = scopes(&reference.file_path, &facts, context);
+    index.in_expression(name, reference, &facts)
+        || index
+            .local(name, reference.line)
+            .is_some_and(|scope| scope.owns(name))
+}
+
 /// A local import of an optional dependency cannot be proved by the stem
 /// of a file in some unrelated package.
 pub(crate) fn local_import(

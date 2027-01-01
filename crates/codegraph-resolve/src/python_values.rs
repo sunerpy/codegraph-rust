@@ -58,6 +58,7 @@ pub(crate) enum PythonCallShape {
 pub(crate) struct BareCall {
     imported_from_outside: OnceCell<bool>,
     locally_bound: OnceCell<bool>,
+    bound_around_call: OnceCell<bool>,
 }
 
 pub(crate) fn python_call_shape(
@@ -181,16 +182,22 @@ pub(crate) fn fits_python_call_shape(
             if node.kind == NodeKind::Method {
                 return false;
             }
-            if node.file_path == reference.file_path {
-                return true;
-            }
-            if *call
-                .imported_from_outside
-                .get_or_init(|| is_python_name_imported_from_outside(name, reference, context))
+            if node.file_path != reference.file_path
+                && *call
+                    .imported_from_outside
+                    .get_or_init(|| is_python_name_imported_from_outside(name, reference, context))
             {
                 return false;
             }
-            is_fixture_in_reach(node, &reference.file_path, context)
+            if !node.qualified_name.contains("::")
+                && *call.bound_around_call.get_or_init(|| {
+                    crate::python_globals::scope::bound_around_call(name, reference, context)
+                })
+            {
+                return is_fixture_in_reach(node, &reference.file_path, context);
+            }
+            node.file_path == reference.file_path
+                || is_fixture_in_reach(node, &reference.file_path, context)
                 || !*call
                     .locally_bound
                     .get_or_init(|| is_python_locally_bound(name, reference, context))
