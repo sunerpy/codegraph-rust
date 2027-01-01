@@ -878,6 +878,14 @@ to match.
   `assert_eq!`, `vec!`, #3384) is named as the same call outside a macro, so
   it keeps the port's receiver naming, not colby's longer chains
   (`lang/rust_macro_calls.rs`).
+- **Python callable attributes (#3350).** The upstream
+  `pythonSelfCallReaches` checks whether an assignment keeps a candidate
+  under its own name. Here a direct `self.callback = helper` can also link
+  `self.callback()` to `helper` when the assignment uniquely identifies a
+  top-level function in the file or in an explicitly imported module.
+  Locally shadowed names, conflicting bindings and arbitrary call results
+  give no such target. See `python_globals/scope/attributes.rs` and the
+  `py_self` probes.
 - **Untyped Python method values (#2218, OD-8).** `self.store.fetch` stays
   unresolved even when one project method bears the name (`member_value.rs`).
 - **Python calls through module-level instances (#2608, KEEP-RUST).** A call

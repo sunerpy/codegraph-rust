@@ -628,7 +628,10 @@ Python head is read to the `)` that closes its base list, past a PEP 695 type
 parameter list, with its type arguments left out, a factory base as its
 class and arguments and a plain function's call as its arguments. A file
 with no such declaration has no row. They are written, withdrawn and checked
-like the head rows under `class_heads_version` (3); a sync that finds it
+like the head rows under `class_heads_version` (4). A Python entry with
+attribute assignments includes an `attributes` object, sorted by name. Each
+value is either null for an opaque binding or the function name and its
+optional source module. A sync that finds the marker
 missing or at another version re-resolves every file such a walk reads once
 and rebuilds the rows. Neither is a canonical surface.
 

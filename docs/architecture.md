@@ -2141,7 +2141,18 @@ types, gone with its old nodes, count among what such an importer's edges led
 to; while it resolves, a sync whose rows were current
 as it started reads the heads of a file it neither rebuilds nor removes from
 that file's row rather than its source; the `class_heads_version` marker is
-withdrawn and restored with the others. A Python call through a module-level
+withdrawn and restored with the others.
+
+For Python, a class entry also records attributes assigned in the class body or
+on `self` and `cls` and the identity of a directly bound function, when known.
+A sync retries a changed attribute's call sites below the class, including
+parked calls beyond the usual name-tail limit. It follows import aliases down
+the class hierarchy. A change in a base's assignment, the import providing
+its value, or the presence of that imported function can change a call in an
+otherwise unchanged subclass. The resolver reads assignments in the class
+and up to four levels of project bases.
+
+A Python call through a module-level
 instance (`_svc.delete(obj)` after `_svc = SceneService()` in the same module)
 reads the heads of its class and of the supertypes above it, the files that
 bind the names those heads write, and each one's body, the method, an
