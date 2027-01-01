@@ -1995,6 +1995,21 @@ pub(crate) fn specialized_macro_target(
     if args.owner.is_none() && args.method.is_none() {
         return None;
     }
+    // A template parameter may itself be called int32_t. Matching text
+    // alone is insufficient in that scope, even for a nested argument.
+    let caller = context.get_node_by_id_shared(&reference.from_node_id)?;
+    let parameters = template_parameters_around(&caller, context);
+    if !parameters.is_empty()
+        && args
+            .owner
+            .iter()
+            .chain(&args.method)
+            .flatten()
+            .flat_map(|arg| crate::cpp_chains::words_of(arg))
+            .any(|word| parameters.contains(word))
+    {
+        return None;
+    }
     let mut matches = context
         .get_nodes_by_qualified_name_shared(&target.qualified_name)
         .into_iter()
