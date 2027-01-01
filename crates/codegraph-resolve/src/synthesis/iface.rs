@@ -6,6 +6,8 @@
 //! (`go-implements`) also runs the methods its embeddings promote into it
 //! (#2414's `promotedInto`, W7-15b).
 
+mod parameters;
+
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
@@ -322,7 +324,7 @@ fn node_in(view: &View<'_>, nodes: &HashMap<String, Node>, id: &str) -> Result<O
 
 /// Interface dispatch (`interfaceOverrideEdges`): for each concrete type,
 /// along each of its `extends` and `implements` edges, each method of the
-/// base links to every method of the type with its name (all overloads),
+/// base links to the matching methods of the type with its name,
 /// or its [`method_key`] for a Go interface, at most
 /// [`MAX_CALLBACKS_PER_CHANNEL`] an edge. A Go type's only dispatching
 /// supertype is an interface: its other supertype edges are embeddings. A
@@ -372,6 +374,7 @@ pub(super) fn interface_override_edges(view: &View<'_>) -> Result<Vec<Edge>> {
     };
     let mut edges = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut pairing = parameters::Filter::default();
     let mut promoted: Vec<(&Node, Vec<Node>, usize)> = Vec::new();
     for (_, class) in &concrete {
         // Upstream's `getOutgoingEdges(id, ['implements', 'extends'])`:
@@ -415,7 +418,17 @@ pub(super) fn interface_override_edges(view: &View<'_>) -> Result<Vec<Edge>> {
             let go_keys = base.language == Language::Go && base.kind == NodeKind::Interface;
             let mut added = 0;
             let mut unmatched: Vec<Node> = Vec::new();
-            for base_method in methods.of_base(&base)? {
+            let base_methods = methods.of_base(&base)?;
+            let mut repeated = HashSet::new();
+            if parameters::compares(base.language) {
+                let mut names = HashSet::new();
+                for method in &base_methods {
+                    if !names.insert(method.name.as_str()) {
+                        repeated.insert(method.name.clone());
+                    }
+                }
+            }
+            for base_method in base_methods {
                 if added >= MAX_CALLBACKS_PER_CHANNEL {
                     break;
                 }
@@ -429,6 +442,18 @@ pub(super) fn interface_override_edges(view: &View<'_>) -> Result<Vec<Edge>> {
                         unmatched.push(base_method);
                     }
                     continue;
+                };
+                // A single name on each side still dispatches as before, even
+                // if their signatures differ. An overload on either side is
+                // the reason to distinguish methods (#2820).
+                let narrowed;
+                let matching = if parameters::compares(base_method.language)
+                    && (matching.len() > 1 || repeated.contains(&base_method.name))
+                {
+                    narrowed = pairing.select(view, &base_method, matching)?;
+                    &narrowed
+                } else {
+                    matching
                 };
                 for method in matching {
                     if added >= MAX_CALLBACKS_PER_CHANNEL {

@@ -393,15 +393,15 @@ fn csharp_aliases_and_nullable_candidates_use_the_most_specific_fit() {
             r#"interface IAlias {
     void Read(global::System.Int32 n);
     void Read(string? s);
-    void Write(string? s);
-    void Write(int n);
+    void Write(int? n);
+    void Write(string s);
 }
 class Alias : IAlias {
     public void Read(int n) {}
     public void Read(string s) {}
+    public void Write(int n) {}
     public void Write(string s) {}
-    public void Write(System.Int32 n) {}
-    public void Write(string? s) {}
+    public void Write(System.Int32? n) {}
 }
 "#,
         )

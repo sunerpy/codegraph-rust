@@ -34,6 +34,7 @@ mod cases;
 mod cpp_budget;
 mod cpp_member_cases;
 mod escalation;
+mod iface_overloads;
 mod js_module_cases;
 #[cfg(unix)]
 mod literal;
