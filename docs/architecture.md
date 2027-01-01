@@ -2151,6 +2151,11 @@ the class hierarchy. A change in a base's assignment, the import providing
 its value, or the presence of that imported function can change a call in an
 otherwise unchanged subclass. The resolver reads assignments in the class
 and up to four levels of project bases.
+For a single edit that adds or removes an opaque attribute assignment,
+a sync can skip parked calls that provably have no target. This requires
+current stored references, one class of that name, stable bases and imports,
+and no same-named node, potential import alias, previous answer or known
+function binding for the attribute anywhere in the project.
 
 A Python call through a module-level
 instance (`_svc.delete(obj)` after `_svc = SceneService()` in the same module)
