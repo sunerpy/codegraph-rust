@@ -108,6 +108,11 @@ classifications:
 - `.h` begins as C, then masked source heuristics may promote it to C++ or
   Objective-C; the file's row records the promoted language, the same one its
   nodes carry;
+- after the C++ walk, the same grammar checks heads of qualified method
+  definitions from file-local macros. The pass reads invocations in the
+  original text and uses the preparsed file's balanced braces for scope.
+  Each head is parsed with an empty body. Their total expanded text per file
+  is bounded by the source file size ceiling.
 - `.metal`, `.cu`, and `.cuh` use the C++ grammar with dialect-specific preparse;
 - `.kt` and `.kts` pass a preparse that rewrites syntax `tree-sitter-kotlin-ng`
   1.1.0 does not read to same-length equivalents, ASCII for ASCII, so offsets,
