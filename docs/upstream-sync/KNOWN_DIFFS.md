@@ -95,7 +95,7 @@ colby behaviors are intentionally NOT ported in v1:
 - **A Python package's star import before a submodule (#1921)** — colby's
   `pythonPackageBinds` asks `findExportedSymbol`, whose wildcard branch
   reads a star import in the package's `__init__.py` (`from .core import
-  *`) through `pythonStarAllows`: it binds the names `core.__all__` lists,
+*`) through `pythonStarAllows`: it binds the names `core.__all__` lists,
   else every name not starting with `_`, as `from m import *` does, so
   `from pkg import helpers` beside `pkg/helpers.py` takes what the star
   binds, as CPython's `_handle_fromlist` reads the package's attribute
@@ -389,7 +389,7 @@ mini golden does not hold.
     order). Same symbols, same set.
   - The mini corpus lands in the <150-file tier (13000-char cap, files small
     enough to render whole, `includeRelationships/AdditionalFiles/Completeness/
-    BudgetNote` all off), and colby itself emits none of the gated sections.
+BudgetNote` all off), and colby itself emits none of the gated sections.
   - **DEFER: upstream's `shrinkCluster` member rule (CG-27).** When a
     protected member of a cluster overruns its room, the port's
     `shrink_to_members` gives up on the cluster and windows its head, while
@@ -429,7 +429,7 @@ mini golden does not hold.
     ranked answer's windows do (above); elsewhere the body ends with the bare
     `... (gap) ...` marker and the answer points to `codegraph_node`. Rust's
     default tool surface lists `codegraph_node`, so the note's `(or
-    `codegraph_node`)` is always written, where colby writes it only when the
+`codegraph_node`)` is always written, where colby writes it only when the
     tool is served.
   - The parked references by name come from one scan of the name index
     (`idx_unresolved_name`, schema 10), where colby probes its `name_tail`
@@ -749,11 +749,11 @@ differences:
   [Task 22](#task-22--mcp-tool-output-tier-2-text-formatting-differences).
 - **An unknown name is answered as `callers` answers it**: exit status 1 and
   ``Error: Symbol "X" not found. Run `codegraph search X` to search for fuzzy
-  matches.`` on stderr. colby prints `Symbol "X" not found` with up to three
+matches.`` on stderr. colby prints `Symbol "X" not found` with up to three
   suggestions on stdout and exits 0.
 - **A name that is not a type keeps `--json` output JSON**: an answer with no
   definitions whose `note` is the sentence colby prints as text.
-- The text answer writes ` - ` where colby writes ` — `, pads the kind to 12
+- The text answer writes `-` where colby writes `—`, pads the kind to 12
   columns where colby pads it to 10, and starts the line for an unmatched
   `--file` with `Note:`, as `impact` does, where colby starts it with a warning
   glyph; it prints the not-a-type sentence without colby's info glyph. JSON
@@ -886,7 +886,7 @@ to match.
   of the instance in its module is a whole constructor call and the bindings
   and production writes construct one class (`python_globals.rs`). Colby also
   types an instance by an annotation over another value (`_svc: Service =
-  make()`) or one bound to `None` and rebound under `global`, and one several
+make()`) or one bound to `None` and rebound under `global`, and one several
   classes construct by the nearest declaration they share. Colby reads the
   bases through the class file's imports and an attribute or property of the
   member at each class it walks. The port reads each base as the file of the
@@ -894,7 +894,7 @@ to match.
   name the file declares; a dotted base whose root an import binds, as that
   import reaches it, nothing when it leaves the project; `import a.b` binds
   `a` but reaches only the names under `a.b`, so `pkg.Base` after `import
-  pkg.mod` gives nothing; an import the file's import table does not record,
+pkg.mod` gives nothing; an import the file's import table does not record,
   such as a later module of `import os, logging.handlers`, an `import` under
   `try:` or after `;`, or a name after a backslash continuation, binds its
   names all the same and, as which module it reaches is not read, gives
@@ -943,7 +943,7 @@ to match.
   202, 229 and 288, `PARTIAL`).
 - **A C# method group's member is looked up as C# looks it up (#3391).** A
   method group through a receiver (`Task.Run(worker.Run)`, `Action a =
-  v.Value;`) is walked from the receiver's type through its bases, by name, up
+v.Value;`) is walked from the receiver's type through its bases, by name, up
   to 40 types, to the nearest level where a type declares the member's name:
   a method there is the group; a property, field, constant or event there
   hides every method of the name its bases declare, and the value links
@@ -1036,7 +1036,7 @@ to match.
   `reconcileCrossFileNodes` renames such a route in place and keeps its
   references, so when a table's first reader changes, say an earlier file
   stops handing over a table its own file maps inside `<Route
-  element={<Layout/>}>`, the route keeps rendering outside the layout until a
+element={<Layout/>}>`, the route keeps rendering outside the layout until a
   full index (`resolver.rs`, `react_tables.rs`).
 - **A React lazy loader nested past 256 levels (W7-09c).** The loader
   readers follow a loader's arrays, destructuring patterns, wrapper calls
@@ -1067,11 +1067,11 @@ to match.
   TanStack code route tree and renders it, is reached by no navigation from
   another file (`resolver.rs`).
 - **A default an export clause hands on (G24, OD-C172).** `import useToken
-  from './useToken'; export { useToken as useInternalToken }` passes on the
+from './useToken'; export { useToken as useInternalToken }` passes on the
   module's default, and the name binds only what the module states: the
   declaration `export default function X` writes, the module's own
   declaration at module scope that `export default X` or `export { X as
-  default }` names, a declaration `module.exports = X` sees where it is
+default }` names, a declaration `module.exports = X` sees where it is
   written, or a Vue, Svelte or Astro file's component. Which declarations
   bind is read from the module's text, by its braces, since extraction
   names a function declared in another function, in an immediately invoked
@@ -1146,7 +1146,7 @@ to match.
   template whose holes fill whole segments, a conditional of them, or a
   local initialized to one, and of an object destination only the object's
   own `name` and `path`; a comment does not end the value (`'/' /* x */ +
-  next` goes on). colby reads the literal heading an expression, so
+next` goes on). colby reads the literal heading an expression, so
   vue-element-admin's `replace({ path: '/redirect' + fullPath })` navigates
   to the `/redirect` frame, a hole sharing a segment (`` `/p-${id}` ``) as
   the segment, and the first `name:` or `path:` written anywhere in the
@@ -1700,7 +1700,7 @@ to match.
   there (next entry). `use crate::sync::LIMIT;` with no `src/sync.rs`
   shadows the file's own `LIMIT` and links nothing, a glob of a `sync` the
   project does not hold brings nothing in, and `util::take()` under `use
-  crate::sync::util;` is no 2015 path to the root's `util`. So an empty
+crate::sync::util;` is no 2015 path to the root's `util`. So an empty
   module file that comes or goes, a glob of a missing module that comes or
   goes, and a module with such a glob that stops or starts closing its
   braces change no answer for a name the module does not hold, which a sync
@@ -1728,7 +1728,7 @@ to match.
   declares, the items it holds and the names its `use`s and globs pass on,
   in turn, where they are `pub`, `pub(crate)` in the same crate,
   `pub(super)` with the glob inside the module around them, or `pub(in
-  path)` with the glob inside the module the path names (`pub(self)` and no
+path)` with the glob inside the module the path names (`pub(self)` and no
   `pub` reach no further than their module); from outside, a module whose
   declaration doesn't reach is none and a file is a module only where the
   module declares it so. colby reads globs for a path's
@@ -1736,7 +1736,7 @@ to match.
   `pub` of any form (`pub(self)` too) as well, and one with none for a path
   written inside that module, as the entry on a module's private imports
   says (`crate::net::gzip::write()` through net's `pub use
-  crate::store::*;`). colby walks a glob's own path without globs; here
+crate::store::*;`). colby walks a glob's own path without globs; here
   that walk reads them as any step does, and the steps under way end a
   cycle. Beside a glob that reaches an outside crate, a module a glob of
   the project brings in is the step's, as colby's skip of the outside glob
@@ -1755,16 +1755,16 @@ to match.
   it gives null (`rustUsePathItems`, 11926-11930; `rustPathsItems`, 11967),
   so `rustUseItemsAt` gives no ids and name matching picks the name (12216,
   12225). So `use self::b::b::x;` in `src/lib.rs`, through `pub mod b {
-  pub use b::*; pub(crate) use futures::*; }` of `src/b.rs`, links the
+pub use b::*; pub(crate) use futures::*; }` of `src/b.rs`, links the
   root's `fn x`, as `use crate::m::q::x;` does where `src/m.rs` holds no `q`
   and writes `pub(crate) use futures::*;` or `use std::q;`, as `use
-  super::q::x;` in `src/m/sub.rs` does there, as `use q::x;` does in a
+super::q::x;` in `src/m/sub.rs` does there, as `use q::x;` does in a
   module that globs `src/m.rs` or binds `use crate::m::q;`, and as `use
-  helper::run;` does in `src/a.rs` under `use super::*;` where the root
+helper::run;` does in `src/a.rs` under `use super::*;` where the root
   writes `use futures::*;` and the project holds no `helper`. Here a name a
   module holds only from the standard library or an outside crate (a name
   a `use` takes from outside the project, `io` of `io::*` beside `use
-  std::io;` included, or a name nothing of the project brings in and an
+std::io;` included, or a name nothing of the project brings in and an
   outside crate's glob may) is no module of the project at a step past a
   path's head, wherever the path is written, and where a glob of another
   module would bring it in; and for a lookup through a module from outside
@@ -1783,19 +1783,19 @@ to match.
   for its name: where `src/m.rs` writes `pub use crate::k::q;`, `src/k.rs`
   holds no `q` and only an outside crate (`pub use futures::*;`) or std may
   fill it, and `src/m.rs` also writes `pub use crate::c::*;`, `use
-  crate::m::q::x;` links `c::q`'s `x`, as 76bca39a does. Where the outside
+crate::m::q::x;` links `c::q`'s `x`, as 76bca39a does. Where the outside
   crate does export a module `q`, that edge is wrong: Rust binds the named
   `use` ahead of the glob, so `crate::m::q` is the outside crate's.
 - **A Rust module's private imports (OD-C120).** A path, a `use` or a glob
   written outside a Rust module reads only the module's `use`s and globs
   that write a `pub` of any form (`pub(crate)`, `pub(super)`, `pub(in
-  path)`, `pub(self)` too: the restricted ones are read as far as `pub`
+path)`, `pub(self)` too: the restricted ones are read as far as `pub`
   reaches, wider than Rust lets them); a `use`, a rename, a group `use` or a
   glob with none is read only by one written in the module or a module
   inside it, as Rust keeps a private import there. So `crate::m::x()`,
   `crate::m::zz::w()` and `use crate::m::x as mx;` outside `src/m.rs`
   reach nothing through its `use crate::a::x;`, `use crate::a::zz;` or `use
-  crate::a::*;`, where colby links `a`'s items. colby reads them from
+crate::a::*;`, where colby links `a`'s items. colby reads them from
   anywhere but through a glob: in `src/resolution/name-matcher.ts` at
   `v1.6.4` (`461a5d87`), `rustModuleItems` (line 11820) skips a `use` or a
   glob with no `pub` only for `publicOnly`, a glob's view from outside the
@@ -1814,17 +1814,17 @@ to match.
   it reaches the module directly (`use crate::process::reap;` beside
   `pub(crate) use self::imp::*;`, `crate::process::imp::reap()`) or through
   a glob or a `use` of another module (`pub(crate) mod unix {
-  pub(crate) use super::imp::*; }` over `#[path = "unix/mod.rs"] mod
-  imp;`). A bare name a `use` or a glob binds through it (`reap()` under
+pub(crate) use super::imp::*; }` over `#[path = "unix/mod.rs"] mod
+imp;`). A bare name a `use` or a glob binds through it (`reap()` under
   `use crate::process::unix::reap;` or `use crate::process::unix::*;`)
   falls back to name matching; the `use`'s own `imports` edge and a module
   path through it (`crate::process::unix::reap()`, `unix::reap()` under
   `use crate::process::unix;`) link nothing. 76bca39a linked the import
   and the module path through such an inline module's glob, a real edge
   in tokio among them: `use
-  crate::process::unix::GlobalOrphanQueue;` in `runtime/process.rs:5`
+crate::process::unix::GlobalOrphanQueue;` in `runtime/process.rs:5`
   (`process/mod.rs` holds `pub(crate) mod unix { pub(crate) use
-  super::imp::*; }`) no longer imports `process/unix/mod.rs`'s
+super::imp::*; }`) no longer imports `process/unix/mod.rs`'s
   `GlobalOrphanQueue`. B-RS2 restores that edge, and must before B's
   release. When such an attribute comes or goes, a sync
   re-resolves every Rust file. When the edit is elsewhere (a `use`, a glob
@@ -1963,9 +1963,9 @@ to match.
   first, and this index to its own library's.
 - **Dart extension type representations (#3406).** An extension type whose
   header names its representation (`extension type const Meters.of(final
-  double value)`, `Token._(…)`) has that constructor as a method of the type
+double value)`, `Token._(…)`) has that constructor as a method of the type
   returning it, as a class's named primary constructor (`class const
-  Origin.zero(…)`) has in both indexes, so `Meters.of(…)` calls `Meters::of`.
+Origin.zero(…)`) has in both indexes, so `Meters.of(…)` calls `Meters::of`.
   colby's grammar gives the representation no name node and mints no method,
   so the call stays unresolved there. Both name the type `Meters`.
 - **Dart constructors called with type arguments (#3406).** This grammar
@@ -2199,11 +2199,11 @@ to match.
   first result is a type from outside the project or a predeclared one,
   read in the function's own file (`log := global.GetSlogger()` returning
   `*zap.SugaredLogger`, `log, err := global.Open()` returning `(*zap.Logger,
-  error)`), where colby's `matchGoStdlibNamedLocalCall` still takes a method
+error)`), where colby's `matchGoStdlibNamedLocalCall` still takes a method
   of that function's package (0.8) or the project's one method of the name
   (0.7): `log.Info(…)` reached an adapter's `Info`. The same holds for such
   a local declared by a `var` spec that writes no type (`var log =
-  global.GetSlogger()`, in a function or a `var ( … )` group) and for a
+global.GetSlogger()`, in a function or a `var ( … )` group) and for a
   generic function's instance (`log := global.Get[int]()`), and a `var`
   spec whose value a function of a package from outside the project hands
   out (`var log = zap.NewExample()`) links nothing, as the `:=` form already
@@ -2277,7 +2277,7 @@ to match.
 - **A Go local declared as an anonymous struct (#2706, upstream-equal).** Not
   a difference from colby but a recall loss the port took with it: a call
   through a local whose declaration writes a struct type literal (`var raw
-  struct{ rawGroup; Extra int }`, then `raw.summary()`) links nothing, as
+struct{ rawGroup; Extra int }`, then `raw.summary()`) links nothing, as
   colby's `goNamedType` reads no type from a type literal, where the port
   before #2706 linked the promoted `rawGroup::summary` by name at 0.65.
   Reading the literal's embedded fields for promoted methods is a candidate
@@ -2465,7 +2465,7 @@ to match.
   the file imports from a package links nothing, as a constructed object
   does (`ts_typed_receivers.rs`, `name_matcher.rs`).
 - **An indexed type the call's file declares (B-TS3, KEEP-RUST).** `ed:
-  Widget['inputEditor']` with `Widget` declared in the call's file and not
+Widget['inputEditor']` with `Widget` declared in the call's file and not
   imported reads that declaration's own properties; a key it inherits
   through `extends`, or lacks, types nothing. colby's
   `tsIndexedPropertyType` tries every owner of the name, the call's file
@@ -2480,7 +2480,7 @@ to match.
   `b210e0eb` #2645, B 37 `0c22acf3` #2656), as this port already does for
   `new Client().get()` (above) and for an indexed type (`Widget['key']`). So
   in one file `c.get()` on `c: Client` links the namesake while `new
-  Client().get()` links nothing. A typed local whose import finds no project
+Client().get()` links nothing. A typed local whose import finds no project
   node takes the namesake here too. B-TS4 gives the typed local and the
   field the constructed object's answer (`name_matcher.rs`).
 - **A member a `declare module` block adds to an imported type (B-TS3
@@ -2516,7 +2516,14 @@ to match.
   matching explicit owner and method arguments where the call is written.
   A template parameter does not pick a concrete specialization. The
   matcher reads up to four lines from the call, without template argument
-  deduction. Colby exposes these methods to its name matcher under the
+  deduction. A generic lambda's `auto` parameter hides the outer
+  receiver of that name while its trailing return type and body are in
+  scope. When a generated return type leads to a chain of ordinary
+  overloads, the last call's arguments must fit exactly one overload
+  by count. An unreadable list or a tie leaves the call unresolved.
+  This check runs after class lookup, so calls with different argument
+  counts in the same file can still share that lookup.
+  Colby exposes these methods to its name matcher under the
   same unspecialized name (`cpp-macro-methods.ts`, `name-matcher.ts`).
 - **C++ receivers that fail closed (#2532, #2533, KEEP-RUST).** Each of these
   gives no edge where colby takes one reading. An `auto` local read through
@@ -2526,7 +2533,7 @@ to match.
   stack (`cpp_chains.rs`). A class that declares a data member in two
   branches of an `#if` with different types gives no type, where colby's
   `cppDataMemberIn` takes the first, which in `#if defined(OPT) … #else …
-  #endif` is the build setting a switch, not the default one; several
+#endif` is the build setting a switch, not the default one; several
   declarations of the caller's class that inherit the member with different
   types give none either, where colby's `cppInheritedDataMember` takes the
   first declaration's base, and so does a class that inherits it through two
@@ -2668,7 +2675,7 @@ to match.
   page only by a destination starting with `/`, as an internal `<a href>`
   and every other router's link do; colby skips an external `<a href>`
   only, and its table reads an absolute URL's path, so a `<Link
-  href="https://…/">` (mantis's MUI links) reaches the site's own `/`. An
+href="https://…/">` (mantis's MUI links) reaches the site's own `/`. An
   Expo helper's literals name the screens of the navigation's own Expo app,
   a navigation under no Expo app reads none, and the eight-screen cap and
   the memo are per helper and app, as a navigation call matches (W7-08);
@@ -2708,7 +2715,7 @@ to match.
   inline `template:` is read only when its value is a string or template
   literal; colby takes the value's first character for the quote and reads
   from there to that character's next occurrence, so `template: tag + '…' +
-  tag` reads `ag + '…' + `. A link's destination is read as a navigation
+tag` reads `ag + '…' + `. A link's destination is read as a navigation
   call's is (W7-13): a relative arm, or one that leaves the site, drops out
   before the arms are matched, where colby checks only the first arm
   (`synthesis/angular.rs`).
@@ -3117,7 +3124,7 @@ to match.
   (`enclosing_members.rs`). The port climbs only the resolved `extends` and
   `implements` edges, in the order the clauses write them; colby falls back to
   a walk by supertype name when those edges reach nothing (Minestom's `Player
-  extends LivingEntity` resolved to a nested namesake), and the port leaves
+extends LivingEntity` resolved to a nested namesake), and the port leaves
   the call to the ranking then. A walk by name can bind a namesake type's
   member at 0.9 where the index holds no edge proving the inheritance; without
   a resolved edge as evidence the port makes no new 0.9 claim, and the call
@@ -3639,7 +3646,7 @@ how a path is compared are in [`mcp.md`](../mcp.md#sensitive-folders).
   `backupUnparseableJson` warns that it will make a backup it then fails to
   make. The port creates such a file only when nothing is at its path. A file
   in another encoding, or one it can't open, is reported `Skipped (left
-  unchanged)` with a note that names the file and the reason, and install,
+unchanged)` with a note that names the file and the reason, and install,
   the `skill update` refresh and uninstall neither write nor delete it; a JSON
   config is not backed up either (`read_text_file` and `read_config`,
   `shared.rs`; the
