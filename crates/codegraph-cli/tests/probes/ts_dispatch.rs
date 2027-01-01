@@ -276,7 +276,7 @@ fn an_override_pairs_a_static_method_with_a_static_one_only() {
             "src/shapes.ts",
             "export interface Shape { area(): number }\nexport class Square implements Shape { static area(): number { return 0; } }\nexport class Circle implements Shape { area(): number { return 1; } }\n",
         )
-        // Java, whose override edges this leaves as they were.
+        // Java uses instance overriding; a static declaration hides the base method.
         .file(
             "src/Base.java",
             "class Base { static void s() {} void r() {} }\nclass Derived extends Base { static void s() {} void r() {} }\n",
@@ -303,15 +303,41 @@ fn an_override_pairs_a_static_method_with_a_static_one_only() {
             "src/shapes.ts",
             vec!["Shape::area -> Circle::area".to_string()],
         ),
-        (
-            "src/Base.java",
-            vec![
-                "Base::r -> Derived::r".to_string(),
-                "static Base::s -> static Derived::s".to_string(),
-            ],
-        ),
+        ("src/Base.java", vec!["Base::r -> Derived::r".to_string()]),
     ];
     assert_eq!(got, want, "{}", graph.report());
+
+    // Check the concrete Java endpoints independently of the formatted list.
+    // A missing method would otherwise also make a negative edge check pass.
+    let method = |qualified: &str, line: i64| {
+        let mut matches = graph.nodes.iter().filter(|n| {
+            n.file_path == "src/Base.java"
+                && n.kind == "method"
+                && n.qualified_name == qualified
+                && n.start_line == line
+        });
+        let found = matches
+            .next()
+            .expect("Java method exists at the fixture line");
+        assert!(
+            matches.next().is_none(),
+            "ambiguous Java endpoint {qualified}"
+        );
+        found
+    };
+    let (base_r, child_r) = (method("Base::r", 1), method("Derived::r", 2));
+    let (base_s, child_s) = (method("Base::s", 1), method("Derived::s", 2));
+    assert!(!base_r.is_static && !child_r.is_static && base_s.is_static && child_s.is_static);
+    let dispatch = |from: &str, to: &str| {
+        graph.edges.iter().any(|e| {
+            e.kind == "calls"
+                && e.metadata["synthesizedBy"] == "interface-impl"
+                && e.source == from
+                && e.target == to
+        })
+    };
+    assert!(dispatch(&base_r.id, &child_r.id), "{}", graph.report());
+    assert!(!dispatch(&base_s.id, &child_s.id), "{}", graph.report());
 }
 
 // ---------------------------------------------------------------------------

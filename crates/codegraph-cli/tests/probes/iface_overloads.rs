@@ -643,3 +643,29 @@ fn an_ineligible_exact_spelling_cannot_hide_a_real_instance_override() {
         t.graph().report()
     );
 }
+
+#[test]
+fn all_forty_instance_overrides_survive_interleaved_static_declarations() {
+    let mut body = String::new();
+    for i in 0..41 {
+        body.push_str(&format!(" public static void hidden{i:02}() {{}}\n"));
+        if i < 40 {
+            body.push_str(&format!(" public void handler{i:02}() {{}}\n"));
+        }
+    }
+    let tree = Project::named("forty-instance-dispatch-budget")
+        .file("Base.java", &format!("class Base {{\n{body}}}\n"))
+        .file(
+            "Child.java",
+            &format!("class Child extends Base {{\n{body}}}\n"),
+        )
+        .index();
+    let got = modifier_pairs(tree.graph(), "Base");
+    let expected: Vec<_> = (0..40)
+        .map(|i| format!("Base::handler{i:02} -> Child::handler{i:02}"))
+        .collect();
+    assert_eq!(
+        got, expected,
+        "all forty instance endpoints must keep their capacity"
+    );
+}
