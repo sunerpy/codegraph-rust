@@ -1055,10 +1055,10 @@ fn extract_python_imports(content: &str) -> Vec<ImportMapping> {
     static FROM_RE: OnceLock<Regex> = OnceLock::new();
     static IMP_RE: OnceLock<Regex> = OnceLock::new();
     let from_re = FROM_RE.get_or_init(|| {
-        Regex::new(r"from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^#\n]+)").expect("py from")
+        Regex::new(r"(?m)^[ \t]*from\s+([\w.]+)\s+import\s+(\([^)]*\)|[^#\n]+)").expect("py from")
     });
     let imp_re = IMP_RE.get_or_init(|| {
-        Regex::new(r"(?m)^import\s+([\w.]+)(?:\s+as\s+(\w+))?").expect("py import")
+        Regex::new(r"(?m)^[ \t]*import\s+([\w.]+)(?:\s+as\s+(\w+))?").expect("py import")
     });
     let content = crate::strip_comments::strip_comments_for_regex(
         content,
@@ -2361,7 +2361,7 @@ pub fn resolve_via_import(
         ));
     }
 
-    let imports = context.get_import_mappings_shared(&reference.file_path, reference.language);
+    let imports = crate::python_globals::scope::imports_for(reference, context);
     if imports.is_empty() && !context.is_file_readable(&reference.file_path) {
         return None;
     }
@@ -4352,7 +4352,15 @@ fn lookup_python_module_member(
             reference.language,
             context,
         )
-        .or_else(|| find_python_module_file(&module_path, context, &reference.file_path));
+        .or_else(|| {
+            if imp.is_namespace
+                && !module_path.contains('.')
+                && crate::python_globals::scope::local_import(receiver, reference, context)
+            {
+                return None;
+            }
+            find_python_module_file(&module_path, context, &reference.file_path)
+        });
         if let Some(resolved_path) = resolved_path {
             module_bindings.push(resolved_path);
         }
@@ -4423,7 +4431,7 @@ pub(crate) fn python_module_member_is_claimed(
     if reference.language != Language::Python {
         return false;
     }
-    let imports = context.get_import_mappings(&reference.file_path, reference.language);
+    let imports = crate::python_globals::scope::imports_for(reference, context);
     lookup_python_module_member(reference, &imports, context).claimed
 }
 

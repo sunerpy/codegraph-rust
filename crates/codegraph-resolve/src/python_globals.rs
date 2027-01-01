@@ -21,6 +21,8 @@
 //! with continuation lines joined; answers are memoised per pass in the
 //! files' [`SourceFacts`].
 
+pub(crate) mod scope;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
@@ -55,6 +57,7 @@ pub(crate) struct PythonFileScan {
     /// Per line: does it start a statement (bracket depth 0, no `\`
     /// continuation)?
     statements: Vec<bool>,
+    scopes: OnceLock<Arc<scope::Scopes>>,
     /// Per line: inside a top-level `if __name__ == "__main__":` block, which
     /// is script code, not module state.
     script: Vec<bool>,
@@ -455,6 +458,7 @@ fn file_scan(facts: &SourceFacts) -> Arc<PythonFileScan> {
         let lines = Lines::of(facts);
         PythonFileScan {
             statements: statement_starts(&lines),
+            scopes: OnceLock::new(),
             script: main_block_lines(&lines),
         }
     })
