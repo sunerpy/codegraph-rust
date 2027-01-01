@@ -8546,21 +8546,21 @@ pub fn cpp_macro_method_arity_swapped() -> Case {
 /// The generated getter, caller and both overload ids stay put.
 pub fn cpp_macro_method_chain_overload_arity_swapped() -> Case {
     Case::new(Change::BodyEdit, &[Language::Cpp])
-        .file("items.h", "struct Item {\n int read() { return 0; }\n int read(int) { return 1; }\n};\nstruct Store { Item item(); };\n#define GET(C) Item C::item() { return {}; }\nGET(Store)\n")
-        .file("use.cc", "#include \"items.h\"\nint one(Store& store) { return store.item().read(1); }\nint zero(Store& store) { return store.item().read(); }\n")
-        .write("items.h", "struct Item {\n int read(int) { return 1; }\n int read() { return 0; }\n};\nstruct Store { Item item(); };\n#define GET(C) Item C::item() { return {}; }\nGET(Store)\n")
-        .edge_before("function one", "calls", "method Item::read @items.h:3")
-        .edge_before("function zero", "calls", "method Item::read @items.h:2")
-        .edge_after("function one", "calls", "method Item::read @items.h:2")
-        .edge_after("function zero", "calls", "method Item::read @items.h:3")
-        .no_edge_after("function one", "calls", "method Item::read @items.h:3")
+        .file("items.hpp", "struct Item {\n int read() { return 0; }\n int read(int) { return 1; }\n};\nstruct Store { Item item(); };\n#define GET(C) Item C::item() { return {}; }\nGET(Store)\n")
+        .file("use.cc", "#include \"items.hpp\"\nint one(Store& store) { return store.item().read(1); }\nint zero(Store& store) { return store.item().read(); }\n")
+        .write("items.hpp", "struct Item {\n int read(int) { return 1; }\n int read() { return 0; }\n};\nstruct Store { Item item(); };\n#define GET(C) Item C::item() { return {}; }\nGET(Store)\n")
+        .edge_before("function one", "calls", "method Item::read @items.hpp:3")
+        .edge_before("function zero", "calls", "method Item::read @items.hpp:2")
+        .edge_after("function one", "calls", "method Item::read @items.hpp:2")
+        .edge_after("function zero", "calls", "method Item::read @items.hpp:3")
+        .no_edge_after("function one", "calls", "method Item::read @items.hpp:3")
 }
 
 pub fn cpp_macro_method_lambda_parameter_becomes_generic() -> Case {
     Case::new(Change::BodyEdit, &[Language::Cpp])
-        .file("items.h", "struct Field { int read() const; };\n#define GET(C) int C::read() const { return 1; }\nGET(Field)\n")
-        .file("use.cc", "#include \"items.h\"\nint run(Field* field) {\n auto f = [](const Field* field) { return field->read(); };\n return f(field);\n}\n")
-        .write("use.cc", "#include \"items.h\"\nint run(Field* field) {\n auto f = [](const auto* field) { return field->read(); };\n return f(field);\n}\n")
+        .file("items.hpp", "struct Field { int read() const; };\n#define GET(C) int C::read() const { return 1; }\nGET(Field)\n")
+        .file("use.cc", "#include \"items.hpp\"\nint run(Field* field) {\n auto f = [](const Field* field) { return field->read(); };\n return f(field);\n}\n")
+        .write("use.cc", "#include \"items.hpp\"\nint run(Field* field) {\n auto f = [](const auto* field) { return field->read(); };\n return f(field);\n}\n")
         .edge_before("function run", "calls", "method Field::read")
         .no_edge_after("function run", "calls", "method Field::read")
 }
