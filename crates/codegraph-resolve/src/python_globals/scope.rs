@@ -1,12 +1,15 @@
-//! The imports visible at a Python read. Function and method scopes use
-//! the same intervals as global receiver calls. A guard at module scope
-//! (`try`, `if`) introduces no local scope.
+//! Binding lookup for Python imports and bare calls. Class and function
+//! intervals come from the same index as global receiver calls. A guard at
+//! module scope (`try`, `if`) introduces no local scope.
+
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
-use codegraph_core::types::{EdgeKind, Language};
+use codegraph_core::types::{EdgeKind, Language, NodeKind};
+use regex::Regex;
 
-use super::{CallGlobals, Lines, file_scan, statement_at};
+use super::{CallGlobals, Lines, assignment, file_scan, parameter_names, statement_at};
 use crate::import_resolver::extract_import_mappings;
 use crate::source_facts::SourceFacts;
 use crate::types::{ImportMapping, RefView, ResolutionContext};
@@ -15,6 +18,11 @@ use crate::types::{ImportMapping, RefView, ResolutionContext};
 struct Scope {
     imports: HashMap<String, Arc<Vec<ImportMapping>>>,
     globals: HashSet<String>,
+    /// First statement to assign each name. Python treats an assigned
+    /// name as local throughout a function. A function passed as a value,
+    /// though, can be the RHS of its own rebinding.
+    assigned: HashMap<String, i64>,
+    defined: HashSet<String>,
 }
 
 impl Scope {
@@ -22,15 +30,21 @@ impl Scope {
         let bindings = self.imports.entry(mapping.local_name.clone()).or_default();
         Arc::make_mut(bindings).push(mapping);
     }
+
+    fn owns(&self, name: &str) -> bool {
+        self.assigned.contains_key(name) || self.defined.contains(name)
+    }
 }
 
-/// Per-file facts, including each function's direct imports only. A lookup
-/// walks to the nearest function binding the name, then to the module.
+/// A separate scope for each class or function and one for the module.
 #[derive(Debug)]
 pub(crate) struct Scopes {
     table: Arc<CallGlobals>,
     module: Scope,
     scopes: Vec<Scope>,
+    /// A lambda parameter or comprehension target binds inside its own
+    /// expression, not elsewhere in the statement. Ranges are source bytes.
+    expressions: HashMap<String, Vec<Range<usize>>>,
 }
 
 impl Scopes {
@@ -38,72 +52,122 @@ impl Scopes {
         let table = facts.python_call_globals(|| CallGlobals::build(file, facts, context));
         let mut result = Self {
             scopes: (0..table.spans.len()).map(|_| Scope::default()).collect(),
-            table,
+            table: Arc::clone(&table),
             module: Scope::default(),
+            expressions: HashMap::new(),
         };
+        for (i, node) in table.nodes.iter().enumerate() {
+            let parent = table.spans[i].parent;
+            result.at(parent).defined.insert(node.name.clone());
+            if node.kind != NodeKind::Class {
+                for param in parameter_names(node.signature.as_deref().unwrap_or_default()) {
+                    result.scopes[i].assigned.insert(param, 0);
+                }
+            }
+        }
         let lines = Lines::of(facts);
         let scan = file_scan(facts);
         for i in 0..lines.len() {
             if !scan.statements[i] {
                 continue;
             }
-            let line = lines.get(i).trim_start();
-            if !(line.starts_with("from")
-                || line.starts_with("import")
-                || line.starts_with("global"))
-            {
-                continue;
+            let line = i as i64 + 1;
+            let owner = table.owner(line);
+            let text = statement_at(&lines, &scan, i);
+            let text = blank_literals(&text);
+            if text.contains("lambda") || text.contains("for") {
+                let start = lines.index.raw_line_start(i).unwrap_or_default();
+                expression_bindings(&text, start, &mut result.expressions);
             }
-            let owner = result.table.owner(i as i64 + 1);
-            let statement = statement_at(&lines, &scan, i);
-            let statement = statement.trim_start();
-            if let Some(names) = statement.strip_prefix("global")
-                && names.starts_with(char::is_whitespace)
-                && let Some(id) = owner
-            {
-                result.scopes[id]
-                    .globals
-                    .extend(names.split(',').map(|n| n.trim().to_string()));
-                continue;
-            }
-            for mapping in extract_import_mappings(statement, Language::Python) {
-                if let Some(id) = owner
-                    && !result.scopes[id].globals.contains(&mapping.local_name)
-                {
-                    result.scopes[id].add(mapping);
-                } else {
-                    result.module.add(mapping);
+            for statement in text.split(';') {
+                let statement = statement.trim();
+                if statement.is_empty() {
+                    continue;
                 }
+                result.read_statement(statement, owner, line);
             }
         }
         result
     }
 
-    fn imports(&self, name: &str, line: i64) -> Option<&Arc<Vec<ImportMapping>>> {
-        let mut scope = self.table.owner(line);
+    fn at(&mut self, owner: Option<usize>) -> &mut Scope {
+        match owner {
+            Some(id) => &mut self.scopes[id],
+            None => &mut self.module,
+        }
+    }
+
+    fn read_statement(&mut self, statement: &str, owner: Option<usize>, line: i64) {
+        if let Some(names) = keyword(statement, "global")
+            && let Some(id) = owner
+        {
+            self.scopes[id]
+                .globals
+                .extend(names.split(',').map(|n| n.trim().to_string()));
+            return;
+        }
+        if keyword(statement, "import").is_some() || keyword(statement, "from").is_some() {
+            for mapping in extract_import_mappings(statement, Language::Python) {
+                let slot =
+                    owner.filter(|&id| !self.scopes[id].globals.contains(&mapping.local_name));
+                self.at(slot).add(mapping);
+            }
+            return;
+        }
+        let Some(id) = owner else {
+            return;
+        };
+        if !self.table.spans[id].function {
+            return;
+        }
+        statement_bindings(statement, |name| {
+            self.scopes[id]
+                .assigned
+                .entry(name.to_string())
+                .or_insert(line);
+        });
+    }
+
+    fn local(&self, name: &str, line: i64) -> Option<&Scope> {
+        let inner = self.table.owner(line);
+        let mut scope = inner;
         while let Some(id) = scope {
             let here = &self.scopes[id];
             if here.globals.contains(name) {
                 break;
             }
             // Methods close over functions, not the class dictionary.
-            if (self.table.spans[id].function || self.table.owner(line) == scope)
-                && let Some(mappings) = here.imports.get(name)
+            if (self.table.spans[id].function || inner == scope)
+                && (here.owns(name) || here.imports.contains_key(name))
             {
-                return Some(mappings);
+                return Some(here);
             }
             scope = self.table.spans[id].parent;
         }
-        self.module.imports.get(name)
+        None
+    }
+
+    fn in_expression(&self, name: &str, r: &RefView, facts: &SourceFacts) -> bool {
+        let Some(regions) = self.expressions.get(name) else {
+            return false;
+        };
+        let Some(offset) = usize::try_from(r.line.saturating_sub(1))
+            .ok()
+            .and_then(|i| facts.lines().raw_line_start(i))
+            .and_then(|start| start.checked_add(r.column.max(0) as usize))
+        else {
+            return false;
+        };
+        regions.iter().any(|range| range.contains(&offset))
     }
 }
 
-fn scopes(file: &str, context: &dyn ResolutionContext) -> Option<Arc<Scopes>> {
-    let facts = context.source_facts(file)?;
-    let scan = file_scan(&facts);
-    Some(Arc::clone(scan.scopes.get_or_init(|| {
-        Arc::new(Scopes::build(file, &facts, context))
-    })))
+fn scopes(file: &str, facts: &SourceFacts, context: &dyn ResolutionContext) -> Arc<Scopes> {
+    let scan = file_scan(facts);
+    Arc::clone(
+        scan.scopes
+            .get_or_init(|| Arc::new(Scopes::build(file, facts, context))),
+    )
 }
 
 pub(crate) fn imports_for(
@@ -122,13 +186,19 @@ pub(crate) fn imports_for(
     if !imports.iter().any(|imp| imp.local_name == head) {
         return imports;
     }
-    let Some(scopes) = scopes(&reference.file_path, context) else {
+    let Some(facts) = context.source_facts(&reference.file_path) else {
         return imports;
     };
-    scopes
-        .imports(head, reference.line)
-        .cloned()
-        .unwrap_or_default()
+    let index = scopes(&reference.file_path, &facts, context);
+    if index.in_expression(head, reference, &facts) {
+        return Arc::default();
+    }
+    let here = match index.local(head, reference.line) {
+        Some(local) if local.owns(head) => return Arc::default(),
+        Some(local) => local,
+        None => &index.module,
+    };
+    here.imports.get(head).cloned().unwrap_or_default()
 }
 
 /// A local import of an optional dependency cannot be proved by the stem
@@ -138,19 +208,211 @@ pub(crate) fn local_import(
     reference: &RefView,
     context: &dyn ResolutionContext,
 ) -> bool {
-    let Some(scopes) = scopes(&reference.file_path, context) else {
-        return false;
-    };
-    let mut scope = scopes.table.owner(reference.line);
-    while let Some(id) = scope {
-        let here = &scopes.scopes[id];
-        if here.globals.contains(name) {
-            return false;
-        }
-        if scopes.table.spans[id].function && here.imports.contains_key(name) {
-            return true;
-        }
-        scope = scopes.table.spans[id].parent;
+    context
+        .source_facts(&reference.file_path)
+        .is_some_and(|facts| {
+            scopes(&reference.file_path, &facts, context)
+                .local(name, reference.line)
+                .is_some_and(|local| local.imports.contains_key(name))
+        })
+}
+
+/// Re-export walks can see only bindings of the module itself.
+pub(crate) fn module_imports(
+    file: &str,
+    name: &str,
+    context: &dyn ResolutionContext,
+) -> Arc<Vec<ImportMapping>> {
+    if let Some(facts) = context.source_facts(file) {
+        return scopes(file, &facts, context)
+            .module
+            .imports
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
     }
-    false
+    context.get_import_mappings_shared(file, Language::Python)
+}
+
+fn keyword<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    text.strip_prefix(word)
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map(str::trim_start)
+}
+
+fn simple_name(text: &str) -> bool {
+    text.as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Blank string contents without moving byte positions. Comments and
+/// triple-quoted strings are already absent from the code view.
+fn blank_literals(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['\'', '"']) {
+        return text.into();
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    let mut quote = 0;
+    let mut slash = false;
+    for b in &mut bytes {
+        if quote == 0 {
+            if matches!(*b, b'\'' | b'"') {
+                quote = *b;
+            }
+        } else if *b == quote && !slash {
+            quote = 0;
+        } else {
+            slash = *b == b'\\' && !slash;
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+    }
+    String::from_utf8(bytes)
+        .expect("only complete string characters were blanked")
+        .into()
+}
+
+/// Assignment and loop targets, including starred and tuple targets.
+/// An attribute or subscript store doesn't bind its receiver.
+fn targets(text: &str, mut bind: impl FnMut(&str)) {
+    for part in text.split(',') {
+        let name = part
+            .trim_matches(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '*'));
+        if simple_name(name) {
+            bind(name);
+        }
+    }
+}
+
+fn statement_bindings(text: &str, mut bind: impl FnMut(&str)) {
+    static ALIAS: OnceLock<Regex> = OnceLock::new();
+    static WALRUS: OnceLock<Regex> = OnceLock::new();
+    static LOOP: OnceLock<Regex> = OnceLock::new();
+    static IDENT: OnceLock<Regex> = OnceLock::new();
+    let text = keyword(text, "async").unwrap_or(text);
+    if keyword(text, "def").is_some() || keyword(text, "class").is_some() {
+        return;
+    }
+    if let Some(targets_text) = keyword(text, "del").or_else(|| keyword(text, "nonlocal")) {
+        targets(targets_text, &mut bind);
+    }
+    if text.contains('=')
+        && let Some(a) = assignment(text)
+    {
+        for target in a.targets {
+            targets(target.split(':').next().unwrap_or_default(), &mut bind);
+        }
+    } else if let Some((head, _)) = text.split_once(':')
+        && simple_name(head.trim())
+    {
+        bind(head.trim());
+    }
+    if let Some(captures) = LOOP
+        .get_or_init(|| Regex::new(r"(?s)^for\s+(.+?)\s+in\b").expect("loop target"))
+        .captures(text)
+    {
+        targets(&captures[1], &mut bind);
+    }
+    if text.contains("as") {
+        for caps in ALIAS
+            .get_or_init(|| Regex::new(r"\bas\s+(\([^)]*\)|[\w.]+)").expect("alias"))
+            .captures_iter(text)
+        {
+            targets(&caps[1], &mut bind);
+        }
+    }
+    if text.contains(":=") {
+        for caps in WALRUS
+            .get_or_init(|| Regex::new(r"(?:^|[^.\w])(\w+)\s*:=").expect("named expression"))
+            .captures_iter(text)
+        {
+            bind(&caps[1]);
+        }
+    }
+    if let Some(case) = keyword(text, "case")
+        .and_then(|c| c.rsplit_once(':'))
+        .map(|(p, _)| p)
+    {
+        let pattern = case.split(" if ").next().unwrap_or_default();
+        for name in IDENT
+            .get_or_init(|| Regex::new(r"\w+").expect("pattern name"))
+            .find_iter(pattern)
+        {
+            if !pattern[..name.start()].trim_end().ends_with('.')
+                && !pattern[name.end()..]
+                    .trim_start()
+                    .starts_with(['.', '(', '='])
+            {
+                bind(name.as_str());
+            }
+        }
+    }
+}
+
+/// A comprehension variable is visible between its own enclosing brackets.
+/// A lambda's body ends at the next comma or closing bracket at its depth.
+fn expression_bindings(text: &str, start: usize, out: &mut HashMap<String, Vec<Range<usize>>>) {
+    static WORD: OnceLock<Regex> = OnceLock::new();
+    static FOR: OnceLock<Regex> = OnceLock::new();
+    let mut frames = vec![Frame::default()];
+    #[derive(Default)]
+    struct Frame {
+        begin: usize,
+        targets: Vec<String>,
+        params: Vec<usize>,
+        bodies: Vec<(String, usize)>,
+    }
+    let mut close = |frame: &mut Frame, end: usize, finished: bool| {
+        for (name, at) in frame.bodies.drain(..) {
+            out.entry(name).or_default().push(start + at..start + end);
+        }
+        if finished {
+            for name in frame.targets.drain(..) {
+                out.entry(name)
+                    .or_default()
+                    .push(start + frame.begin..start + end);
+            }
+        }
+    };
+    let word = WORD.get_or_init(|| {
+        Regex::new(r"\blambda\b|\bfor\b|[()\[\]{},:]").expect("expression boundaries")
+    });
+    for part in word.find_iter(text) {
+        let at = part.start();
+        let in_brackets = frames.len() > 1;
+        let frame = frames.last_mut().expect("the outer frame");
+        match part.as_str() {
+            "(" | "[" | "{" => frames.push(Frame {
+                begin: at + 1,
+                ..Frame::default()
+            }),
+            ")" | "]" | "}" if in_brackets => {
+                close(frame, at, true);
+                frames.pop();
+            }
+            "for" if in_brackets => {
+                let pattern = FOR.get_or_init(|| {
+                    Regex::new(r"^\s+([\w\s,*()\[\]]+?)\s+in\b").expect("comprehension")
+                });
+                if let Some(caps) = pattern.captures(&text[part.end()..]) {
+                    targets(&caps[1], |name| frame.targets.push(name.to_string()));
+                }
+            }
+            "lambda" => frame.params.push(part.end()),
+            ":" if !frame.params.is_empty() => {
+                let from = frame.params.pop().expect("lambda parameters");
+                for name in parameter_names(&format!("({})", &text[from..at])) {
+                    frame.bodies.push((name, at + 1));
+                }
+            }
+            "," if frame.params.is_empty() => close(frame, at, false),
+            _ => {}
+        }
+    }
+    for mut frame in frames {
+        close(&mut frame, text.len(), true);
+    }
 }

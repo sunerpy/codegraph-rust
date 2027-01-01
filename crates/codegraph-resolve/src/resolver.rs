@@ -2930,6 +2930,16 @@ impl ReferenceResolver {
             && !imports_its_own_built_in(reference, context)
             && !go_stdlib_named_ref_reaches_the_project(reference, context)
         {
+            if reference.language == Language::Python
+                && reference.reference_kind == EdgeKind::Calls
+                && let Some((receiver, member)) = reference.reference_name.split_once('.')
+                && !python_built_in_types().contains(receiver)
+                && python_built_in_methods().contains(member)
+            {
+                let found =
+                    crate::import_resolver::python_builtin_named_module_call(reference, context);
+                return (self.gate_language(found, reference, context), None);
+            }
             return (None, None);
         }
         // A CFML supertype written as a component path (upstream #1152,

@@ -4420,6 +4420,17 @@ fn lookup_python_module_member(
     }
 }
 
+/// A call such as `other.get(k)` can use a project module even though the
+/// builtin-method filter normally rejects `get`. Only the module lookup
+/// can answer it, never a project method picked by its name.
+pub(crate) fn python_builtin_named_module_call(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<ResolvedRef> {
+    let imports = crate::python_globals::scope::imports_for(reference, context);
+    lookup_python_module_member(reference, &imports, context).resolved
+}
+
 /// Whether a Python qualified reference is bound to an imported module alias.
 ///
 /// Used by the strategy orchestrator to prevent a claimed-but-unresolved module
@@ -4632,9 +4643,9 @@ fn python_module_symbol_uncached(
         let target = python_import_target(source, file, context)?;
         python_module_symbol_at(&target, exported, context, depth + 1, true)
     };
-    let named: Vec<ImportMapping> = context
-        .get_import_mappings(file, Language::Python)
-        .into_iter()
+    let imports = crate::python_globals::scope::module_imports(file, name, context);
+    let named: Vec<_> = imports
+        .iter()
         .filter(|imp| !imp.is_namespace && imp.local_name == name)
         .collect();
     match named.as_slice() {
