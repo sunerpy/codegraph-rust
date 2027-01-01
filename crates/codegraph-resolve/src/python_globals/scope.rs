@@ -22,7 +22,8 @@ struct Scope {
     /// name as local throughout a function. A function passed as a value,
     /// though, can be the RHS of its own rebinding.
     assigned: HashMap<String, i64>,
-    defined: HashSet<String>,
+    defined: HashMap<String, i64>,
+    ordered: bool,
 }
 
 impl Scope {
@@ -31,8 +32,11 @@ impl Scope {
         Arc::make_mut(bindings).push(mapping);
     }
 
-    fn owns(&self, name: &str) -> bool {
-        self.assigned.contains_key(name) || self.defined.contains(name)
+    fn owns(&self, name: &str, line: i64) -> bool {
+        // A class looks up a name in its own namespace only after the
+        // statement creating that binding has finished executing.
+        let visible = |end: &i64| !self.ordered || *end < line;
+        self.assigned.get(name).is_some_and(visible) || self.defined.get(name).is_some_and(visible)
     }
 }
 
@@ -58,7 +62,12 @@ impl Scopes {
         };
         for (i, node) in table.nodes.iter().enumerate() {
             let parent = table.spans[i].parent;
-            result.at(parent).defined.insert(node.name.clone());
+            result
+                .at(parent)
+                .defined
+                .entry(node.name.clone())
+                .or_insert(node.end_line);
+            result.scopes[i].ordered = node.kind == NodeKind::Class;
             if node.kind != NodeKind::Class {
                 for param in parameter_names(node.signature.as_deref().unwrap_or_default()) {
                     result.scopes[i].assigned.insert(param, 0);
@@ -79,12 +88,13 @@ impl Scopes {
                 let start = lines.index.raw_line_start(i).unwrap_or_default();
                 expression_bindings(&text, start, &mut result.expressions);
             }
+            let end = line + text.matches('\n').count() as i64;
             for statement in text.split(';') {
                 let statement = statement.trim();
                 if statement.is_empty() {
                     continue;
                 }
-                result.read_statement(statement, owner, line);
+                result.read_statement(statement, owner, end);
             }
         }
         result
@@ -130,7 +140,7 @@ impl Scopes {
             }
             // Methods close over functions, not the class dictionary.
             if (self.table.spans[id].function || inner == scope)
-                && (here.owns(name) || here.imports.contains_key(name))
+                && (here.owns(name, line) || here.imports.contains_key(name))
             {
                 return Some(here);
             }
@@ -186,12 +196,14 @@ pub(crate) fn imports_for(
         return Arc::default();
     }
     let here = match index.local(head, reference.line) {
-        Some(local) if local.owns(head) => return Arc::default(),
+        Some(local) if local.owns(head, reference.line) => return Arc::default(),
         Some(local) => local,
         // A module assignment, including one through a global declaration,
         // or its own class/def can replace a module receiver. A bare
         // from-import under a guard keeps its binding as before.
-        None if reference.reference_name.contains('.') && index.module.owns(head) => {
+        None if reference.reference_name.contains('.')
+            && index.module.owns(head, reference.line) =>
+        {
             return Arc::default();
         }
         None => &index.module,
@@ -214,7 +226,7 @@ pub(crate) fn bound_around_call(
     index.in_expression(name, reference, &facts)
         || index
             .local(name, reference.line)
-            .is_some_and(|scope| scope.owns(name))
+            .is_some_and(|scope| scope.owns(name, reference.line))
 }
 
 /// The value read above or on the first binding statement can still be
