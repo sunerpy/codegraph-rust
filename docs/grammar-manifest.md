@@ -111,8 +111,11 @@ classifications:
 - after the C++ walk, the same grammar checks heads of qualified method
   definitions from file-local macros. The pass reads invocations in the
   original text and uses the preparsed file's balanced braces for scope.
-  Each head is parsed with an empty body. Their total expanded text per file
-  is bounded by the source file size ceiling.
+  Each head is parsed with an empty body. A parse error triggers one retry
+  with the C++ preparse, so attribute macros can stay in the stored signature
+  even when the parser needs them blanked. Empty parentheses supply one
+  empty argument to a macro with one parameter. The combined text of expanded
+  heads in a file is bounded by the source file size ceiling.
 - `.metal`, `.cu`, and `.cuh` use the C++ grammar with dialect-specific preparse;
 - `.kt` and `.kts` pass a preparse that rewrites syntax `tree-sitter-kotlin-ng`
   1.1.0 does not read to same-length equivalents, ASCII for ASCII, so offsets,
