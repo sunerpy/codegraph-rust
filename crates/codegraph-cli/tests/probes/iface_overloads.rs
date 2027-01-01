@@ -622,3 +622,24 @@ fn only_the_java_endpoint_of_a_mixed_dispatch_pair_gets_the_java_rule() {
         g.report()
     );
 }
+
+#[test]
+fn a_nonvirtual_overload_does_not_turn_incompatible_parameters_into_singletons() {
+    let t=Project::named("java-dispatch-original-overloads").file("Base.java","class Base {\n public static void source(String x) {}\n public void source(int x) {}\n public void target(int x) {}\n}\n").file("Child.java","class Child extends Base {\n public void source(double x) {}\n private void target(String x) {}\n public void target(double x) {}\n}\n").index();
+    assert!(
+        modifier_pairs(t.graph(), "Base").is_empty(),
+        "{}",
+        t.graph().report()
+    );
+}
+
+#[test]
+fn an_ineligible_exact_spelling_cannot_hide_a_real_instance_override() {
+    let t=Project::named("java-dispatch-eligible-overload").file("Base.java","class Base<T> {\n public void put(T value) {}\n}\n").file("Child.java","class Child extends Base<String> {\n static class T {}\n private static void put(T value) {}\n @Override public void put(String value) {}\n}\n").index();
+    assert_eq!(
+        pairs(t.graph(), "Base"),
+        ["Base::put:2 -> Child::put:4"],
+        "{}",
+        t.graph().report()
+    );
+}
