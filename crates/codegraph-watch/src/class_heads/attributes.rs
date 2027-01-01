@@ -88,6 +88,7 @@ pub(super) fn sites(
     changes: &ClassHeadChanges,
     aliases: Option<&PythonImportAliases>,
     stored_refs: bool,
+    single_stable_class_edit: bool,
     unchanged: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<FileReferenceSite>> {
     let mut roots = BTreeSet::new();
@@ -121,6 +122,16 @@ pub(super) fn sites(
         }
     }
     if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    if single_stable_class_edit
+        && stored_refs
+        && let (Some(root), Some(name)) = (roots.first(), names.first())
+        && roots.len() == 1
+        && names.len() == 1
+        && only_opaque(stored, changes, root, name)
+        && !store.python_call_may_have_answer(name)?
+    {
         return Ok(Vec::new());
     }
     let read;
@@ -182,4 +193,49 @@ pub(super) fn sites(
     store
         .stored_call_sites_from_nodes(&callers, Some(&names.into_iter().collect::<Vec<_>>()))
         .map_err(Into::into)
+}
+
+/// A lone opaque write cannot give a parked call a target. Removing one
+/// cannot uncover a function bound to the same attribute in another base
+/// when all of the project's bindings are opaque. Require one root in each
+/// tree and the same declared heads on both sides.
+fn only_opaque(
+    stored: &[(String, HeadsRow)],
+    changes: &ClassHeadChanges,
+    root: &str,
+    name: &str,
+) -> bool {
+    if changes.changes.len() != 1 {
+        return false;
+    }
+    let Some(change) = changes.changes.values().next() else {
+        return false;
+    };
+    let (Some(before), Some(after)) = (&change.old_row, &change.new_row) else {
+        return false;
+    };
+    let count = |row: &HeadsRow| {
+        row.entries
+            .iter()
+            .filter(|e| e.language == Language::Python && e.name == root)
+            .count()
+    };
+    if count(before) != 1 || count(after) != 1 || stored.iter().any(|(_, row)| count(row) != 0) {
+        return false;
+    }
+    if stored
+        .iter()
+        .map(|(_, row)| row)
+        .chain([before, after])
+        .flat_map(|r| &r.entries)
+        .any(|e| e.attributes.get(name).is_some_and(Option::is_some))
+    {
+        return false;
+    }
+    let opaque = |row: &HeadsRow| {
+        row.entries.iter().any(|e| {
+            e.language == Language::Python && e.name == root && e.attributes.contains_key(name)
+        })
+    };
+    opaque(before) != opaque(after)
 }

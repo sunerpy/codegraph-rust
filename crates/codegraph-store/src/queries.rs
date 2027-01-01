@@ -4818,6 +4818,21 @@ impl Store {
         rows.collect()
     }
 
+    /// Whether a Python call of this attribute might have a previous
+    /// answer or a namesake to fall back to. Every import containing the
+    /// name is a possible alias. Only a negative answer allows skipping a
+    /// lookup, and only with a current resolved-reference marker.
+    pub fn python_call_may_have_answer(&self, name: &str) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nodes WHERE name=?1) \
+             OR EXISTS(SELECT 1 FROM nodes WHERE kind='import' AND language='python' \
+                       AND (signature IS NULL OR instr(signature,?1)>0)) \
+             OR EXISTS(SELECT 1 FROM resolved_refs WHERE reference_name=?1)",
+            [name],
+            |row| row.get(0),
+        )
+    }
+
     /// The sites of the resolved references named one of `names`, sorted and
     /// deduplicated: a sync refreshes the Play actions whose candidates
     /// moved (W7-19c). One scan of `resolved_refs`, which no index holds by
@@ -9985,6 +10000,46 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_python_attribute_call_needs_retry_for_any_namesake_alias_or_previous_answer() {
+        let mut store = store("python-call-answers");
+        let alias = Node {
+            kind: NodeKind::Import,
+            language: Language::Python,
+            signature: Some("from helper import (\n    run as go,\n)".to_string()),
+            ..node("import:lib", "helper", "caller.py")
+        };
+        store
+            .upsert_nodes(&[
+                node("function:ping", "ping", "lib.py"),
+                node("method:run", "run", "caller.py"),
+                alias,
+            ])
+            .unwrap();
+        assert!(store.python_call_may_have_answer("ping").unwrap());
+        assert!(store.python_call_may_have_answer("go").unwrap());
+        let call = UnresolvedRef {
+            id: None,
+            from_node_id: "method:run".to_string(),
+            reference_name: "process".to_string(),
+            reference_kind: EdgeKind::Calls,
+            line: 2,
+            col: 5,
+            candidates: None,
+            file_path: "caller.py".to_string(),
+            language: Language::Python,
+            is_function_ref: false,
+            reference_subkind: None,
+        };
+        store.insert_unresolved_refs(&[call]).unwrap();
+        assert!(!store.python_call_may_have_answer("process").unwrap());
+        let parked = store.unresolved_refs_by_file_path("caller.py").unwrap();
+        store
+            .delete_resolved_unresolved_refs(&[parked[0].id.unwrap()])
+            .unwrap();
+        assert!(store.python_call_may_have_answer("process").unwrap());
     }
 
     /// The stored references of given nodes, resolved and not: their call

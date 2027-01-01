@@ -1155,6 +1155,7 @@ pub(crate) fn class_head_refresh(
         changes,
         aliases.as_ref(),
         stored_refs,
+        reindexed.len() == 1 && removed.is_empty() && python_imports.is_empty() && seeds.is_empty(),
         &unchanged,
     )?;
     #[cfg(test)]
