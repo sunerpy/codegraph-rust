@@ -5244,7 +5244,7 @@ fn tier_passes_recompute_an_index_of_the_last_synthesis_version() {
         }
         assert_eq!(
             support::project_metadata_with_prefix(&project.db(), "synthesis_version"),
-            [("synthesis_version".to_string(), "24".to_string())],
+            [("synthesis_version".to_string(), "25".to_string())],
             "[{driver}]"
         );
     }

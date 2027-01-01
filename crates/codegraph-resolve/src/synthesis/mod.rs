@@ -81,11 +81,10 @@ use codegraph_store::Store;
 /// next one recomputes.
 pub const VERSION_KEY: &str = "synthesis_version";
 
-/// The marker's value; a change to what the passes produce moves it. "24"
-/// since a sync keeps the steps whose inputs it left alone (W9-00 row 27):
-/// a build before it recomputes the stage whole without touching the step
-/// records, and its marker value tells the records apart from its edges.
-pub const VERSION: &str = "24";
+/// A change to what the passes produce moves this marker. Version 25
+/// removes old same-name overload pairs even on a sync with no source edits;
+/// step build identities are checked only after the stage has been entered.
+pub const VERSION: &str = "25";
 
 /// `project_metadata` key of what the pass records were written by and for
 /// (W9-00 row 27): the engine's [`VERSION`], the [`BUILD_IDENTITY`], the
