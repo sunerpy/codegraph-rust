@@ -46100,3 +46100,46 @@ pub fn python_overload_alias_flips() -> Case {
         .edge_before("function main", "calls", "function go @lib.py:12")
         .edge_after("function main", "calls", "function go @lib.py:5")
 }
+
+const PY_LOCAL_FROM: &str = "def reverts(x):\n    from pkg.core import reverts\n    return reverts(x)\ndef caller():\n    return reverts(1)\n";
+const PY_TOP_FROM: &str = "from pkg.core import reverts\ndef caller():\n    return reverts(1)\n";
+
+fn python_move_import(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file("pkg/__init__.py", "")
+        .file("pkg/core.py", "def reverts(x):\n    return x\n")
+        .file("t.py", before)
+        .write("t.py", after)
+}
+
+pub fn python_import_moves_into_function() -> Case {
+    python_move_import(PY_TOP_FROM, PY_LOCAL_FROM)
+        .edge_before("function caller", "calls", "function reverts @pkg/core.py")
+        .edge_after("function caller", "calls", "function reverts @t.py")
+}
+
+pub fn python_import_moves_to_module_level() -> Case {
+    python_move_import(PY_LOCAL_FROM, PY_TOP_FROM)
+        .edge_before("function caller", "calls", "function reverts @t.py")
+        .edge_after("function caller", "calls", "function reverts @pkg/core.py")
+}
+
+pub fn python_imported_module_gains_used_name() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file("pkg/__init__.py", "")
+        .file("pkg/core.py", "X = 1\n")
+        .file(
+            "t.py",
+            "def caller():\n    import pkg.core as cp\n    return cp.fetch()\n",
+        )
+        .write("pkg/core.py", "def fetch():\n    return 1\n")
+        .edge_after("function caller", "calls", "function fetch @pkg/core.py")
+}
+
+pub fn python_module_level_rebinding_removed() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Python])
+        .file("t.py", "import subprocess\nsubprocess = Subprocess()\ndef caller():\n    return subprocess.run()\nclass Subprocess:\n    def run(self):\n        return 1\n")
+        .write("t.py", "import subprocess\ndef caller():\n    return subprocess.run()\nclass Subprocess:\n    def run(self):\n        return 1\n")
+        .edge_before("function caller", "calls", "method Subprocess::run")
+        .no_edge_after("function caller", "calls", "method Subprocess::run")
+}

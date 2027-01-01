@@ -4902,6 +4902,10 @@ matrix! {
     python_aliased_name_parked_until_the_reexport_source_defines_it,
     #[ignore = "B-F14-CEIL: a module key more than 500 parked imports share"]
     python_module_file_added_past_the_import_retry_ceiling,
+    python_import_moves_into_function,
+    python_import_moves_to_module_level,
+    python_imported_module_gains_used_name,
+    python_module_level_rebinding_removed,
     python_root_module_added_past_the_tail_ceiling,
     python_root_module_removed_past_the_tail_ceiling,
     python_package_global_gains_an_external_write,

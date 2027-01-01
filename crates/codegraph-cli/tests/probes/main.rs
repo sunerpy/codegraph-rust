@@ -42,6 +42,7 @@ mod py_bases;
 mod py_globals;
 mod py_modules;
 mod py_overloads;
+mod py_scope;
 mod reference_target_kind;
 mod rust_calls;
 mod rust_uses;
