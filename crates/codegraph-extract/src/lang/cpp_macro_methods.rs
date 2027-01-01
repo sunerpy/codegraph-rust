@@ -174,12 +174,13 @@ impl<'s> Macro<'s> {
                 return None;
             };
             *remaining = left;
-            if space {
+            if space && !expanded.is_empty() && !expanded.ends_with(' ') {
                 expanded.push(' ');
             }
             expanded.push_str(text);
             prev = Some(token.end());
         }
+        expanded.truncate(expanded.trim_end().len());
         Some(expanded)
     }
 }
@@ -203,7 +204,7 @@ fn directive<'s>(input: &mut Input<'s>, active: &mut HashMap<&'s str, Macro<'s>>
 }
 
 /// The C preprocessor counts nested parentheses when splitting arguments.
-fn arguments(input: &mut Input<'_>) -> Option<(Vec<String>, usize)> {
+fn arguments(input: &mut Input<'_>, arity: usize) -> Option<(Vec<String>, usize)> {
     input.next_if(|token| token.text == "(")?;
     let mut args = Vec::new();
     let mut value = String::new();
@@ -212,7 +213,7 @@ fn arguments(input: &mut Input<'_>) -> Option<(Vec<String>, usize)> {
     while let Some(token) = input.next_if(|t| !t.first || t.text != "#") {
         match token.text {
             ")" if depth == 0 => {
-                if !value.is_empty() || !args.is_empty() {
+                if arity != 0 || !value.is_empty() || !args.is_empty() {
                     args.push(value);
                 }
                 return Some((args, token.end()));
@@ -244,9 +245,20 @@ struct Method {
 /// A complete out-of-line definition, possibly under a template header.
 /// Enforce the declaration shape even when a macro argument contains tokens
 /// that could start another definition.
-fn method(parser: &mut Parser, signature: &str) -> Option<Method> {
-    let source = format!("{signature} {{}}");
-    let tree = parser.parse(&source, None)?;
+fn method(parser: &mut Parser, signature: &str, file: &str) -> Option<Method> {
+    let mut source = format!("{signature} {{}}");
+    let mut tree = parser.parse(&source, None)?;
+    // Attribute macros before a return type or after a parameter list can
+    // make an ordinary declaration fail to parse. Apply the same C++ pre-
+    // parse on that path only. Keep the expanded signature as written.
+    if tree.root_node().has_error() {
+        let prepared = CPP_SPEC.pre_parse(&source, file);
+        if prepared == source {
+            return None;
+        }
+        source = prepared;
+        tree = parser.parse(&source, None)?;
+    }
     let root = tree.root_node();
     if root.has_error() || root.named_child_count() != 1 {
         return None;
@@ -409,7 +421,7 @@ pub(crate) fn append(
         let Some(def) = active.get(token.text) else {
             continue;
         };
-        let Some((args, end)) = arguments(&mut input) else {
+        let Some((args, end)) = arguments(&mut input, def.parameters.len()) else {
             continue;
         };
         if args.len() != def.parameters.len() {
@@ -455,7 +467,7 @@ pub(crate) fn append(
             let Some(signature) = def.expand(head, &args, &mut remaining) else {
                 return;
             };
-            let Some(method) = method(parser, &signature) else {
+            let Some(method) = method(parser, &signature, file) else {
                 continue;
             };
             let receiver_head = method.receiver.split("::").next();
