@@ -11037,13 +11037,10 @@ pub(crate) mod tests {
             ("base", "class Ancestor: pass\n", MOVED, true),
         ] {
             let name = format!("python-opaque-{case}");
-            let dir = TestDir::new(&name);
-            let db = default_db_path(dir.path()).unwrap();
             let files = wide_subclass_files(1, 4, 5);
             let sub = (files[0].0.as_str(), files[0].1.as_str());
             let initial = [BASE, ("pkg/extra.py", extra), sub];
-            write_files(dir.path(), &initial);
-            sync_changed_paths(dir.path(), &db, initial.iter().map(|f| f.0)).unwrap();
+            let (dir, db) = fully_indexed(&name, &initial);
             for edited in [after, BASE] {
                 crate::class_heads::take_attribute_sites();
                 write_files(dir.path(), &[edited]);
@@ -11059,6 +11056,14 @@ pub(crate) mod tests {
                     fresh_edges(&format!("{name}-{tag}"), &[edited, initial[1], sub]),
                     "{name}"
                 );
+            }
+            if !retry {
+                crate::resolved_refs::withdraw_marker(&Store::open(&db).unwrap()).unwrap();
+                crate::class_heads::take_attribute_sites();
+                write_files(dir.path(), &[WRITE]);
+                sync_changed_paths(dir.path(), &db, [WRITE.0]).unwrap();
+                // No trusted sites. The one dependent file is read whole.
+                assert_eq!(crate::class_heads::take_attribute_sites(), 1);
             }
         }
     }
