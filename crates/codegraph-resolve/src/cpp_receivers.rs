@@ -41,7 +41,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
-use codegraph_core::types::{Language, Node, NodeKind};
+use codegraph_core::types::{EdgeKind, Language, Node, NodeKind};
 use regex::Regex;
 
 use crate::cpp_supertypes::{
@@ -1921,6 +1921,39 @@ pub(crate) fn macro_method_head(node: &Node) -> Option<&str> {
     node.signature
         .as_deref()
         .filter(|head| !head.starts_with('(') && head.contains("::"))
+}
+
+/// The only expansion an otherwise bare method name can reach comes
+/// from the caller's class or a base. The extractor also records a bare
+/// name when it drops a complex receiver, as in `(*other)->type()`.
+/// Require the call itself at the source column, optionally through `this`.
+pub(crate) fn macro_method_on_self(
+    reference: &RefView,
+    context: &dyn ResolutionContext,
+) -> Option<String> {
+    if reference.language != Language::Cpp || reference.reference_kind != EdgeKind::Calls {
+        return None;
+    }
+    let caller = context.get_node_by_id_shared(&reference.from_node_id)?;
+    let owner = cpp_member_owner(&caller, context)?;
+    let facts = context.source_facts(&reference.file_path)?;
+    let line = facts.raw_line(usize::try_from(reference.line).ok()?.checked_sub(1)?)?;
+    let call = line.get(usize::try_from(reference.column).ok()?..)?;
+    let callee = call
+        .strip_prefix("this")
+        .and_then(|rest| rest.trim_start().strip_prefix("->"))
+        .map_or(call, str::trim_start);
+    let name = &reference.reference_name;
+    let after = callee.strip_prefix(name.as_str())?.trim_start();
+    if !after.starts_with(['(', '<']) {
+        return None;
+    }
+    let class = context
+        .get_nodes_by_qualified_name_shared(&owner)
+        .into_iter()
+        .find(|n| is_class_kind(n.kind) && is_c_family(n))?;
+    let method = cpp_method_of(&class, name, reference, context)?;
+    Some(method.qualified_name.clone())
 }
 
 /// The return type of a C or C++ function, as its declaration writes it

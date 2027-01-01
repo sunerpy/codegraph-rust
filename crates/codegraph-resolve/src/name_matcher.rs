@@ -3953,8 +3953,19 @@ pub(crate) fn match_by_exact_name_as(
     drop(same_name);
     let gated = reference.reference_kind == EdgeKind::References;
     let inner_shadows = out_of_repo_call.then(|| InnerScopes::of(reference, context));
+    let own_macro = OnceCell::new();
     let reachable: Vec<Arc<Node>> = named
         .iter()
+        // A macro can add scores of same-named methods. A weak name
+        // match alone says nothing about their owners. Exclude them
+        // before counting candidates or scoring their proximity.
+        .filter(|(n, _)| {
+            crate::cpp_receivers::macro_method_head(n).is_none()
+                || own_macro
+                    .get_or_init(|| crate::cpp_receivers::macro_method_on_self(reference, context))
+                    .as_ref()
+                    == Some(&n.qualified_name)
+        })
         // The language gate ([`apply_language_gate`]).
         .filter(|(n, _)| !gated || same_language_family(n.language, reference.language))
         // An `import` node is a statement, not a definition: a reference never
@@ -9967,7 +9978,8 @@ pub fn match_method_call(
                 let own = format!("{}::{method_name}", class_node.name);
                 if let Some(method_node) =
                     find_method_in_class(&class_node, &method_name, context, &|method| {
-                        callable_on_a_value(method, reference, context)
+                        crate::cpp_receivers::macro_method_head(method).is_none()
+                            && callable_on_a_value(method, reference, context)
                             && (!go_std || method.qualified_name == own)
                     })
                 {
@@ -9987,7 +9999,10 @@ pub fn match_method_call(
 
     // Strategy 3: methods-by-name, receiver-overlap scoring
     // (name-matcher.ts:882-933).
-    let method_candidates = nodes_named(context, &method_name);
+    let mut method_candidates = nodes_named(context, &method_name);
+    // Receiver words are only a guess. A generated accessor cannot be a
+    // candidate here, even when its owner shares the receiver's last word.
+    method_candidates.retain(|n| crate::cpp_receivers::macro_method_head(n).is_none());
     // Ubiquitous-method ceiling (#999): bail before the O(K) scoring work when a
     // method name is re-declared across a vendored theme/SDK.
     if method_candidates.len() > ambiguous_name_ceiling() {
@@ -11068,7 +11083,9 @@ pub fn match_fuzzy(reference: &RefView, context: &dyn ResolutionContext) -> Opti
         return None;
     }
     let lower_name = reference.reference_name.to_lowercase();
-    let candidates = nodes_with_lower_name(context, &lower_name);
+    let mut candidates = nodes_with_lower_name(context, &lower_name);
+    // The fuzzy fallback must not restore an expansion refused above.
+    candidates.retain(|n| crate::cpp_receivers::macro_method_head(n).is_none());
     if candidates.len() > ambiguous_name_ceiling() {
         return None;
     }
