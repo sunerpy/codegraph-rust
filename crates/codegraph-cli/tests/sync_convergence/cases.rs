@@ -8470,6 +8470,66 @@ pub fn cpp_cross_file_namespace_alias_retarget() -> Case {
         .no_edge_after("function main", "calls", "function pybind11::print")
 }
 
+// ----- file-local C++ macro definitions (upstream #2605) ---------------------
+
+const MACRO_HEADER: &str = "class Gauge { public: int read() const; };\n#define GET(C) int C::read() const { return 0; }\nGET(Gauge)\n";
+const NO_MACRO_DEF: &str = "class Gauge { public: int read() const; };\n\nGET(Gauge)\n";
+const NO_MACRO_CALL: &str = "class Gauge { public: int read() const; };\n#define GET(C) int C::read() const { return 0; }\n";
+
+fn cpp_macro_method_changed(before: &'static str, after: &'static str) -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("meter.h", before)
+        .file(
+            "reader.cc",
+            "#include \"meter.h\"\nint sample(const Gauge& g) { return g.read(); }\n",
+        )
+        .write("meter.h", after)
+}
+
+pub fn cpp_macro_method_definition_added() -> Case {
+    cpp_macro_method_changed(NO_MACRO_DEF, MACRO_HEADER).edge_after(
+        "function sample",
+        "calls",
+        "method Gauge::read",
+    )
+}
+
+pub fn cpp_macro_method_definition_removed() -> Case {
+    cpp_macro_method_changed(MACRO_HEADER, NO_MACRO_DEF).edge_before(
+        "function sample",
+        "calls",
+        "method Gauge::read",
+    )
+}
+
+pub fn cpp_macro_method_invocation_added() -> Case {
+    cpp_macro_method_changed(NO_MACRO_CALL, MACRO_HEADER).edge_after(
+        "function sample",
+        "calls",
+        "method Gauge::read",
+    )
+}
+
+pub fn cpp_macro_method_invocation_removed() -> Case {
+    cpp_macro_method_changed(MACRO_HEADER, NO_MACRO_CALL).edge_before(
+        "function sample",
+        "calls",
+        "method Gauge::read",
+    )
+}
+
+/// The expanded declaration of Gateway::item changes without moving its
+/// invocation or changing the simple return type kept on the node.
+pub fn cpp_macro_method_return_type_changed() -> Case {
+    Case::new(Change::BodyEdit, &[Language::Cpp])
+        .file("api.h", "namespace a { class Item { public: int value() { return 1; } }; }\nnamespace b { class Item { public: int value() { return 2; } }; }\nclass Gateway {};\n#define DEFINE_ITEM(C) a::Item* C::item() { return nullptr; }\nDEFINE_ITEM(Gateway)\n")
+        .file("use.cc", "#include \"api.h\"\nint f(Gateway* g) { return g->item()->value(); }\n")
+        .write("api.h", "namespace a { class Item { public: int value() { return 1; } }; }\nnamespace b { class Item { public: int value() { return 2; } }; }\nclass Gateway {};\n#define DEFINE_ITEM(C) b::Item* C::item() { return nullptr; }\nDEFINE_ITEM(Gateway)\n")
+        .edge_before("function f", "calls", "method a::Item::value")
+        .edge_after("function f", "calls", "method b::Item::value")
+        .no_edge_after("function f", "calls", "method a::Item::value")
+}
+
 /// Upstream #2176 (W4-CPP-07): the namespace an opener macro opens moves, so
 /// the unchanged caller's `lib::run()` names nothing the header declares.
 pub fn cpp_macro_opener_opens_another_namespace() -> Case {
