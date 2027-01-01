@@ -6070,6 +6070,8 @@ pub(crate) struct CppReceiverDeclaration {
     /// earlier line), so the declaration it found may be an earlier
     /// variable's.
     pub(crate) shadowed: bool,
+    /// The call is inside a generic lambda binding this name with `auto`.
+    generic_lambda: bool,
     /// The type a followed alias names, looked up from the calling function
     /// (its own typedefs included; upstream #2493).
     pub(crate) alias: Option<crate::cpp_type_aliases::CppAliasedType>,
@@ -6091,6 +6093,25 @@ pub(crate) struct CppReceiverDeclaration {
     /// `vstorage->GetBlobFiles()` in `const auto& blob_files =
     /// vstorage->GetBlobFiles();`.
     pub(crate) initializer: Option<(i64, i64, String)>,
+}
+
+/// The opening parenthesis of a lambda whose parameter named `receiver`
+/// is declared with `auto`. Literals and comments are blanked already.
+fn cpp_auto_lambda_parameter(line: &str, receiver: &str) -> Option<usize> {
+    for (end, _) in line.match_indices(']') {
+        let rest = line[end + 1..].trim_start();
+        let Some(params) = rest.strip_prefix('(') else {
+            continue;
+        };
+        let params = params.split([')', '(', '[', '{', ';']).next()?;
+        if params.split(',').any(|param| {
+            let mut words = crate::cpp_chains::words_of(param);
+            words.any(|word| word == "auto") && words.last() == Some(receiver)
+        }) {
+            return Some(line.len() - rest.len());
+        }
+    }
+    None
 }
 
 /// A declared C++ type as receiver inference reads it: as the declaration
@@ -6763,6 +6784,18 @@ pub(crate) fn infer_cpp_receiver_type(
                     // variable.
                     if let Some(found) = found.as_deref_mut() {
                         found.shadowed = true;
+                        // The same block reader handles a lambda's
+                        // parameters followed by its braced body, including
+                        // references in a trailing return type.
+                        if let Some(paren) = cpp_auto_lambda_parameter(&line, receiver_name) {
+                            found.generic_lambda |= crate::cpp_receivers::cpp_for_body_encloses(
+                                &lines,
+                                i,
+                                paren,
+                                call_line_index,
+                                usize::try_from(reference.column).unwrap_or(0),
+                            );
+                        }
                     }
                 }
                 Some(normalized) => {
@@ -9540,15 +9573,22 @@ pub fn match_method_call(
             if let Some(typed) = typed {
                 // C++ lookup deliberately declines a template parameter
                 // (`template<class Descriptor>`). A fallback using only
-                // that name cannot prove a macro method's owner.
+                // that name or the type of a name hidden by a generic
+                // lambda cannot prove a macro method's owner.
                 if reference.language == Language::Cpp
-                    && !cpp_declaration.raw.contains("::")
                     && context
                         .get_node_by_id_shared(&typed.target_node_id)
                         .is_some_and(|n| crate::cpp_receivers::macro_method_head(&n).is_some())
-                    && let Some(caller) = context.get_node_by_id_shared(&reference.from_node_id)
-                    && crate::cpp_type_aliases::template_parameters_around(&caller, context)
-                        .contains(&inferred)
+                    && (cpp_declaration.generic_lambda
+                        || (!cpp_declaration.raw.contains("::")
+                            && context
+                                .get_node_by_id_shared(&reference.from_node_id)
+                                .is_some_and(|caller| {
+                                    crate::cpp_type_aliases::template_parameters_around(
+                                        &caller, context,
+                                    )
+                                    .contains(&inferred)
+                                })))
                 {
                     return None;
                 }
