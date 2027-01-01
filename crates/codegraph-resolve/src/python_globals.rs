@@ -2072,6 +2072,8 @@ struct Span {
     function: bool,
     /// The span around this one.
     parent: Option<usize>,
+    /// The base walk can resolve a method without reading class writes.
+    bases: OnceLock<Vec<Arc<Node>>>,
 }
 
 /// A Python file's declarations and the module globals a call can go
@@ -2183,6 +2185,7 @@ impl CallGlobals {
                 end: node.end_line,
                 function: matches!(node.kind, NodeKind::Function | NodeKind::Method),
                 parent: open.last().copied(),
+                bases: OnceLock::new(),
             });
             open.push(table.spans.len() - 1);
         }

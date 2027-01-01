@@ -30,17 +30,19 @@ pub(super) struct Write {
     value: Option<String>,
 }
 
-impl Scopes {
-    pub(super) fn class_at(&self, mut owner: Option<usize>) -> Option<usize> {
+impl super::CallGlobals {
+    fn class_at(&self, mut owner: Option<usize>) -> Option<usize> {
         while let Some(id) = owner {
-            if !self.table.spans[id].function {
+            if !self.spans[id].function {
                 return Some(id);
             }
-            owner = self.table.spans[id].parent;
+            owner = self.spans[id].parent;
         }
         None
     }
+}
 
+impl Scopes {
     pub(super) fn class_writes(
         &self,
         statement: &str,
@@ -51,7 +53,7 @@ impl Scopes {
         if !statement.contains('=') || keyword(statement, "def").is_some() {
             return;
         }
-        let Some(class) = self.class_at(owner) else {
+        let Some(class) = self.table.class_at(owner) else {
             return;
         };
         if owner != Some(class) && !statement.contains("self") && !statement.contains("cls") {
@@ -268,11 +270,11 @@ pub(crate) fn self_call(
     {
         return resolved;
     }
-    let table = scopes(&r.file_path, &facts, ctx);
-    let Some(owner) = table.class_at(table.table.owner(r.line)) else {
+    let table = facts.python_call_globals(|| super::CallGlobals::build(&r.file_path, &facts, ctx));
+    let Some(owner) = table.class_at(table.owner(r.line)) else {
         return resolved;
     };
-    let class = &table.table.nodes[owner];
+    let class = &table.nodes[owner];
     let target = resolved
         .as_ref()
         .and_then(|v| ctx.get_node_by_id_shared(&v.target_node_id));
@@ -282,7 +284,7 @@ pub(crate) fn self_call(
     {
         return resolved;
     }
-    let ancestors = table.scopes[owner].bases.get_or_init(|| bases(class, ctx));
+    let ancestors = table.spans[owner].bases.get_or_init(|| bases(class, ctx));
     if let Some(ref n) = target
         && n.kind == NodeKind::Method
     {
@@ -308,7 +310,10 @@ pub(crate) fn self_call(
             continue;
         };
         let index = scopes(&candidate.file_path, &body, ctx);
-        let Some(id) = index.class_at(index.table.owner(candidate.start_line)) else {
+        let Some(id) = index
+            .table
+            .class_at(index.table.owner(candidate.start_line))
+        else {
             continue;
         };
         if let Some(binding) = index.scopes[id].attributes.get(&r.reference_name) {

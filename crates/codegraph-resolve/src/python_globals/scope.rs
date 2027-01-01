@@ -30,7 +30,6 @@ struct Scope {
     defined: HashMap<String, i64>,
     ordered: bool,
     attributes: attributes::Attributes,
-    bases: OnceLock<Vec<Arc<codegraph_core::types::Node>>>,
 }
 
 impl Scope {
@@ -253,6 +252,83 @@ fn scopes(file: &str, facts: &SourceFacts, context: &dyn ResolutionContext) -> A
     )
 }
 
+/// On a plain top-level class header a bare base is read in the module.
+/// If the only other occurrence of the name is one direct module import,
+/// no other scope can compete. Leave complex headers and imports to the
+/// full statement scanner.
+fn simple_base(
+    facts: &SourceFacts,
+    reference: &RefView,
+    imports: &[ImportMapping],
+) -> Option<ImportMapping> {
+    fn header(line: &str) -> bool {
+        let Some((class, bases)) = line
+            .trim_end()
+            .strip_prefix("class ")
+            .and_then(|l| l.strip_suffix("):"))
+            .and_then(|l| l.split_once('('))
+        else {
+            return false;
+        };
+        simple_name(class.trim())
+            && bases
+                .split(',')
+                .all(|base| base.trim().split('.').all(simple_name))
+    }
+    // Each distinct base name may require a pass over the source. Bound
+    // these passes by a property of the file, independent of lookup order.
+    // With more imports, share the complete binding table from the start.
+    const MAX_BASE_IMPORTS: usize = 128;
+    let name = &reference.reference_name;
+    if reference.reference_kind != EdgeKind::Extends
+        || imports.len() > MAX_BASE_IMPORTS
+        || !simple_name(name)
+        || !usize::try_from(reference.line)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| facts.raw_line(i))
+            .is_some_and(header)
+    {
+        return None;
+    }
+    let mut candidates = imports.iter().filter(|i| i.local_name == *name);
+    let candidate = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    facts
+        .node_decision("python_base_import", name, |facts| {
+            let mut seen = false;
+            for line in facts
+                .python_comment_free()
+                .0
+                .lines()
+                .filter(|l| l.contains(name.as_str()))
+            {
+                if header(line) {
+                    continue;
+                }
+                if seen
+                    || !(line.starts_with("from ") || line.starts_with("import "))
+                    || line.contains(['(', ')', ';', ':', '\\'])
+                {
+                    return false;
+                }
+                let local = extract_import_mappings(line, Language::Python);
+                if !local.iter().any(|i| {
+                    i.local_name == *name
+                        && i.source == candidate.source
+                        && i.exported_name == candidate.exported_name
+                }) {
+                    return false;
+                }
+                seen = true;
+            }
+            seen
+        })
+        .then(|| candidate.clone())
+}
+
 pub(crate) fn imports_for(
     reference: &RefView,
     context: &dyn ResolutionContext,
@@ -271,13 +347,19 @@ pub(crate) fn imports_for(
     };
     if !imports.iter().any(|imp| imp.local_name == head)
         && !facts.node_decision("python_inline_import", "", |facts| {
-            facts
-                .source()
-                .lines()
-                .any(|line| line.contains("import") && (line.contains(':') || line.contains(';')))
+            facts.source().lines().any(|line| {
+                line.contains("import")
+                    && line.split([':', ';']).skip(1).any(|part| {
+                        let part = part.trim_start();
+                        part.starts_with("from") || part.starts_with("import")
+                    })
+            })
         })
     {
         return imports;
+    }
+    if let Some(base) = simple_base(&facts, reference, &imports) {
+        return Arc::new(vec![base]);
     }
     let index = scopes(&reference.file_path, &facts, context);
     if index.in_expression(head, reference, &facts) {
@@ -450,13 +532,17 @@ fn statement_bindings(text: &str, mut bind: impl FnMut(&str)) {
     {
         bind(head.trim());
     }
-    if let Some(captures) = LOOP
-        .get_or_init(|| Regex::new(r"(?s)^for\s+(.+?)\s+in\b").expect("loop target"))
-        .captures(text)
+    if text.starts_with("for")
+        && let Some(captures) = LOOP
+            .get_or_init(|| Regex::new(r"(?s)^for\s+(.+?)\s+in\b").expect("loop target"))
+            .captures(text)
     {
         targets(&captures[1], &mut bind);
     }
-    if text.contains("as") {
+    if text
+        .match_indices("as")
+        .any(|(i, _)| text[i + 2..].starts_with(char::is_whitespace))
+    {
         for caps in ALIAS
             .get_or_init(|| Regex::new(r"\bas\s+(\([^)]*\)|[\w.]+)").expect("alias"))
             .captures_iter(text)
