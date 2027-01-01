@@ -444,3 +444,69 @@ fn each_supertype_can_emit_forty_correct_pairs() {
         );
     }
 }
+/// The stored declaration columns are tree-sitter byte offsets for these four
+/// languages. Exercise them through extraction and SQLite rather than inferring
+/// their unit from the separate UTF-16 column used when disambiguating node IDs.
+#[test]
+fn multibyte_prefixes_preserve_the_same_overrides() {
+    let project = |prefix: &str| {
+        Project::named("overload-byte-columns")
+            .file("Parent.cs", &format!("using System;\ninterface CShape {{\n    /*{prefix}*/ void Pick(global::System.Int32[,] input);\n    void Pick(string[] input);\n}}\n"))
+            .file("Child.cs", "class CInk : CShape {\n    public void Pick(int[,] x) {}\n    public void Pick(string[] x) {}\n    public void Pick(long[,] x) {}\n}\n")
+            .file("J.java", &format!("/*{prefix}*/ interface JPort<T> {{\n    void save(T v);\n    void save(int v, int n);\n}}\nabstract class JPlug implements JPort<String> {{\n    public void save(String v) {{}}\n    public void save(int v, int n) {{}}\n}}\n"))
+            .file("K.kt", &format!("/*{prefix}*/ interface KPort<T> {{\n    fun put(v: T)\n    fun put(v: Int, n: Int)\n}}\nclass KPlug : KPort<String> {{\n    override fun put(v: String) {{}}\n    override fun put(v: Int, n: Int) {{}}\n}}\n"))
+            .file("S.scala", &format!("/*{prefix}*/ trait SPort[T] {{\n  def send(v: T): Unit\n  def send(v: Int, n: Int): Unit\n}}\nclass SPlug extends SPort[String] {{\n  def send(v: String): Unit = ()\n  def send(v: Int,n: Int): Unit = ()\n}}\n"))
+            .index()
+    };
+    let ascii = project("x");
+    let prefix = "文🧪".repeat(16);
+    let multi = project(&prefix);
+    let line = format!("    /*{prefix}*/ void Pick(global::System.Int32[,] input);");
+    let columns:(usize,usize)=rusqlite::Connection::open(multi.db()).unwrap().query_row(
+        "SELECT start_column,end_column FROM nodes WHERE qualified_name='CShape::Pick' AND start_line=3",[],|row|Ok((row.get(0)?,row.get(1)?))).unwrap();
+    assert_eq!(columns, (line.find("void").unwrap(), line.len()));
+    assert_ne!(columns.0, line[..columns.0].encode_utf16().count());
+    let expected: &[(&str, &[&str])] = &[
+        (
+            "CShape",
+            &[
+                "CShape::Pick:3 -> CInk::Pick:2",
+                "CShape::Pick:4 -> CInk::Pick:3",
+            ],
+        ),
+        (
+            "JPort",
+            &[
+                "JPort::save:2 -> JPlug::save:6",
+                "JPort::save:3 -> JPlug::save:7",
+            ],
+        ),
+        (
+            "KPort",
+            &[
+                "KPort::put:2 -> KPlug::put:6",
+                "KPort::put:3 -> KPlug::put:7",
+            ],
+        ),
+        (
+            "SPort",
+            &[
+                "SPort::send:2 -> SPlug::send:6",
+                "SPort::send:3 -> SPlug::send:7",
+            ],
+        ),
+    ];
+    let mut mismatches = Vec::new();
+    for (owner, want) in expected {
+        assert_eq!(
+            pairs(ascii.graph(), owner),
+            *want,
+            "ASCII control for {owner}"
+        );
+        let found = pairs(multi.graph(), owner);
+        if found != *want {
+            mismatches.push(format!("{owner}: {found:?}, expected {want:?}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
